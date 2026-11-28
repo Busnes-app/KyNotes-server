@@ -1801,7 +1801,11 @@ signatures, logout replay/in-flight-login fencing, and refusal to bypass single-
 ### Track 3 PR 6: test-only multi-tenant runtime assembly
 
 `Serve` now checks the existing configuration build gate even when called with a manually
-constructed Config. A release build still refuses `KYNOTES_TENANCY=multi`. Only the suite's
+constructed Config. A release build still refuses `KYNOTES_TENANCY=multi`, and refuses the
+multi-only maintenance commands `accept-replica-config`, `qualify-object-store` and multi-mode
+`user add` before they run (`config.MultiOnlyCommand`, owner decision 28 Nov; checked on the
+image by `scripts/check-release-image.sh`). `pg-backup` and `pg-restore` stay: `docs/RESTORE.md`
+uses them for single-tenant restores. Only the suite's
 `-tags kye2e` build, with an HTTPS issuer under `.test`, assembles the following runtime.
 Historical "startup still refused" sections above describe their individual preparation PRs;
 this section supersedes that statement for the test build only.

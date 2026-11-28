@@ -26,6 +26,10 @@ import (
 )
 
 func main() {
+	if e := config.MultiOnlyCommand(os.Args[1:]); e != nil {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "apply-setup" {
 		os.Exit(applySetupCommand(os.Args[2:], os.Stdout, os.Stderr))
 	}

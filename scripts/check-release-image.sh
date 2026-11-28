@@ -40,4 +40,22 @@ if [ "$code" -eq 0 ] || ! grep -qF 'KYNOTES_TENANCY: multi is not available in t
   echo "$out" >&2
   exit 1
 fi
-echo "$image: release build, multi-tenant startup refused"
+
+# The multi-only maintenance commands are refused too; pg-backup still runs (docs/RESTORE.md).
+for cmd in accept-replica-config qualify-object-store user; do
+  set +e
+  out=$(docker run --rm --network none --memory 256m -e KYNOTES_TENANCY=multi "$image" "$cmd" add 2>&1)
+  code=$?
+  set -e
+  if [ "$code" -eq 0 ] || ! grep -qxF "$cmd: multi-tenant maintenance is not available in this release" <<<"$out"; then
+    echo "::error::$image ran the multi-only command $cmd (exit $code):" >&2
+    echo "$out" >&2
+    exit 1
+  fi
+done
+if out=$(docker run --rm --network none --memory 256m "$image" pg-backup 2>&1) || ! grep -qF 'usage: pg-backup' <<<"$out"; then
+  echo "::error::$image: pg-backup did not reach its own argument check:" >&2
+  echo "$out" >&2
+  exit 1
+fi
+echo "$image: release build, multi-tenant startup and multi-only commands refused"

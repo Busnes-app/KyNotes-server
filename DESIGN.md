@@ -1033,6 +1033,9 @@ The future startup bootstrap adapter creates one dedicated staff administrator a
 with password work before N3 and an in-lock emptiness/binding recheck; it refuses everyday
 bootstrap variables. Single-mode account creation remains unchanged.
 
+A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user add`
+before they run (`config.MultiOnlyCommand`); `pg-backup`/`pg-restore` stay for single-tenant restores.
+
 Explicit `accept-replica-config --confirm-stopped` reads deployment settings without local
 key reads/minting, then derives the complete existing application fingerprint map. Normal
 config loading still refuses multi. Acceptance requires the retained server salt (also the

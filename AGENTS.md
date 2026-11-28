@@ -336,6 +336,10 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   No customer/everyday account or password/DSN argv path exists there. Startup bootstrap
   preparation seeds only staff accounts, rechecks under N3, refuses everyday variables and
   audits; the single bootstrap/CLI paths retain their original behavior.
+  A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user add`
+  before they run (`config.MultiOnlyCommand`, owner 28 Nov); `pg-backup`/`pg-restore` stay for
+  single-tenant restores (`docs/RESTORE.md`). Verify `TestReleaseBuildRefusesMultiOnlyCommands`,
+  `TestE2EBuildRunsMultiOnlyCommands` and `scripts/check-release-image.sh`.
   `qualify-object-store` runs `blobstore.QualifyProvider` with the replica object environment and
   credential reader; verify `TestProviderQualificationOnVersionedS3` (CI `object-store`) and
   `TestQualifyObjectStoreRefusesIncompleteInput`. It proves no SigV4 request-age refusal.
