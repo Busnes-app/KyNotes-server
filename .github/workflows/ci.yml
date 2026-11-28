@@ -91,8 +91,8 @@ jobs:
           KY_TEST_S3_ACCESS_KEY: kynotes-ci
           KY_TEST_S3_SECRET_KEY: kynotes-ci-fixture-secret
         run: |
-          go test -race -count=1 -timeout 5m -run '^TestProviderQualification' ./internal/blobstore
-          GODEBUG=fips140=on go test -race -count=1 -timeout 5m -run '^TestProviderQualification' ./internal/blobstore
+          go test -race -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
+          GODEBUG=fips140=on go test -race -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
 
   # The suites that open a store, again with every storage.Open on a schema in a real
   # PostgreSQL (KYNOTES_TEST_DATABASE_URL; tenancy spec PR 2). Left out: internal/backup and

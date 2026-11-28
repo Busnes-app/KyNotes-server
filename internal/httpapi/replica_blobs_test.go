@@ -138,7 +138,7 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 	}
 	scratch := t.TempDir()
 	stores := storage.ObjectStores(func(_ context.Context, org string) (*blobstore.Objects, error) {
-		return blobstore.NewObjects(client, "local", org, scratch, 1000)
+		return blobstore.NewObjects(client, "kynotes", "local", org, scratch, 1000)
 	})
 	cfg := config.Defaults()
 	cfg.Server.DevInsecureCookies = true
@@ -229,7 +229,7 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 		t.Fatalf("download: %d %s", res.StatusCode, raw)
 	}
 	sum := sha256.Sum256(raw)
-	key, _ := blobstore.BlobKey("local", storage.DefaultOrgID, hex.EncodeToString(sum[:]))
+	key, _ := blobstore.BlobKey("kynotes", "local", storage.DefaultOrgID, hex.EncodeToString(sum[:]))
 	mu.Lock()
 	_, stored := objects[key]
 	for name := range objects {
@@ -443,7 +443,7 @@ func TestReplicaObjectSaveRefusesSuspendedCustomerOrgWhileStaffActive(t *testing
 	}
 	scratch := t.TempDir()
 	stores := storage.ObjectStores(func(_ context.Context, org string) (*blobstore.Objects, error) {
-		return blobstore.NewObjects(client, "local", org, scratch, 1000)
+		return blobstore.NewObjects(client, "kynotes", "local", org, scratch, 1000)
 	})
 	cfg := config.Defaults()
 	cfg.Server.DevInsecureCookies = true

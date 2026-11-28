@@ -23,19 +23,22 @@ type Qualification struct {
 	Skew      time.Duration
 }
 
-// QualifyProvider checks, under a fresh qualify/<random>/ prefix it removes again, the
+// QualifyProvider checks, under a fresh <app>/qualify/<random>/ prefix it removes again, the
 // provider behavior multi mode relies on: signatures are verified, If-None-Match: * never
 // replaces an object, LastModified is present and within MaxProviderSkew, and a prefix delete
 // leaves no version or marker. It needs only the bucket's own read, write, list and delete.
 // It does not prove SigV4 request-age refusal or the late-PUT bound (spec, provider
 // qualification); those need a signer clock the shared client does not expose.
-func QualifyProvider(ctx context.Context, cfg shareds3.Config, now func() time.Time) (Qualification, error) {
+func QualifyProvider(ctx context.Context, cfg shareds3.Config, app string, now func() time.Time) (Qualification, error) {
 	var q Qualification
+	if !ValidAppPrefix(app) {
+		return q, errors.New("qualify: invalid app prefix")
+	}
 	c, err := shareds3.New(cfg)
 	if err != nil {
 		return q, errors.New("qualify: invalid object-store configuration")
 	}
-	prefix := "qualify/" + strings.ToLower(rand.Text()) + "/"
+	prefix := app + "/qualify/" + strings.ToLower(rand.Text()) + "/"
 	key := prefix + "exclusive"
 	fail := func(step string, err error) (Qualification, error) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)

@@ -13,14 +13,27 @@ import (
 // cellSlug is KyIdentity's home region slug (Cells, C1).
 var cellSlug = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 
+// DefaultAppPrefix is KyNotes' first object-key segment (KYNOTES_BLOB_S3_PREFIX).
+const DefaultAppPrefix = "kynotes"
+
+// appPrefix is one key segment, so no app's prefix can sit inside another app's keys.
+var appPrefix = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
+// ValidAppPrefix reports whether app is a per-app key prefix: one nonempty segment, no
+// slash and no "..". Apps sharing a bucket keep every key, list and purge under "<app>/".
+func ValidAppPrefix(app string) bool {
+	return appPrefix.MatchString(app) && !strings.Contains(app, "..")
+}
+
 // ValidCell reports whether cell is a home region slug, safe as an object-key component.
 func ValidCell(cell string) bool { return cellSlug.MatchString(cell) }
 
 // OrgPrefix, BlobKey and UploadPartKey narrow object-key components at the storage boundary.
 // They do not select a backend or introduce a shared-volume implementation. An org's keys sit
-// under its cell (its home_region, fixed: orgs never move), so cells can share a bucket.
-func OrgPrefix(cell, org string) (string, error) {
-	if !ValidCell(cell) || len(org) == 0 || len(org) > 128 {
+// under its app prefix and its cell (its home_region, fixed: orgs never move), so apps and
+// cells can share a bucket.
+func OrgPrefix(app, cell, org string) (string, error) {
+	if !ValidAppPrefix(app) || !ValidCell(cell) || len(org) == 0 || len(org) > 128 {
 		return "", os.ErrInvalid
 	}
 	for _, c := range org {
@@ -28,10 +41,10 @@ func OrgPrefix(cell, org string) (string, error) {
 			return "", os.ErrInvalid
 		}
 	}
-	return "cells/" + cell + "/orgs/" + org + "/", nil
+	return app + "/cells/" + cell + "/orgs/" + org + "/", nil
 }
-func BlobKey(cell, org, digest string) (string, error) {
-	prefix, err := OrgPrefix(cell, org)
+func BlobKey(app, cell, org, digest string) (string, error) {
+	prefix, err := OrgPrefix(app, cell, org)
 	if err != nil {
 		return "", err
 	}
@@ -43,8 +56,8 @@ func BlobKey(cell, org, digest string) (string, error) {
 	}
 	return prefix + "blobs/" + digest[:2] + "/" + digest[2:4] + "/" + digest, nil
 }
-func UploadPartKey(cell, org, id string, index int64) (string, error) {
-	prefix, err := OrgPrefix(cell, org)
+func UploadPartKey(app, cell, org, id string, index int64) (string, error) {
+	prefix, err := OrgPrefix(app, cell, org)
 	if err != nil {
 		return "", err
 	}

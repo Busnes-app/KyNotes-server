@@ -87,7 +87,7 @@ func runtimeSetup(t *testing.T) *runtimeFixture {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
-		if strings.HasPrefix(key, "control/") {
+		if strings.HasPrefix(key, "kynotes/control/") {
 			f.identityCalls.Add(1)
 		}
 		if r.URL.Query().Get("list-type") != "" {
@@ -109,7 +109,7 @@ func runtimeSetup(t *testing.T) *runtimeFixture {
 				w.WriteHeader(404)
 				return
 			}
-			if f.wrong && key == "control/store-id" {
+			if f.wrong && key == "kynotes/control/store-id" {
 				raw = bytes.Repeat([]byte("x"), 43)
 			}
 			w.Header().Set("Content-Length", fmt.Sprint(len(raw)))

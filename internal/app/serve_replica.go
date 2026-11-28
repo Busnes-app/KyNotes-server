@@ -41,7 +41,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 		return err
 	}
 	// Validate the native archive schedule before changing any database binding.
-	backupRun, _, err := replicaBackup(c, client)
+	backupRun, _, err := replicaBackup(c, client, in.BlobPrefix)
 	if err != nil {
 		return err
 	}
@@ -63,7 +63,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	}
 	// Identity I/O is deliberately after the fingerprint transaction has committed.
 	if err := blobstore.VerifySharedIdentity(ctx, store.DB(), func(ctx context.Context, name string) ([]byte, error) {
-		body, meta, err := client.Get(ctx, "control/"+name, "")
+		body, meta, err := client.Get(ctx, in.BlobPrefix+"/control/"+name, "")
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +73,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 		}
 		return io.ReadAll(io.LimitReader(body, 44))
 	}, func(ctx context.Context, name string, raw []byte) error {
-		_, err := client.PutIfAbsent(ctx, "control/"+name, bytes.NewReader(raw), int64(len(raw)))
+		_, err := client.PutIfAbsent(ctx, in.BlobPrefix+"/control/"+name, bytes.NewReader(raw), int64(len(raw)))
 		return err
 	}); err != nil {
 		return err
@@ -89,7 +89,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	}
 	maxBytes := max(c.Limits.ObjectMaxBytes, c.Limits.AttachmentMaxBytes)
 	stores := storage.CellObjectStores(store.DB(), func(cell, org string) (*blobstore.Objects, error) {
-		return blobstore.NewObjects(client, cell, org, c.DataDir, maxBytes)
+		return blobstore.NewObjects(client, in.BlobPrefix, cell, org, c.DataDir, maxBytes)
 	})
 	directory := suitedir.Client{Issuer: in.SSO.IssuerURL, ClientID: in.SSO.ClientID, ClientSecret: in.SSO.ClientSecret}
 	orgs := orgsync.New(store.DB(), directory.Orgs)
@@ -143,7 +143,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 
 // replicaBackup writes native, sealed PG archives to the primary bucket. It never invokes
 // the single-mode capsule/SQLite service. Attempts, including failures, count toward cadence.
-func replicaBackup(c config.Config, client *shareds3.Client) (func(context.Context, *storage.Store, time.Time) error, string, error) {
+func replicaBackup(c config.Config, client *shareds3.Client, app string) (func(context.Context, *storage.Store, time.Time) error, string, error) {
 	interval := parse(c.Backup.DepositInterval)
 	if interval == 0 {
 		return func(context.Context, *storage.Store, time.Time) error { return nil }, "off", nil
@@ -154,7 +154,7 @@ func replicaBackup(c config.Config, client *shareds3.Client) (func(context.Conte
 	}
 	digest := sha256.Sum256(key)
 	if os.Getenv("KYNOTES_PG_BACKUP_PREFIX") != "" {
-		return nil, "", errors.New("replicas: KYNOTES_PG_BACKUP_PREFIX is gone; archives go under cells/<staff org cell>/platform/backups/")
+		return nil, "", errors.New("replicas: KYNOTES_PG_BACKUP_PREFIX is gone; archives go under <KYNOTES_BLOB_S3_PREFIX>/cells/<staff org cell>/platform/backups/")
 	}
 	if parse(c.GC.Retention) < time.Hour {
 		return nil, "", errors.New("replicas: native backup requires at least one hour of blob retention")
@@ -183,10 +183,10 @@ func replicaBackup(c config.Config, client *shareds3.Client) (func(context.Conte
 		if err != nil {
 			return err
 		}
-		if !blobstore.ValidCell(tenancy.Region) {
+		if !blobstore.ValidCell(tenancy.Region) || !blobstore.ValidAppPrefix(app) {
 			return errors.New("replicas: native backup needs the recorded cell")
 		}
-		prefix := "cells/" + tenancy.Region + "/platform/backups/"
+		prefix := app + "/cells/" + tenancy.Region + "/platform/backups/"
 		file, err := os.CreateTemp(c.DataDir, ".kynotes-pg-backup-")
 		if err != nil {
 			return err

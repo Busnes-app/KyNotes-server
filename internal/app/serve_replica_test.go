@@ -45,11 +45,11 @@ func TestReplicaServeRejectsInputsBeforeCreatingLocalState(t *testing.T) {
 func TestReplicaBackupRequiresExplicitNativeKeyOrOffSchedule(t *testing.T) {
 	t.Setenv("KYNOTES_PG_BACKUP_KEY_FILE", "")
 	c := config.Defaults()
-	if _, _, err := replicaBackup(c, nil); err == nil {
+	if _, _, err := replicaBackup(c, nil, "kynotes"); err == nil {
 		t.Fatal("enabled backup has no native key")
 	}
 	c.Backup.DepositInterval = "0"
-	run, id, err := replicaBackup(c, nil)
+	run, id, err := replicaBackup(c, nil, "kynotes")
 	if err != nil || id != "off" {
 		t.Fatalf("off backup: %s %v", id, err)
 	}
@@ -145,11 +145,11 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 	c.DataDir = t.TempDir()
 	c.Backup.DepositInterval = "15m"
 	t.Setenv("KYNOTES_PG_BACKUP_PREFIX", "backups/test-cell/")
-	if _, _, err := replicaBackup(c, client); err == nil {
+	if _, _, err := replicaBackup(c, client, "kynotes"); err == nil {
 		t.Fatal("an operator archive prefix was accepted")
 	}
 	t.Setenv("KYNOTES_PG_BACKUP_PREFIX", "")
-	run, _, err := replicaBackup(c, client)
+	run, _, err := replicaBackup(c, client, "kynotes")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 	n := 0
 	keys.Range(func(k, _ any) bool {
 		n++
-		if !strings.HasPrefix(k.(string), "/bucket/cells/us-east-2/platform/backups/") {
+		if !strings.HasPrefix(k.(string), "/bucket/kynotes/cells/us-east-2/platform/backups/") {
 			t.Errorf("archive key outside the recorded cell: %s", k)
 		}
 		return true

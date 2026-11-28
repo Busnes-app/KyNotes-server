@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/base64"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -138,6 +139,36 @@ func TestReplicaFingerprintSeparatesSharedAndPerHostSettings(t *testing.T) {
 	for _, key := range []string{"tenancy_mode", "cells", "pairing_secret", "server_salt_key", "sso", "vapid_key", "server", "limits", "ratelimit", "gc", "backup_deposit_interval", "backup_allow_private_recovery", "strong_crypto", "blob_backend", "blob_endpoint", "blob_bucket", "blob_region"} {
 		if _, ok := fields[key]; !ok {
 			t.Errorf("required shared field omitted: %s", key)
+		}
+	}
+}
+
+// KYNOTES_BLOB_S3_PREFIX is the first segment of every object key, so apps can share a
+// bucket. Unset is "kynotes"; a set value must be one segment; replicas must agree on it.
+func TestReplicaBlobPrefixIsValidatedAndFingerprinted(t *testing.T) {
+	replicaEnvironment(t)
+	c := config.Defaults()
+	t.Setenv("KYNOTES_BLOB_S3_PREFIX", "") // restored after the test
+	os.Unsetenv("KYNOTES_BLOB_S3_PREFIX")
+	_, def, err := readReplicaInputs(c)
+	if err != nil || def.BlobPrefix != "kynotes" {
+		t.Fatalf("default prefix: %q %v", def.BlobPrefix, err)
+	}
+	t.Setenv("KYNOTES_BLOB_S3_PREFIX", "notes-eu")
+	_, set, err := readReplicaInputs(c)
+	if err != nil || set.BlobPrefix != "notes-eu" {
+		t.Fatalf("set prefix: %q %v", set.BlobPrefix, err)
+	}
+	if replicaFields(c, def)["blob_prefix"] == replicaFields(c, set)["blob_prefix"] {
+		t.Fatal("the fingerprint must bind the prefix")
+	}
+	for _, bad := range []string{"", "/kynotes", "kynotes/", "ky/notes", "..", "ky..notes", "KyNotes"} {
+		t.Setenv("KYNOTES_BLOB_S3_PREFIX", bad)
+		if _, _, err := readReplicaInputs(c); err == nil || !strings.Contains(err.Error(), "KYNOTES_BLOB_S3_PREFIX") {
+			t.Fatalf("KYNOTES_BLOB_S3_PREFIX=%q: %v", bad, err)
+		}
+		if err := QualifyObjectStore(t.Context(), io.Discard); err == nil || !strings.Contains(err.Error(), "KYNOTES_BLOB_S3_PREFIX") {
+			t.Fatalf("qualify accepted KYNOTES_BLOB_S3_PREFIX=%q: %v", bad, err)
 		}
 	}
 }

@@ -53,7 +53,7 @@ func putBlob(t *testing.T, db *sql.DB, client *shareds3.Client, org string, body
 func stores(t *testing.T, db *sql.DB, client *shareds3.Client) storage.ObjectStores {
 	dir := t.TempDir()
 	return storage.CellObjectStores(db, func(cell, org string) (*blobstore.Objects, error) {
-		return blobstore.NewObjects(client, cell, org, dir, 64)
+		return blobstore.NewObjects(client, "kynotes", cell, org, dir, 64)
 	})
 }
 
@@ -216,7 +216,7 @@ func TestPurgeDeletesOnlyTheDeletedOrgsPrefix(t *testing.T) {
 	// Everything left is org_a's, in its own cell.
 	fixture.mu.Lock()
 	for key := range fixture.objects {
-		if !strings.HasPrefix(key, "cells/eu/orgs/org_a/") {
+		if !strings.HasPrefix(key, "kynotes/cells/eu/orgs/org_a/") {
 			t.Errorf("%q is outside org_a's cell prefix", key)
 		}
 	}
@@ -250,7 +250,7 @@ func cellOf(org string) string {
 // runtimeStore writes as the runtime does, under the org's cell.
 func runtimeStore(t *testing.T, client *shareds3.Client, org, dir string) *blobstore.Objects {
 	t.Helper()
-	store, err := blobstore.NewObjects(client, cellOf(org), org, dir, 64)
+	store, err := blobstore.NewObjects(client, "kynotes", cellOf(org), org, dir, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +342,7 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 		if err := runtimeStore(t, client, org, t.TempDir()).Put(t.Context(), d, strings.NewReader(body), int64(len(body))); err != nil {
 			t.Fatal(err)
 		}
-		key, _ := blobstore.BlobKey(cellOf(org), org, d)
+		key, _ := blobstore.BlobKey("kynotes", cellOf(org), org, d)
 		fixture.mu.Lock()
 		if !at.IsZero() {
 			fixture.modified[key] = at
@@ -369,7 +369,7 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 		if err := runtimeStore(t, client, "org_a", t.TempDir()).PutPart(t.Context(), id, 0, strings.NewReader("chunk"), 5); err != nil {
 			t.Fatal(err)
 		}
-		key, _ := blobstore.UploadPartKey("eu", "org_a", id, 0)
+		key, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", id, 0)
 		fixture.mu.Lock()
 		fixture.modified[key] = old
 		fixture.mu.Unlock()
@@ -397,7 +397,7 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 		t.Error("a stopped org's object was swept")
 	}
 	for id, want := range map[string]bool{abandoned: false, live: true} {
-		key, _ := blobstore.UploadPartKey("eu", "org_a", id, 0)
+		key, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", id, 0)
 		fixture.mu.Lock()
 		_, ok := fixture.objects[key]
 		fixture.mu.Unlock()
@@ -426,8 +426,8 @@ func TestOrphanSweepKeepsObjectsOfAnOrgStoppedDuringTheListing(t *testing.T) {
 	if err := store.PutPart(t.Context(), upload, 0, strings.NewReader("chunk"), 5); err != nil {
 		t.Fatal(err)
 	}
-	blobKey, _ := blobstore.BlobKey("eu", "org_a", d)
-	partKey, _ := blobstore.UploadPartKey("eu", "org_a", upload, 0)
+	blobKey, _ := blobstore.BlobKey("kynotes", "eu", "org_a", d)
+	partKey, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", upload, 0)
 	fixture.mu.Lock()
 	fixture.modified[blobKey], fixture.modified[partKey] = old, old
 	fixture.onList = func() {
@@ -469,7 +469,7 @@ func TestObjectMaintenanceExpiresAnUploadOnAOneConnectionPool(t *testing.T) {
 	if err := db.QueryRow(`SELECT status FROM upload_sessions WHERE id=?`, id).Scan(&status); err != nil || status != "expired" {
 		t.Fatalf("status=%q err=%v", status, err)
 	}
-	key, _ := blobstore.UploadPartKey("eu", "org_a", id, 0)
+	key, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", id, 0)
 	fixture.mu.Lock()
 	_, ok := fixture.objects[key]
 	fixture.mu.Unlock()
