@@ -976,9 +976,14 @@ and KyMessages-Native's merged implementations:
   mirrored `home_region`, so purge, GC, the orphan sweep and the late-PUT fence stay in the
   org's own cell prefix. There were no live multi-tenant servers, so no object was moved from
   the earlier `orgs/<org>/` layout.
-- **Not built:** the native archive prefix (`KYNOTES_PG_BACKUP_PREFIX`) is still the operator's
-  `backups/...`; it is not forced under a cell. The check of `KY_CELLS` against KyIdentity's
-  region map waits for KyIdentity to expose the app's own map.
+- **Archive prefix.** Native PG archives are under `cells/<region>/platform/backups/`, where
+  `region` is the install's recorded cell (the staff org's, fixed at the first start and always
+  in `KY_CELLS`), so cells sharing a bucket never list or prune each other's archives.
+  `KYNOTES_PG_BACKUP_PREFIX` is refused (`TestReplicaBackupUploadsSealedArchiveAndCountsAttempts`).
+- **Not built:** the check of `KY_CELLS` against KyIdentity's region map. KyIdentity's map is
+  read only by staff (`GET /api/admin/clients/{id}/regions`) and by paired peers
+  (`/api/suite/peer`, which KyNotes is not in), so an app cannot read its own; KyCalendar skips
+  it for the same reason. It waits for KyIdentity to expose the app's own map.
 
 ## Threat model
 
@@ -1826,10 +1831,8 @@ this section supersedes that statement for the test build only.
   allows proxy convergence, shuts down HTTP and waits for workers before closing PG. The shared
   S3 client owns no closeable connection pool; it uses the process HTTP transport.
 - Native archives use the existing `KYNOTES_PG_BACKUP_KEY_FILE` format (64 hex characters),
-  plus an explicit `KYNOTES_PG_BACKUP_PREFIX` beginning `backups/`, composed of nonempty path
-  components and ending `/` (maximum 256 bytes, components at most 64 characters). The operator
-  supplies the intended cell/scope prefix; this PR does not select cell routing. Key identity
-  and prefix join the shared fingerprint. An enabled schedule without those inputs fails
+  under `cells/<recorded cell>/platform/backups/` (Cells, "Archive prefix"; this first replaced
+  an operator-supplied `KYNOTES_PG_BACKUP_PREFIX`). Key identity joins the shared fingerprint. An enabled schedule without those inputs fails
   closed; `backup.deposit_interval: "0"` turns it off for E2E fixtures. Attempts survive elected
   ownership changes through a shared timestamp. Archives are sealed into private scratch files,
   uploaded after the read-only PG snapshot ends and audited locally. Retention removes archives

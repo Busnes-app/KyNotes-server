@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"regexp"
 	"time"
 
 	shareds3 "github.com/Busnes-app/ky-primitives/s3"
@@ -42,7 +41,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 		return err
 	}
 	// Validate the native archive schedule before changing any database binding.
-	backupRun, _, err := replicaBackup(c, in, client)
+	backupRun, _, err := replicaBackup(c, client)
 	if err != nil {
 		return err
 	}
@@ -144,7 +143,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 
 // replicaBackup writes native, sealed PG archives to the primary bucket. It never invokes
 // the single-mode capsule/SQLite service. Attempts, including failures, count toward cadence.
-func replicaBackup(c config.Config, in replicaInputs, client *shareds3.Client) (func(context.Context, *storage.Store, time.Time) error, string, error) {
+func replicaBackup(c config.Config, client *shareds3.Client) (func(context.Context, *storage.Store, time.Time) error, string, error) {
 	interval := parse(c.Backup.DepositInterval)
 	if interval == 0 {
 		return func(context.Context, *storage.Store, time.Time) error { return nil }, "off", nil
@@ -154,9 +153,8 @@ func replicaBackup(c config.Config, in replicaInputs, client *shareds3.Client) (
 		return nil, "", err
 	}
 	digest := sha256.Sum256(key)
-	prefix := os.Getenv("KYNOTES_PG_BACKUP_PREFIX")
-	if !regexp.MustCompile(`^backups/(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/)+$`).MatchString(prefix) || len(prefix) > 256 {
-		return nil, "", errors.New("replicas: enabled native backup requires KYNOTES_PG_BACKUP_PREFIX under backups/, ending with /")
+	if os.Getenv("KYNOTES_PG_BACKUP_PREFIX") != "" {
+		return nil, "", errors.New("replicas: KYNOTES_PG_BACKUP_PREFIX is gone; archives go under cells/<staff org cell>/platform/backups/")
 	}
 	if parse(c.GC.Retention) < time.Hour {
 		return nil, "", errors.New("replicas: native backup requires at least one hour of blob retention")
@@ -180,6 +178,15 @@ func replicaBackup(c config.Config, in replicaInputs, client *shareds3.Client) (
 			}
 			runErr = errors.Join(runErr, storage.RecordAuditOutcome(store.DB(), "", "platform.pg_backup", "", "", outcome, reason, "replica-scheduler"))
 		}()
+		// Archives sit under the install's recorded cell (the staff org's, immutable), like objects.
+		tenancy, err := storage.TenancyOfContext(ctx, store.DB())
+		if err != nil {
+			return err
+		}
+		if !blobstore.ValidCell(tenancy.Region) {
+			return errors.New("replicas: native backup needs the recorded cell")
+		}
+		prefix := "cells/" + tenancy.Region + "/platform/backups/"
 		file, err := os.CreateTemp(c.DataDir, ".kynotes-pg-backup-")
 		if err != nil {
 			return err

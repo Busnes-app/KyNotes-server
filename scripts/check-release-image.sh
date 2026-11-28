@@ -24,7 +24,7 @@ set +e
 out=$(docker run --rm --network none --memory 256m -e PUSH_RELAY_URL= -e APNS_RELAY_URL= \
   -e KYNOTES_TENANCY=multi \
   -e KYNOTES_STAFF_ORG_ID=org-staff \
-  -e KYNOTES_REGION=e2e-1 \
+  -e KY_CELLS=e2e-1,e2e-2 \
   -e KYNOTES_DB_DSN=postgres://notes:pw@db/notes \
   -e KYNOTES_SSO_ISSUER=https://id.e2e.test \
   -e KYNOTES_SSO_CLIENT_ID=kynotes \
