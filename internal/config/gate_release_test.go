@@ -45,3 +45,23 @@ func TestReleaseBuildRefusesMultiTenant(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseBuildRefusesMultiOnlyCommands(t *testing.T) {
+	t.Setenv("KYNOTES_TENANCY", "multi")
+	for _, args := range [][]string{{"accept-replica-config", "--confirm-stopped"}, {"qualify-object-store"}, {"user", "add", "--admin", "--username", "staff"}} {
+		want := args[0] + ": multi-tenant maintenance is not available in this release"
+		if err := MultiOnlyCommand(args); err == nil || err.Error() != want {
+			t.Errorf("%v: got %v, want %q", args, err, want)
+		}
+	}
+	// docs/RESTORE.md restores single-tenant installs with these.
+	for _, args := range [][]string{nil, {"pg-backup", "--out", "x"}, {"pg-restore", "--in", "x"}, {"serve"}} {
+		if err := MultiOnlyCommand(args); err != nil {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	t.Setenv("KYNOTES_TENANCY", "")
+	if err := MultiOnlyCommand([]string{"user", "add", "--username", "a"}); err != nil {
+		t.Errorf("single-tenant user add: %v", err)
+	}
+}

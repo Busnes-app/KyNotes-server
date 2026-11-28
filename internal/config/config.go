@@ -446,6 +446,20 @@ func duration(name, value string) error {
 	return nil
 }
 
+// MultiOnlyCommand refuses, in a release build, the maintenance commands that act only on a
+// multi-tenant install (owner, 28 Nov). pg-backup and pg-restore stay: docs/RESTORE.md uses them.
+func MultiOnlyCommand(args []string) error {
+	if multiTenantBuild || len(args) == 0 {
+		return nil
+	}
+	switch {
+	case args[0] == "accept-replica-config", args[0] == "qualify-object-store",
+		args[0] == "user" && os.Getenv("KYNOTES_TENANCY") == "multi":
+		return fmt.Errorf("%s: multi-tenant maintenance is not available in this release", args[0])
+	}
+	return nil
+}
+
 // ValidateTenancy checks the build and environment gate even for callers that construct Config directly.
 func ValidateTenancy() error { return tenancyEnv() }
 

@@ -364,6 +364,8 @@ This routine remains behind the unavailable hosted startup path.
 
 ### Accept deliberate shared-setting changes
 
+A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user add` before they run (`config.MultiOnlyCommand`, owner 28 Nov); only the suite's `kye2e` test build runs them. `pg-backup` and `pg-restore` stay in release builds for single-tenant restores ([RESTORE.md](RESTORE.md)).
+
 1. Stop every replica and keep PostgreSQL running. This acknowledgement is the operator's
    responsibility; the command cannot prove that no replica is serving.
 2. Preserve the server-salt key that encrypts the sealed recovery token. Mode, staff org and
