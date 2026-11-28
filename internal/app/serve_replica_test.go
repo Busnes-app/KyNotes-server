@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,11 +45,11 @@ func TestReplicaServeRejectsInputsBeforeCreatingLocalState(t *testing.T) {
 func TestReplicaBackupRequiresExplicitNativeKeyOrOffSchedule(t *testing.T) {
 	t.Setenv("KYNOTES_PG_BACKUP_KEY_FILE", "")
 	c := config.Defaults()
-	if _, _, err := replicaBackup(c, replicaInputs{}, nil); err == nil {
+	if _, _, err := replicaBackup(c, nil); err == nil {
 		t.Fatal("enabled backup has no native key")
 	}
 	c.Backup.DepositInterval = "0"
-	run, id, err := replicaBackup(c, replicaInputs{}, nil)
+	run, id, err := replicaBackup(c, nil)
 	if err != nil || id != "off" {
 		t.Fatalf("off backup: %s %v", id, err)
 	}
@@ -98,7 +99,7 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, err := st.DB().Exec(`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'; INSERT INTO server_settings(key,value,updated_at) VALUES('staff_org_id','org_staff',''),('region','local',''),('cell:local','','')`); err != nil {
+	if _, err := st.DB().Exec(`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'; INSERT INTO server_settings(key,value,updated_at) VALUES('staff_org_id','org_staff',''),('region','us-east-2',''),('cell:us-east-2','',''),('cell:eu-central-1','','')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -109,7 +110,13 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 	t.Setenv("KYNOTES_PG_BACKUP_KEY_FILE", path)
 	var puts atomic.Int32
 	var archive atomic.Value
+	var keys sync.Map // every PUT path and listed prefix
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" {
+			keys.Store(r.URL.Path, true)
+		} else if p := r.URL.Query().Get("prefix"); p != "" {
+			keys.Store("/bucket/"+p, true)
+		}
 		if r.Method == "PUT" {
 			// Export has completed before PUT, so a simultaneous writer still progresses.
 			tx, err := st.DB().BeginTx(r.Context(), nil)
@@ -138,7 +145,11 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 	c.DataDir = t.TempDir()
 	c.Backup.DepositInterval = "15m"
 	t.Setenv("KYNOTES_PG_BACKUP_PREFIX", "backups/test-cell/")
-	run, _, err := replicaBackup(c, replicaInputs{Tenancy: storage.Tenancy{Region: "local"}}, client)
+	if _, _, err := replicaBackup(c, client); err == nil {
+		t.Fatal("an operator archive prefix was accepted")
+	}
+	t.Setenv("KYNOTES_PG_BACKUP_PREFIX", "")
+	run, _, err := replicaBackup(c, client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,5 +162,17 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 	}
 	if puts.Load() != 1 || !bytes.HasPrefix(archive.Load().([]byte), []byte("KYNOTES-PGB1\n")) {
 		t.Fatalf("native archive missing or cadence ignored: puts=%d bytes=%d", puts.Load(), len(archive.Load().([]byte)))
+	}
+	// Archives and their retention listing stay under the install's recorded cell.
+	n := 0
+	keys.Range(func(k, _ any) bool {
+		n++
+		if !strings.HasPrefix(k.(string), "/bucket/cells/us-east-2/platform/backups/") {
+			t.Errorf("archive key outside the recorded cell: %s", k)
+		}
+		return true
+	})
+	if n < 2 {
+		t.Fatalf("want the archive PUT and its retention listing, saw %d keys", n)
 	}
 }

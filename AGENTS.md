@@ -449,8 +449,8 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `claimBlob` uses verified PUT evidence, and refused remote writes wait for the orphan sweep.
   Object maintenance fences expired uploads before deleting parts outside N3; disabled blob GC
   still runs metadata maintenance. Native PG archives require the existing hex key-file format
-  plus explicit `KYNOTES_PG_BACKUP_PREFIX` under `backups/`, ending `/`; shared fingerprints bind
-  the key identity and prefix. `backup.deposit_interval=0` disables that schedule. Attempts are
+  under `cells/<recorded cell>/platform/backups/` (`KYNOTES_PG_BACKUP_PREFIX` is refused); shared
+  fingerprints bind the key identity. `backup.deposit_interval=0` disables that schedule. Attempts are
   shared across owners; archive retention follows blob retention and audit records results.
   No capsule/local-directory mirror is offered in multi. This is E2E assembly, not hosted
   provider/cell/restore-coverage qualification. Verify `TestMultiServeRuntime` with the test tag

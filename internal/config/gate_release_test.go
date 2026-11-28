@@ -21,7 +21,7 @@ func TestReleaseBuildRefusesMultiTenant(t *testing.T) {
 	for k, v := range map[string]string{
 		"KYNOTES_TENANCY":                 "multi",
 		"KYNOTES_STAFF_ORG_ID":            "org-staff",
-		"KYNOTES_REGION":                  "e2e-1",
+		"KY_CELLS":                        "e2e-1,e2e-2",
 		"KYNOTES_DB_DSN":                  "postgres://notes:pw@db/notes",
 		"KYNOTES_SSO_ISSUER":              "https://id.e2e.test",
 		"KYNOTES_SSO_CLIENT_ID":           "kynotes",

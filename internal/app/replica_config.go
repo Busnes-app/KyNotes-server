@@ -136,8 +136,8 @@ func replicaFields(c config.Config, in replicaInputs) map[string]string {
 		}
 	}
 	return map[string]string{
-		"pg_backup_key": backupID, "pg_backup_prefix": os.Getenv("KYNOTES_PG_BACKUP_PREFIX"),
-		"tenancy_mode": in.Tenancy.Mode, "staff_org_id": in.Tenancy.StaffOrg, "cells": encode(slices.Sorted(slices.Values(in.Cells))),
+		"pg_backup_key": backupID,
+		"tenancy_mode":  in.Tenancy.Mode, "staff_org_id": in.Tenancy.StaffOrg, "cells": encode(slices.Sorted(slices.Values(in.Cells))),
 		"pairing_secret": c.Secrets.PairingSecret, "server_salt_key": c.Secrets.ServerSaltKey,
 		"sso": encode(in.SSO), "vapid_key": base64.StdEncoding.EncodeToString(vapid),
 		"server": encode(server), "limits": encode(c.Limits), "ratelimit": encode(c.RateLimit), "gc": encode(c.GC),
