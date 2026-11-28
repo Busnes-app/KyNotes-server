@@ -77,6 +77,10 @@ func QualifyObjectStore(ctx context.Context, out io.Writer) error {
 			return fmt.Errorf("qualify: %s is required", name)
 		}
 	}
+	app, err := blobPrefix()
+	if err != nil {
+		return fmt.Errorf("qualify: %w", err)
+	}
 	access, err := replicaObjectCredential("KYNOTES_BLOB_S3_ACCESS_KEY")
 	if err != nil {
 		return err
@@ -85,7 +89,7 @@ func QualifyObjectStore(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	q, err := blobstore.QualifyProvider(ctx, shareds3.Config{Endpoint: in.BlobEndpoint, Bucket: in.BlobBucket, Region: in.BlobRegion, AccessKey: access, SecretKey: secret}, time.Now)
+	q, err := blobstore.QualifyProvider(ctx, shareds3.Config{Endpoint: in.BlobEndpoint, Bucket: in.BlobBucket, Region: in.BlobRegion, AccessKey: access, SecretKey: secret}, app, time.Now)
 	if err != nil {
 		return err
 	}

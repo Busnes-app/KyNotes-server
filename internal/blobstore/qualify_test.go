@@ -67,7 +67,7 @@ func versionedS3(t *testing.T) (shareds3.Config, *atomic.Value) {
 		lie.Store("")
 		c, err := shareds3.New(cfg)
 		if err == nil {
-			err = c.DeletePrefix(context.Background(), "qualify/")
+			err = c.DeletePrefix(context.Background(), "kynotes/qualify/")
 		}
 		if err != nil {
 			t.Error("fixture cleanup", err)
@@ -82,34 +82,34 @@ func TestProviderQualificationOnVersionedS3(t *testing.T) {
 	cfg, lie := versionedS3(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	q, err := QualifyProvider(ctx, cfg, time.Now)
+	q, err := QualifyProvider(ctx, cfg, "kynotes", time.Now)
 	if err != nil || !q.Versioned {
 		t.Fatalf("honest versioned server: %+v %v", q, err)
 	}
 	c, _ := shareds3.New(cfg)
-	if page, err := c.ListObjectVersions(ctx, "qualify/", shareds3.VersionCursor{}); err != nil || len(page.Objects) != 0 {
+	if page, err := c.ListObjectVersions(ctx, "kynotes/qualify/", shareds3.VersionCursor{}); err != nil || len(page.Objects) != 0 {
 		t.Fatalf("qualification left %d objects: %v", len(page.Objects), err)
 	}
 	for lying, want := range map[string]string{"conditional": "exclusive create: a second", "replaced": "exclusive create: the refused PUT", "age": "age metadata: no LastModified", "erasure": "erasure:", "unsigned": "signatures: a request signed with a wrong secret"} {
 		lie.Store(lying)
-		if _, err := QualifyProvider(ctx, cfg, time.Now); err == nil || !strings.Contains(err.Error(), "qualify: "+want) {
+		if _, err := QualifyProvider(ctx, cfg, "kynotes", time.Now); err == nil || !strings.Contains(err.Error(), "qualify: "+want) {
 			t.Errorf("a provider lying about %s: %v", lying, err)
 		}
 		lie.Store("")
-		if err := c.DeletePrefix(ctx, "qualify/"); err != nil {
+		if err := c.DeletePrefix(ctx, "kynotes/qualify/"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	skewed := func() time.Time { return time.Now().Add(MaxProviderSkew + time.Minute) }
-	if _, err := QualifyProvider(ctx, cfg, skewed); err == nil || !strings.Contains(err.Error(), "provider clock differs") {
+	if _, err := QualifyProvider(ctx, cfg, "kynotes", skewed); err == nil || !strings.Contains(err.Error(), "provider clock differs") {
 		t.Errorf("a skewed clock qualified: %v", err)
 	}
 	wrong := cfg
 	wrong.SecretKey = "not-the-secret"
-	if _, err := QualifyProvider(ctx, wrong, time.Now); err == nil {
+	if _, err := QualifyProvider(ctx, wrong, "kynotes", time.Now); err == nil {
 		t.Error("wrong credentials qualified")
 	}
-	if page, err := c.ListObjectVersions(ctx, "qualify/", shareds3.VersionCursor{}); err != nil || len(page.Objects) != 0 {
+	if page, err := c.ListObjectVersions(ctx, "kynotes/qualify/", shareds3.VersionCursor{}); err != nil || len(page.Objects) != 0 {
 		t.Fatalf("a failed qualification left %d objects: %v", len(page.Objects), err)
 	}
 }

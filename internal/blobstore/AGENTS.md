@@ -49,7 +49,10 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
 - New shared-client dependencies must point to its reviewed upstream implementation, with no
   copied signing/transport or invented client contract. Provider qualification is separate from
   the local TLS S3 wire fixture.
-- `QualifyProvider` (CLI `qualify-object-store`) proves on a throwaway `qualify/<random>/`
+- Every key helper takes the app prefix first (`ValidAppPrefix`: one segment, no slash, no
+  `..`), so a list, purge or sweep can never address keys outside `<app>/`. Keep
+  `TestPurgeLeavesAnotherAppsObjectsInASharedBucket` (fixture and CI `object-store`) passing.
+- `QualifyProvider` (CLI `qualify-object-store`) proves on a throwaway `<app>/qualify/<random>/`
   prefix, removed on every exit: signatures verified, If-None-Match: * refused and not
   replacing, LastModified present within `MaxProviderSkew`, prefix erasure leaving no version
   or marker. Versioning is reported, not required. Each check has a lying-proxy case in

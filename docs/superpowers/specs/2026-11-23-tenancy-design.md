@@ -527,7 +527,8 @@ below is kept for the record of the design; read every multi-mode `volume` case 
   `KYNOTES_BLOB_S3_ACCESS_KEY_FILE` and `KYNOTES_BLOB_S3_SECRET_FILE` naming a file that holds
   each. Setting both forms of one key is a startup error. The endpoint must be HTTPS. Keys never
   reach a log, an error body, `/admin/settings` or the fingerprint; the fingerprint holds the
-  endpoint, bucket and region only.
+  endpoint, bucket, region and key prefix only. `KYNOTES_BLOB_S3_PREFIX` (default `kynotes`) is
+  the first segment of every object key (Cells, "App prefix").
 - `volume`, the launch fallback. `KYNOTES_BLOB_DIR` is a directory every replica mounts (a
   shared filesystem). Layout is `orgs/<org_id>/blobs/aa/bb/<digest>` and
   `orgs/<org_id>/uploads/<id>/<n>`, the same keys as `object` (N8), so `ListDigests` and the
@@ -971,12 +972,23 @@ and KyMessages-Native's merged implementations:
   `org.cell_move_refused`; the org serves again once the listing is undone. Its objects stay
   readable and purgeable in their cell (`TestPollRefusesToMoveAnOrgBetweenServedCells`,
   `TestAMovedOrgsObjectsStayReadableAndPurged`).
-- **Object prefix.** Every object key is under `cells/<home_region>/orgs/<org>/`
+- **App prefix (owner, 2026-11-28).** Every object key KyNotes writes, reads, lists or deletes
+  is under `<app>/`, where `<app>` is `KYNOTES_BLOB_S3_PREFIX`: one segment of lowercase
+  letters, digits, `.`, `_` or `-`, with no slash and no `..` (`blobstore.ValidAppPrefix`).
+  Unset means `kynotes`; a set but invalid or empty value refuses startup and
+  `qualify-object-store`. It joins the replica fingerprint. So the suite's apps can share one
+  bucket per cell: purging an org in KyNotes cannot reach another app's keys for the same org
+  and cell (`TestPurgeLeavesAnotherAppsObjectsInASharedBucket`, fixture and the CI
+  `object-store` SeaweedFS). The store identity (`<app>/control/`), the qualification probe
+  (`<app>/qualify/<random>/`) and native archives use it too. There were no live multi-tenant
+  servers, so no object was moved from the unprefixed `cells/...` layout. Single mode keeps no
+  object keys (volume blobs, capsule mirror) and is unchanged.
+- **Object prefix.** Every object key is under `<app>/cells/<home_region>/orgs/<org>/`
   (`blobstore.OrgPrefix`), and `storage.CellObjectStores` opens each org's store from its
   mirrored `home_region`, so purge, GC, the orphan sweep and the late-PUT fence stay in the
   org's own cell prefix. There were no live multi-tenant servers, so no object was moved from
   the earlier `orgs/<org>/` layout.
-- **Archive prefix.** Native PG archives are under `cells/<region>/platform/backups/`, where
+- **Archive prefix.** Native PG archives are under `<app>/cells/<region>/platform/backups/`, where
   `region` is the install's recorded cell (the staff org's, fixed at the first start and always
   in `KY_CELLS`), so cells sharing a bucket never list or prune each other's archives.
   `KYNOTES_PG_BACKUP_PREFIX` is refused (`TestReplicaBackupUploadsSealedArchiveAndCountsAttempts`).
@@ -1743,7 +1755,7 @@ Unproven: that a selected provider honors request age and commits no PUT past th
 
 `blobstore.QualifyProvider`, run by `kynotes-server qualify-object-store` with the replica's
 own object environment and bounded `_FILE`/direct credential reader (PR 5b-2), checks the
-provider behaviors the object runtime relies on, under a fresh `qualify/<random>/` prefix it
+provider behaviors the object runtime relies on, under a fresh `<app>/qualify/<random>/` prefix it
 deletes again on success and failure:
 
 - **Signatures:** a request signed with a wrong secret is refused, not answered `404`.
@@ -1831,7 +1843,7 @@ this section supersedes that statement for the test build only.
   allows proxy convergence, shuts down HTTP and waits for workers before closing PG. The shared
   S3 client owns no closeable connection pool; it uses the process HTTP transport.
 - Native archives use the existing `KYNOTES_PG_BACKUP_KEY_FILE` format (64 hex characters),
-  under `cells/<recorded cell>/platform/backups/` (Cells, "Archive prefix"; this first replaced
+  under `<app>/cells/<recorded cell>/platform/backups/` (Cells, "Archive prefix"; this first replaced
   an operator-supplied `KYNOTES_PG_BACKUP_PREFIX`). Key identity joins the shared fingerprint. An enabled schedule without those inputs fails
   closed; `backup.deposit_interval: "0"` turns it off for E2E fixtures. Attempts survive elected
   ownership changes through a shared timestamp. Archives are sealed into private scratch files,

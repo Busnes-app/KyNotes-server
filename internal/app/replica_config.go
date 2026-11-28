@@ -33,6 +33,7 @@ type replicaInputs struct {
 	SSO                                  sso.SSOSettings
 	VAPID                                *ecdsa.PrivateKey
 	BlobEndpoint, BlobBucket, BlobRegion string
+	BlobPrefix                           string // KYNOTES_BLOB_S3_PREFIX: every object key is under it
 }
 
 // readReplicaInputs never reads/mints local keys. Multi replicas take their shared keys only
@@ -60,7 +61,7 @@ func readReplicaInputs(c config.Config) (config.Config, replicaInputs, error) {
 	if in.Cells, err = config.Cells(); err != nil {
 		return c, in, fmt.Errorf("replicas: %w", err)
 	}
-	if _, err := blobstore.OrgPrefix(in.Cells[0], in.Tenancy.StaffOrg); err != nil {
+	if _, err := blobstore.OrgPrefix(blobstore.DefaultAppPrefix, in.Cells[0], in.Tenancy.StaffOrg); err != nil {
 		return c, in, errors.New("replicas: KYNOTES_STAFF_ORG_ID is invalid")
 	}
 	for name, dst := range map[string]*string{"KYNOTES_SECRETS_PAIRING_SECRET": &c.Secrets.PairingSecret, "KYNOTES_SECRETS_SERVER_SALT_KEY": &c.Secrets.ServerSaltKey} {
@@ -111,7 +112,23 @@ func readReplicaInputs(c config.Config) (config.Config, replicaInputs, error) {
 	if !replicaHTTPS(in.BlobEndpoint) {
 		return c, in, errors.New("replicas: KYNOTES_BLOB_S3_ENDPOINT must be HTTPS without credentials, query or fragment")
 	}
+	if in.BlobPrefix, err = blobPrefix(); err != nil {
+		return c, in, fmt.Errorf("replicas: %w", err)
+	}
 	return c, in, nil
+}
+
+// blobPrefix reads KYNOTES_BLOB_S3_PREFIX, the app's first key segment, so apps can share a
+// bucket. Unset means "kynotes"; a set value, even empty, must be valid.
+func blobPrefix() (string, error) {
+	value, set := os.LookupEnv("KYNOTES_BLOB_S3_PREFIX")
+	if !set {
+		return blobstore.DefaultAppPrefix, nil
+	}
+	if !blobstore.ValidAppPrefix(value) {
+		return "", errors.New("KYNOTES_BLOB_S3_PREFIX must be one key segment: lowercase letters, digits, '.', '_' or '-', no slash and no '..'")
+	}
+	return value, nil
 }
 func replicaHTTPS(raw string) bool {
 	u, err := url.Parse(raw)
@@ -143,6 +160,6 @@ func replicaFields(c config.Config, in replicaInputs) map[string]string {
 		"server": encode(server), "limits": encode(c.Limits), "ratelimit": encode(c.RateLimit), "gc": encode(c.GC),
 		"backup_deposit_interval": c.Backup.DepositInterval, "backup_allow_private_recovery": strconv.FormatBool(c.Backup.AllowPrivateRecovery),
 		"strong_crypto": strconv.FormatBool(fips140.Enabled()), "blob_backend": "object",
-		"blob_endpoint": in.BlobEndpoint, "blob_bucket": in.BlobBucket, "blob_region": in.BlobRegion,
+		"blob_endpoint": in.BlobEndpoint, "blob_bucket": in.BlobBucket, "blob_region": in.BlobRegion, "blob_prefix": in.BlobPrefix,
 	}
 }
