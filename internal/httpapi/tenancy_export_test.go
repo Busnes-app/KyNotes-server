@@ -68,8 +68,35 @@ func TestExportOnlySessionSurvives(t *testing.T) {
 			t.Fatalf("export_only request %d: %d %s", i, code, body)
 		}
 	}
+	// Daybreak DB-H6: the browser's key pass reads the member list and each member's identity
+	// before it can open a shared notebook's key, so the export reaches both.
+	for _, q := range []string{
+		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES('usr_colleague','colleague','x','x',100000,'now','now')`,
+		`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at) VALUES('dev_colleague','usr_colleague','pk-colleague','fp-colleague','identity:00','identity','now')`,
+		`INSERT INTO containers(id,kind,owner_user_id,key_generation,shared_generation,created_at,updated_at) VALUES('cnt_shared','team','usr_colleague',1,1,'t','t')`,
+		`INSERT INTO memberships(id,container_id,user_id,role,approved,created_at) VALUES('mem_a','cnt_shared','usr_colleague','owner',1,'t'),('mem_b','cnt_shared','` + pairUser + `','editor',1,'t')`,
+	} {
+		if _, err := p.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for path, want := range map[string]string{"/api/v1/containers/cnt_shared/members": `"usr_colleague"`, "/api/v1/users/usr_colleague/identity": `"pk-colleague"`} {
+		if code, body := status(t, p.do(t, http.MethodGet, path, nil, false, false)); code != http.StatusOK || !strings.Contains(body, want) {
+			t.Fatalf("export key read %s: %d %s", path, code, body)
+		}
+	}
 	if code, _ := status(t, ordinary.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusUnauthorized {
 		t.Fatalf("an ordinary session in a deletion_scheduled org: %d", code)
+	}
+	// A restored database exports nothing until its feed replay finishes: the org may be gone since.
+	if _, err := p.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1','t')`, storage.RestoreReplayKey); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusUnauthorized {
+		t.Fatalf("an export_only session during restore replay: %d", code)
+	}
+	if _, err := p.db.Exec(`DELETE FROM server_settings WHERE key=?`, storage.RestoreReplayKey); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := p.db.Exec(`UPDATE orgs SET status='suspended' WHERE id=?`, storage.DefaultOrgID); err != nil {
 		t.Fatal(err)
