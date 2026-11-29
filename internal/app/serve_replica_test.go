@@ -110,8 +110,12 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 	t.Setenv("KYNOTES_PG_BACKUP_KEY_FILE", path)
 	var puts atomic.Int32
 	var archive atomic.Value
-	var keys sync.Map // every PUT path and listed prefix
+	var keys sync.Map            // every PUT path and listed prefix
+	var destructive atomic.Int32 // Daybreak DB-H5: the runtime never lists or deletes archives
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "DELETE" || r.Method == "POST" || r.Method == "GET" {
+			destructive.Add(1)
+		}
 		if r.Method == "PUT" {
 			keys.Store(r.URL.Path, true)
 		} else if p := r.URL.Query().Get("prefix"); p != "" {
@@ -163,7 +167,10 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 	if puts.Load() != 1 || !bytes.HasPrefix(archive.Load().([]byte), []byte("KYNOTES-PGB1\n")) {
 		t.Fatalf("native archive missing or cadence ignored: puts=%d bytes=%d", puts.Load(), len(archive.Load().([]byte)))
 	}
-	// Archives and their retention listing stay under the install's recorded cell.
+	if destructive.Load() != 0 {
+		t.Fatalf("the deposit listed or deleted archives: %d requests", destructive.Load())
+	}
+	// Archives stay under the install's recorded cell.
 	n := 0
 	keys.Range(func(k, _ any) bool {
 		n++
@@ -172,7 +179,31 @@ func TestReplicaBackupUploadsSealedArchiveAndCountsAttempts(t *testing.T) {
 		}
 		return true
 	})
-	if n < 2 {
-		t.Fatalf("want the archive PUT and its retention listing, saw %d keys", n)
+	if n != 1 {
+		t.Fatalf("want only the archive PUT, saw %d keys", n)
+	}
+}
+
+// Daybreak DB-H5: archives need their own principal, so the serving key cannot erase them.
+func TestReplicaBackupNeedsItsOwnPrincipal(t *testing.T) {
+	replicaEnvironment(t)
+	_, in, err := readReplicaInputs(config.Defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newReplicaBackupClient(in); err == nil || !strings.Contains(err.Error(), "KYNOTES_PG_BACKUP_S3_BUCKET") {
+		t.Fatalf("archives without their own bucket setting: %v", err)
+	}
+	t.Setenv("KYNOTES_BLOB_S3_ACCESS_KEY", "serving-key")
+	t.Setenv("KYNOTES_BLOB_S3_SECRET", "serving-secret")
+	t.Setenv("KYNOTES_PG_BACKUP_S3_BUCKET", "kynotes-backups")
+	t.Setenv("KYNOTES_PG_BACKUP_S3_ACCESS_KEY", "serving-key")
+	t.Setenv("KYNOTES_PG_BACKUP_S3_SECRET", "backup-secret")
+	if _, err := newReplicaBackupClient(in); err == nil || !strings.Contains(err.Error(), "must differ") {
+		t.Fatalf("archives under the serving key: %v", err)
+	}
+	t.Setenv("KYNOTES_PG_BACKUP_S3_ACCESS_KEY", "backup-writer")
+	if _, err := newReplicaBackupClient(in); err != nil {
+		t.Fatalf("own archive principal: %v", err)
 	}
 }

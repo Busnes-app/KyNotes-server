@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,41 @@ func newReplicaObjectClient(in replicaInputs) (*shareds3.Client, error) {
 	})
 	if err != nil {
 		return nil, errors.New("replicas: invalid primary object-store configuration")
+	}
+	return client, nil
+}
+
+// newReplicaBackupClient is the archive principal (Daybreak DB-H5): its own credential, so the
+// serving principal's keys cannot erase the recovery set. The runtime only ever creates archives
+// (PutIfAbsent); retention is the backup bucket's lifecycle and object lock, owned by a third
+// principal (docs/RESTORE.md). The endpoint and region default to the blob store's.
+func newReplicaBackupClient(in replicaInputs) (*shareds3.Client, error) {
+	bucket := os.Getenv("KYNOTES_PG_BACKUP_S3_BUCKET")
+	if bucket == "" {
+		return nil, errors.New("replicas: native backup requires KYNOTES_PG_BACKUP_S3_BUCKET and its own KYNOTES_PG_BACKUP_S3_ACCESS_KEY and KYNOTES_PG_BACKUP_S3_SECRET, or an off schedule")
+	}
+	endpoint, region := cmp.Or(os.Getenv("KYNOTES_PG_BACKUP_S3_ENDPOINT"), in.BlobEndpoint), cmp.Or(os.Getenv("KYNOTES_PG_BACKUP_S3_REGION"), in.BlobRegion)
+	if !replicaHTTPS(endpoint) {
+		return nil, errors.New("replicas: KYNOTES_PG_BACKUP_S3_ENDPOINT must be an https URL")
+	}
+	access, err := replicaObjectCredential("KYNOTES_PG_BACKUP_S3_ACCESS_KEY")
+	if err != nil {
+		return nil, err
+	}
+	secret, err := replicaObjectCredential("KYNOTES_PG_BACKUP_S3_SECRET")
+	if err != nil {
+		return nil, err
+	}
+	blobAccess, err := replicaObjectCredential("KYNOTES_BLOB_S3_ACCESS_KEY")
+	if err != nil {
+		return nil, err
+	}
+	if access == blobAccess {
+		return nil, errors.New("replicas: KYNOTES_PG_BACKUP_S3_ACCESS_KEY must differ from KYNOTES_BLOB_S3_ACCESS_KEY: the serving key must not be able to delete backups")
+	}
+	client, err := shareds3.New(shareds3.Config{Endpoint: endpoint, Bucket: bucket, Region: region, AccessKey: access, SecretKey: secret})
+	if err != nil {
+		return nil, errors.New("replicas: invalid native backup object-store configuration")
 	}
 	return client, nil
 }

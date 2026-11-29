@@ -199,7 +199,85 @@ func TestStoreIdentitySingleModeDoesNoControlIO(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := st.DB().QueryRow(`SELECT count(*) FROM server_settings WHERE key IN ('blob_store_id','blob_probe','blob_probe_prev')`).Scan(&n); err != nil || n != 0 {
+	if err := st.DB().QueryRow(`SELECT count(*) FROM server_settings WHERE key IN ('blob_store_id','blob_probe','blob_probe_prev','blob_lineage')`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("single mode wrote identity state: %d %v", n, err)
+	}
+}
+
+// KyNotes H2 (Daybreak DB-H4): a restored database mints a new lineage and refuses the live store,
+// and the destructive paths' CheckLineage refuses once the store names another lineage.
+func TestReplicaStoreIdentityRefusesARestoredLineage(t *testing.T) {
+	db := identityDatabase(t)
+	ctx := context.Background()
+	read, create := controlFiles(t.TempDir())
+	if err := blobstore.VerifySharedIdentity(ctx, db, read, create); err != nil {
+		t.Fatal(err)
+	}
+	if err := blobstore.CheckLineage(ctx, db, read); err != nil {
+		t.Fatalf("live lineage refused: %v", err)
+	}
+	// What ResetTenancyAfterRestore does to the store rows.
+	if _, err := db.Exec(`DELETE FROM server_settings WHERE key IN ('blob_probe','blob_probe_prev','blob_lineage')`); err != nil {
+		t.Fatal(err)
+	}
+	err := blobstore.VerifySharedIdentity(ctx, db, read, create)
+	if !errors.Is(err, blobstore.ErrForeignLineage) || !errors.Is(err, blobstore.ErrStoreIdentity) {
+		t.Fatalf("restored copy started against the live store: %v", err)
+	}
+	if err := blobstore.CheckLineage(ctx, db, read); !errors.Is(err, blobstore.ErrForeignLineage) {
+		t.Fatalf("restored copy may sweep the live store: %v", err)
+	}
+}
+
+// KyNotes H3: a recorded store whose location lost store-id while blobs are referenced is refused
+// with its own error, never re-marked as a new empty store; every refusal names its control object.
+func TestReplicaStoreIdentityRefusesAnEmptiedStoreAndSaysWhy(t *testing.T) {
+	db := identityDatabase(t)
+	ctx := context.Background()
+	read, create := controlFiles(t.TempDir())
+	if err := blobstore.VerifySharedIdentity(ctx, db, read, create); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO blobs(digest,size_bytes,created_at) VALUES('d1',1,'t')`); err != nil {
+		t.Fatal(err)
+	}
+	emptied, recreate := controlFiles(t.TempDir())
+	if err := blobstore.VerifySharedIdentity(ctx, db, emptied, recreate); !errors.Is(err, blobstore.ErrStoreEmptied) {
+		t.Fatalf("emptied store: %v", err)
+	}
+	if _, err := emptied(ctx, "store-id"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refusal re-marked the emptied store: %v", err)
+	}
+	failing := func(context.Context, string) ([]byte, error) { return nil, errors.New("503 SlowDown") }
+	err := blobstore.VerifySharedIdentity(ctx, db, failing, create)
+	if !errors.Is(err, blobstore.ErrStoreIdentity) || !strings.Contains(err.Error(), "read control/store-id: 503 SlowDown") {
+		t.Fatalf("an unreadable store is not named: %v", err)
+	}
+}
+
+// After adopt --confirm-empty-bucket, a first start whose store-id marker write fails is retried,
+// not refused as an emptied store.
+func TestReplicaStoreIdentityRetriesAFailedFirstMarkerAfterEmptyAdoption(t *testing.T) {
+	db := identityDatabase(t)
+	ctx := context.Background()
+	if _, err := db.Exec(`INSERT INTO blobs(digest,size_bytes,created_at) VALUES('d1',1,'t')`); err != nil {
+		t.Fatal(err)
+	}
+	read, create := controlFiles(t.TempDir())
+	failing := func(context.Context, string, []byte) error { return errors.New("503 SlowDown") }
+	if err := blobstore.VerifySharedIdentity(ctx, db, read, failing); err == nil {
+		t.Fatal("a failed marker write started")
+	}
+	if err := blobstore.VerifySharedIdentity(ctx, db, read, create); err != nil {
+		t.Fatalf("retry after a failed first marker: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM server_settings WHERE key='blob_store_pending'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("pending marker left after the store-id was written: %d %v", n, err)
+	}
+	// Once marked, the emptied-store refusal is back.
+	emptied, recreate := controlFiles(t.TempDir())
+	if err := blobstore.VerifySharedIdentity(ctx, db, emptied, recreate); !errors.Is(err, blobstore.ErrStoreEmptied) {
+		t.Fatalf("emptied store after a completed start: %v", err)
 	}
 }

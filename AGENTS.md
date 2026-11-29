@@ -438,7 +438,15 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `VerifySharedIdentity` runs the N15 marker/probe protocol with create-exclusive control-object
   callbacks; no S3 transport/client interface is copied. It performs no store I/O under N3 and
   advances the probe only after the named prior probe is readable. Retired-probe timestamps
-  use database time; restore retains `blob_store_id` but clears ephemeral probe pointers.
+  use database time; restore retains `blob_store_id` but clears ephemeral probe pointers and
+  `blob_lineage`, so a restored copy mints a new lineage and refuses a store whose
+  `control/lineage` names another (`ErrForeignLineage`, KyNotes H2). A recorded store whose
+  `store-id` is gone while blobs are referenced is refused (`ErrStoreEmptied`, H3), and every
+  refusal names its operation, control object and cause. `blob-identity status|adopt
+  --confirm-cutover|--confirm-empty-bucket` (`internal/app/blob_identity.go`, docs/RESTORE.md)
+  shows and repairs it; public builds refuse it (`MultiOnlyCommand`). The orphan sweep, GC,
+  purge and archive deposits each call `CheckLineage` first. Verify
+  `TestReplicaStoreIdentityRefusesARestoredLineage` and `...RefusesAnEmptiedStoreAndSaysWhy`.
   `app.readReplicaInputs` is environment-only preparation, with a base64 32-byte P-256 VAPID
   key and no local key mint. `replicaFields` excludes per-host settings and object credentials.
   `runReplicaSchedules` serializes minute jobs plus immediate pool reporting; attempts count
@@ -462,8 +470,12 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   still runs metadata maintenance. Native PG archives require the existing hex key-file format
   under `<app>/cells/<recorded cell>/platform/backups/` (`KYNOTES_PG_BACKUP_PREFIX` is refused); every
   object key starts with `KYNOTES_BLOB_S3_PREFIX` (default `kynotes`, one segment, spec "App prefix"); shared
-  fingerprints bind the key identity. `backup.deposit_interval=0` disables that schedule. Attempts are
-  shared across owners; archive retention follows blob retention and audit records results.
+  fingerprints bind the key identity. `backup.deposit_interval=0` disables that schedule. Archives go
+  through their own principal (`KYNOTES_PG_BACKUP_S3_BUCKET`, `_ACCESS_KEY`, `_SECRET`; endpoint and
+  region default to the blob store's), refused when its access key is the serving one; the runtime
+  only creates archives and never lists or deletes them: retention is the backup bucket's lifecycle
+  and object lock (Daybreak DB-H5, `TestReplicaBackupNeedsItsOwnPrincipal`). Attempts are shared
+  across owners and audit records results.
   No capsule/local-directory mirror is offered in multi. This is E2E assembly, not hosted
   provider/cell/restore-coverage qualification. Verify `TestMultiServeRuntime` with the test tag
   and `TEST_POSTGRES_DSN`, `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` with the PG

@@ -91,7 +91,7 @@ func TestE2EBuildMultiTenantGate(t *testing.T) {
 
 func TestE2EBuildRunsMultiOnlyCommands(t *testing.T) {
 	t.Setenv("KYNOTES_TENANCY", "multi")
-	for _, args := range [][]string{{"accept-replica-config"}, {"qualify-object-store"}, {"user", "add"}, {"pg-backup"}, {"pg-restore"}} {
+	for _, args := range [][]string{{"accept-replica-config"}, {"qualify-object-store"}, {"blob-identity", "status"}, {"user", "add"}, {"pg-backup"}, {"pg-restore"}} {
 		if err := MultiOnlyCommand(args); err != nil {
 			t.Errorf("%v: %v", args, err)
 		}
