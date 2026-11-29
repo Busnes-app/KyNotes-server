@@ -121,8 +121,11 @@ func newLogoutFixtureWithSessionSupport(t *testing.T, sessionSupport bool) *logo
 	f.restartRouter()
 	return f
 }
-func (f *logoutFixture) restartRouter() {
-	f.settings = sso.NewStore(f.db)
+func (f *logoutFixture) restartRouter() { f.mount(sso.NewStore(f.db)) }
+
+// mount serves the fixture's routes with store, as a replica does with its fixed snapshot.
+func (f *logoutFixture) mount(store *sso.Store) {
+	f.settings = store
 	mux := http.NewServeMux()
 	SSORoutes(mux, f.db, f.cfg, f.settings, f.orgPoll)
 	AuthRoutes(mux, f.db, f.cfg)

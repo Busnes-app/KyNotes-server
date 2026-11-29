@@ -61,9 +61,14 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	if err := storage.SetServedCells(ctx, store.DB(), in.Cells); err != nil {
 		return err
 	}
-	// Identity I/O is deliberately after the fingerprint transaction has committed.
+	// Identity I/O is deliberately after the fingerprint transaction has committed. The control
+	// objects sit under the install's recorded cell (the staff org's, immutable; owner D13).
+	control, err := blobstore.ControlPrefix(in.BlobPrefix, in.Tenancy.Region)
+	if err != nil {
+		return errors.New("replicas: the store identity needs the recorded cell")
+	}
 	if err := blobstore.VerifySharedIdentity(ctx, store.DB(), func(ctx context.Context, name string) ([]byte, error) {
-		body, meta, err := client.Get(ctx, in.BlobPrefix+"/control/"+name, "")
+		body, meta, err := client.Get(ctx, control+name, "")
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +78,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 		}
 		return io.ReadAll(io.LimitReader(body, 44))
 	}, func(ctx context.Context, name string, raw []byte) error {
-		_, err := client.PutIfAbsent(ctx, in.BlobPrefix+"/control/"+name, bytes.NewReader(raw), int64(len(raw)))
+		_, err := client.PutIfAbsent(ctx, control+name, bytes.NewReader(raw), int64(len(raw)))
 		return err
 	}); err != nil {
 		return err

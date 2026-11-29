@@ -35,7 +35,10 @@ func reauthFixture(t *testing.T) (*logoutFixture, []*http.Cookie) {
 	return f, cookies
 }
 func reauthAction(f *logoutFixture, cookies []*http.Cookie, id, path, body string) *httptest.ResponseRecorder {
-	req := withCookies(httptest.NewRequest("POST", path, strings.NewReader(body)), cookies)
+	return reauthRequest(f, cookies, id, "POST", path, body)
+}
+func reauthRequest(f *logoutFixture, cookies []*http.Cookie, id, method, path, body string) *httptest.ResponseRecorder {
+	req := withCookies(httptest.NewRequest(method, path, strings.NewReader(body)), cookies)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Kynotes-Step-Up", id)
 	return f.send(req)
@@ -48,7 +51,13 @@ func reauthStart(f *logoutFixture, cookies []*http.Cookie) (string, *http.Reques
 // proves subject freshly; roles nil sends no app role.
 func reauthStartAt(f *logoutFixture, cookies []*http.Cookie, subject, path, body string, roles []string) (string, *http.Request) {
 	f.t.Helper()
-	blocked := reauthAction(f, cookies, "", path, body)
+	return reauthStartWith(f, cookies, subject, "POST", path, body, roles, nil)
+}
+
+// reauthStartWith is reauthStartAt for any method, with extra claims in the proof.
+func reauthStartWith(f *logoutFixture, cookies []*http.Cookie, subject, method, path, body string, roles []string, extra map[string]any) (string, *http.Request) {
+	f.t.Helper()
+	blocked := reauthRequest(f, cookies, "", method, path, body)
 	var detail struct{ Error struct{ Challenge string } }
 	if blocked.Code != 403 || json.Unmarshal(blocked.Body.Bytes(), &detail) != nil || detail.Error.Challenge == "" {
 		f.t.Fatalf("challenge: %d %s", blocked.Code, blocked.Body.String())
@@ -73,6 +82,9 @@ func reauthStartAt(f *logoutFixture, cookies []*http.Cookie, subject, path, body
 	proof := map[string]any{"iss": f.issuer.URL, "aud": "kynotes", "sub": subject, "sid": "fresh-proof", "iat": now, "exp": now + 3600, "nonce": q.Get("nonce"), "auth_time": now, "acr": "urn:kysignon:acr:password", "amr": []string{"pwd"}}
 	if roles != nil {
 		proof["roles"] = roles
+	}
+	for k, v := range extra {
+		proof[k] = v
 	}
 	f.mu.Lock()
 	f.proofs[state] = proof
