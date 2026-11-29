@@ -371,11 +371,19 @@ func testIssuer(issuer string) error {
 // mode is never served single-tenant by mistake. Only the build-tagged constant (gate_release.go)
 // opens multi-tenant startup for the suite end-to-end run; a bool, so -ldflags -X cannot.
 func tenancyEnv() error {
-	switch os.Getenv("KYNOTES_TENANCY") {
+	mode := os.Getenv("KYNOTES_TENANCY")
+	// A hosted build has no single-tenant mode to fall back to (ky-kubernetes docs/HOSTED-BUILD.md).
+	if HostedBuild && mode != "multi" {
+		return errors.New("this is a hosted build: KYNOTES_TENANCY=multi is required")
+	}
+	switch mode {
 	case "", "single":
 	case "multi":
 		if !multiTenantBuild {
 			return errors.New("KYNOTES_TENANCY: multi is not available in this release")
+		}
+		if HostedBuild {
+			return hostedIssuer(os.Getenv("KYNOTES_SSO_ISSUER"))
 		}
 		return testIssuer(os.Getenv("KYNOTES_SSO_ISSUER"))
 	default:
@@ -447,8 +455,15 @@ func duration(name, value string) error {
 }
 
 // MultiOnlyCommand refuses, in a release build, the maintenance commands that act only on a
-// multi-tenant install (owner, 28 Nov). pg-backup and pg-restore stay: docs/RESTORE.md uses them.
+// multi-tenant install (owner, 28 Nov), and in a hosted build everything single-tenant. pg-backup and pg-restore stay: docs/RESTORE.md uses them.
 func MultiOnlyCommand(args []string) error {
+	// A hosted build runs the server (flags only) and hostedCommands, all in multi mode.
+	if HostedBuild {
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") && !slices.Contains(hostedCommands, args[0]) {
+			return fmt.Errorf("%s: not available in this hosted build", args[0])
+		}
+		return tenancyEnv()
+	}
 	if multiTenantBuild || len(args) == 0 {
 		return nil
 	}
