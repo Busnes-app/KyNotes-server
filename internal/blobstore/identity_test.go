@@ -254,3 +254,30 @@ func TestReplicaStoreIdentityRefusesAnEmptiedStoreAndSaysWhy(t *testing.T) {
 		t.Fatalf("an unreadable store is not named: %v", err)
 	}
 }
+
+// After adopt --confirm-empty-bucket, a first start whose store-id marker write fails is retried,
+// not refused as an emptied store.
+func TestReplicaStoreIdentityRetriesAFailedFirstMarkerAfterEmptyAdoption(t *testing.T) {
+	db := identityDatabase(t)
+	ctx := context.Background()
+	if _, err := db.Exec(`INSERT INTO blobs(digest,size_bytes,created_at) VALUES('d1',1,'t')`); err != nil {
+		t.Fatal(err)
+	}
+	read, create := controlFiles(t.TempDir())
+	failing := func(context.Context, string, []byte) error { return errors.New("503 SlowDown") }
+	if err := blobstore.VerifySharedIdentity(ctx, db, read, failing); err == nil {
+		t.Fatal("a failed marker write started")
+	}
+	if err := blobstore.VerifySharedIdentity(ctx, db, read, create); err != nil {
+		t.Fatalf("retry after a failed first marker: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM server_settings WHERE key='blob_store_pending'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("pending marker left after the store-id was written: %d %v", n, err)
+	}
+	// Once marked, the emptied-store refusal is back.
+	emptied, recreate := controlFiles(t.TempDir())
+	if err := blobstore.VerifySharedIdentity(ctx, db, emptied, recreate); !errors.Is(err, blobstore.ErrStoreEmptied) {
+		t.Fatalf("emptied store after a completed start: %v", err)
+	}
+}

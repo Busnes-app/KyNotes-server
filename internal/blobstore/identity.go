@@ -103,6 +103,17 @@ func VerifySharedIdentity(ctx context.Context, db *sql.DB, read func(context.Con
 	if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,'') ON CONFLICT(key) DO NOTHING`, LineageKey, lineage); err != nil {
 		return err
 	}
+	// blob_store_pending: a minted store-id whose marker is not written yet, so a failed or
+	// interrupted first start is retried instead of read as an emptied store.
+	if minted == 1 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES('blob_store_pending','','') ON CONFLICT(key) DO NOTHING`); err != nil {
+			return err
+		}
+	}
+	var pending bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM server_settings WHERE key='blob_store_pending')`).Scan(&pending); err != nil {
+		return err
+	}
 	var referenced bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM blobs)`).Scan(&referenced); err != nil {
 		return err
@@ -148,11 +159,16 @@ func VerifySharedIdentity(ctx context.Context, db *sql.DB, read func(context.Con
 	}
 	// A recorded store whose marker is gone while blobs are referenced: the bucket or prefix
 	// changed or was emptied. Recreating the marker there would serve a store missing every blob.
-	if _, err := read(ctx, "store-id"); errors.Is(err, fs.ErrNotExist) && minted == 0 && referenced {
+	if _, err := read(ctx, "store-id"); errors.Is(err, fs.ErrNotExist) && !pending && referenced {
 		return fmt.Errorf("%w: %w", ErrStoreIdentity, ErrStoreEmptied)
 	}
 	if err := marker("store-id", id); err != nil {
 		return err
+	}
+	if pending {
+		if _, err := db.ExecContext(ctx, `DELETE FROM server_settings WHERE key='blob_store_pending'`); err != nil {
+			return err
+		}
 	}
 	if err := marker("lineage", lineage); err != nil {
 		return err
