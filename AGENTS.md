@@ -979,7 +979,16 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
 - Team keys P3a (web): `web/src/keyring.ts` (pure: envelopes → generation keys, write key, exact-generation
   read key, steward sweep plan), `web/src/keyService.ts` (one sweep against an injected API: mint via
   rotation, backfill wraps, one retry on 409) and `web/src/pins.ts` (add-only TOFU pins in the vault
-  record, local fingerprints; trust rules in the next bullet). Trust prompts and key notices name people
+  record, local fingerprints; trust rules in the next bullet). Hosted (`tenancy` multi, owner D8): the
+  caller's `KeyVerifier` (`confirmedPins` over `storage.getVerified`, the keys the user confirmed) must
+  vouch for every recipient before `sealAll`/`inviteWithKeys` seal (`UnverifiedRecipientError`), and
+  `openKeyring({strict})` refuses an unpinned steward once `known.mark > 0`; both go to the confirm
+  prompt (`PinChange.pinned` undefined for first contact). The D7 KT proof is a second verifier. Single
+  mode passes no verifier (unchanged). The session's `tenancy: multi` comes from the process's
+  `KYNOTES_TENANCY` or the recorded mode (`hostedClient`), so a database writer cannot drop the
+  rules (`TestSessionReportsHostedFromTheProcessNotOnlyTheDatabase`). `web/src/pq.ts` loads `pq.wasm`/`wasm_exec.js` only at the
+  SHA-384 the build pins (`__PQ_ASSETS__`, `vite.config.ts`), and each build writes
+  `kyverify-hashes.json` (KyVerify SRI form). Verify `keyService.test.ts` "hosted …" and `pq.test.ts`. Trust prompts and key notices name people
   only through `displayName(username, userId)`: one sanitized line, `<userId> · <name>`, ID first so a name
   cannot pose as it, name capped at 64 characters. Reads: `readKeys` opens a row only with
   the container key of its own generation at or above the first keyed generation (`sharedGeneration`); below it,
@@ -1254,7 +1263,8 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   Tools: `list_pages`, `read_page`, `search`; `create_page`, `append_to_page` only for owner/admin/editor
   without `--read-only`. Writes seal with the current generation, add paragraph and checklist blocks
   only, and resolve their own `version_conflict` (one re-read). 60 calls a minute. Verify
-  `go test ./cmd/kynotes-mcp` (`TestBridgeEndToEnd` drives a real router through the SDK) and
+  `go test ./cmd/kynotes-mcp` (`TestBridgeEndToEnd` drives a real router through the SDK;
+  `TestHostedRefusesTheBridge`: multi mode signs it in nowhere, until the D16 paired device) and
   `TestNotLinkedIntoServer`. Pages are sealed v2 (new pages with `legacy: {}`, edits keep `legacy`);
   v1 objects are read only until the notebook's name (from the containers listing) carries the
   migration marker, which `trust.json` then pins per notebook (`objects: 2`); a name without it

@@ -3,7 +3,7 @@ import { base64, sha256, type KeyRef } from "./crypto";
 import type { HeldIdentity, PublicIdentity } from "./identity";
 import type { Invitation } from "./api";
 import { guardContainer, keysAllowed, mergeFloor, newContainerKey, openKeyring, planSweep, raiseFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
-import { comparePins, confirmFingerprintChange, displayName, publicKeyBytes, type PinChange, type PinConfirmation, type Pins } from "./pins";
+import { comparePins, confirmFingerprintChange, displayName, publicKeyBytes, sameKey, type PinChange, type PinConfirmation, type Pins } from "./pins";
 import type { PinsStored } from "./storage";
 
 export type KeyAPI = {
@@ -22,13 +22,47 @@ export type PinStore = {
   load: () => Promise<Pins>;
   /** Add-only and atomic: a member already pinned to a different key is a conflict, and nothing is written. */
   addFresh: (pins: Pins) => Promise<PinsStored>;
-  /** Replaces one pin; only a confirmFingerprintChange result, and only while the pin is still expected (the one the dialog showed). */
-  confirm: (confirmation: PinConfirmation, expected: string) => Promise<boolean>;
+  /**
+   * Replaces one pin; only a confirmFingerprintChange result, and only while the pin is still expected
+   * (the one the dialog showed; undefined when it showed none). The key also counts as verified.
+   */
+  confirm: (confirmation: PinConfirmation, expected: string | undefined) => Promise<boolean>;
   loadKeyState: (containerID: string) => Promise<KeyState>;
   saveKeyState: (containerID: string, state: KeyState) => Promise<boolean>;
 };
-/** recoverable: the account's identity has a password or recovery-code copy on the server (identity.ts recoverable); a first key waits for it. */
-export type Caller = { userId: string; identity?: HeldIdentity; canWrap: boolean; recoverable: boolean };
+/**
+ * True only when member's current identity key was proven outside the page server: today a
+ * fingerprint this user compared (a confirmed pin, storage.getVerified); later a D7
+ * key-transparency proof that also covers the member's notebook role. Never a server row alone.
+ */
+export type KeyVerifier = (member: MemberKey) => Promise<boolean>;
+/** The verifier the confirmed pins make: the member's key must equal the one the user confirmed. */
+export const confirmedPins = (load: () => Promise<Pins>): KeyVerifier => async (member) => {
+  const confirmed = (await load())[member.userId];
+  return confirmed !== undefined && member.identity !== undefined && sameKey(confirmed, member.identity.publicKey);
+};
+/**
+ * recoverable: the account's identity has a password or recovery-code copy on the server (identity.ts recoverable); a first key waits for it.
+ * verify (hosted, owner D8; Daybreak DB-H1, DB-H3): no key is sealed for a colleague it does not vouch
+ * for, and no new key is taken from a steward this device never pinned; both go to the confirmation.
+ */
+export type Caller = { userId: string; identity?: HeldIdentity; canWrap: boolean; recoverable: boolean; verify?: KeyVerifier };
+
+/** The members verify does not vouch for (none without a verifier); this user's own identity is never asked about. */
+async function unvouched(caller: Caller, members: MemberKey[]): Promise<MemberKey[]> {
+  if (!caller.verify) return [];
+  const out: MemberKey[] = [];
+  for (const member of members) if (member.userId !== caller.userId && member.identity && !(await caller.verify(member))) out.push(member);
+  return out;
+}
+
+/** Thrown before sealing for a recipient verify does not vouch for; nothing has left the browser. */
+export class UnvouchedRecipientError extends Error {
+  constructor(readonly member: MemberKey) {
+    super(`${member.username}'s encryption key is not verified`);
+    this.name = "UnvouchedRecipientError";
+  }
+}
 /**
  * plan: "untrusted" the user declined a changed colleague key, or another pass pinned a
  * different key first; "pins-unsaved" this device could not keep a pin; "rollback" the server
@@ -68,6 +102,9 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
   const own = identity && { deviceId: identity.deviceId, publicKey: base64(identity.publicKey) };
   // First-contact pins already stored by an attempt that lost a race.
   const carried: MemberKey[] = [];
+  // A key the user confirmed during this call is vouched for at once, whatever the verifier stored.
+  const confirmedNow: Pins = {};
+  const checked: Caller = caller.verify ? { ...caller, verify: async (member) => (confirmedNow[member.userId] !== undefined && member.identity !== undefined && sameKey(confirmedNow[member.userId], member.identity.publicKey)) || caller.verify!(member) } : caller;
 
   /** latest receives the key memory of the newest keyring this attempt opened. */
   const pass = async (attempt: number, latest: Latest): Promise<Pass | "retry"> => {
@@ -84,7 +121,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // An open is speculative while it holds first-contact pins this device has not stored: its keys,
     // digests and mark are used and saved only once those pins are persisted (trusted).
     const open = (pins: Pins, rows: Envelope[], ring?: Keyring): Promise<OpenedKeyring> =>
-      openKeyring({ containerID: container.id, envelopes: rows, me, members, pins, known, held: ring ?? held });
+      openKeyring({ containerID: container.id, envelopes: rows, me, members, pins, known, held: ring ?? held, strict: caller.verify !== undefined });
     const trusted = (opened: OpenedKeyring): OpenedKeyring => {
       latest.saved = { containerID: container.id, known: raiseFloor(opened.known, container) };
       return opened;
@@ -139,7 +176,8 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     };
     // Each confirmation pins the member's current key, so a re-opened ring or re-planned sweep can only add new members.
     for (;;) {
-      const pending = uniqueBy([...opened.changed, ...comparePins(pins, targets(sweep)).changed], (change) => change.member.userId);
+      const asked = (await unvouched(checked, targets(sweep))).map((member): PinChange => ({ member, pinned: pins[member.userId] }));
+      const pending = uniqueBy([...opened.changed, ...comparePins(pins, targets(sweep)).changed, ...asked], (change) => change.member.userId);
       if (!pending.length) break;
       changed.push(...pending);
       if ((await confirmChanged(pending)) !== true) return stopped({ kind: "untrusted", members: pending.map((change) => displayName(change.member.username, change.member.userId)) }, []);
@@ -147,6 +185,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
         const confirmation = confirmFingerprintChange(pins, change.member);
         if (!(await store.confirm(confirmation, change.pinned))) return stopped({ kind: "pins-unsaved" }, []);
         pins = confirmation.pins;
+        confirmedNow[change.member.userId] = confirmation.key;
       }
       opened = await open(pins, envelopes);
       sweep = plan(opened);
@@ -164,6 +203,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     const sealAll = async (grants: Array<{ member: MemberKey; generation: number; key: KeyRef }>): Promise<Envelope[]> => {
       const out: Envelope[] = [];
       for (const { member, generation, key } of grants) {
+        if ((await unvouched(checked, [member])).length) throw new UnvouchedRecipientError(member);
         const sealed = await sealFor(member, container.id, generation, key, me!, pins);
         pins = sealed.pins;
         fresh.push(...sealed.fresh);
@@ -207,7 +247,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // sealed for by the mint, so it asks nothing new; a changed or unstored pin, or a failed
     // write, leaves the wrap to the next pass. The mint stands either way.
     const history = plan(after, seen);
-    if (history.kind === "wrap" && !comparePins(pins, targets(history)).changed.length) {
+    if (history.kind === "wrap" && !comparePins(pins, targets(history)).changed.length && !(await unvouched(checked, targets(history))).length) {
       const before = fresh.length;
       const wrapped = await sealAll(history.grants.map((grant) => ({ member: grant.member, generation: grant.generation, key: after.ring.get(grant.generation)! })));
       const unstored = fresh.length > before ? pinFailure(await store.addFresh(pins)) : undefined;
@@ -252,10 +292,11 @@ export type InviteAPI = Pick<KeyAPI, "userIdentity" | "stepUp"> & {
  * - invalid-identity: the invitee's key is malformed, or the server refused the sealed key
  *   (invalid_request: their device changed meanwhile).
  * - untrusted: a changed key was not confirmed, or another pass pinned a different key first.
+ * - unconfirmed: hosted, and the user did not confirm the invitee's fingerprint (owner D8).
  * - pins-unsaved: the invitee's pin could not be kept.
  * - moved: a generation changed meanwhile.
  */
-export type InviteKeys = "sealed" | "cannot-wrap" | "rollback" | "no-keys" | "no-identity" | "invalid-identity" | "untrusted" | "pins-unsaved" | "moved";
+export type InviteKeys = "sealed" | "cannot-wrap" | "rollback" | "no-keys" | "no-identity" | "invalid-identity" | "untrusted" | "unconfirmed" | "pins-unsaved" | "moved";
 export type Invited =
   | { invitation: Invitation; keys: "sealed"; recipient: MemberKey & { identity: NonNullable<MemberKey["identity"]> } }
   | { invitation: Invitation; keys: Exclude<InviteKeys, "sealed">; recipient?: undefined };
@@ -291,8 +332,11 @@ export async function inviteWithKeys(api: InviteAPI, target: InviteTarget, invit
   const member = { ...invitee, identity: { deviceId: identity.deviceId, publicKey: identity.publicKey } };
   let pins = await store.load();
   const { changed } = comparePins(pins, [member]);
+  // Hosted: a first-contact or merely first-seen invitee is confirmed like a changed key (owner D8).
+  const verifying = !changed.length && (await unvouched(caller, [member])).length > 0;
+  if (verifying) changed.push({ member, pinned: pins[member.userId] });
   if (changed.length) {
-    if ((await confirmChanged(changed)) !== true) return plain("untrusted");
+    if ((await confirmChanged(changed)) !== true) return plain(verifying ? "unconfirmed" : "untrusted");
     const confirmation = confirmFingerprintChange(pins, member);
     if (!(await store.confirm(confirmation, changed[0].pinned))) return plain("pins-unsaved");
     pins = confirmation.pins;

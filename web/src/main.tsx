@@ -64,7 +64,7 @@ import { currentCopy, identityStatus, recoverable, rewrapIdentity, settlePasswor
 import { LinkRequests, LinkStatus, LinkThisBrowser, type Status as LinkRefusal } from "./components/DeviceLink";
 import { linkRefusal } from "./linkFlow";
 import { keysAllowed, memberKeyStatus, NO_FLOOR, ownCopyKeys, type KeyFloor, type MemberKeyStatus, openFirst, readKeys, reminderIDKey, WAITING_GENERATION, waitingKey, writeKey, type Keyring, type Member, type MemberKey, type ReportedContainer } from "./keyring";
-import { inviteWithKeys, syncContainerKeys, type InviteKeys, type KeyAPI, type KeySync, type PinStore } from "./keyService";
+import { confirmedPins, inviteWithKeys, syncContainerKeys, type InviteKeys, type KeyAPI, type KeySync, type PinStore } from "./keyService";
 import { attachmentStep, noteConflictMessage, notSaved, readyToSend, sealAttachment, type AttachmentFile } from "./drain";
 import { mentionedUserIDs } from "./mentions";
 import { KeysWaitingError, sendComment, sendContainerName, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource } from "./outbound";
@@ -75,7 +75,7 @@ import { ShareLinks } from "./components/ShareLinks";
 import { keepShareLabel } from "./shareLabels";
 import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
-import { displayName, fingerprint, type PinChange } from "./pins";
+import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -123,6 +123,7 @@ import {
   getNote,
   getKeyState,
   getPins,
+  getVerified,
   identityStorage,
   loadIdentityRecord,
   vaultReady,
@@ -274,6 +275,8 @@ const passwordReset = (username: string) => ({
 const KEY_STATUS: Record<MemberKeyStatus, string> = { "has-key": "has key", waiting: "waiting for key", "no-identity": "no encryption key yet", unapproved: "awaiting approval" };
 const UNNAMED_TEAM = "An administrator created this team notebook for you. Name it so its members can find it.";
 const approvalText = (name: string) => `${name} was added by an administrator. They get this notebook's keys only after you approve them.`;
+const VERIFY_KEYS = "This server does not prove whose encryption key it shows you. Before this browser exchanges notebook keys with these people, compare each fingerprint with them in person or on a call (their Settings → Account shows it):";
+
 const INVITE_WITHOUT_KEYS: Record<Exclude<InviteKeys, "sealed">, string> = {
   "cannot-wrap": "The invitation carries no keys: this browser cannot share keys at invitation time (it holds no encryption key, or you signed in with single sign-on). A team owner's browser shares them after the person joins.",
   rollback: "The invitation carries no keys: the server reports an older sharing state for this team than this browser has seen.",
@@ -281,6 +284,7 @@ const INVITE_WITHOUT_KEYS: Record<Exclude<InviteKeys, "sealed">, string> = {
   "no-identity": "The invitation carries no keys: you cannot see this person's encryption key yet. A team owner's browser shares them after they join.",
   "invalid-identity": "The invitation carries no keys: this person's encryption key could not be used. A team owner's browser shares them after they join.",
   untrusted: "The invitation carries no keys: you did not confirm this person's new encryption key.",
+  unconfirmed: "The invitation carries no keys: you did not verify this person's encryption key. Share keys after you compare fingerprints.",
   "pins-unsaved": "The invitation carries no keys: this browser could not save this person's key. Allow site storage.",
   moved: "The invitation carries no keys: this team's key changed meanwhile. A team owner's browser shares the new one after the person joins.",
 };
@@ -931,6 +935,9 @@ function Workspace({
     loadKeyState: (containerID) => getKeyState(auth.username, auth.user.id, containerID),
     saveKeyState: (containerID, state) => storeKeyState(auth.username, auth.user.id, containerID, state),
   };
+  // Hosted (owner D8): keys move only with colleagues whose fingerprint this user compared. ponytail:
+  // confirmed pins only; the D7 key-transparency proof plugs in here as a second KeyVerifier.
+  const verify = auth.user.tenancy === "multi" ? confirmedPins(() => getVerified(auth.username, auth.user.id)) : undefined;
   // Every server container read passes the observer (observe.ts), which raises the tab-wide floors.
   const floorSink: FloorSink = { load: pinStore.loadKeyState, save: pinStore.saveKeyState };
   const fingerprintOf = (publicKey: string) => fingerprint(publicKey).catch(() => "unreadable key");
@@ -940,9 +947,18 @@ function Workspace({
   function confirmChangedKeys(containerID: string) {
     return async (changes: PinChange[]) => {
       if (changes.some((change) => declinedKeys.current.has(declineID(change)))) return false;
-      const lines = await Promise.all(changes.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)} (was ${await fingerprintOf(change.pinned)})`));
-      const accepted = confirm(`The encryption key of ${changes.map((change) => displayName(change.member.username, change.member.userId)).join(", ")} changed since this browser last saw it. A password reset or account recovery does this; so would a server substituting its own key. Compare these fingerprints with the person (Settings shows theirs) before continuing:\n\n${lines.join("\n")}\n\nTrust the new key and exchange this notebook's keys with it?`);
-      if (!accepted) for (const change of changes) declinedKeys.current.add(declineID(change));
+      // Hosted: a key this browser never verified is checked before any key is exchanged with it (owner D8).
+      const unseen = changes.filter((change) => change.pinned === undefined || sameKey(change.pinned, change.member.identity!.publicKey));
+      if (unseen.length) {
+        const prints = await Promise.all(unseen.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)}`));
+        const verified = confirm(`${VERIFY_KEYS}\n\n${prints.join("\n")}\n\nDo these match what each person's Settings shows?`);
+        if (!verified) for (const change of unseen) declinedKeys.current.add(declineID(change));
+        if (!verified || unseen.length === changes.length) return verified;
+      }
+      const moved = changes.filter((change) => !unseen.includes(change));
+      const lines = await Promise.all(moved.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)} (was ${await fingerprintOf(change.pinned!)})`));
+      const accepted = confirm(`The encryption key of ${moved.map((change) => displayName(change.member.username, change.member.userId)).join(", ")} changed since this browser last saw it. A password reset or account recovery does this; so would a server substituting its own key. Compare these fingerprints with the person (Settings shows theirs) before continuing:\n\n${lines.join("\n")}\n\nTrust the new key and exchange this notebook's keys with it?`);
+      if (!accepted) for (const change of moved) declinedKeys.current.add(declineID(change));
       return accepted;
     };
   }
@@ -951,7 +967,7 @@ function Workspace({
     const plan = result.plan;
     if (plan.kind === "pq-upgrade") notices.push(`Key sharing waits for ${plan.members.join(", ")} to upgrade encryption in Settings → Account. Existing notebooks remain readable.`);
     else if (plan.kind === "unrecoverable") notices.push(UNRECOVERABLE);
-    else if (plan.kind === "untrusted") notices.push(asked ? `No keys were exchanged with ${plan.members.join(", ")}: you did not confirm their new encryption key.` : `The encryption key of ${plan.members.join(", ")} changed. Reopen this notebook to compare fingerprints.`);
+    else if (plan.kind === "untrusted") notices.push(asked ? `No keys were exchanged with ${plan.members.join(", ")}: you did not confirm their new encryption key.` : `The encryption key of ${plan.members.join(", ")} changed or is not verified. Reopen this notebook to compare fingerprints.`);
     else if (plan.kind === "rollback") notices.push(ROLLBACK);
     else if (plan.kind === "pins-unsaved") notices.push("No keys were exchanged: this browser could not save the colleague keys it checked. Allow site storage and reopen the notebook.");
     if (result.conflicts.length) notices.push("A different key was offered for this notebook than the one this device already accepted; it was refused.");
@@ -978,7 +994,7 @@ function Workspace({
     if (liveRef.current === undefined) await refreshIdentity().catch(() => undefined);
     return serialized(container.id, async () => {
       const confirmChanged = background ? () => false : (changes: PinChange[]) => !superseded() && confirmChangedKeys(container.id)(changes);
-      const result = await syncContainerKeys(keyAPI, container.id, { userId: auth.user.id, identity: await heldIdentity(), canWrap: share || (!auth.sso && (!background || auth.authSecret !== "")), recoverable: recoverable(liveRef.current) }, pinStore, confirmChanged, ringsRef.current[container.id], raiseFloorIn);
+      const result = await syncContainerKeys(keyAPI, container.id, { userId: auth.user.id, identity: await heldIdentity(), canWrap: share || (!auth.sso && (!background || auth.authSecret !== "")), recoverable: recoverable(liveRef.current), verify }, pinStore, confirmChanged, ringsRef.current[container.id], raiseFloorIn);
       putRing(container.id, result.ring);
       for (const member of result.members) colleagueNames.current[member.userId] = member.username;
       raiseFloorIn(container.id, result.known);
@@ -1439,7 +1455,7 @@ function Workspace({
           // and member identities for every container in one call.
           if (item.sharedGeneration > 0 || (floor.shared ?? 0) > 0) {
             const result = await serialized(item.id, async () => {
-              const pass = await syncContainerKeys(listed, item.id, { userId: auth.user.id, identity, canWrap: false, recoverable: false }, pinStore, () => false, ringsRef.current[item.id], raiseFloorIn);
+              const pass = await syncContainerKeys(listed, item.id, { userId: auth.user.id, identity, canWrap: false, recoverable: false, verify }, pinStore, () => false, ringsRef.current[item.id], raiseFloorIn);
               putRing(item.id, pass.ring);
               for (const member of pass.members) colleagueNames.current[member.userId] = member.username;
               raiseFloorIn(item.id, pass.known);
@@ -2839,7 +2855,7 @@ function Workspace({
       // Only the notebook the user chose: kind and teamId never pick which keys leave this browser.
       const target = { container: team, ring: ringsRef.current[team.id] ?? noKeys, floor: floorFor(team) };
       const invitee = { userId: userID, username: colleagueNames.current[userID] ?? "", role: "editor" };
-      const caller = { userId: auth.user.id, identity: await heldIdentity(), canWrap: !auth.sso, recoverable: recoverable(liveRef.current) };
+      const caller = { userId: auth.user.id, identity: await heldIdentity(), canWrap: !auth.sso, recoverable: recoverable(liveRef.current), verify };
       const { invitation: made, keys, recipient } = await inviteWithKeys({ userIdentity, stepUp: keyAPI.stepUp, invite: inviteMember }, target, invitee, caller, pinStore, confirmChangedKeys(team.id));
       const carried = keys === "sealed"
         ? `The invitation carries this team's keys, sealed for the key with fingerprint ${await fingerprintOf(recipient.identity.publicKey)}; compare it with ${displayName(invitee.username, userID)} (their Settings shows it).`

@@ -69,6 +69,13 @@ func singleModeOnly(db *sql.DB, next http.Handler) http.Handler {
 // salt, dummy verification and "invalid credentials", and reveals nothing. Single mode: all.
 const passwordAccount = ` AND (COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR (account_kind='admin' AND org_id=(SELECT value FROM server_settings WHERE key='staff_org_id')))`
 
+// hostedClient: the browser runs its hosted key rules (owner D8: verified recipients, no unpinned
+// steward). The process's own KYNOTES_TENANCY counts as well as the recorded mode, so a database
+// writer can add the rules but never remove them; startup refuses a recorded mode that differs.
+func hostedClient(recorded storage.Tenancy) bool {
+	return recorded.Multi() || os.Getenv("KYNOTES_TENANCY") == "multi"
+}
+
 func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 	mux.HandleFunc("GET /api/v1/theme", func(w http.ResponseWriter, r *http.Request) {
 		var theme string
@@ -284,7 +291,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		recordAudit(db, id, "auth.login", "", "", RequestID(r))
 		user := map[string]string{"id": id, "role": role, "accountKind": kind}
-		if tenancy.Multi() {
+		if hostedClient(tenancy) {
 			user["tenancy"] = "multi"
 		}
 		out := map[string]any{"user": user, "passwordChangeRequired": known != 0, "expiresAt": s.ExpiresAt.UTC().Format(time.RFC3339), "hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339)}
@@ -312,7 +319,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		user := map[string]string{"id": s.UserID, "role": role, "username": username, "accountKind": s.AccountKind}
-		if tenancy.Multi() {
+		if hostedClient(tenancy) {
 			user["tenancy"] = "multi"
 		}
 		auth.RefreshCSRFCookie(w, r, cfg.Server.DevInsecureCookies)

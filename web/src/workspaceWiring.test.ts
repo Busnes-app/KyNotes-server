@@ -35,7 +35,7 @@ describe("workspace keys after P5", () => {
   it("seals waiting edits with the identity, and tells the sweep whether the account is recoverable", () => {
     expect(block("  const localKeyFor")).toContain("writeKeyFor(container) ?? (waitingRef.current && { key: waitingRef.current, generation: WAITING_GENERATION })");
     expect(block("  async function syncKeys(")).toContain("recoverable: recoverable(liveRef.current)");
-    expect(main).toContain("canWrap: false, recoverable: false }"); // the list's read-only pass never mints
+    expect(main).toContain("canWrap: false, recoverable: false, verify }"); // the list's read-only pass never mints
     expect(main.match(/waitingRef\.current\)/g)?.length).toBeGreaterThanOrEqual(3); // ownCopyKeysFor, readyToSend, attachmentStep
     expect(main).toContain("waitingRef.current = identityRef.current && waitingKey(identityRef.current);");
   });

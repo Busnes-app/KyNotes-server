@@ -546,3 +546,25 @@ func TestBridgeFollowsTheMigrationMarker(t *testing.T) {
 		}
 	}
 }
+
+// Hosted KyNotes refuses the bridge (Daybreak DB-H7, owner D16): its only credential is an everyday
+// password, and a multi-mode server signs in no everyday account with one. MCP returns as a paired
+// device with its own scoped credential (docs/superpowers/specs/2026-11-29-mcp-paired-device-design.md).
+func TestHostedRefusesTheBridge(t *testing.T) {
+	s := newStack(t)
+	s.browser(t, "agent", "agent password") // an everyday account the bridge signs in today
+	for _, q := range []string{
+		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('staff_org_id','org_staff','t'),('region','local','t'),('cell:local','','t')`,
+		`INSERT INTO orgs(id,status,home_region) VALUES('org_staff','active','local') ON CONFLICT(id) DO NOTHING`,
+		`UPDATE orgs SET home_region='local' WHERE id='` + storage.DefaultOrgID + `'`,
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	c := newClient(s.url, "agent", "agent password")
+	if err := c.login(context.Background()); err == nil || c.userID != "" || c.identity != nil {
+		t.Fatalf("hosted bridge signed in: %v", err)
+	}
+}

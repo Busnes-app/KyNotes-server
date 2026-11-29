@@ -6,7 +6,8 @@ import type { MemberKey } from "./keyring";
 
 /** Trust-on-first-use pins: colleague user ID → identity public key (standard base64). */
 export type Pins = Record<string, string>;
-export type PinChange = { member: MemberKey; pinned: string };
+/** A key to confirm: pinned is the key this device holds for the member, or undefined when it holds none (first contact). */
+export type PinChange = { member: MemberKey; pinned?: string };
 
 /** Decodes a standard-base64 X25519 public key; anything but exactly 32 bytes throws. */
 export function publicKeyBytes(publicKey: string): Uint8Array {
