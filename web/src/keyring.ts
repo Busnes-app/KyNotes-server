@@ -80,6 +80,11 @@ export type OpenKeyringInput = {
   known: KeyState;
   /** Keys accepted earlier in this session; they always win. */
   held?: Keyring;
+  /**
+   * Hosted (Daybreak DB-H3): once this device holds keys (mark > 0), a steward it never pinned is
+   * not trusted on the server's word. It is reported in changed with no pin, for the user to verify.
+   */
+  strict?: boolean;
 };
 
 export const isSteward = (role: string) => role === "owner" || role === "admin";
@@ -135,8 +140,9 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
       if (member?.userId === me.userId) continue;
       const steward = member && isSteward(member.role) ? member : undefined;
       const pinned = steward && out.pins[steward.userId];
-      const trusted = self || (steward && (pinned === undefined || sameKey(pinned, steward.identity!.publicKey)));
-      if (steward && !trusted && !out.changed.some((change) => change.member.userId === steward.userId)) out.changed.push({ member: steward, pinned: pinned! });
+      const unvouched = pinned === undefined && input.strict === true && input.known.mark > 0;
+      const trusted = self || (steward && !unvouched && (pinned === undefined || sameKey(pinned, steward.identity!.publicKey)));
+      if (steward && !trusted && !out.changed.some((change) => change.member.userId === steward.userId)) out.changed.push({ member: steward, pinned });
       const key = trusted ? await open(row.alg, envelope, row.keyGeneration, self ? me.publicKey : publicKeyBytes(steward!.identity!.publicKey)) : undefined;
       if (!key) { deferred.push({ alg: row.alg, envelope, generation: row.keyGeneration }); continue; }
       if (!accept(row.keyGeneration, key)) continue;

@@ -2,7 +2,9 @@
 
 KyNotes is a self-hosted, zero-knowledge note service. The server stores
 metadata and ciphertext; clients encrypt and decrypt notes, attachments, and
-container keys.
+container keys. On the hosted service the operator serves the page code, so hosted
+KyNotes is end-to-end encrypted with an operator you trust until KyVerify ships
+([assurance case](docs/ASSURANCE-CASE.md#threat-model)).
 
 ## Reporting vulnerabilities
 
