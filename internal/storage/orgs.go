@@ -124,6 +124,12 @@ func OrgServes(col string) string {
 	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR EXISTS(SELECT 1 FROM orgs so WHERE so.id=` + col + ` AND so.status='active' AND so.enabled=1 AND ` + InServedCell("so") + ` AND (so.id=(SELECT value FROM server_settings WHERE key='staff_org_id') OR NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))))`
 }
 
+// OrgExports is SQL true while the org col names is deletion_scheduled, enabled and in a served
+// cell: the one non-serving state that still admits an export_only session (spec N11).
+func OrgExports(col string) string {
+	return `EXISTS(SELECT 1 FROM orgs eo WHERE eo.id=` + col + ` AND eo.status='deletion_scheduled' AND eo.enabled=1 AND ` + InServedCell("eo") + `)`
+}
+
 // RestoreReplayKey is the server_settings row a restore writes and the elected worker deletes
 // once the org and erased feeds, read from zero, have nothing more (httpapi.FinishRestoreReplay).
 const RestoreReplayKey = "restore_replay"

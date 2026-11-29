@@ -288,7 +288,12 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   surface an export-only session reaches; `refuseExportOnly` runs in `RequireAccount` and `RequireEither`,
   before any kind or handler check. Adding a route the browser export needs means adding it there;
   `TestExportOnlyAdmitsOnlyTheExportRoutes` drives every served session route and fails on a stale or
-  missing entry. Verify that test, `TestExportOnlySessionSurvives`,
+  missing entry. The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
+  confirmation keeps the session's server-recorded `export_only` through verify and consume, so
+  an SSO export session can fetch its recovery copy; the blob reads (`replica_blobs.go`) admit
+  `storage.OrgExports` for an export_only session (KyNotes H4). Verify that test,
+  `TestMultiModeSSOStepUpCreatesAnIdentityAndServesExport`, the export reads in
+  `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` (PostgreSQL), `TestExportOnlySessionSurvives`,
   `TestMultiModeExportOnlySignInDuringDeletion` and `TestPollKeepsExportOnlySessionsForDeletion`.
 - Tenancy PR 4d, the purge: `storage.purgeSteps` (`internal/storage/purge.go`) is the deletion order,
   children first, one batched `DELETE ... WHERE key IN (SELECT key ... LIMIT purgeBatch)` per transaction.
@@ -326,7 +331,8 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `sso.NewFixedStore`; it has no DB handle, never reloads persisted settings and rejects Save.
   Shared PKCE state still belongs to the route's PG database. Only recorded multi mode
   plus this fixed-store marker uses the immutable snapshot at final login/step-up/logout/
-  directory admission; single and mutable stores retain their SQL configuration recheck. No environment client/directory
+  directory admission (a step-up consume inherits the marker its verify passed: KyNotes C1,
+  `TestMultiModeSSOStepUpCreatesAnIdentityAndServesExport`); single and mutable stores retain their SQL configuration recheck. No environment client/directory
   secret enters settings or pending-state rows. The original `NewStore` stays mutable in single
   mode. Verify `TestFixed*`, signed two-pool callback/one-use/wrong-org/settings-mismatch cases,
   existing SSO/strong-key tests and golden. Runtime construction/startup remain gated.
@@ -445,7 +451,8 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   config gate and a reserved `.test` issuer. `Serve` checks that gate even with a directly built
   Config. Release startup still refuses multi. Single mode keeps the SQLite/volume/bootstrap/
   socket/backup/GC/push path. Multi takes environment keys, an immutable PG mode/staff/region,
-  the complete keyed fingerprint and a bucket store-ID/probe before binding HTTP or workers.
+  the complete keyed fingerprint and a bucket store-ID/probe (under
+  `<app>/cells/<recorded cell>/control/`, owner D13) before binding HTTP or workers.
   It uses fixed SSO, staff-only bootstrap, per-request org object stores and elected schedules.
   Upload and digest session locks cover remote writes and short pinned-connection claims;
   finalize replays committed results after waiting for ownership. Failure and preview SQL

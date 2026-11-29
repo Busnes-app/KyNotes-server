@@ -61,6 +61,14 @@ func TestObjectKeysSeparateOrgsAndRefusePathComponents(t *testing.T) {
 	if a == b || a != "kynotes/cells/eu/orgs/org_a/blobs/aa/aa/"+digest {
 		t.Fatalf("org key collision: %q %q", a, b)
 	}
+	if c, err := ControlPrefix("kynotes", "eu"); err != nil || c != "kynotes/cells/eu/control/" {
+		t.Fatalf("control prefix %q %v", c, err)
+	}
+	for _, cell := range []string{"", "../eu", "eu/x"} {
+		if _, err := ControlPrefix("kynotes", cell); !errors.Is(err, os.ErrInvalid) {
+			t.Errorf("unsafe control cell %q accepted: %v", cell, err)
+		}
+	}
 	part, err := UploadPartKey("kynotes", "eu", "org_a", id, 1)
 	if err != nil || part != "kynotes/cells/eu/orgs/org_a/uploads/"+id+"/1" {
 		t.Fatalf("part key %q %v", part, err)

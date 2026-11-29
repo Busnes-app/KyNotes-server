@@ -15,7 +15,11 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
 - Key helpers own validation of org/blob/part path components.
 - `VerifySharedIdentity` owns N15 control-file identity/probe decisions; the real object adapter
   binds its read/create-exclusive callbacks only through the shared primary-object client
-  in `internal/app/serve_replica.go`, before readiness or worker election.
+  in `internal/app/serve_replica.go`, before readiness or worker election, under
+  `ControlPrefix` (`<app>/cells/<recorded cell>/control/`, owner D13): each cell's install has
+  its own store ID, so cells can share a bucket. Moving it is a layout change: an install that
+  recorded `blob_probe` under the old `<app>/control/` refuses to start (fail-closed) until its
+  control rows are reset. Only test cells existed when it moved.
 
 ## Local Contracts
 
@@ -72,6 +76,7 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
   and `TestOrphanSweepDeletesOnlyOldUnclaimedObjects` prove the late-PUT fence.
 - `TestObjects*`/`TestObjectParts*` use the actual shared client and a local verified TLS fixture.
 - PostgreSQL CI runs `TestReplicaStoreIdentity*` against isolated schemas.
+- `go test -tags kye2e ./e2e` with a PostgreSQL URL: `TestTwoCellsShareABucket` (D13).
 - The full HTTPAPI suite and `TestSingleTenantUpgradeGolden` pin existing behavior.
 
 ## Child DOX Index

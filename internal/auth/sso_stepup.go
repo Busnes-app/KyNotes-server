@@ -225,7 +225,9 @@ func consumeSSOStepUp(ctx context.Context, db *sql.DB, s Session, id, action, sc
 	if err = liveStepUpSession(tx, s, now, scope); err != nil {
 		return err
 	}
-	identity := SSOIdentity{Issuer: s.SSOIssuer, ClientID: s.SSOClientID, Subject: s.SSOSubject, SessionID: sid, IssuedAt: time.Unix(issued, 0)}
+	// verified=1 means CompleteSSOStepUp passed with the server's own store marker, so consume keeps
+	// it; the SQL still requires recorded multi mode. ExportOnly is the session row's, never a claim.
+	identity := SSOIdentity{Issuer: s.SSOIssuer, ClientID: s.SSOClientID, Subject: s.SSOSubject, SessionID: sid, IssuedAt: time.Unix(issued, 0), FixedConfiguration: true, ExportOnly: s.ExportOnly}
 	if err = checkSSOIdentityTx(tx, s.UserID, identity, now); err != nil {
 		return err
 	}
