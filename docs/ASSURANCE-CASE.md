@@ -33,10 +33,35 @@ KyNotes is a self-hosted, zero-knowledge notebook. Its security requirements:
 | Administrator account | Manage users and the service | Read notes (must not be able to) |
 | Someone with a copy of the data directory or a capsule | Read the SQLite database and blobs | Recover passwords, sessions or note plaintext |
 | Network attacker | Read and alter traffic | Steal sessions or keys |
+| Someone who can write the hosted database (a leaked credential, a SQL bug) | Change member rows, roles and identity keys the server reports | Get a notebook key sealed to a key they hold |
 
 Out of scope: a server operator who changes the code the browser runs (they control the client;
 see [SECURITY.md](../SECURITY.md#trust-boundaries-and-limitations)), and content already
 downloaded by a member before revocation.
+
+**Hosted KyNotes (Zentri).** On the hosted service Zentri is the operator, so the line above
+means hosted users trust Zentri to serve honest page code. KyVerify (`Busnes-app/kyverify`) is
+the planned check on that. Until it ships, hosted KyNotes is "encrypted, with an operator you
+trust", and not zero-knowledge. What the hosted web app already enforces against a database
+writer (owner decision D8):
+
+- **No key goes to an unverified colleague.** A browser seals a notebook key only for a
+  colleague whose fingerprint this user compared (a confirmed pin). A first-seen key is asked
+  about first, and nothing is sent if the user declines (`KeyVerifier` and `confirmedPins` in
+  `web/src/keyService.ts`, `keyService.test.ts` "hosted verification").
+- **No new key from a steward this browser never saw.** Once a browser holds a notebook's keys,
+  a new owner or admin's key is confirmed the same way before it is used (`strict` in
+  `openKeyring`).
+- **The PQ runtime is pinned.** The bundle carries the SHA-384 of `pq.wasm` and `wasm_exec.js`
+  and loads no other bytes (`web/src/pq.ts`, `pq.test.ts`). Each build writes
+  `kyverify-hashes.json`, the hashes of every served document, script, style, font and wasm
+  file in KyVerify's SRI form. This stops a swapped asset, not a swapped bundle.
+- **The MCP bridge is refused.** Its only credential is an everyday password, which hosted
+  KyNotes never accepts ([MCP](MCP.md#hosted-kynotes)).
+
+A first join still opens a notebook's keys with the "not verified" notice. A witnessed
+key-transparency log (owner decision D7) will replace the comparison as the outside proof, and
+`KeyVerifier` is where it plugs in.
 
 ## Trust boundaries
 

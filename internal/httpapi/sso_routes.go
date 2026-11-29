@@ -343,6 +343,9 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			writeInternal(w, r, "auth.sso_tenancy", err)
 			return
 		}
+		// A confirmation for an export_only session keeps that session's server-recorded mark.
+		exportOnly := transaction.Challenge != "" && transaction.ReauthSession.ExportOnly
+		claims.ExportOnly = claims.ExportOnly || exportOnly
 		if code, reason, err := tenancyRefusal(r.Context(), db, tenancy, claims, poller); err != nil {
 			writeInternal(w, r, "auth.sso_tenancy", err)
 			return
@@ -365,7 +368,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			if claims.ValidUntil.Before(deadline) {
 				deadline = claims.ValidUntil
 			}
-			identity := auth.SSOIdentity{FixedConfiguration: ssoStore.Fixed(), Issuer: settings.IssuerURL, ClientID: settings.ClientID, Subject: claims.Subject, SessionID: claims.SessionID, IssuedAt: claims.IssuedAt, AppAdmin: claims.AppAdmin, LoginExpires: deadline}
+			identity := auth.SSOIdentity{FixedConfiguration: ssoStore.Fixed(), Issuer: settings.IssuerURL, ClientID: settings.ClientID, Subject: claims.Subject, SessionID: claims.SessionID, IssuedAt: claims.IssuedAt, AppAdmin: claims.AppAdmin, LoginExpires: deadline, ExportOnly: exportOnly}
 			err := auth.CompleteSSOStepUp(r.Context(), db, transaction.ReauthSession, transaction.Challenge, identity, claims.AuthTime, claims.Assurance, RequestID(r))
 			if err != nil {
 				if errors.Is(err, auth.ErrSSOLoginRejected) {

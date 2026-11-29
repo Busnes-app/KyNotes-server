@@ -918,8 +918,9 @@ prefix purge is unsupported, and no hosted-volume selector is added. Validated o
 key builders prepare the object namespace. The store-identity protocol records one random
 store ID, verifies its create-exclusive marker, and proves the prior replica's probe visible
 before moving the pointer by compare-and-swap. Losing starters verify the winner's probe;
-missing probes retry only when the pointer changed, up to three times. Control-object I/O
-stays outside the writer transaction. Actual object operations bind only to the shared client
+missing probes retry only when the pointer changed, up to three times. Control objects sit under
+`<app>/cells/<recorded cell>/control/` (`blobstore.ControlPrefix`, owner D13), so deployments of
+different cells share a bucket. Control-object I/O stays outside the writer transaction. Actual object operations bind only to the shared client
 when it exists; no signing/client copy or speculative shared-S3 interface is introduced.
 
 App preparation requires shared keys from environment, validates the VAPID P-256 encoding and

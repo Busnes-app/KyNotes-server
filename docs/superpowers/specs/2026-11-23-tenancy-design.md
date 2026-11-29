@@ -539,8 +539,8 @@ below is kept for the record of the design; read every multi-mode `volume` case 
 serving. It runs at startup, in two steps.
 
 1. **Same store.** The replica mints a random 32-byte ID and inserts it into `server_settings`
-   with `ON CONFLICT DO NOTHING`, then reads the row back. It then creates `store-id` at the root
-   of the store holding the row's ID. The write is create-exclusive (`O_EXCL` on `volume`,
+   with `ON CONFLICT DO NOTHING`, then reads the row back. It then creates `store-id` under the
+   install's control prefix (`<app>/cells/<recorded cell>/control/`, owner D13) holding the row's ID. The write is create-exclusive (`O_EXCL` on `volume`,
    `If-None-Match: *` on `object`). If the file exists, the replica reads it instead. It refuses
    to start if the file differs from the row. Any replica may create the file, so a replica that
    crashed between the insert and the file leaves nothing stuck: the next start writes it.
@@ -660,6 +660,9 @@ these routes:
 - `GET /auth/session`, `POST /auth/logout`;
 - `GET /me/identity`, `POST /me/identity/recovery/fetch` (a fresh browser restores its key with
   the recovery code), and the link-request routes (to approve from another browser);
+- the KySignOn confirmation routes `POST /auth/oidc/step-up`, `GET`/`DELETE /auth/oidc/step-up/{id}`:
+  the fetch and the approval ask an SSO session to confirm, and the confirmation keeps the
+  session's `export_only` mark through verify and consume (KyNotes H4, 29 Nov);
 - `GET /containers`, `GET /containers/{id}/envelopes`, `GET /containers/{id}/changes`,
   `GET /containers/{id}/objects`, `GET /objects/{id}`, `GET /objects/{id}/attachments`,
   `GET /attachments/{id}`.
@@ -979,7 +982,8 @@ and KyMessages-Native's merged implementations:
   `qualify-object-store`. It joins the replica fingerprint. So the suite's apps can share one
   bucket per cell: purging an org in KyNotes cannot reach another app's keys for the same org
   and cell (`TestPurgeLeavesAnotherAppsObjectsInASharedBucket`, fixture and the CI
-  `object-store` SeaweedFS). The store identity (`<app>/control/`), the qualification probe
+  `object-store` SeaweedFS). The store identity (`<app>/cells/<recorded cell>/control/` since owner D13, 29 Nov: each
+  cell's install keeps its own store ID, so cells can share a bucket), the qualification probe
   (`<app>/qualify/<random>/`) and native archives use it too. There were no live multi-tenant
   servers, so no object was moved from the unprefixed `cells/...` layout. Single mode keeps no
   object keys (volume blobs, capsule mirror) and is unchanged.

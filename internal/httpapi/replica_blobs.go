@@ -72,7 +72,13 @@ func (b *requestObjects) resolve() error {
 		return nil
 	}
 	if uid, ok := auth.CredentialUserID(b.r); ok {
-		if err := b.db.QueryRowContext(b.r.Context(), `SELECT u.org_id FROM users u WHERE u.id=? AND `+storage.OrgServes("u.org_id"), uid).Scan(&b.org); err != nil {
+		serves := storage.OrgServes("u.org_id")
+		// An export_only session reaches only the export reads (auth.ExportRoutes), and its
+		// deletion_scheduled org still serves them (spec N11).
+		if s, ok := auth.SessionFromContext(b.r); ok && s.ExportOnly {
+			serves = "(" + serves + " OR " + storage.OrgExports("u.org_id") + ")"
+		}
+		if err := b.db.QueryRowContext(b.r.Context(), `SELECT u.org_id FROM users u WHERE u.id=? AND `+serves, uid).Scan(&b.org); err != nil {
 			return err
 		}
 	} else {

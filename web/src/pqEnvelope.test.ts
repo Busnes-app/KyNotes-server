@@ -1,7 +1,7 @@
 import legacyVectors from "../../testdata/protocol/envelope_vectors.json";
 import { base64 } from "./crypto";
 import { LEGACY_ENVELOPE_ALG } from "./teamKeys";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { hexToBytes as h } from "@noble/ciphers/utils.js";
 import v from "../../testdata/protocol/pq_vectors.json";
 import { ENVELOPE_ALG, ENVELOPE_BYTES, unwrapEnvelope, wrapEnvelope, wrapIdentity, unwrapIdentity } from "./teamKeys";
@@ -35,7 +35,7 @@ describe("v4 X-Wing envelopes",()=>{
   });
 });
 
-import { loadPQ } from "./pq";
+import { sri } from "./pq";
 
 it("PQ identities open legacy history but refuse a classical envelope at the write generation",async()=>{
   const old=legacyVectors.envelopes[0], me={...generatePQIdentityReady(h(old.recipientPrivateKey)),deviceId:old.recipientDeviceId,userId:`usr_${"a".repeat(26)}`};
@@ -63,6 +63,10 @@ it("loadPQ clears a failed load promise so subsequent retries succeed", async ()
         return Promise.resolve();
       }
     };
+    // The bundle pins these bytes, as vite.config.ts pins the real module (KyNotes H5).
+    vi.stubGlobal("__PQ_ASSETS__", { wasm: await sri(emptyWasm.slice().buffer), exec: "sha384-unused" });
+    vi.resetModules();
+    const { loadPQ } = await import("./pq");
     globalThis.fetch = (async () => {
       fetchCalls++;
       if (fetchCalls === 1) throw new Error("transient network error");
@@ -77,5 +81,7 @@ it("loadPQ clears a failed load promise so subsequent retries succeed", async ()
     globalThis.pqwasm = savedPQ;
     globalThis.Go = savedGo;
     globalThis.fetch = savedFetch;
+    vi.unstubAllGlobals();
+    vi.resetModules();
   }
 });

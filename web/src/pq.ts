@@ -12,15 +12,32 @@ declare global {
   var pqwasm: PQ | undefined;
   var Go: { new(): { importObject: WebAssembly.Imports; run(instance: WebAssembly.Instance): Promise<void> } };
 }
+/** SRI SHA-384 of the two runtime files, fixed into this bundle at build time (vite.config.ts; KyNotes H5). */
+declare const __PQ_ASSETS__: { wasm: string; exec: string } | null;
+const pinned = typeof __PQ_ASSETS__ === "undefined" ? null : __PQ_ASSETS__;
+
+/** The SRI form KyVerify manifests use: sha384- and the standard base64 of the digest. */
+export async function sri(bytes: ArrayBuffer): Promise<string> {
+  return `sha384-${btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-384", bytes))))}`;
+}
+
+/** bytes only when they hash to expected; a bundle without a pin loads nothing. */
+export async function checkedAsset(bytes: ArrayBuffer, expected: string | undefined): Promise<ArrayBuffer> {
+  if (!expected || (await sri(bytes)) !== expected) throw new Error("Encryption module failed its integrity check");
+  return bytes;
+}
+
 let loading: Promise<PQ> | undefined;
 export function loadPQ(): Promise<PQ> {
   if (globalThis.pqwasm) return Promise.resolve(globalThis.pqwasm);
   if (loading) return loading;
   const attempt = (async () => {
+    if (!pinned) throw new Error("Encryption module failed its integrity check");
     if (!globalThis.Go) {
       await new Promise<void>((resolve, reject) => {
         const script = document.createElement("script");
         script.src = "/assets/pq/wasm_exec.js";
+        script.integrity = pinned.exec; // the browser refuses other bytes (SRI)
         script.onload = () => resolve();
         script.onerror = () => {
           script.remove();
@@ -32,7 +49,7 @@ export function loadPQ(): Promise<PQ> {
     const go = new globalThis.Go();
     const response = await fetch("/assets/pq/pq.wasm");
     if (!response.ok) throw new Error("Could not load encryption module");
-    const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), go.importObject);
+    const { instance } = await WebAssembly.instantiate(await checkedAsset(await response.arrayBuffer(), pinned.wasm), go.importObject);
     void go.run(instance);
     if (!globalThis.pqwasm) throw new Error("Encryption module did not initialize");
     return globalThis.pqwasm;

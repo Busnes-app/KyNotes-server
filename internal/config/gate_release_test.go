@@ -48,7 +48,7 @@ func TestReleaseBuildRefusesMultiTenant(t *testing.T) {
 
 func TestReleaseBuildRefusesMultiOnlyCommands(t *testing.T) {
 	t.Setenv("KYNOTES_TENANCY", "multi")
-	for _, args := range [][]string{{"accept-replica-config", "--confirm-stopped"}, {"qualify-object-store"}, {"user", "add", "--admin", "--username", "staff"}} {
+	for _, args := range [][]string{{"accept-replica-config", "--confirm-stopped"}, {"qualify-object-store"}, {"blob-identity", "status"}, {"user", "add", "--admin", "--username", "staff"}} {
 		want := args[0] + ": multi-tenant maintenance is not available in this release"
 		if err := MultiOnlyCommand(args); err == nil || err.Error() != want {
 			t.Errorf("%v: got %v, want %q", args, err, want)

@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { base64, sha256, type KeyRef } from "./crypto";
 import type { PublicIdentity } from "./identity";
 import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
-import { inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
+import { confirmedPins, inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
 import { confirmFingerprintChange, displayName, isPinConfirmation, type PinChange, type PinConfirmation, type Pins } from "./pins";
 
 import { clearAllDeviceKeys, getKeyState, getPins, storeConfirmedPin, openVault, storeKeyState, storePins, type PinsStored } from "./storage";
@@ -53,6 +53,7 @@ function server(users: User[], generation = 1, shared = 0) {
 const memoryStore = (initial: Pins = {}, known: KeyState = { mark: 0, digests: {} }, keeps = true) => {
   let pins = initial;
   let state = known;
+  let verified: Pins = {};
   return {
     load: async () => pins,
     addFresh: vi.fn(async (next: Pins): Promise<PinsStored> => {
@@ -62,7 +63,8 @@ const memoryStore = (initial: Pins = {}, known: KeyState = { mark: 0, digests: {
       pins = { ...next, ...pins };
       return { ok: true };
     }),
-    confirm: vi.fn(async (confirmation: PinConfirmation, expected: string) => { if (!isPinConfirmation(confirmation) || pins[confirmation.userId] !== expected) return false; pins = { ...pins, [confirmation.userId]: confirmation.key }; return true; }),
+    confirm: vi.fn(async (confirmation: PinConfirmation, expected: string | undefined) => { if (!isPinConfirmation(confirmation) || pins[confirmation.userId] !== expected) return false; pins = { ...pins, [confirmation.userId]: confirmation.key }; verified = { ...verified, [confirmation.userId]: confirmation.key }; return true; }),
+    verified: async () => verified,
     loadKeyState: async () => state,
     saveKeyState: vi.fn(async (_cid: string, next: KeyState) => { state = next; return true; }),
     get: () => pins,
@@ -813,5 +815,83 @@ describe("a steward who shares only on request (single sign-on)", () => {
     expect(result.deferred).toBe(true);
     expect(result.minted).toBe(false);
     expect(api.rotate).not.toHaveBeenCalled();
+  });
+});
+
+// Owner D8, Daybreak DB-H1 and DB-H3: hosted keys move only with colleagues whose fingerprint the user compared.
+describe("hosted verification", () => {
+  const hosted = (u: User, store: ReturnType<typeof memoryStore>, canWrap = true) => ({ ...as(u, canWrap), verify: confirmedPins(store.verified) });
+
+  it("seals for no first-contact colleague until the user verifies the fingerprint", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
+    const { api, state } = server([owner, editor]);
+    const store = memoryStore();
+    const refused = await syncContainerKeys(api, cnt, hosted(owner, store), store, never);
+    expect(refused.plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect(api.rotate).not.toHaveBeenCalled();
+    expect(state.envelopes).toEqual([]);
+    const confirm = vi.fn((changes: PinChange[]) => changes.every((change) => change.pinned === undefined));
+    const accepted = await syncContainerKeys(api, cnt, hosted(owner, store), store, confirm);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(accepted.minted).toBe(true);
+    expect(state.envelopes.map((row) => row.deviceId).sort()).toEqual([owner.held!.deviceId, editor.held!.deviceId].sort());
+    expect(await store.verified()).toEqual({ [editor.member.userId]: editor.public!.publicKey });
+  });
+
+  it("still asks about a colleague pinned on first sight but never verified", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
+    const { api } = server([owner, editor]);
+    const store = memoryStore({ [editor.member.userId]: editor.public!.publicKey });
+    const confirm = vi.fn((_changes: PinChange[]) => false);
+    expect((await syncContainerKeys(api, cnt, hosted(owner, store), store, confirm)).plan.kind).toBe("untrusted");
+    expect(confirm.mock.calls[0][0]).toEqual([expect.objectContaining({ pinned: editor.public!.publicKey })]);
+    expect(api.rotate).not.toHaveBeenCalled();
+  });
+
+  it("takes no new key from a steward this device never pinned once it holds keys", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), mallory = user("mallory", "d", "owner");
+    const { api, state } = server([owner, editor]);
+    await syncContainerKeys(api, cnt, as(owner), memoryStore(), never);
+    const store = memoryStore();
+    // First join: the key opens with the "not verified" notice (owner D8) and raises the mark.
+    const joined = await syncContainerKeys(api, cnt, hosted(editor, store, false), store, never);
+    expect(joined.ring.has(2)).toBe(true);
+    // A database writer adds an owner and has it mint the next generation for the editor.
+    state.members = [owner, editor, mallory];
+    state.generation += 1;
+    await syncContainerKeys(api, cnt, as(mallory), memoryStore(), never);
+    const minted = state.generation;
+    const refused = await syncContainerKeys(api, cnt, hosted(editor, store, false), store, never);
+    expect(refused.ring.has(minted)).toBe(false);
+    expect(refused.plan).toEqual({ kind: "untrusted", members: [shown(mallory)] });
+    expect(store.get()[mallory.member.userId]).toBeUndefined();
+    // Single-tenant first-contact rule, unchanged: the same rows are trusted on sight.
+    expect((await syncContainerKeys(api, cnt, as(editor, false), memoryStore(store.get(), store.known()), never)).ring.has(minted)).toBe(true);
+    const verified = await syncContainerKeys(api, cnt, hosted(editor, store, false), store, () => true);
+    expect(verified.ring.has(minted)).toBe(true);
+  });
+});
+
+describe("hosted invitations", () => {
+  const team: ReportedContainer = { id: cnt, kind: "team", keyGeneration: 2, sharedGeneration: 2 };
+  const teamKey = newContainerKey();
+  const target: InviteTarget = { container: team, ring: new Map([[2, teamKey]]) as Keyring, floor: {} };
+  const known: KeyState = { mark: 2, digests: { 2: bytesToHex(sha256(teamKey)) } };
+  const owner = user("owner", "e", "owner"), invitee = user("invitee", "f", "editor");
+  const api = (): InviteAPI => ({
+    userIdentity: async (id) => (id === invitee.member.userId ? invitee.public : undefined),
+    stepUp: vi.fn(async () => {}),
+    invite: vi.fn(async () => ({ id: `inv_${"g".repeat(26)}`, token: "t".repeat(43), expiresAt: "2026-10-08T00:00:00Z" })),
+  });
+
+  it("sends keys only after the user verifies the invitee's fingerprint", async () => {
+    const store = memoryStore({}, known);
+    const declined = api();
+    const caller = { ...as(owner), verify: confirmedPins(store.verified) };
+    expect((await inviteWithKeys(declined, target, invitee.member, caller, store, never)).keys).toBe("unconfirmed");
+    expect((declined.invite as Mock).mock.calls[0][3]).toEqual([]);
+    const accepted = api();
+    expect((await inviteWithKeys(accepted, target, invitee.member, caller, store, () => true)).keys).toBe("sealed");
+    expect((accepted.invite as Mock).mock.calls[0][3]).toHaveLength(1);
   });
 });

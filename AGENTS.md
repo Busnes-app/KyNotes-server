@@ -292,7 +292,12 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   surface an export-only session reaches; `refuseExportOnly` runs in `RequireAccount` and `RequireEither`,
   before any kind or handler check. Adding a route the browser export needs means adding it there;
   `TestExportOnlyAdmitsOnlyTheExportRoutes` drives every served session route and fails on a stale or
-  missing entry. Verify that test, `TestExportOnlySessionSurvives`,
+  missing entry. The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
+  confirmation keeps the session's server-recorded `export_only` through verify and consume, so
+  an SSO export session can fetch its recovery copy; the blob reads (`replica_blobs.go`) admit
+  `storage.OrgExports` for an export_only session (KyNotes H4). Verify that test,
+  `TestMultiModeSSOStepUpCreatesAnIdentityAndServesExport`, the export reads in
+  `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` (PostgreSQL), `TestExportOnlySessionSurvives`,
   `TestMultiModeExportOnlySignInDuringDeletion` and `TestPollKeepsExportOnlySessionsForDeletion`.
 - Tenancy PR 4d, the purge: `storage.purgeSteps` (`internal/storage/purge.go`) is the deletion order,
   children first, one batched `DELETE ... WHERE key IN (SELECT key ... LIMIT purgeBatch)` per transaction.
@@ -330,7 +335,8 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `sso.NewFixedStore`; it has no DB handle, never reloads persisted settings and rejects Save.
   Shared PKCE state still belongs to the route's PG database. Only recorded multi mode
   plus this fixed-store marker uses the immutable snapshot at final login/step-up/logout/
-  directory admission; single and mutable stores retain their SQL configuration recheck. No environment client/directory
+  directory admission (a step-up consume inherits the marker its verify passed: KyNotes C1,
+  `TestMultiModeSSOStepUpCreatesAnIdentityAndServesExport`); single and mutable stores retain their SQL configuration recheck. No environment client/directory
   secret enters settings or pending-state rows. The original `NewStore` stays mutable in single
   mode. Verify `TestFixed*`, signed two-pool callback/one-use/wrong-org/settings-mismatch cases,
   existing SSO/strong-key tests and golden. Runtime construction/startup remain gated.
@@ -436,7 +442,15 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `VerifySharedIdentity` runs the N15 marker/probe protocol with create-exclusive control-object
   callbacks; no S3 transport/client interface is copied. It performs no store I/O under N3 and
   advances the probe only after the named prior probe is readable. Retired-probe timestamps
-  use database time; restore retains `blob_store_id` but clears ephemeral probe pointers.
+  use database time; restore retains `blob_store_id` but clears ephemeral probe pointers and
+  `blob_lineage`, so a restored copy mints a new lineage and refuses a store whose
+  `control/lineage` names another (`ErrForeignLineage`, KyNotes H2). A recorded store whose
+  `store-id` is gone while blobs are referenced is refused (`ErrStoreEmptied`, H3), and every
+  refusal names its operation, control object and cause. `blob-identity status|adopt
+  --confirm-cutover|--confirm-empty-bucket` (`internal/app/blob_identity.go`, docs/RESTORE.md)
+  shows and repairs it; public builds refuse it (`MultiOnlyCommand`). The orphan sweep, GC,
+  purge and archive deposits each call `CheckLineage` first. Verify
+  `TestReplicaStoreIdentityRefusesARestoredLineage` and `...RefusesAnEmptiedStoreAndSaysWhy`.
   `app.readReplicaInputs` is environment-only preparation, with a base64 32-byte P-256 VAPID
   key and no local key mint. `replicaFields` excludes per-host settings and object credentials.
   `runReplicaSchedules` serializes minute jobs plus immediate pool reporting; attempts count
@@ -449,7 +463,8 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   config gate and a reserved `.test` issuer. `Serve` checks that gate even with a directly built
   Config. Release startup still refuses multi. Single mode keeps the SQLite/volume/bootstrap/
   socket/backup/GC/push path. Multi takes environment keys, an immutable PG mode/staff/region,
-  the complete keyed fingerprint and a bucket store-ID/probe before binding HTTP or workers.
+  the complete keyed fingerprint and a bucket store-ID/probe (under
+  `<app>/cells/<recorded cell>/control/`, owner D13) before binding HTTP or workers.
   It uses fixed SSO, staff-only bootstrap, per-request org object stores and elected schedules.
   Upload and digest session locks cover remote writes and short pinned-connection claims;
   finalize replays committed results after waiting for ownership. Failure and preview SQL
@@ -459,8 +474,12 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   still runs metadata maintenance. Native PG archives require the existing hex key-file format
   under `<app>/cells/<recorded cell>/platform/backups/` (`KYNOTES_PG_BACKUP_PREFIX` is refused); every
   object key starts with `KYNOTES_BLOB_S3_PREFIX` (default `kynotes`, one segment, spec "App prefix"); shared
-  fingerprints bind the key identity. `backup.deposit_interval=0` disables that schedule. Attempts are
-  shared across owners; archive retention follows blob retention and audit records results.
+  fingerprints bind the key identity. `backup.deposit_interval=0` disables that schedule. Archives go
+  through their own principal (`KYNOTES_PG_BACKUP_S3_BUCKET`, `_ACCESS_KEY`, `_SECRET`; endpoint and
+  region default to the blob store's), refused when its access key is the serving one; the runtime
+  only creates archives and never lists or deletes them: retention is the backup bucket's lifecycle
+  and object lock (Daybreak DB-H5, `TestReplicaBackupNeedsItsOwnPrincipal`). Attempts are shared
+  across owners and audit records results.
   No capsule/local-directory mirror is offered in multi. This is E2E assembly, not hosted
   provider/cell/restore-coverage qualification. Verify `TestMultiServeRuntime` with the test tag
   and `TEST_POSTGRES_DSN`, `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` with the PG
@@ -964,7 +983,16 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
 - Team keys P3a (web): `web/src/keyring.ts` (pure: envelopes → generation keys, write key, exact-generation
   read key, steward sweep plan), `web/src/keyService.ts` (one sweep against an injected API: mint via
   rotation, backfill wraps, one retry on 409) and `web/src/pins.ts` (add-only TOFU pins in the vault
-  record, local fingerprints; trust rules in the next bullet). Trust prompts and key notices name people
+  record, local fingerprints; trust rules in the next bullet). Hosted (`tenancy` multi, owner D8): the
+  caller's `KeyVerifier` (`confirmedPins` over `storage.getVerified`, the keys the user confirmed) must
+  vouch for every recipient before `sealAll`/`inviteWithKeys` seal (`UnverifiedRecipientError`), and
+  `openKeyring({strict})` refuses an unpinned steward once `known.mark > 0`; both go to the confirm
+  prompt (`PinChange.pinned` undefined for first contact). The D7 KT proof is a second verifier. Single
+  mode passes no verifier (unchanged). The session's `tenancy: multi` comes from the process's
+  `KYNOTES_TENANCY` or the recorded mode (`hostedClient`), so a database writer cannot drop the
+  rules (`TestSessionReportsHostedFromTheProcessNotOnlyTheDatabase`). `web/src/pq.ts` loads `pq.wasm`/`wasm_exec.js` only at the
+  SHA-384 the build pins (`__PQ_ASSETS__`, `vite.config.ts`), and each build writes
+  `kyverify-hashes.json` (KyVerify SRI form). Verify `keyService.test.ts` "hosted …" and `pq.test.ts`. Trust prompts and key notices name people
   only through `displayName(username, userId)`: one sanitized line, `<userId> · <name>`, ID first so a name
   cannot pose as it, name capped at 64 characters. Reads: `readKeys` opens a row only with
   the container key of its own generation at or above the first keyed generation (`sharedGeneration`); below it,
@@ -1239,7 +1267,8 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   Tools: `list_pages`, `read_page`, `search`; `create_page`, `append_to_page` only for owner/admin/editor
   without `--read-only`. Writes seal with the current generation, add paragraph and checklist blocks
   only, and resolve their own `version_conflict` (one re-read). 60 calls a minute. Verify
-  `go test ./cmd/kynotes-mcp` (`TestBridgeEndToEnd` drives a real router through the SDK) and
+  `go test ./cmd/kynotes-mcp` (`TestBridgeEndToEnd` drives a real router through the SDK;
+  `TestHostedRefusesTheBridge`: multi mode signs it in nowhere, until the D16 paired device) and
   `TestNotLinkedIntoServer`. Pages are sealed v2 (new pages with `legacy: {}`, edits keep `legacy`);
   v1 objects are read only until the notebook's name (from the containers listing) carries the
   migration marker, which `trust.json` then pins per notebook (`objects: 2`); a name without it

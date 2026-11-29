@@ -15,7 +15,11 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
 - Key helpers own validation of org/blob/part path components.
 - `VerifySharedIdentity` owns N15 control-file identity/probe decisions; the real object adapter
   binds its read/create-exclusive callbacks only through the shared primary-object client
-  in `internal/app/serve_replica.go`, before readiness or worker election.
+  in `internal/app/serve_replica.go`, before readiness or worker election, under
+  `ControlPrefix` (`<app>/cells/<recorded cell>/control/`, owner D13): each cell's install has
+  its own store ID, so cells can share a bucket. Moving it is a layout change: an install that
+  recorded `blob_probe` under the old `<app>/control/` refuses to start (fail-closed) until its
+  control rows are reset. Only test cells existed when it moved.
 
 ## Local Contracts
 
@@ -27,7 +31,13 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
 - Retry a missing probe only when the database pointer changed, at most three times.
 - Retired-probe metadata uses database time. Never remove a current probe or one retired under
   an hour ago; actual object cleanup remains with the primary backend/worker adapter.
-- Restore retains `blob_store_id` and clears ephemeral probe pointers.
+- Restore retains `blob_store_id` and clears ephemeral probe pointers and `blob_lineage`.
+- `control/lineage` holds the database lineage (`LineageKey`). A different one is
+  `ErrForeignLineage`; only `blob-identity adopt --confirm-cutover` replaces it (conditional PUT), minting the
+  lineage a restore cleared once the `store-id` matches.
+  `CheckLineage` gates every destructive run. A missing `store-id` with a recorded store and
+  referenced blobs is `ErrStoreEmptied`; it never re-marks the location.
+- Refusals wrap `ErrStoreIdentity` with the operation, control object and cause.
 - The local control-file test fixture is not a production shared-volume backend.
 - `Objects` callers authorize/bind the org before construction. Hold the org/digest session
   lock through PUT/claim or reference-drop/DELETE, and the upload lock through part/counter
@@ -72,6 +82,7 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
   and `TestOrphanSweepDeletesOnlyOldUnclaimedObjects` prove the late-PUT fence.
 - `TestObjects*`/`TestObjectParts*` use the actual shared client and a local verified TLS fixture.
 - PostgreSQL CI runs `TestReplicaStoreIdentity*` against isolated schemas.
+- `go test -tags kye2e ./e2e` with a PostgreSQL URL: `TestTwoCellsShareABucket` (D13).
 - The full HTTPAPI suite and `TestSingleTenantUpgradeGolden` pin existing behavior.
 
 ## Child DOX Index

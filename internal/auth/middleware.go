@@ -66,14 +66,18 @@ func RequireEveryday(db *sql.DB, next http.Handler) http.Handler {
 
 // ExportRoutes are the routes an export_only session reaches (tenancy N11): its own session and
 // sign-out, its identity and recovery-code fetch and the browser-linking steps (so a fresh browser
-// can open its key), and the reads the browser export makes. Everything else answers 403.
+// can open its key), the KySignOn confirmation those steps ask an SSO session for, and the reads
+// the browser export makes. Everything else answers 403.
 var ExportRoutes = map[string]bool{
 	"GET /api/v1/auth/session": true, "GET /api/auth/session": true, "POST /api/v1/auth/logout": true, "POST /api/auth/logout": true,
+	"POST /api/v1/auth/oidc/step-up": true, "GET /api/v1/auth/oidc/step-up/{id}": true, "DELETE /api/v1/auth/oidc/step-up/{id}": true,
 	"GET /api/v1/me/identity": true, "POST /api/v1/me/identity/recovery/fetch": true,
 	"POST /api/v1/me/link-requests": true, "GET /api/v1/me/link-requests": true, "DELETE /api/v1/me/link-requests/{id}": true,
 	"POST /api/v1/me/link-requests/{id}/claim": true, "POST /api/v1/me/link-requests/{id}/reveal": true,
 	"POST /api/v1/me/link-requests/{id}/approve": true, "POST /api/v1/me/link-requests/{id}/collect": true,
 	"GET /api/v1/containers": true, "GET /api/v1/containers/{id}/changes": true, "GET /api/v1/containers/{id}/envelopes": true,
+	// The key pass reads these before it opens a shared notebook's key (Daybreak DB-H6).
+	"GET /api/v1/containers/{id}/members": true, "GET /api/v1/users/{id}/identity": true,
 	"GET /api/v1/objects/{id}": true, "GET /api/v1/objects/{id}/attachments": true, "GET /api/v1/attachments/{id}": true,
 }
 

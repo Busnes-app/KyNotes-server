@@ -41,7 +41,8 @@ type transportFunc func(*http.Request) (*http.Response, error)
 
 func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func runtimeSetup(t *testing.T) *runtimeFixture {
+// freshSchema returns a DSN on a new PostgreSQL schema, dropped at cleanup.
+func freshSchema(t *testing.T) *url.URL {
 	t.Helper()
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -67,7 +68,14 @@ func runtimeSetup(t *testing.T) *runtimeFixture {
 	q := u.Query()
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
+	return u
+}
+
+func runtimeSetup(t *testing.T) *runtimeFixture {
+	t.Helper()
+	u := freshSchema(t)
 	f := &runtimeFixture{objects: map[string][]byte{}}
+	var err error
 	f.db, err = sql.Open("kynotespg", u.String())
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +95,7 @@ func runtimeSetup(t *testing.T) *runtimeFixture {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
-		if strings.HasPrefix(key, "kynotes/control/") {
+		if strings.HasPrefix(key, "kynotes/cells/test-region/control/") {
 			f.identityCalls.Add(1)
 		}
 		if r.URL.Query().Get("list-type") != "" {
@@ -109,7 +117,7 @@ func runtimeSetup(t *testing.T) *runtimeFixture {
 				w.WriteHeader(404)
 				return
 			}
-			if f.wrong && key == "kynotes/control/store-id" {
+			if f.wrong && key == "kynotes/cells/test-region/control/store-id" {
 				raw = bytes.Repeat([]byte("x"), 43)
 			}
 			w.Header().Set("Content-Length", fmt.Sprint(len(raw)))
@@ -280,5 +288,32 @@ func TestMultiServeRuntime(t *testing.T) {
 	err = app.Serve(context.Background(), f.c, logging.New(io.Discard, "info", "json"), "test")
 	if err == nil || !strings.Contains(err.Error(), "identity") {
 		t.Fatalf("wrong bucket identity accepted: %v", err)
+	}
+}
+
+// Owner D13 (KyNotes H6): each install's store identity sits under its recorded cell, so a second
+// cell's deployment, with its own database, starts on the same bucket, and nothing is written
+// outside the cells' prefixes.
+func TestTwoCellsShareABucket(t *testing.T) {
+	f := runtimeSetup(t)
+	stop, done := f.start(t)
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KYNOTES_DB_DSN", freshSchema(t).String())
+	t.Setenv("KYNOTES_REGION", "other-cell")
+	f.start(t)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, cell := range []string{"test-region", "other-cell"} {
+		if _, ok := f.objects["kynotes/cells/"+cell+"/control/store-id"]; !ok {
+			t.Errorf("no store identity under cell %s", cell)
+		}
+	}
+	for key := range f.objects {
+		if !strings.HasPrefix(key, "kynotes/cells/test-region/") && !strings.HasPrefix(key, "kynotes/cells/other-cell/") {
+			t.Errorf("object outside the cells: %s", key)
+		}
 	}
 }

@@ -284,7 +284,7 @@ type SealedIdentity = { orgId?: string; userID: string; deviceId: string; public
 type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; privateKey: Uint8Array };
 type VaultIdentity = SealedIdentity | RawIdentity;
 /** resetSent: the public key a reset from this browser sent; cleared once this browser keeps that key. */
-type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, KeyState> }; resetSent?: { userID: string; publicKey: Uint8Array } };
+type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, KeyState> }; resetSent?: { userID: string; publicKey: Uint8Array } };
 
 /**
  * How the vault stores the private key, not how well it is protected. "wrapped": sealed under a
@@ -457,8 +457,17 @@ export async function storeConfirmedPin(username: string, userID: string, confir
     const keys = pinsOf(record, userID);
     const stored = keys[confirmation.userId];
     if (expected !== undefined && (stored === undefined || !sameKey(stored, expected))) return undefined;
-    return { ...record, pins: { userID, keys: { ...keys, [confirmation.userId]: confirmation.key } } };
+    const verified = { ...verifiedOf(record, userID), [confirmation.userId]: confirmation.key };
+    return { ...record, pins: { userID, keys: { ...keys, [confirmation.userId]: confirmation.key } }, verified: { userID, keys: verified } };
   });
+}
+
+const verifiedOf = (record: VaultRecord, userID: string): Pins => (record.verified?.userID === userID ? record.verified.keys : {});
+
+/** Keys this user confirmed by comparing fingerprints (storeConfirmedPin): keyService's confirmedPins verifier reads them. */
+export async function getVerified(username: string, userID: string): Promise<Pins> {
+  const record = await readRecord(username);
+  return record ? verifiedOf(record, userID) : {};
 }
 
 const statesOf = (record: VaultRecord, userID: string): Record<string, KeyState> => (record.keyStates?.userID === userID ? record.keyStates.byContainer : {});

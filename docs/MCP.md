@@ -111,6 +111,15 @@ that in `trust.json` and refuses older-format pages, and every tool refuses if t
 name without the marker again. Bridges from an earlier release write the older format: upgrade
 them before the notebook migrates.
 
+## Hosted KyNotes
+
+Hosted KyNotes refuses the bridge. Its only credential is an everyday account's password, and a
+multi-tenant server signs in no everyday account with a password (`TestHostedRefusesTheBridge`).
+The one-notebook, read-only, append-only, audit and rate limits above are kept by the bridge
+process, not by the server, so they bound a well-behaved agent and not the account. On hosted,
+MCP comes back as a paired device whose scope the server enforces
+(`docs/superpowers/specs/2026-11-29-mcp-paired-device-design.md`, owner decision D16).
+
 ## Revoking access
 
 - **Remove the agent from the team** in its member list. This rotates the notebook key, so

@@ -31,7 +31,7 @@ func ValidCell(cell string) bool { return cellSlug.MatchString(cell) }
 // OrgPrefix, BlobKey and UploadPartKey narrow object-key components at the storage boundary.
 // They do not select a backend or introduce a shared-volume implementation. An org's keys sit
 // under its app prefix and its cell (its home_region, fixed: orgs never move), so apps and
-// cells can share a bucket.
+// cells can share a bucket; so do the control objects (ControlPrefix) and archives.
 func OrgPrefix(app, cell, org string) (string, error) {
 	if !ValidAppPrefix(app) || !ValidCell(cell) || len(org) == 0 || len(org) > 128 {
 		return "", os.ErrInvalid
@@ -42,6 +42,15 @@ func OrgPrefix(app, cell, org string) (string, error) {
 		}
 	}
 	return app + "/cells/" + cell + "/orgs/" + org + "/", nil
+}
+
+// ControlPrefix holds the shared-store identity objects (store-id, probes/) of the install
+// whose recorded cell is cell (owner D13), so deployments of other cells can share a bucket.
+func ControlPrefix(app, cell string) (string, error) {
+	if !ValidAppPrefix(app) || !ValidCell(cell) {
+		return "", os.ErrInvalid
+	}
+	return app + "/cells/" + cell + "/control/", nil
 }
 func BlobKey(app, cell, org, digest string) (string, error) {
 	prefix, err := OrgPrefix(app, cell, org)
