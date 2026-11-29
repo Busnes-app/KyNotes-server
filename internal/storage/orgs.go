@@ -125,9 +125,10 @@ func OrgServes(col string) string {
 }
 
 // OrgExports is SQL true while the org col names is deletion_scheduled, enabled and in a served
-// cell: the one non-serving state that still admits an export_only session (spec N11).
+// cell: the one non-serving state that still admits an export_only session (spec N11). A restored
+// database's org states are stale until its feed replay finishes, so it exports nothing before then.
 func OrgExports(col string) string {
-	return `EXISTS(SELECT 1 FROM orgs eo WHERE eo.id=` + col + ` AND eo.status='deletion_scheduled' AND eo.enabled=1 AND ` + InServedCell("eo") + `)`
+	return `(EXISTS(SELECT 1 FROM orgs eo WHERE eo.id=` + col + ` AND eo.status='deletion_scheduled' AND eo.enabled=1 AND ` + InServedCell("eo") + `) AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))`
 }
 
 // RestoreReplayKey is the server_settings row a restore writes and the elected worker deletes
