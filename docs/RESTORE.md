@@ -169,7 +169,7 @@ served. The worker then purges the deleted orgs again. If anything fails, nothin
 
 Native archives (`backup.deposit_interval` above zero) go through their own principal:
 `KYNOTES_PG_BACKUP_S3_BUCKET`, `KYNOTES_PG_BACKUP_S3_ACCESS_KEY` and `KYNOTES_PG_BACKUP_S3_SECRET`
-(each also as `_FILE`; `KYNOTES_PG_BACKUP_S3_ENDPOINT` and `_REGION` default to the blob store's).
+(the access key and secret also as `_FILE`; `KYNOTES_PG_BACKUP_S3_ENDPOINT` and `_REGION` default to the blob store's).
 Startup refuses an access key equal to `KYNOTES_BLOB_S3_ACCESS_KEY`. Give that principal create
 only (`s3:PutObject` with `If-None-Match`), on a separate bucket with versioning and object lock.
 KyNotes never lists or deletes archives: set the bucket's lifecycle rule to expire them, and keep
