@@ -165,6 +165,43 @@ has read the org and erased-subject feeds from zero and found nothing more, no c
 serves, so every erasure and org deletion since the backup is applied again before anyone is
 served. The worker then purges the deleted orgs again. If anything fails, nothing is loaded.
 
+### Archive credentials and retention
+
+Native archives (`backup.deposit_interval` above zero) go through their own principal:
+`KYNOTES_PG_BACKUP_S3_BUCKET`, `KYNOTES_PG_BACKUP_S3_ACCESS_KEY` and `KYNOTES_PG_BACKUP_S3_SECRET`
+(each also as `_FILE`; `KYNOTES_PG_BACKUP_S3_ENDPOINT` and `_REGION` default to the blob store's).
+Startup refuses an access key equal to `KYNOTES_BLOB_S3_ACCESS_KEY`. Give that principal create
+only (`s3:PutObject` with `If-None-Match`), on a separate bucket with versioning and object lock.
+KyNotes never lists or deletes archives: set the bucket's lifecycle rule to expire them, and keep
+version deletion with a third principal no running service holds. A leaked serving key then
+cannot erase the recovery set.
+
+### Store identity after a restore or a lost bucket
+
+Each database has a lineage (`blob_lineage`), and the store records the live one at
+`<app>/cells/<cell>/control/lineage`. A restore clears it, so the restored database mints a new
+one and refuses to start against the live store. It also deletes nothing there: the orphan
+sweep, GC, purge and archive deposits check the lineage before each run.
+
+```bash
+kynotes-server blob-identity status
+```
+
+prints the database's store rows and whether each control object is present, matches or can't
+be read (with the provider error). Then:
+
+- **Cut over to the restored database.** Stop every replica of the install it replaces, then run
+  `kynotes-server blob-identity adopt --confirm-cutover` with the restored database's
+  environment. It replaces `control/lineage` conditionally and clears the probe pointers. The
+  old install stops its destructive runs at their next start; keep it stopped.
+- **The bucket or prefix lost its objects** (a deleted bucket, or a prefix changed without moving
+  objects). Startup refuses with "the object store has no store-id but this database references
+  blobs". To move to a new bucket or prefix, copy every object, control objects included; the
+  identity then matches and nothing else is needed. If the objects are gone and none are
+  expected (a test cell), stop every replica and run
+  `kynotes-server blob-identity adopt --confirm-empty-bucket`. It refuses while the store still
+  has a `store-id`, clears the store rows, and prints how many referenced blobs are lost.
+
 ## Prepare a native PostgreSQL restored target (tenancy preparation)
 
 Hosted startup is still refused in this release. This command prepares a database restored

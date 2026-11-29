@@ -40,8 +40,14 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	if err != nil {
 		return err
 	}
-	// Validate the native archive schedule before changing any database binding.
-	backupRun, _, err := replicaBackup(c, client, in.BlobPrefix)
+	// Validate the native archive schedule and its own principal before changing any database binding.
+	var archives *shareds3.Client
+	if parse(c.Backup.DepositInterval) != 0 {
+		if archives, err = newReplicaBackupClient(in); err != nil {
+			return err
+		}
+	}
+	backupRun, _, err := replicaBackup(c, archives, in.BlobPrefix)
 	if err != nil {
 		return err
 	}
@@ -67,22 +73,15 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	if err != nil {
 		return errors.New("replicas: the store identity needs the recorded cell")
 	}
-	if err := blobstore.VerifySharedIdentity(ctx, store.DB(), func(ctx context.Context, name string) ([]byte, error) {
-		body, meta, err := client.Get(ctx, control+name, "")
-		if err != nil {
-			return nil, err
-		}
-		defer body.Close()
-		if meta.Size != 43 {
-			return nil, blobstore.ErrStoreIdentity
-		}
-		return io.ReadAll(io.LimitReader(body, 44))
-	}, func(ctx context.Context, name string, raw []byte) error {
+	readControl := controlReader(client, control)
+	if err := blobstore.VerifySharedIdentity(ctx, store.DB(), readControl, func(ctx context.Context, name string, raw []byte) error {
 		_, err := client.PutIfAbsent(ctx, control+name, bytes.NewReader(raw), int64(len(raw)))
 		return err
 	}); err != nil {
 		return err
 	}
+	// Every destructive run first proves this database still holds the store's lineage (KyNotes H2).
+	holds := func(ctx context.Context) error { return blobstore.CheckLineage(ctx, store.DB(), readControl) }
 	if err := ensureStaffBootstrap(store.DB(), c, in.Tenancy); err != nil {
 		return fmt.Errorf("staff bootstrap: %w", err)
 	}
@@ -109,6 +108,9 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	done := make(chan struct{})
 	schedules := replicaSchedules{db: store.DB(), orgs: orgs, directory: directory, reports: &orgsync.Reporter{DB: store.DB(), Dir: directory}, push: push, gcInterval: parse(c.GC.Interval), log: log,
 		gc: func(ctx context.Context, now time.Time) error {
+			if err := holds(ctx); err != nil {
+				return err
+			}
 			if err := storage.RunObjectMaintenance(ctx, store.DB(), stores, now); err != nil {
 				return err
 			}
@@ -118,13 +120,21 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 			_, err := storage.RunObjectGC(ctx, store.DB(), stores, now, parse(c.GC.Retention))
 			return err
 		}, purge: func(ctx context.Context, org string) error {
+			if err := holds(ctx); err != nil {
+				return err
+			}
 			objects, err := stores(ctx, org)
 			if err != nil {
 				return err
 			}
 			return objects.Purge(ctx)
 		},
-		backup: func(ctx context.Context, now time.Time) error { return backupRun(ctx, store, now) },
+		backup: func(ctx context.Context, now time.Time) error {
+			if err := holds(ctx); err != nil {
+				return err
+			}
+			return backupRun(ctx, store, now)
+		},
 	}
 	go func() { defer close(done); runReplicaSchedules(workerCtx, schedules) }()
 	ready.SetReady(true)
@@ -146,8 +156,25 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	return errors.Join(serveErr, drainErr)
 }
 
-// replicaBackup writes native, sealed PG archives to the primary bucket. It never invokes
-// the single-mode capsule/SQLite service. Attempts, including failures, count toward cadence.
+// controlReader reads one store-identity control object: 43 bytes (base64 of 32), or an error.
+func controlReader(client *shareds3.Client, control string) func(context.Context, string) ([]byte, error) {
+	return func(ctx context.Context, name string) ([]byte, error) {
+		body, meta, err := client.Get(ctx, control+name, "")
+		if err != nil {
+			return nil, err
+		}
+		defer body.Close()
+		if meta.Size != 43 {
+			return nil, fmt.Errorf("control/%s holds %d bytes, not 43", name, meta.Size)
+		}
+		return io.ReadAll(io.LimitReader(body, 44))
+	}
+}
+
+// replicaBackup writes native, sealed PG archives through the archive principal
+// (newReplicaBackupClient), never the serving one. It only creates archives and deletes none:
+// retention belongs to the backup bucket (Daybreak DB-H5). It never invokes the single-mode
+// capsule/SQLite service. Attempts, including failures, count toward cadence.
 func replicaBackup(c config.Config, client *shareds3.Client, app string) (func(context.Context, *storage.Store, time.Time) error, string, error) {
 	interval := parse(c.Backup.DepositInterval)
 	if interval == 0 {
@@ -209,34 +236,8 @@ func replicaBackup(c config.Config, client *shareds3.Client, app string) (func(c
 			return err
 		}
 		name := prefix + now.UTC().Format("20060102T150405.000000000") + ".kypg"
-		if _, err = client.PutIfAbsent(ctx, name, file, size); err != nil {
-			return err
-		}
-		// Archives older than blob retention cannot promise coverage and are not retained.
-		token := ""
-		seen := map[string]bool{}
-		for {
-			page, err := client.ListObjects(ctx, prefix, token)
-			if err != nil {
-				return err
-			}
-			for _, object := range page.Objects {
-				if !object.LastModified.IsZero() && object.LastModified.Before(now.Add(-parse(c.GC.Retention))) {
-					if err := client.DeleteAllVersions(ctx, object.Key); err != nil {
-						return err
-					}
-				}
-			}
-			if page.Next == "" {
-				break
-			}
-			if seen[page.Next] {
-				return errors.New("replicas: archive listing repeated a continuation token")
-			}
-			seen[page.Next] = true
-			token = page.Next
-		}
-		return nil
+		_, err = client.PutIfAbsent(ctx, name, file, size)
+		return err
 	}, hex.EncodeToString(digest[:]), nil
 }
 

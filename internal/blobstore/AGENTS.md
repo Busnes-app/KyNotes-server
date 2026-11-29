@@ -31,7 +31,12 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
 - Retry a missing probe only when the database pointer changed, at most three times.
 - Retired-probe metadata uses database time. Never remove a current probe or one retired under
   an hour ago; actual object cleanup remains with the primary backend/worker adapter.
-- Restore retains `blob_store_id` and clears ephemeral probe pointers.
+- Restore retains `blob_store_id` and clears ephemeral probe pointers and `blob_lineage`.
+- `control/lineage` holds the database lineage (`LineageKey`). A different one is
+  `ErrForeignLineage`; only `blob-identity adopt --confirm-cutover` replaces it (conditional PUT).
+  `CheckLineage` gates every destructive run. A missing `store-id` with a recorded store and
+  referenced blobs is `ErrStoreEmptied`; it never re-marks the location.
+- Refusals wrap `ErrStoreIdentity` with the operation, control object and cause.
 - The local control-file test fixture is not a production shared-volume backend.
 - `Objects` callers authorize/bind the org before construction. Hold the org/digest session
   lock through PUT/claim or reference-drop/DELETE, and the upload lock through part/counter
