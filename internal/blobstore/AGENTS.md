@@ -33,7 +33,8 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
   an hour ago; actual object cleanup remains with the primary backend/worker adapter.
 - Restore retains `blob_store_id` and clears ephemeral probe pointers and `blob_lineage`.
 - `control/lineage` holds the database lineage (`LineageKey`). A different one is
-  `ErrForeignLineage`; only `blob-identity adopt --confirm-cutover` replaces it (conditional PUT).
+  `ErrForeignLineage`; only `blob-identity adopt --confirm-cutover` replaces it (conditional PUT), minting the
+  lineage a restore cleared once the `store-id` matches.
   `CheckLineage` gates every destructive run. A missing `store-id` with a recorded store and
   referenced blobs is `ErrStoreEmptied`; it never re-marks the location.
 - Refusals wrap `ErrStoreIdentity` with the operation, control object and cause.

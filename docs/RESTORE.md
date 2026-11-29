@@ -192,8 +192,10 @@ be read (with the provider error). Then:
 
 - **Cut over to the restored database.** Stop every replica of the install it replaces, then run
   `kynotes-server blob-identity adopt --confirm-cutover` with the restored database's
-  environment. It replaces `control/lineage` conditionally and clears the probe pointers. The
-  old install stops its destructive runs at their next start; keep it stopped.
+  environment; no start is needed first. Once the store's `store-id` proves this is a restore of
+  that install, it records the restored database's lineage, replaces `control/lineage`
+  conditionally and clears the probe pointers. The old install stops its destructive runs at
+  their next start; keep it stopped.
 - **The bucket or prefix lost its objects** (a deleted bucket, or a prefix changed without moving
   objects). Startup refuses with "the object store has no store-id but this database references
   blobs". To move to a new bucket or prefix, copy every object, control objects included; the

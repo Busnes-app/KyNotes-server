@@ -3,11 +3,15 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 
+	shareds3 "github.com/Busnes-app/ky-primitives/s3"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
@@ -81,28 +85,7 @@ func BlobIdentity(ctx context.Context, path, action string, out io.Writer) error
 		_, err := fmt.Fprintln(out)
 		return err
 	case "cutover":
-		if lineage == "" {
-			return errors.New("blob-identity: this database has no lineage yet; start it once so it records one")
-		}
-		if got, err := read(ctx, "store-id"); err != nil || !bytes.Equal(got, []byte(id)) {
-			return errors.New("blob-identity: the store's store-id is not this database's; this is not a restore of the install that wrote this store")
-		}
-		head, err := client.Head(ctx, control+"lineage", "")
-		raw := bytes.NewReader([]byte(lineage))
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			_, err = client.PutIfAbsent(ctx, control+"lineage", raw, raw.Size())
-		case err == nil:
-			_, err = client.PutIfMatch(ctx, control+"lineage", head.ETag, raw, raw.Size())
-		}
-		if err != nil {
-			return fmt.Errorf("blob-identity: replace control/lineage: %w", err)
-		}
-		if _, err := db.ExecContext(ctx, `DELETE FROM server_settings WHERE key IN ('blob_probe','blob_probe_prev')`); err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(out, "This database now holds the store's lineage. The install it replaced stops its orphan sweep, GC, purge and archive deposits at their next run; keep it stopped.")
-		return err
+		return blobCutover(ctx, db, client, control, id, out)
 	case "empty":
 		if _, err := read(ctx, "store-id"); !errors.Is(err, fs.ErrNotExist) {
 			return errors.New("blob-identity: the store still has a store-id; this is not an emptied bucket or prefix")
@@ -114,4 +97,38 @@ func BlobIdentity(ctx context.Context, path, action string, out io.Writer) error
 		return err
 	}
 	return errors.New("blob-identity: unknown action")
+}
+
+// blobCutover makes this database's lineage the store's. A restore deleted the lineage row, so
+// the first lineage is minted here, but only once the store-id proves this is that install's restore.
+func blobCutover(ctx context.Context, db *sql.DB, client *shareds3.Client, control, id string, out io.Writer) error {
+	read := controlReader(client, control)
+	if got, err := read(ctx, "store-id"); err != nil || !bytes.Equal(got, []byte(id)) {
+		return errors.New("blob-identity: the store's store-id is not this database's; this is not a restore of the install that wrote this store")
+	}
+	var b [32]byte
+	rand.Read(b[:]) // never fails (Go 1.24+)
+	if _, err := db.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,'') ON CONFLICT(key) DO NOTHING`, blobstore.LineageKey, base64.RawURLEncoding.EncodeToString(b[:])); err != nil {
+		return err
+	}
+	var lineage string
+	if err := db.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, blobstore.LineageKey).Scan(&lineage); err != nil {
+		return err
+	}
+	head, err := client.Head(ctx, control+"lineage", "")
+	raw := bytes.NewReader([]byte(lineage))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		_, err = client.PutIfAbsent(ctx, control+"lineage", raw, raw.Size())
+	case err == nil:
+		_, err = client.PutIfMatch(ctx, control+"lineage", head.ETag, raw, raw.Size())
+	}
+	if err != nil {
+		return fmt.Errorf("blob-identity: replace control/lineage: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM server_settings WHERE key IN ('blob_probe','blob_probe_prev')`); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, "This database now holds the store's lineage. The install it replaced stops its orphan sweep, GC, purge and archive deposits at their next run; keep it stopped.")
+	return err
 }
