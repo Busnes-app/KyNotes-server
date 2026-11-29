@@ -25,5 +25,5 @@ func hostedIssuer(issuer string) error {
 
 // hostedCommands are what a hosted build runs besides the server: the multi-tenant maintenance
 // commands and the healthcheck. The others act on a single-tenant install.
-var hostedCommands = []string{"healthcheck", "accept-replica-config", "qualify-object-store", "user",
+var hostedCommands = []string{"healthcheck", "accept-replica-config", "qualify-object-store", "blob-identity", "user",
 	"pg-backup", "pg-restore", "prepare-postgres-restore"}
