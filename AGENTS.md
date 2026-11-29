@@ -211,8 +211,12 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `KY_CELLS` or `KYNOTES_REGION` in single mode also fail every config load (`tenancyEnv`); the multi-tenant gate reads the
   build-tagged constant `multiTenantBuild` (`internal/config/gate_release.go` `false`,
   `gate_kye2e.go` `true` only under `-tags kye2e`), and a `kye2e` build admits `multi` only with
-  an `https` `KYNOTES_SSO_ISSUER` under `.test` (RFC 2606). `scripts/check-test-build-tag.sh`
-  (CI `checks`) keeps `kye2e` confined to the gate files, `e2e/`, docs and guard scripts and
+  an `https` `KYNOTES_SSO_ISSUER` under `.test` (RFC 2606). The private hosted build, `-tags
+  kyhosted` (`gate_hosted.go`, `HostedBuild`; ky-kubernetes `docs/HOSTED-BUILD.md`), refuses every
+  `KYNOTES_TENANCY` but `multi` (unset included) in `tenancyEnv`, every issuer but exactly `https://`
+  one of `hostedIssuerHosts` (`internal/config/hosted.go`), and in `MultiOnlyCommand` every command
+  but the server and `hostedCommands`; both tags together do not compile. `scripts/check-test-build-tag.sh`
+  (CI `checks`) keeps `kye2e` and `kyhosted` confined to the gate files, `e2e/`, docs and guard scripts and
   forbids `-tags`/`GOFLAGS` in release paths; `scripts/check-release-image.sh` verifies `go
   version -m` and the release refusal on `kynotes-server:ci` before publish and in
   `release-image.yml` before push and on the pushed digest. Single-tenant API answers are pinned by
@@ -222,7 +226,7 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   answer that is meant to change. Verify `TestEveryTableIsClassified`, `TestOrgOwnedTablesHaveOrgID`,
   `TestUpgradePutsEveryRowInTheDefaultOrg`, `TestOpenRefusesAnotherTenancyModeAndWritesNothing`,
   `TestOrgTriggersRefuseCrossOrgRows`, `TestTenancyEnvRefusesWhatThisReleaseCannotRun`,
-  `TestReleaseBuildRefusesMultiTenant`, `go test -tags kye2e ./internal/config/...`,
+  `TestReleaseBuildRefusesMultiTenant`, `go test -tags kye2e ./internal/config/...`, `TestHostedBuild*` (`-tags kyhosted`),
   `scripts/check-test-build-tag.sh` and the golden.
 - Tenancy PR 2, the PostgreSQL store (DESIGN.md "Tenancy amendment, PR 2"). Handlers keep writing
   SQLite-dialect SQL; `internal/storage/pgdialect` (ported from KyIdentity's, keep the two in step)
