@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/ids"
@@ -134,7 +135,8 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	viaProxy := forwardedFromProxy(cfg)
 	isRequestSecure := func(r *http.Request) bool { return requestScheme(r, viaProxy(r)) == "https" }
 	registerSSOLogout(mux, db, ssoStore, cfg)
-	domains := ssoEmailDomains(os.Getenv("KYNOTES_SSO_EMAIL_DOMAINS"))
+	domains := &signInDomains{override: strings.TrimSpace(os.Getenv("KYNOTES_SSO_EMAIL_DOMAINS"))}
+	loopKey := ssoLoopKey(cfg.Secrets.PairingSecret)
 	mux.Handle("POST /api/v1/auth/sign-in-route", singleModeOnly(db, signInRoute(ssoStore, domains)))
 	handleSSOConfig := func(w http.ResponseWriter, r *http.Request) {
 		settings := ssoStore.Load()
@@ -147,6 +149,8 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		out := map[string]any{"enabled": settings.Enabled, "issuerUrl": settings.IssuerURL, "clientId": settings.ClientID}
 		if hostedClient(tenancy) {
 			out["hosted"] = true
+		} else if r.URL.Query().Get("browser") == "1" && len(domains.load(r.Context(), settings)) != 0 {
+			out["domainRouting"] = true
 		}
 		writeJSON(w, out)
 	}
@@ -154,31 +158,60 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	mux.HandleFunc("GET /api/auth/sso-config", handleSSOConfig)
 
 	// Initiates OpenID Connect authorization code flow with PKCE
-	handleOIDCFlow := func(w http.ResponseWriter, r *http.Request) {
+	startOIDC := func(w http.ResponseWriter, r *http.Request, retry bool) {
 		w.Header().Set("Cache-Control", "no-store")
 		var reauthSession auth.Session
 		var challengeID string
 		var started time.Time
-		var returnTo, loginHint string
-		if r.Method == http.MethodGet {
-			query := r.URL.Query()
-			if query.Has("return_to") {
-				returnTo = query.Get("return_to")
-				if !validSSOReturnPath(returnTo) {
-					WriteError(w, r, 400, "invalid_request", "invalid sign-in return path")
+		var returnTo, loginHint, loopMarker string
+		settings := ssoStore.Load()
+		query := r.URL.Query()
+		if retry || (r.Method == http.MethodGet && query.Has("return_to")) {
+			browser := strings.Contains(r.Header.Get("Accept"), "text/html")
+			rawPath := query.Get("return_to")
+			if retry {
+				var in struct{ ReturnTo string }
+				if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in) != nil {
+					WriteError(w, r, 400, "invalid_request", "invalid retry request")
 					return
 				}
-				if strings.Contains(r.Header.Get("Accept"), "text/html") {
-					w = &browserSSOResponse{ResponseWriter: w}
-				}
+				rawPath = in.ReturnTo
 			}
-			loginHint = query.Get("login_hint")
-			if loginHint != "" && !domains[emailDomain(loginHint)] {
-				WriteError(w, r, 400, "invalid_request", "invalid sign-in email")
+			var safe bool
+			returnTo, safe = ssoroute.SafeReturnPath(rawPath)
+			if browser && !retry {
+				w = &browserSSOResponse{ResponseWriter: w}
+			} else if !retry && !safe {
+				WriteError(w, r, 400, "invalid_request", "invalid sign-in return path")
 				return
 			}
+			tenancy, err := storage.TenancyOfContext(r.Context(), db)
+			if err != nil {
+				WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
+				return
+			}
+			if hostedClient(tenancy) {
+				now := time.Now()
+				marker := ""
+				if cookie, err := r.Cookie(ssoLoopCookie); err == nil {
+					marker = cookie.Value
+					if marker == "" {
+						marker = "invalid"
+					}
+				}
+				if !retry && !ssoroute.ShouldAutoRedirect(loopKey, marker, now, false) {
+					WriteError(w, r, 409, "sso_retry_required", "automatic sign-in already attempted")
+					return
+				}
+				loopMarker, _ = ssoroute.NewLoopMarker(loopKey, now)
+			} else if retry {
+				WriteError(w, r, 404, "not_found", "not found")
+				return
+			} else if hint := query.Get("login_hint"); hint != "" && ssoroute.Decide(hint, domains.load(r.Context(), settings)) == ssoroute.SSO {
+				loginHint = hint
+			}
 		}
-		if r.Method == "POST" {
+		if r.Method == http.MethodPost && !retry {
 			if auth.CheckCSRF(r) != nil {
 				WriteError(w, r, 403, "csrf_failed", "CSRF validation failed")
 				return
@@ -199,7 +232,6 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 				return
 			}
 		}
-		settings := ssoStore.Load()
 		if !settings.Enabled || settings.IssuerURL == "" {
 			WriteError(w, r, http.StatusServiceUnavailable, "sso_disabled", "Single Sign-On is not configured or disabled")
 			return
@@ -251,9 +283,6 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		q.Set("nonce", nonce)
 		q.Set("code_challenge", challenge)
 		q.Set("code_challenge_method", "S256")
-		if loginHint != "" {
-			q.Set("login_hint", loginHint)
-		}
 		if challengeID != "" {
 			q.Set("prompt", "login")
 			q.Set("max_age", "0")
@@ -265,8 +294,25 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			return
 		}
 
-		http.Redirect(w, r, authURL.String(), http.StatusFound)
+		target := authURL.String()
+		if loginHint != "" {
+			if hinted, err := ssoroute.WithLoginHint(target, loginHint); err == nil {
+				target = hinted
+			}
+		}
+		if loopMarker != "" {
+			writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
+		}
+		if retry {
+			writeJSON(w, map[string]string{"authorizeUrl": target})
+			return
+		}
+		http.Redirect(w, r, target, http.StatusFound)
 	}
+	handleOIDCFlow := func(w http.ResponseWriter, r *http.Request) { startOIDC(w, r, false) }
+	mux.Handle("POST /api/v1/auth/oidc/login", http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startOIDC(w, r, true)
+	})))
 	mux.Handle("POST /api/v1/auth/oidc/step-up", auth.RequireAccount(db, http.HandlerFunc(handleOIDCFlow)))
 	mux.Handle("GET /api/v1/auth/oidc/step-up/{id}", auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -523,11 +569,15 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			return
 		}
 
-		if !validSSOReturnPath(transaction.ReturnTo) {
-			http.Redirect(w, r, "/", http.StatusFound)
+		if hostedClient(tenancy) && strings.HasPrefix(state, browserSSOState) {
+			writeSSOLoopCookie(w, "", -1)
+		}
+		returnTo, safe := ssoroute.SafeReturnPath(transaction.ReturnTo)
+		if !safe {
+			http.Redirect(w, r, returnTo, http.StatusFound)
 			return
 		}
-		w.Header().Set("Location", transaction.ReturnTo)
+		w.Header().Set("Location", returnTo)
 		w.WriteHeader(http.StatusFound)
 	}
 	mux.HandleFunc("GET /api/v1/auth/oidc/callback", handleOIDCCallback)

@@ -1,69 +1,86 @@
 package httpapi
 
 import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
-	"net/mail"
-	"net/url"
 	"strings"
-	"unicode"
+	"sync"
+	"time"
 
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kynotes-server/internal/sso"
 )
 
 const browserSSOState = "web-"
+const ssoLoopCookie = "__Host-kynotes-sso-loop"
 
-func emailDomain(value string) string {
-	if len(value) > 254 || strings.ContainsAny(value, "\r\n") {
-		return ""
+func ssoLoopKey(secret string) []byte {
+	if len(secret) < 32 {
+		return nil
 	}
-	address, err := mail.ParseAddress(value)
-	if err != nil || address.Address != value {
-		return ""
-	}
-	return strings.ToLower(value[strings.LastIndexByte(value, '@')+1:])
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("kynotes/sso-loop/v1"))
+	return mac.Sum(nil)
 }
 
-func ssoEmailDomains(csv string) map[string]bool {
-	domains := make(map[string]bool)
-	for _, value := range strings.Split(csv, ",") {
-		if domain := emailDomain("signin@" + strings.TrimSpace(value)); domain != "" {
-			domains[domain] = true
+func writeSSOLoopCookie(w http.ResponseWriter, marker string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: ssoLoopCookie, Value: marker, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
+}
+
+type signInDomains struct {
+	override string
+	mu       sync.Mutex
+	settings sso.SSOSettings
+	until    time.Time
+	domains  []string
+}
+
+func (d *signInDomains) load(ctx context.Context, settings sso.SSOSettings) []string {
+	if !settings.Enabled || settings.IssuerURL == "" {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.settings == settings && time.Now().Before(d.until) {
+		return d.domains
+	}
+	var domains []string
+	if d.override != "" {
+		domains = strings.Split(d.override, ",")
+	} else {
+		// A disconnected browser must not cache a canceled lookup for every other browser.
+		lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		domains = settings.SuiteEmailDomains(lookup)
+	}
+	var valid []string
+	for _, domain := range domains {
+		domain = strings.TrimSpace(domain)
+		if ssoroute.Decide("route-check@"+domain, []string{domain}) == ssoroute.SSO {
+			valid = append(valid, domain)
 		}
 	}
-	return domains
+	d.settings, d.until, d.domains = settings, time.Now().Add(time.Minute), valid
+	return valid
 }
 
-func signInRoute(store *sso.Store, domains map[string]bool) http.HandlerFunc {
+func signInRoute(store *sso.Store, domains *signInDomains) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		var in struct{ Email string }
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&in) != nil {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&in) != nil {
 			WriteError(w, r, 400, "invalid_request", "Enter an email address")
 			return
 		}
-		domain := emailDomain(strings.TrimSpace(in.Email))
-		if domain == "" {
-			WriteError(w, r, 400, "invalid_request", "Enter an email address")
-			return
-		}
-		settings := store.Load()
 		kind := "password"
-		if settings.Enabled && settings.IssuerURL != "" && domains[domain] {
+		if ssoroute.Decide(strings.TrimSpace(in.Email), domains.load(r.Context(), store.Load())) == ssoroute.SSO {
 			kind = "sso"
 		}
 		writeJSON(w, map[string]string{"kind": kind})
 	}
-}
-
-func validSSOReturnPath(raw string) bool {
-	if len(raw) > 2048 || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
-		return false
-	}
-	target, err := url.Parse(raw)
-	return err == nil && target.Host == "" && !target.IsAbs() &&
-		!strings.HasPrefix(target.Path, "//") && !strings.Contains(target.Path, "\\") &&
-		!strings.ContainsFunc(target.Path, unicode.IsControl)
 }
 
 // Only browser sign-in navigations get the retry screen; API callers and step-up retain their errors.
@@ -71,6 +88,8 @@ type browserSSOResponse struct {
 	http.ResponseWriter
 	failed bool
 }
+
+func (w *browserSSOResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *browserSSOResponse) WriteHeader(status int) {
 	if status >= 400 {
