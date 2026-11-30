@@ -261,6 +261,16 @@ func TestHostedBrowserSSOLoopStopsAutomaticRetry(t *testing.T) {
 	}
 }
 
+func TestSingleModeBrowserSSORefusesHostedRetry(t *testing.T) {
+	f := newLogoutFixture(t)
+	req := httptest.NewRequest(http.MethodPost, oidcLoginPath, strings.NewReader(`{"returnTo":"/"}`))
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	res := f.send(req)
+	if res.Code != 404 || f.discoveryRequests != 0 || len(res.Result().Cookies()) != 0 {
+		t.Fatalf("hosted retry in single mode: %d %s", res.Code, res.Body)
+	}
+}
+
 func TestBrowserSSORefusesExternalReturnPath(t *testing.T) {
 	f := newLogoutFixture(t)
 	query := url.Values{"return_to": {"https://example.invalid/notes"}}
