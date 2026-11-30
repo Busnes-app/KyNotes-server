@@ -145,7 +145,8 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 	cfg.Limits.ChunkBytes = 4
 	cfg.Limits.AttachmentMaxBytes = 100
 	cfg.DataDir = scratch
-	server := httptest.NewServer(NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, u.db, cfg, stores))
+	handler := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, u.db, cfg, stores, DatabaseRequestSlots(1))
+	server := httptest.NewServer(handler)
 	defer server.Close()
 	standbyDB := replicaDB(t, u.db)
 	standbyDB.SetMaxOpenConns(1)
@@ -252,19 +253,17 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	put, _ := http.NewRequest("PUT", u.url+"/api/v1/objects/"+object.ID, strings.NewReader("page-ciphertext"))
+	put := httptest.NewRequest("PUT", u.url+"/api/v1/objects/"+object.ID, nil)
 	put.Header.Set("X-Kynotes-Key-Generation", fmt.Sprint(u.generation))
 	put.Header.Set("X-Kynotes-Base-Version", "0")
 	put.Header.Set(keySchemeHeader, keySchemeShared)
 	for _, cookie := range u.hc.Jar.Cookies(put.URL) {
+		put.AddCookie(cookie)
 		if cookie.Name == "csrf_token" {
 			put.Header.Set("X-CSRF-Token", cookie.Value)
 		}
 	}
-	res, err = u.hc.Do(put)
-	if err != nil {
-		t.Fatal(err)
-	}
+	res = serveWithPausedBody(t, handler, put, "page-ciphertext").Result()
 	answer, _ := io.ReadAll(res.Body)
 	res.Body.Close()
 	if res.StatusCode != 200 {
