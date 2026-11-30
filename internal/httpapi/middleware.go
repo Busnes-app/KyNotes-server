@@ -42,8 +42,7 @@ func MiddlewareWithProxies(log *logging.Logger, max int64, proxies []*net.IPNet)
 					_ = debug.Stack()
 				}
 			}()
-			ciphertextBody := (r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/v1/uploads/")) || (r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/objects/"))
-			if max > 0 && r.Body != nil && !ciphertextBody {
+			if max > 0 && r.Body != nil && !ciphertextRequest(r) {
 				if r.ContentLength > max {
 					WriteError(rw, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
 					return
@@ -54,6 +53,11 @@ func MiddlewareWithProxies(log *logging.Logger, max int64, proxies []*net.IPNet)
 			next.ServeHTTP(rw, r2)
 		})
 	}
+}
+
+func ciphertextRequest(r *http.Request) bool {
+	return r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/v1/uploads/") ||
+		r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/objects/")
 }
 
 type responseWriter struct {

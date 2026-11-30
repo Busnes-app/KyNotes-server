@@ -314,6 +314,12 @@ per slot can wait in the application for up to 250 ms; a full queue or expired w
 HTTP 503 with `Retry-After: 1`. Static assets and `/livez` are not queued. This bounds admission
 wait, not the execution time of an admitted request.
 
+Request bodies have a separate gate of the same size: control bodies are read before admission
+for database work, and incoming ciphertext releases the database slot while the client sends
+bytes. The save or upload reacquires a database slot before taking a lock or writing metadata.
+Control bodies use `server.max_request_bytes` (16 MiB if it is zero); ciphertext keeps the
+object and chunk limits. Bodyless requests do not wait for body readers.
+
 Use PgBouncer **session** mode: KyNotes relies on PostgreSQL session advisory locks. Size the
 per-database pool so **replicas × `KYNOTES_DB_MAX_OPEN_CONNS` ≤ PgBouncer pool size**. For example,
 two replicas capped at 5 can occupy 10 sessions. Count overlapping replicas during rollouts

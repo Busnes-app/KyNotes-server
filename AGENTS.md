@@ -252,7 +252,9 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   Budgeted API work, including database-backed rate limiting, borrows at most one connection
   per admitted request; pinned paths reuse their lease and step-up spends its token in its
   existing write transaction. Reserve three slots for worker election, serial jobs and probes.
-  Verify `TestMultiServeConnectionBudget` (the `postgres` CI job) after changing these paths.
+  Keep client body reads out of database admission: buffer controls in the separate intake
+  gate and yield on streamed uploads before pinning a lease. Verify `TestDatabaseAdmission*`,
+  `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` and `TestMultiServeConnectionBudget`.
 - Tenancy PR 3a, isolation between orgs (DESIGN.md "Tenancy amendment, PR 3a"). N7: migration 0033's
   `*_org_match` triggers keep members, invitees and envelope devices in the container's org; they are a
   backstop, and handlers compare the org in their own query first so another org's ID answers as a

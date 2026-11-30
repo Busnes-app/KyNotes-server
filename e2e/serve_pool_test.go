@@ -88,27 +88,27 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 		elapsed     time.Duration
 		err         error
 	}
-	login := func(path string, results chan<- result) {
+	login := func(path string, body io.Reader, results chan<- result) {
 		start := time.Now()
-		resp, err := client.Post(base+path, "application/json", strings.NewReader(`{"username":"fixture"}`))
+		resp, err := client.Post(base+path, "application/json", body)
 		if err != nil {
 			results <- result{err: err}
 			return
 		}
-		body, err := io.ReadAll(resp.Body)
+		raw, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		results <- result{resp.StatusCode, resp.Header.Get("Retry-After"), string(body), time.Since(start), err}
+		results <- result{resp.StatusCode, resp.Header.Get("Retry-After"), string(raw), time.Since(start), err}
 	}
 	admitted := make(chan result, 2)
 	const loginPath = "/api/v1/auth/login-params"
 	for range cap(admitted) {
-		go login(loginPath, admitted)
+		go login(loginPath, strings.NewReader(`{"username":"fixture"}`), admitted)
 	}
 	await(func() bool { return activity() >= cap(admitted) })
 
 	burst := make(chan result, 8)
 	for range cap(burst) {
-		go login("/api/auth/login-params", burst)
+		go login("/api/auth/login-params", nil, burst)
 	}
 	for _, path := range []string{"/livez", "/readyz", "/healthz"} {
 		resp, err := client.Get(base + path)
@@ -147,7 +147,7 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 			t.Fatalf("admitted request did not finish after lock release: %+v", got)
 		}
 	}
-	login(loginPath, admitted)
+	login(loginPath, strings.NewReader(`{"username":"fixture"}`), admitted)
 	if got := <-admitted; got.err != nil || got.status != http.StatusOK {
 		t.Fatalf("admission did not recover: %+v", got)
 	}
