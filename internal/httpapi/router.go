@@ -58,7 +58,7 @@ func NewRouter(log *logging.Logger, max int64, ready func() bool, extras ...any)
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
 	next := rateLimitMiddlewareWith(cfg, db, exempt, mux.ServeMux)
 	if slots > 0 {
-		next = limitDatabaseRequests(slots, max, next)
+		next = limitDatabaseRequests(slots, max, cfg.Server, db, next)
 	}
 	return SecurityHeaders(MiddlewareWithProxies(log, max, proxies)(AccessLog(log, next)))
 }

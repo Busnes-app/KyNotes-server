@@ -3,11 +3,16 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/Busnes-app/kynotes-server/internal/auth"
+	"github.com/Busnes-app/kynotes-server/internal/config"
 )
 
 // DatabaseRequestSlots enables bounded admission for a budgeted PostgreSQL replica.
@@ -97,8 +102,29 @@ func writeAdmissionBusy(w http.ResponseWriter, r *http.Request) {
 	WriteError(w, r, http.StatusServiceUnavailable, "temporarily_unavailable", "service busy; retry shortly")
 }
 
-func limitDatabaseRequests(slots DatabaseRequestSlots, maxControlBytes int64, next http.Handler) http.Handler {
-	api, probe, bodies := newDatabaseAdmission(int(slots)), newDatabaseAdmission(1), newDatabaseAdmission(int(slots))
+const anonymousBodyTimeout = 5 * time.Second
+
+func bufferControlBody(w http.ResponseWriter, r *http.Request, maxBytes int64) bool {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+	if err != nil {
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			WriteError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
+		} else {
+			WriteError(w, r, http.StatusBadRequest, "invalid_request", "could not read request body")
+		}
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return true
+}
+
+func limitDatabaseRequests(slots DatabaseRequestSlots, maxControlBytes int64, server config.Server, db *sql.DB, next http.Handler) http.Handler {
+	api, probe := newDatabaseAdmission(int(slots)), newDatabaseAdmission(1)
+	verifiedBodies := newDatabaseAdmission(int(slots))
+	publicBodies := newDatabaseAdmission(max(2, int(slots)))
+	var publicReaders sync.Map
+	proxies := parseTrustedProxies(server.TrustedProxies)
+	readTimeout, _ := time.ParseDuration(server.ReadTimeout)
 	if maxControlBytes <= 0 {
 		maxControlBytes = 16 << 20
 	}
@@ -112,29 +138,62 @@ func limitDatabaseRequests(slots DatabaseRequestSlots, maxControlBytes int64, ne
 			}
 			defer probe.release()
 		case strings.HasPrefix(path, "/api/") || path == "/auth/oidc/login" || path == "/auth/oidc/callback":
-			// Body-free requests bypass the intake gate, even when all body readers are busy.
 			if r.Body != nil && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !ciphertextRequest(r) {
-				if !bodies.admit(r.Context()) {
+				var verified bool
+				admin := strings.HasPrefix(canonicalAPIPath(path), "/api/v1/admin/")
+				if db != nil && auth.HasSessionCookie(r) {
+					if !api.admit(r.Context()) {
+						writeAdmissionBusy(w, r)
+						return
+					}
+					func() {
+						defer api.release()
+						session, err := auth.CheckSession(db, r, time.Now().UTC())
+						verified = err == nil
+						if admin && verified {
+							role, err := auth.SessionRole(db, session)
+							verified = err == nil && role == "admin"
+						}
+					}()
+				}
+				if admin && !verified {
+					auth.WriteAuthError(w, "unauthenticated", "authentication required")
+					return
+				}
+				lane := publicBodies
+				if verified {
+					lane = verifiedBodies
+				}
+				if !lane.admit(r.Context()) {
 					writeAdmissionBusy(w, r)
 					return
 				}
-				defer bodies.release()
-				body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxControlBytes))
-				if err != nil {
-					if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
-						WriteError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
-					} else {
-						WriteError(w, r, http.StatusBadRequest, "invalid_request", "could not read request body")
+				defer lane.release()
+				if !verified {
+					ip := rateLimitClientIP(r, server.BehindProxy, proxies)
+					if _, busy := publicReaders.LoadOrStore(ip, struct{}{}); busy {
+						writeAdmissionBusy(w, r)
+						return
 					}
+					ok := func() bool {
+						defer publicReaders.Delete(ip)
+						if readTimeout == 0 || readTimeout > anonymousBodyTimeout {
+							_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(anonymousBodyTimeout))
+						}
+						return bufferControlBody(w, r, maxControlBytes)
+					}()
+					if !ok {
+						return
+					}
+				} else if !bufferControlBody(w, r, maxControlBytes) {
 					return
 				}
-				r.Body = io.NopCloser(bytes.NewReader(body))
 			}
 			if !api.admit(r.Context()) {
 				writeAdmissionBusy(w, r)
 				return
 			}
-			permit := requestAdmission{db: api, bodies: bodies, held: true}
+			permit := requestAdmission{db: api, bodies: verifiedBodies, held: true}
 			defer permit.release()
 			r = r.WithContext(context.WithValue(r.Context(), requestAdmissionKey{}, &permit))
 		}

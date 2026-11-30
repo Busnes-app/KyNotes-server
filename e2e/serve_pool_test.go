@@ -102,7 +102,7 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 	admitted := make(chan result, 2)
 	const loginPath = "/api/v1/auth/login-params"
 	for range cap(admitted) {
-		go login(loginPath, strings.NewReader(`{"username":"fixture"}`), admitted)
+		go login(loginPath, nil, admitted)
 	}
 	await(func() bool { return activity() >= cap(admitted) })
 
@@ -143,7 +143,7 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range cap(admitted) {
-		if got := <-admitted; got.err != nil || got.status != http.StatusOK {
+		if got := <-admitted; got.err != nil || got.status != http.StatusBadRequest || !strings.Contains(got.body, `"code":"invalid_request"`) {
 			t.Fatalf("admitted request did not finish after lock release: %+v", got)
 		}
 	}
