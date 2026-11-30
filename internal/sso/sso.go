@@ -455,6 +455,34 @@ func (s *Store) logoutVerifier(ctx context.Context, settings SSOSettings, refres
 	return v, nil
 }
 
+// SuiteEmailDomains reads app-wide policy from the configured KyIdentity issuer.
+func (settings SSOSettings) SuiteEmailDomains(ctx context.Context) []string {
+	if settings.ClientID == "" || settings.ClientSecret == "" || requireHTTPS(settings.IssuerURL) != nil {
+		return nil
+	}
+	issuer, err := url.Parse(settings.IssuerURL)
+	if err != nil || issuer.RawQuery != "" || issuer.ForceQuery {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, issuer.JoinPath("api/suite/email-domains").String(), nil)
+	if err != nil {
+		return nil
+	}
+	req.SetBasicAuth(settings.ClientID, settings.ClientSecret)
+	resp, err := oidcClient().Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	const limit = 16 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	var answer struct{ Domains []string }
+	if err != nil || resp.StatusCode != http.StatusOK || len(raw) > limit || json.Unmarshal(raw, &answer) != nil || len(answer.Domains) > 50 {
+		return nil
+	}
+	return answer.Domains
+}
+
 func oidcClient() *http.Client {
 	return &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("OIDC redirects refused") }}
 }

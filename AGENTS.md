@@ -661,7 +661,7 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `TestInvitedMembersAreApproved`, `keyring.test.ts` and `workspaceWiring.test.ts`.
 - Web sign-in modes and domain configuration: see `docs/SSO.md#web-sign-in` before changing
   `sso-config`, `sign-in-route` or browser OIDC redirects. Verify `TestHostedBrowserSSO*`,
-  `TestSingleSignInRoutesByDomainNotAccount` and `web/e2e/sso-signin.e2e.ts`.
+  `TestSingleSignIn*` (including KyIdentity policy and no-config upgrade) and `web/e2e/sso-signin.e2e.ts`.
 - SSO account kinds (`ssoKindRefusal`): `kynotes.admin` signs in only to an administrator account and an
   administrator account only with it (`403 admin_account_not_provisioned`, `admin_role_on_everyday_account`,
   `admin_role_required`, audited `auth.sso_admin_refused`); automatic provisioning creates everyday accounts
