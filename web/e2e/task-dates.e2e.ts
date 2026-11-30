@@ -164,11 +164,13 @@ test("an enabled reminder fires once in the open tab, saying only that a task is
     // The opt-in belongs to the account: another account in this browser starts with both off.
     await createUser(admin, "rem-bob", "temporary rem battery staple");
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await expect(page.getByLabel("Username")).toBeVisible();
     await signInAndChoose(page, "rem-bob", "temporary rem battery staple", "bob own rem battery staple");
     await openSettings(page, "Reminders");
     await expect(page.getByLabel("Show reminders while KyNotes is open")).not.toBeChecked();
     await expect(page.getByLabel("Show task text in reminders")).not.toBeChecked();
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await expect(page.getByLabel("Username")).toBeVisible();
     await signIn(page, OWNER.username, OWNER.password);
     await openSettings(page, "Reminders");
     await expect(page.getByLabel("Show reminders while KyNotes is open")).toBeChecked();
