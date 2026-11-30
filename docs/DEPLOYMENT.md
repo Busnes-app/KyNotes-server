@@ -290,6 +290,35 @@ The value is recorded in the database at first start, and a start in another mod
 identity provider), which belong to it. A self-hosted install configures single sign-on under
 **Single sign-on** in the administrator console, as before.
 
+### PostgreSQL connection budget
+
+PostgreSQL replicas use one pool per process, including HTTP requests, health probes, the
+scheduler's pinned election connection, and its jobs (including native backups). These
+settings also apply to PostgreSQL maintenance commands; they do not tune self-hosted SQLite.
+
+| Environment variable | Default | Accepted values |
+| --- | --- | --- |
+| `KYNOTES_DB_MAX_OPEN_CONNS` | Visible CPUs + 4 | Integer, at least 4 |
+| `KYNOTES_DB_MAX_IDLE_CONNS` | `4` | Integer from 0 to max open; 0 keeps no idle connections |
+| `KYNOTES_DB_CONN_MAX_LIFETIME` | `5m` | Nonnegative Go duration such as `10m`; 0 disables expiry by age |
+| `KYNOTES_DB_CONN_MAX_IDLE_TIME` | `0` | Nonnegative Go duration such as `30s`; 0 disables expiry by idle time |
+
+Leave all four unset to retain the original pool and request behavior. Empty or invalid
+values refuse PostgreSQL startup. Lifetime and idle-time limits recycle returned connections;
+they do not interrupt a checked-out connection or revoke the worker's election lock.
+
+Setting any of the four enables admission before API and OIDC requests touch the database.
+Three slots are reserved: one for worker election, one for scheduled work, and one shared by
+`/healthz` and `/readyz`. The remaining slots serve API and OIDC requests. At most one request
+per slot can wait in the application for up to 250 ms; a full queue or expired wait returns
+HTTP 503 with `Retry-After: 1`. Static assets and `/livez` are not queued. This bounds admission
+wait, not the execution time of an admitted request.
+
+Use PgBouncer **session** mode: KyNotes relies on PostgreSQL session advisory locks. Size the
+per-database pool so **replicas × `KYNOTES_DB_MAX_OPEN_CONNS` ≤ PgBouncer pool size**. For example,
+two replicas capped at 5 can occupy 10 sessions. Count overlapping replicas during rollouts
+and leave room for any maintenance commands or other clients sharing that pool.
+
 ## Trusted proxy addresses
 
 The compose file leaves `TRUSTED_PROXY_CIDRS` empty, so KyNotes trusts no proxy (only the

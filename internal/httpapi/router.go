@@ -42,18 +42,25 @@ func (m *recordingMux) HandleFunc(pattern string, handler func(http.ResponseWrit
 func NewRouter(log *logging.Logger, max int64, ready func() bool, extras ...any) http.Handler {
 	var cfg config.Config
 	var db *sql.DB
+	var slots DatabaseRequestSlots
 	for _, extra := range extras {
 		switch v := extra.(type) {
 		case config.Config:
 			cfg = v
 		case *sql.DB:
 			db = v
+		case DatabaseRequestSlots:
+			slots = v
 		}
 	}
 	exempt := loadExemptNetworks(cfg, db, log)
 	mux, _, _ := buildRoutes(ready, append(extras, exempt)...)
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
-	return SecurityHeaders(MiddlewareWithProxies(log, max, proxies)(AccessLog(log, rateLimitMiddlewareWith(cfg, db, exempt, mux.ServeMux))))
+	next := rateLimitMiddlewareWith(cfg, db, exempt, mux.ServeMux)
+	if slots > 0 {
+		next = limitDatabaseRequests(slots, next)
+	}
+	return SecurityHeaders(MiddlewareWithProxies(log, max, proxies)(AccessLog(log, next)))
 }
 
 // buildRoutes registers every network route; the returned mux lists each pattern registered.

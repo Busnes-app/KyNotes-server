@@ -24,6 +24,7 @@ type Store struct {
 	path         string
 	pg           bool
 	migrationKey int64
+	requestSlots int
 }
 
 // ErrSchemaNewer: the database was migrated by a newer release than this binary.

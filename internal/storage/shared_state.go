@@ -28,7 +28,9 @@ func StateHash(key string) string { h := sha256.Sum256([]byte(key)); return hex.
 
 // AllowRate is KyIdentity's GCRA spend, with PostgreSQL time rather than a replica's clock.
 // A refused conflict changes no row. Hashing keys also keeps NUL-separated identities out of TEXT.
-func AllowRate(ctx context.Context, db *sql.DB, namespace, key string, burst int, rate float64) (bool, error) {
+func AllowRate(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, namespace, key string, burst int, rate float64) (bool, error) {
 	if burst <= 0 || rate <= 0 {
 		return true, nil
 	}

@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"context"
+	"database/sql"
 	"math"
 	"net"
 	"net/http"
@@ -9,8 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"context"
-	"database/sql"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
@@ -41,6 +41,24 @@ func (l *limiter) allow(key string, rate float64, burst int, now time.Time) bool
 		ok, err := storage.AllowRate(ctx, l.db, l.namespace, key, burst, rate)
 		return err == nil && ok
 	}
+	return l.allowLocal(key, rate, burst, now)
+}
+
+func (l *limiter) allowChallenge(ctx context.Context, tx *sql.Tx, key string, rate float64, burst int) bool {
+	if l.db != nil && storage.IsPostgres(l.db) {
+		tenancy, err := storage.TenancyOfContext(ctx, tx)
+		if err != nil {
+			return false
+		}
+		if tenancy.Multi() {
+			ok, err := storage.AllowRate(ctx, tx, l.namespace, key, burst, rate)
+			return err == nil && ok
+		}
+	}
+	return l.allowLocal(key, rate, burst, time.Now().UTC())
+}
+
+func (l *limiter) allowLocal(key string, rate float64, burst int, now time.Time) bool {
 	if rate <= 0 || burst <= 0 {
 		return true
 	}
@@ -159,8 +177,8 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 		}
 		// SSO step-up challenges are minted by whatever route asked for one: their own bucket at the login rate.
 		challenge := float64(cfg.RateLimit.LoginPerMinute) / 60
-		ctx := auth.WithChallengeLimit(auth.WithClientIP(r.Context(), ip), func(userID string) bool {
-			if l.allow("challenge\x00"+userID, challenge, cfg.RateLimit.LoginPerMinute, time.Now().UTC()) {
+		ctx := auth.WithChallengeLimit(auth.WithClientIP(r.Context(), ip), func(tx *sql.Tx, userID string) bool {
+			if l.allowChallenge(r.Context(), tx, "challenge\x00"+userID, challenge, cfg.RateLimit.LoginPerMinute) {
 				return true
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(1/challenge))))

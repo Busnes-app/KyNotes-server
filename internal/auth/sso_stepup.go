@@ -28,7 +28,7 @@ type challengeLimitKey struct{}
 
 // WithChallengeLimit lets the HTTP rate limiter bound how fast one account mints step-up
 // challenges (each writes a row and an audit event). allow reports whether userID may mint one.
-func WithChallengeLimit(ctx context.Context, allow func(userID string) bool) context.Context {
+func WithChallengeLimit(ctx context.Context, allow func(*sql.Tx, string) bool) context.Context {
 	return context.WithValue(ctx, challengeLimitKey{}, allow)
 }
 
@@ -96,7 +96,7 @@ func requireSSOStepUp(db *sql.DB, s Session, scope string, next http.Handler, w 
 		http.Error(w, "reauthentication unavailable", 500)
 		return
 	}
-	if allow, ok := r.Context().Value(challengeLimitKey{}).(func(string) bool); ok && !allow(s.UserID) {
+	if allow, ok := r.Context().Value(challengeLimitKey{}).(func(*sql.Tx, string) bool); ok && !allow(tx, s.UserID) {
 		WriteAuthError(w, "rate_limited", "rate limit exceeded")
 		return
 	}
