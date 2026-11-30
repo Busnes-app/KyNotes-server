@@ -142,24 +142,39 @@ func BenchmarkPostgresOrgWriter(b *testing.B) {
 			`INSERT INTO users(id,username,org_id,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?1,?1,?1,'','',0,'t','t')`,
 			`INSERT INTO containers(id,owner_user_id,org_id,kind,created_at,updated_at) VALUES(?1,?1,?1,'workbook','t','t')`,
 			`INSERT INTO objects(id,container_id,kind,change_seq,created_at,updated_at) VALUES(?1,?1,'note',0,'t','t')`,
+			`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at) VALUES(?,1048576,'2099-01-01T00:00:00Z')`,
 		} {
 			if _, err := db.Exec(q, id); err != nil {
 				b.Fatal(err)
 			}
 		}
 	}
-	for _, scoped := range []bool{false, true} {
-		b.Run(fmt.Sprintf("org-scoped=%v", scoped), func(b *testing.B) {
+	if _, err := db.Exec(`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`); err != nil {
+		b.Fatal(err)
+	}
+	for _, mode := range []struct {
+		name          string
+		scoped, quota bool
+	}{
+		{"sequence/global", false, false}, {"sequence/org", true, false},
+		{"quota/global", false, true}, {"quota/org", true, true},
+	} {
+		b.Run(mode.name, func(b *testing.B) {
 			var workers atomic.Uint64
 			b.SetParallelism(2)
 			b.RunParallel(func(pb *testing.PB) {
 				org := fmt.Sprintf("bench-%d", (workers.Add(1)-1)%count)
 				ctx := b.Context()
-				if scoped {
+				if mode.scoped {
 					ctx = OrgWrite(ctx, org)
 				}
 				for pb.Next() {
 					if err := s.WithTx(ctx, func(tx *sql.Tx) error {
+						if mode.quota {
+							if refused, err := PoolRefuses(db, tx, org, "", 64); err != nil || refused {
+								return fmt.Errorf("quota refused=%v: %v", refused, err)
+							}
+						}
 						seq, err := s.NextChangeSeq(tx, org)
 						if err != nil {
 							return err

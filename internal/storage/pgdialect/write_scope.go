@@ -40,11 +40,20 @@ func orgLockKeys(schemaKey int64, orgs []string) []int64 {
 func (c *conn) lock(ctx context.Context) error {
 	orgs, _ := ctx.Value(orgWriteKey{}).([]string)
 	keys := orgLockKeys(c.lockKey, orgs)
-	gate := "SELECT pg_advisory_xact_lock($1)"
-	if len(keys) != 0 {
-		gate = "SELECT pg_advisory_xact_lock_shared($1)"
+	const sharedGate = "SELECT pg_advisory_xact_lock_shared($1)"
+	gateArg := []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}}
+	switch len(keys) {
+	case 0:
+		_, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", gateArg)
+		return err
+	case 1:
+		// The materialized gate must execute before the org key, even on the fast path.
+		key := keys[0]
+		_, err := c.inner.ExecContext(ctx, "WITH gate AS MATERIALIZED ("+sharedGate+") SELECT pg_advisory_xact_lock($2,$3) FROM gate", append(gateArg,
+			driver.NamedValue{Ordinal: 2, Value: int32(key >> 32)}, driver.NamedValue{Ordinal: 3, Value: int32(key)}))
+		return err
 	}
-	if _, err := c.inner.ExecContext(ctx, gate, []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}}); err != nil {
+	if _, err := c.inner.ExecContext(ctx, sharedGate, gateArg); err != nil {
 		return err
 	}
 	for _, key := range keys {

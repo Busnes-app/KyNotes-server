@@ -41,4 +41,13 @@ The existing PostgreSQL race leg runs all of these tests:
 - `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock`: a retry and an expiry sweep both wait while an upload holds its resource lease at the provider; the two finalizers agree and the sweep cannot remove the newly committed attachment. The provider test checks that the install writer is not held during object I/O.
 - Existing quota-accounting, concurrent save/replay, membership/rotation, last-admin, pairing/step-up, org-feed and erase/purge tests cover the unchanged application checks on both backends. The single-tenant upgrade golden checks the external contract.
 
-`BenchmarkPostgresOrgWriter` runs eight concurrent writers to eight distinct orgs, using the real container and object sequence updates in a short transaction. The global baseline uses the legacy exclusive form of the same gate, in the same binary, with identical SQL and pool budget. The benchmark does not measure HTTP/S3, PgBouncer, synchronous-standby latency, or deployed cell capacity.
+`BenchmarkPostgresOrgWriter` runs eight concurrent writers to eight distinct orgs. It compares the legacy exclusive gate with scoped locking in the same binary and pool, using real container/object sequence updates, with and without the storage-pool check. The single-org transaction acquires both keys in one statement, with a materialized gate before the org key.
+
+Three paired runs of 1,500 transactions per case on a disposable PostgreSQL 17 instance (K82, `GOMAXPROCS=4`) gave these medians:
+
+| Workload | Global (writes/s) | Scoped (writes/s) |
+|---|---:|---:|
+| Sequence updates | 2,133 | 1,084 |
+| Pool check plus sequence updates | 692 | 502 |
+
+Aggregate throughput was lower in this microbenchmark, and samples varied substantially. The held-lock test proves removal of cross-org head-of-line blocking; these measurements do not prove a throughput gain. HTTP/S3, PgBouncer, synchronous-standby latency, and deployed cell capacity remain unproven.
