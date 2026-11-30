@@ -21,7 +21,7 @@ Verify the environment-gated application startup and release refusal through exp
 ## Verification
 
 - `go test -race ./e2e`
-- `bash e2e/check-runtime.sh` with a PostgreSQL test URL (also used by CI). The budget test tags the serving pool's sessions so `pg_stat_activity` excludes the observer.
+- `bash e2e/check-runtime.sh` with a PostgreSQL test URL (also used by CI). The budget test tags the serving pool's sessions so `pg_stat_activity` excludes the observer, and holds the login-rate row to occupy request slots. Login-rate writes bypass the advisory gate.
 
 ## Child DOX Index
 
