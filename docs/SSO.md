@@ -32,6 +32,30 @@ bucket, including bursts from an issuer sharing a proxy address with bad traffic
 Trusted-proxy settings still select the failure bucket.
 Responses are `no-store`.
 
+## Web sign-in
+
+Hosted KyNotes sends signed-out browsers straight to Zentri Account. The
+existing OIDC login stores the browser's same-origin return path in the PKCE
+transaction so a notebook link can reopen after the callback. A failed callback
+or a second automatic attempt within 60 seconds in the same tab shows **Try
+again** instead of starting over. Public share links still open without a session.
+
+For a self-hosted install with SSO enabled, set `KYNOTES_SSO_EMAIL_DOMAINS` in
+the **server process environment** before restart (for example,
+`KYNOTES_SSO_EMAIL_DOMAINS=example.org,example.net`). Use the suite's email
+address domains, not the issuer hostname unless it is also an email domain.
+Enter exact domains; comparisons ignore case and do not include subdomains.
+An empty list routes every email to password sign-in. Set the list when
+upgrading an existing SSO install so its SSO users can continue to the issuer.
+
+The browser asks for email first. The rate-limited routing endpoint checks only
+its domain, never whether an account exists. A match offers **Continue to
+single sign-on**, which sends the email to the configured provider as
+`login_hint`. **Use a password instead** opens the existing username/password
+form for local accounts, including a break-glass administrator. A nonmatching
+domain opens that form directly. Without SSO, the web form works as before.
+Email routing is not a credential or an access-control decision.
+
 ## Revocation behavior
 
 The shared verifier requires `logout+jwt`, RS256, the configured issuer and

@@ -39,7 +39,7 @@ var publicRoutes = map[string]bool{
 	"POST /api/v1/sync/events":      true, "POST /api/sync/events": true, "POST /sync/events": true, // HMAC-signed directory sync
 	"GET /api/v1/theme": true, "GET /api/theme": true, "GET /api/v1/setup": true, "GET /api/setup": true, "POST /api/v1/setup": true, "POST /api/setup": true,
 	"POST /api/v1/auth/login-params": true, "POST /api/auth/login-params": true, "POST /api/v1/auth/login": true, "POST /api/auth/login": true,
-	"POST /api/v1/auth/recover": true, "GET /api/v1/auth/sso-config": true, "GET /api/auth/sso-config": true,
+	"POST /api/v1/auth/recover": true, "POST /api/v1/auth/sign-in-route": true, "GET /api/v1/auth/sso-config": true, "GET /api/auth/sso-config": true,
 	"GET /api/v1/auth/oidc/login": true, "GET /api/auth/oidc/login": true, "GET /auth/oidc/login": true,
 	"GET /api/v1/auth/oidc/callback": true, "GET /api/auth/oidc/callback": true, "GET /auth/oidc/callback": true,
 	"POST /api/v1/auth/oidc/backchannel-logout": true, "POST /api/v1/sync/readback": true, "GET /api/v1/share-links/{token}": true,

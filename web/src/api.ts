@@ -106,7 +106,10 @@ export type SSOSettings = {
   clearHmacSecret?: boolean;
 };
 
-export const ssoConfig = () => request<{ enabled: boolean; issuerUrl: string; clientId: string }>("/api/v1/auth/sso-config");
+export const ssoConfig = () => request<{ enabled: boolean; issuerUrl: string; clientId: string; hosted?: true }>("/api/v1/auth/sso-config");
+export const signInRoute = (email: string) => request<{ kind: "sso" | "password" }>("/api/v1/auth/sign-in-route", {
+  method: "POST", body: JSON.stringify({ email }),
+});
 export const adminSSO = () => request<SSOSettings>("/api/v1/admin/sso");
 export const saveAdminSSO = (settings: SSOSettings) => request<SSOSettings>("/api/v1/admin/sso", { method: "POST", body: JSON.stringify(settings) });
 export const pairAdminSSO = (issuerUrl: string, pairingToken: string, callbackUrl?: string) => request<{ success: boolean; systemId: string; settings: SSOSettings }>("/api/v1/admin/sso/pair", { method: "POST", body: JSON.stringify({ issuerUrl, pairingToken, callbackUrl }) });
