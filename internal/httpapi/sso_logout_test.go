@@ -46,7 +46,7 @@ type logoutFixture struct {
 	jwksPath, keyID         string
 	discoveryRequests       int
 	discoveryHook, jwksHook func()
-	suite                   http.HandlerFunc // KyIdentity's /api/suite/apps, when a test sets it
+	suite                   http.HandlerFunc // KyIdentity suite endpoint, when a test sets it
 }
 
 func newLogoutFixture(t *testing.T) *logoutFixture {
@@ -99,7 +99,7 @@ func newLogoutFixtureWithSessionSupport(t *testing.T, sessionSupport bool) *logo
 				f.tokenHook()
 			}
 			_ = json.NewEncoder(w).Encode(sso.TokenResponse{IDToken: token})
-		case "/api/suite/apps":
+		case "/api/suite/apps", "/api/suite/email-domains":
 			f.mu.Lock()
 			suite := f.suite
 			f.mu.Unlock()

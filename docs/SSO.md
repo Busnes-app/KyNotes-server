@@ -35,26 +35,31 @@ Responses are `no-store`.
 ## Web sign-in
 
 Hosted KyNotes sends signed-out browsers straight to Zentri Account. The
-existing OIDC login stores the browser's same-origin return path in the PKCE
+existing OIDC login stores a validated same-origin return path in the PKCE
 transaction so a notebook link can reopen after the callback. A failed callback
-or a second automatic attempt within 60 seconds in the same tab shows **Try
-again** instead of starting over. Public share links still open without a session.
+or a repeated automatic attempt with a recent browser cookie shows **Try again**
+instead of starting over. The marker expires after 60 seconds and is cleared on
+successful sign-in. Public share links still open without a session.
 
-For a self-hosted install with SSO enabled, set `KYNOTES_SSO_EMAIL_DOMAINS` in
-the **server process environment** before restart (for example,
-`KYNOTES_SSO_EMAIL_DOMAINS=example.org,example.net`). Use the suite's email
-address domains, not the issuer hostname unless it is also an email domain.
-Enter exact domains; comparisons ignore case and do not include subdomains.
-An empty list routes every email to password sign-in. Set the list when
-upgrading an existing SSO install so its SSO users can continue to the issuer.
+Self-hosted KyNotes reads email domains from the configured KyIdentity issuer's
+**Administration › Suite settings** using its existing SSO client credentials.
+No new setting is needed when upgrading. If the list is empty, unreadable, or
+not supported by the provider, KyNotes shows the username/password form with a
+**Sign in with single sign-on** button. Password-only installs keep the password
+form without that button.
 
-The browser asks for email first. The rate-limited routing endpoint checks only
-its domain, never whether an account exists. A match offers **Continue to
-single sign-on**, which sends the email to the configured provider as
-`login_hint`. **Use a password instead** opens the existing username/password
-form for local accounts, including a break-glass administrator. A nonmatching
-domain opens that form directly. Without SSO, the web form works as before.
-Email routing is not a credential or an access-control decision.
+To override KyIdentity, set `KYNOTES_SSO_EMAIL_DOMAINS` in the **server process
+environment** and restart (for example, `KYNOTES_SSO_EMAIL_DOMAINS=example.org,example.net`).
+A nonempty override replaces, rather than extends, the suite list. Enter exact
+email domains; they are compared without case or a trailing dot, and do not
+include subdomains. Unicode and Punycode spellings of the same accepted domain
+match. KyNotes caches the resulting policy for up to one minute per replica.
+
+With a policy, the rate-limited email step checks only the domain, never whether
+an account exists. A match offers **Continue to single sign-on** and forwards
+the email as an optional `login_hint`, plus **Use a password instead** for
+local accounts. A nonmatching domain opens the password form, which still offers
+manual SSO. Domain routing and the hint never determine account identity or access.
 
 ## Revocation behavior
 

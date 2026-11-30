@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,8 +38,84 @@ func TestSingleSignInRoutesByDomainNotAccount(t *testing.T) {
 			t.Fatalf("%s: got %d %s", email, res.Code, res.Body)
 		}
 	}
-	if res := decision("not-an-email"); res.Code != 400 {
+	if res := decision("not-an-email"); res.Code != 200 || res.Body.String() != "{\"kind\":\"password\"}\n" {
 		t.Fatalf("invalid email: %d %s", res.Code, res.Body)
+	}
+}
+
+func TestSingleSignInUsesSuiteDirectoryPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, override, policy, wantKind string
+		status, directoryCalls           int
+		wantRouting                      bool
+	}{
+		{"suite", "", `{"domains":["suite.example","xn--bcher-kva.example"]}`, "sso", 200, 1, true},
+		{"override", "override.example", `{"domains":["suite.example"]}`, "password", 200, 0, true},
+		{"existing-empty-policy", "", `{"domains":[]}`, "password", 200, 1, false},
+		{"existing-unsupported-issuer", "", "", "password", 404, 1, false},
+		{"unavailable", "", "", "password", 503, 1, false},
+		{"redirect-refused", "", "", "password", 302, 1, false},
+		{"malformed", "", `{"domains":["suite.example"]} trailing`, "password", 200, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KYNOTES_SSO_EMAIL_DOMAINS", tc.override)
+			f := newLogoutFixture(t)
+			settings := f.settings.Load()
+			settings.ClientSecret = "test-client-secret"
+			if err := f.settings.Save(settings); err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			f.mu.Lock()
+			f.suite = func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				id, secret, ok := r.BasicAuth()
+				if r.Method != http.MethodGet || r.URL.Path != "/api/suite/email-domains" || r.URL.RawQuery != "" || !ok || id != settings.ClientID || secret != settings.ClientSecret {
+					t.Error("unexpected suite policy request")
+				}
+				w.Header().Set("Location", "/api/suite/apps")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.policy))
+			}
+			f.mu.Unlock()
+			f.restartRouter()
+			request := func(method, path, body string) *httptest.ResponseRecorder {
+				return f.send(httptest.NewRequest(method, path, strings.NewReader(body)))
+			}
+			const configPath = "/api/v1/auth/sso-config"
+			if res := request(http.MethodGet, configPath, ""); res.Code != 200 || calls.Load() != 0 || strings.Contains(res.Body.String(), "domainRouting") {
+				t.Fatalf("non-browser config: %d %s; directory calls %d", res.Code, res.Body, calls.Load())
+			}
+			res := request(http.MethodGet, configPath+"?browser=1", "")
+			var out struct{ Enabled, DomainRouting bool }
+			if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &out) != nil || !out.Enabled || out.DomainRouting != tc.wantRouting || strings.Contains(res.Body.String(), "suite.example") {
+				t.Fatalf("browser config: %d %s", res.Code, res.Body)
+			}
+			checkRoute := func(email, want string) {
+				t.Helper()
+				body, _ := json.Marshal(map[string]string{"email": email})
+				res := request(http.MethodPost, signInRoutePath, string(body))
+				if res.Code != 200 || res.Body.String() != "{\"kind\":\""+want+"\"}\n" {
+					t.Fatalf("routing: %d %s, want %s", res.Code, res.Body, want)
+				}
+			}
+			checkRoute("name@suite.example", tc.wantKind)
+			if tc.name == "suite" {
+				checkRoute("name@bücher.example", "sso")
+			}
+			if tc.name == "override" {
+				checkRoute("name@override.example", "sso")
+			}
+			if calls.Load() != int32(tc.directoryCalls) {
+				t.Fatalf("directory called %d times, want %d", calls.Load(), tc.directoryCalls)
+			}
+			if !tc.wantRouting {
+				start := request(http.MethodGet, oidcLoginPath+"?return_to=%2F", "")
+				if start.Code != 302 || !strings.HasPrefix(start.Header().Get("Location"), f.issuer.URL+"/authorize?") {
+					t.Fatalf("existing SSO cannot start: %d %s", start.Code, start.Body)
+				}
+			}
+		})
 	}
 }
 
@@ -50,6 +127,22 @@ func TestSingleBrowserSSOPassesLoginHint(t *testing.T) {
 	dest, err := url.Parse(res.Header().Get("Location"))
 	if res.Code != 302 || err != nil || dest.Query().Get("login_hint") != "unknown@SUITE.example" {
 		t.Fatalf("provider login hint: %d %s (%v)", res.Code, res.Header().Get("Location"), err)
+	}
+}
+
+func TestSingleBrowserSSOOmitsAnOverlongLoginHint(t *testing.T) {
+	domain := strings.Repeat("ü", 48) + "." + strings.Repeat("ü", 48) + "." + strings.Repeat("ü", 48) + ".example"
+	t.Setenv("KYNOTES_SSO_EMAIL_DOMAINS", domain)
+	f := newLogoutFixture(t)
+	body, _ := json.Marshal(map[string]string{"email": "name@" + domain})
+	if res := f.send(httptest.NewRequest(http.MethodPost, signInRoutePath, strings.NewReader(string(body)))); res.Code != 200 || res.Body.String() != "{\"kind\":\"sso\"}\n" {
+		t.Fatalf("IDN route: %d %s", res.Code, res.Body)
+	}
+	query := url.Values{"login_hint": {"name@" + domain}, "return_to": {"/"}}
+	res := f.send(httptest.NewRequest(http.MethodGet, oidcLoginPath+"?"+query.Encode(), nil))
+	dest, err := url.Parse(res.Header().Get("Location"))
+	if res.Code != 302 || err != nil || dest.Query().Has("login_hint") {
+		t.Fatalf("sign-in should start without the optional hint: %d %v", res.Code, err)
 	}
 }
 
@@ -70,10 +163,10 @@ func TestHostedBrowserSSOConfig(t *testing.T) {
 	f := newLogoutFixture(t)
 	toMultiMode(t, f.db, "org_staff")
 	f.mount(sso.NewFixedStore(f.settings.Load()))
-	for _, path := range []string{"/api/v1/auth/sso-config", "/api/auth/sso-config"} {
+	for _, path := range []string{"/api/v1/auth/sso-config?browser=1", "/api/auth/sso-config"} {
 		res := f.send(httptest.NewRequest(http.MethodGet, path, nil))
-		var out struct{ Enabled, Hosted bool }
-		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &out) != nil || !out.Enabled || !out.Hosted {
+		var out struct{ Enabled, Hosted, DomainRouting bool }
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &out) != nil || !out.Enabled || !out.Hosted || out.DomainRouting {
 			t.Fatalf("%s: missing hosted mode in %d %s", path, res.Code, res.Body)
 		}
 	}
@@ -107,11 +200,74 @@ func TestHostedBrowserSSOPreservesReturnPath(t *testing.T) {
 		t.Fatalf("callback: %d %s; Location %q", res.Code, res.Body, res.Header().Get("Location"))
 	}
 	session := httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil)
+	cleared := false
 	for _, cookie := range res.Result().Cookies() {
-		session.AddCookie(cookie)
+		if cookie.Name == ssoLoopCookie {
+			cleared = cookie.MaxAge < 0 && cookie.Path == "/" && cookie.Secure
+		} else {
+			session.AddCookie(cookie)
+		}
+	}
+	if !cleared {
+		t.Fatal("successful hosted callback did not clear the loop marker")
 	}
 	if res := f.send(session); res.Code != 200 {
 		t.Fatalf("callback did not mint a session: %d %s", res.Code, res.Body)
+	}
+}
+
+func TestHostedBrowserSSOLoopStopsAutomaticRetry(t *testing.T) {
+	f := newLogoutFixture(t)
+	toMultiMode(t, f.db, "org_staff")
+	f.mount(sso.NewFixedStore(f.settings.Load()))
+	start := func(marker *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, oidcLoginPath+"?return_to=%2F", nil)
+		req.Header.Set("Accept", "text/html")
+		if marker != nil {
+			req.AddCookie(marker)
+		}
+		return f.send(req)
+	}
+	first := start(nil)
+	var marker *http.Cookie
+	for _, cookie := range first.Result().Cookies() {
+		if cookie.Name == ssoLoopCookie {
+			marker = cookie
+		}
+	}
+	if first.Code != 302 || marker == nil || marker.MaxAge != 60 || marker.Path != "/" || marker.Domain != "" || !marker.Secure || !marker.HttpOnly || marker.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("missing secure automatic-attempt marker: %d %v", first.Code, first.Result().Cookies())
+	}
+	f.mount(sso.NewFixedStore(f.settings.Load()))
+	for _, cookie := range []*http.Cookie{marker, {Name: ssoLoopCookie, Value: "invalid"}, {Name: ssoLoopCookie}} {
+		if res := start(cookie); res.Code != 303 || res.Header().Get("Location") != "/?sso_failed=1" {
+			t.Fatalf("second automatic start: %d %s", res.Code, res.Header().Get("Location"))
+		}
+	}
+	if f.discoveryRequests != 1 {
+		t.Fatal("loop rejection contacted the identity provider")
+	}
+	retry := func(site string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, oidcLoginPath, strings.NewReader(`{"returnTo":"/"}`))
+		req.Header.Set("Sec-Fetch-Site", site)
+		req.AddCookie(marker)
+		return f.send(req)
+	}
+	if res := retry("cross-site"); res.Code != 403 || f.discoveryRequests != 1 {
+		t.Fatalf("cross-origin retry: %d", res.Code)
+	}
+	if res := retry("same-origin"); res.Code != 200 || !strings.Contains(res.Body.String(), f.issuer.URL+"/authorize?") || f.discoveryRequests != 2 {
+		t.Fatalf("explicit retry: %d %s", res.Code, res.Body)
+	}
+}
+
+func TestSingleModeBrowserSSORefusesHostedRetry(t *testing.T) {
+	f := newLogoutFixture(t)
+	req := httptest.NewRequest(http.MethodPost, oidcLoginPath, strings.NewReader(`{"returnTo":"/"}`))
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	res := f.send(req)
+	if res.Code != 404 || f.discoveryRequests != 0 || len(res.Result().Cookies()) != 0 {
+		t.Fatalf("hosted retry in single mode: %d %s", res.Code, res.Body)
 	}
 }
 
@@ -121,6 +277,20 @@ func TestBrowserSSORefusesExternalReturnPath(t *testing.T) {
 	res := f.send(httptest.NewRequest(http.MethodGet, oidcLoginPath+"?"+query.Encode(), nil))
 	if res.Code != 400 || res.Header().Get("Location") != "" || f.discoveryRequests != 0 {
 		t.Fatalf("external return: %d %s", res.Code, res.Header().Get("Location"))
+	}
+}
+
+func TestBrowserSSOFallsBackToHomeForInvalidReturnPath(t *testing.T) {
+	f := newLogoutFixture(t)
+	callback := beginBrowserSSO(t, f, "https://example.invalid/notes")
+	state := callback.URL.Query().Get("state")
+	now := time.Now()
+	f.proofs[state] = map[string]any{
+		"iss": f.issuer.URL, "aud": "kynotes", "sub": "sso-user", "sid": "sess", "preferred_username": "sso-user",
+		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "nonce": f.proofs[state]["nonce"],
+	}
+	if res := f.send(callback); res.Code != 302 || res.Header().Get("Location") != "/" {
+		t.Fatalf("callback must return to home: %d %s", res.Code, res.Header().Get("Location"))
 	}
 }
 

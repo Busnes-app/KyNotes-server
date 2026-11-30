@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Self-hosted browser sign-in reads email domains from KyIdentity and keeps the password form and single sign-on button when the list is empty or unavailable. Existing installs need no new setting. `KYNOTES_SSO_EMAIL_DOMAINS` remains an explicit override. Hosted browsers still go straight to Zentri Account.
+
 - `KY_CELLS` is refused at startup in single-tenant mode, like the other multi-tenant settings. It lists the cells a multi-tenant deployment serves. Self-hosted installs need no change.
 
 - `ky-primitives` moves to the revision whose `suitedir` lists organisations (`90b0e58`), for the multi-tenant mode's org mirror. No other package KyNotes uses changed; self-hosted installs need no change.

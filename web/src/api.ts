@@ -106,7 +106,10 @@ export type SSOSettings = {
   clearHmacSecret?: boolean;
 };
 
-export const ssoConfig = () => request<{ enabled: boolean; issuerUrl: string; clientId: string; hosted?: true }>("/api/v1/auth/sso-config");
+export const ssoConfig = () => request<{ enabled: boolean; issuerUrl: string; clientId: string; hosted?: true; domainRouting?: true }>("/api/v1/auth/sso-config?browser=1");
+export const retryHostedSignIn = (returnTo: string) => request<{ authorizeUrl: string }>("/api/v1/auth/oidc/login", {
+  method: "POST", body: JSON.stringify({ returnTo }), redirect: "error",
+});
 export const signInRoute = (email: string) => request<{ kind: "sso" | "password" }>("/api/v1/auth/sign-in-route", {
   method: "POST", body: JSON.stringify({ email }),
 });
