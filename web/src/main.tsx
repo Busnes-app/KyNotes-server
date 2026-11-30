@@ -47,6 +47,7 @@ import {
   session,
   setupInit,
   ssoConfig,
+  signInRoute,
   updatePresence,
   uploadStatus,
   type Container,
@@ -115,6 +116,7 @@ import { MAX_GROUP_DEPTH, ancestors, blockRange, displayLevels, dropBefore, grou
 import { readChoice, saveChoice } from "./ky-ui/theme";
 import { watchForUpdate } from "./ky-ui/update";
 import { stepUpAsking } from "./stepup";
+import { clearSignInAttempt, currentSignInPath, lastSignInAttempt, recentSignInAttempt, signInFailed, startSignIn } from "./signIn";
 import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
   clearDeviceKey,
@@ -293,12 +295,14 @@ function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [sessionUser, setSessionUser] = useState<Session["user"] | null>(null);
   const [checking, setChecking] = useState(true);
+  const [signedOut, setSignedOut] = useState(false);
   useEffect(() => {
     applyStoredTheme();
 
     session()
       .then(async (res) => {
         if (!res.user?.username) return;
+        clearSignInAttempt();
         // An administrator browser keeps no vault record, and a password someone else set unlocks nothing.
         if (res.user.accountKind === "admin" || res.passwordChangeRequired) {
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: res.sso, passwordChangeRequired: res.passwordChangeRequired });
@@ -336,6 +340,7 @@ function App() {
   const signOut = () => {
     void endSession().finally(() => {
       clearFloors();
+      setSignedOut(true);
       setAuth(null);
       setSessionUser(null);
     });
@@ -353,6 +358,7 @@ function App() {
         void clearDeviceKey(auth.username).then(() => {
           void endSession().finally(() => {
             clearFloors();
+            setSignedOut(true);
             setAuth(null);
             setSessionUser(null);
           });
@@ -361,6 +367,7 @@ function App() {
     />
   ) : (
     <Login
+      signedOut={signedOut}
       sessionUser={sessionUser}
       onClearSession={() => {
         void endSession().finally(() => setSessionUser(null));
@@ -420,18 +427,44 @@ function SharedNote() {
   );
 }
 
+function HostedSignIn({ signedOut }: { signedOut: boolean }) {
+  const [stopped, setStopped] = useState(() => signedOut || signInFailed() || recentSignInAttempt());
+  const launched = useRef(false);
+  const returnTo = signInFailed() ? (lastSignInAttempt()?.returnTo ?? "/") : currentSignInPath();
+  useEffect(() => {
+    if (stopped || launched.current) return;
+    launched.current = true;
+    if (!startSignIn({ returnTo, automatic: true })) setStopped(true);
+  }, [returnTo, stopped]);
+  if (!stopped) return <main className="center">Opening Zentri Account…</main>;
+  return (
+    <AuthScreen tagline="Sign in with your Zentri Account.">
+      <div className="ky-auth-card">
+        <p role={signedOut ? "status" : "alert"}>{signedOut ? "You signed out of KyNotes." : "KyNotes couldn’t complete sign-in."}</p>
+        <button type="button" className="ky-auth-submit" onClick={() => startSignIn({ returnTo })}>
+          {signedOut ? "Sign in" : "Try again"}
+        </button>
+      </div>
+    </AuthScreen>
+  );
+}
+
 function Login({
+  signedOut,
   onLogin,
   sessionUser,
   onClearSession,
   onForgetDevice,
 }: {
+  signedOut: boolean;
   onLogin: (auth: AuthState) => void;
   sessionUser?: Session["user"] | null;
   onClearSession?: () => void;
   onForgetDevice?: (username: string) => void;
 }) {
-  const [setupRequired, setSetupRequired] = useState(false);
+  const [mode, setMode] = useState<"loading" | "error" | "setup" | "hosted" | "email" | "password">("loading");
+  const [step, setStep] = useState<{ kind: "email" } | { kind: "sso"; email: string } | { kind: "password" }>({ kind: "email" });
+  const [email, setEmail] = useState("");
   const [username, setUsername] = useState(() => sessionUser?.username ?? "");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -442,13 +475,16 @@ function Login({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [setupToken, setSetupToken] = useState("");
-  const [sso, setSSO] = useState<{ enabled: boolean; issuerUrl: string; clientId: string } | null>(null);
 
   useEffect(() => {
-    void checkSetup().then((res) => {
-      if (res.setupRequired) setSetupRequired(true);
-    }).catch(() => {});
-    void ssoConfig().then(setSSO).catch(() => {});
+    void ssoConfig().then(async (cfg) => {
+      if (cfg.hosted) {
+        setMode("hosted");
+        return;
+      }
+      const setup = await checkSetup().catch(() => undefined);
+      setMode(setup?.setupRequired ? "setup" : cfg.enabled && cfg.issuerUrl ? "email" : "password");
+    }).catch(() => setMode("error"));
   }, []);
 
   useEffect(() => {
@@ -511,7 +547,57 @@ function Login({
     }
   }
 
-  if (setupRequired) {
+  async function submitEmail(event: React.FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const entered = email.trim();
+      const route = await signInRoute(entered);
+      setStep(route.kind === "sso" ? { kind: "sso", email: entered } : { kind: "password" });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn’t check how to sign in.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (mode === "loading") return <main className="center">Loading KyNotes…</main>;
+  if (mode === "hosted") return <HostedSignIn signedOut={signedOut} />;
+  if (mode === "error" || (mode === "email" && signInFailed())) {
+    const retryPath = mode === "error" ? location.href : lastSignInAttempt()?.returnTo ?? "/";
+    return (
+      <AuthScreen tagline="Sign in to KyNotes.">
+        <div className="ky-auth-card">
+          <p role="alert">KyNotes couldn’t complete sign-in.</p>
+          <button type="button" className="ky-auth-submit" onClick={() => location.replace(retryPath)}>Try again</button>
+        </div>
+      </AuthScreen>
+    );
+  }
+  if (mode === "email" && !sessionUser && step.kind !== "password") {
+    return (
+      <AuthScreen tagline="Private notes on your own server.">
+        {step.kind === "email" ? (
+          <form className="ky-auth-card" onSubmit={submitEmail}>
+            <div className="ky-auth-field">
+              <label htmlFor="login-email">Email address</label>
+              <input id="login-email" type="email" autoComplete="email" autoCapitalize="none" spellCheck={false} autoFocus value={email} onChange={(event) => setEmail(event.target.value)} maxLength={254} required />
+            </div>
+            {error && <p className="error" role="alert">{error}</p>}
+            <button className="ky-auth-submit" disabled={busy}>{busy ? "Checking…" : "Continue"}</button>
+          </form>
+        ) : (
+          <div className="ky-auth-card">
+            <p>This email domain uses single sign-on.</p>
+            <button type="button" className="ky-auth-submit" autoFocus onClick={() => startSignIn({ returnTo: currentSignInPath(), email: step.email })}>Continue to single sign-on</button>
+            <button type="button" className="ky-auth-link" onClick={() => setStep({ kind: "password" })}>Use a password instead</button>
+          </div>
+        )}
+      </AuthScreen>
+    );
+  }
+  if (mode === "setup") {
     return (
       <AuthScreen tagline="Private notes on your own server." help="Each password stays in this browser. It derives that account's sign-in verifier and is never sent to or stored on the server.">
         <form className="ky-auth-card setup-form" onSubmit={submitSetup}>
@@ -585,11 +671,8 @@ function Login({
           <p className="ky-auth-check" />
           <button className="ky-auth-submit" disabled={busy}><NavIcon name="signin" />{busy ? "Signing in…" : "Sign in"}</button>
         </form>
-        {!sessionUser && sso?.enabled && (
-          <>
-            <hr className="ky-auth-divider" />
-            <a className="ky-auth-sso" href="/api/v1/auth/oidc/login">Continue with single sign-on</a>
-          </>
+        {!sessionUser && mode === "email" && (
+          <button type="button" className="ky-auth-link" onClick={() => { setPassword(""); setError(""); setStep({ kind: "email" }); }}>Use a different email address</button>
         )}
       </div>
     </AuthScreen>

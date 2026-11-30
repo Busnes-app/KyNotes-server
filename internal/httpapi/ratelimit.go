@@ -94,7 +94,7 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 			return
 		case path == "/api/v1/auth/oidc/login" || path == "/auth/oidc/login":
 			limit, rate, label = cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginPerMinute, "oidc"
-		case path == "/api/v1/auth/login" || path == "/api/v1/auth/login-params":
+		case path == "/api/v1/auth/login" || path == "/api/v1/auth/login-params" || path == "/api/v1/auth/sign-in-route":
 			limit, rate, label = cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginPerMinute, "login"
 		case path == "/api/v1/auth/oidc/step-up" || path == "/api/v1/auth/step-up" || path == "/api/v1/auth/password" || path == "/api/v1/auth/login-upgrade" || path == "/api/v1/auth/recover":
 			limit, rate, label = cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginPerMinute, "auth"
