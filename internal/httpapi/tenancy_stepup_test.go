@@ -25,6 +25,7 @@ func TestMultiModeSSOStepUpCreatesAnIdentityAndServesExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.mount(sso.NewFixedStore(settings))
+	f.router = rateLimitMiddleware(f.cfg, f.db, f.router)
 	org := map[string]any{"org_id": storage.DefaultOrgID}
 	login := f.signInWith("carol", org)
 	if login.Code != 302 {
@@ -43,6 +44,17 @@ func TestMultiModeSSOStepUpCreatesAnIdentityAndServesExport(t *testing.T) {
 	var identities int
 	if err := f.db.QueryRow(`SELECT count(*) FROM user_identities i JOIN users u ON u.id=i.user_id WHERE u.sso_subject='carol'`).Scan(&identities); err != nil || identities != 1 {
 		t.Fatal("no identity created", identities, err)
+	}
+
+	if storage.IsPostgres(f.db) {
+		var user string
+		if err := f.db.QueryRow(`SELECT id FROM users WHERE sso_subject='carol'`).Scan(&user); err != nil {
+			t.Fatal(err)
+		}
+		var spent int
+		if err := f.db.QueryRow(`SELECT count(*) FROM replica_rates WHERE key_hash=?`, storage.StateHash("http\x00challenge\x00"+user)).Scan(&spent); err != nil || spent != 1 {
+			t.Fatalf("shared challenge budget not spent: %d (%v)", spent, err)
+		}
 	}
 
 	if _, err := f.db.Exec(`UPDATE sessions SET export_only=1`); err != nil {

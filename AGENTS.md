@@ -248,6 +248,14 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   catalog with `testTables`/`columnsQuery` (`internal/httpapi/backend_test.go`). Verify
   `TestPostgresSchemaMatchesSQLite`, `TestPostgresWritersAreSerialised`,
   `TestTranslate*`, `TestObjectReadSelectsTheVersion`, and the `postgres` CI job.
+- PostgreSQL connection budget (`docs/DEPLOYMENT.md`): keep a single pool (`postgres_pool.go`).
+  Budgeted API work, including database-backed rate limiting, borrows at most one connection
+  per admitted request; pinned paths reuse their lease and step-up spends its token in its
+  existing write transaction. Reserve three slots for worker election, serial jobs and probes.
+  Keep client body reads out of database admission: buffer controls in separate public and
+  verified-session lanes and yield on streamed uploads before pinning a lease. Intake priority
+  does not replace route authorization. Verify `TestDatabaseAdmission*`,
+  `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` and `TestMultiServeConnectionBudget`.
 - Tenancy PR 3a, isolation between orgs (DESIGN.md "Tenancy amendment, PR 3a"). N7: migration 0033's
   `*_org_match` triggers keep members, invitees and envelope devices in the container's org; they are a
   backstop, and handlers compare the org in their own query first so another org's ID answers as a

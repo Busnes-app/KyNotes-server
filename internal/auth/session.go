@@ -113,7 +113,21 @@ func MintPasswordSession(db *sql.DB, w http.ResponseWriter, userID, passwordHash
 // exportOrg: the account's org admits an export_only session (storage.OrgExports).
 var exportOrg = storage.OrgExports("u.org_id")
 
+func HasSessionCookie(r *http.Request) bool {
+	_, err := r.Cookie(sessionCookie)
+	return err == nil
+}
+
 func ResolveSession(db *sql.DB, r *http.Request, now time.Time) (Session, error) {
+	return resolveSession(db, r, now, true)
+}
+
+// CheckSession validates intake priority without extending a session before the route runs.
+func CheckSession(db *sql.DB, r *http.Request, now time.Time) (Session, error) {
+	return resolveSession(db, r, now, false)
+}
+
+func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Session, error) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
 		return Session{}, errors.New("unauthenticated")
@@ -146,7 +160,7 @@ func ResolveSession(db *sql.DB, r *http.Request, now time.Time) (Session, error)
 	if newExpiry.After(s.HardExpiresAt) {
 		newExpiry = s.HardExpiresAt
 	}
-	if newExpiry.Sub(s.ExpiresAt) >= 5*time.Minute {
+	if renew && newExpiry.Sub(s.ExpiresAt) >= 5*time.Minute {
 		if _, e := db.Exec(`UPDATE sessions SET expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), s.ID); e == nil {
 			s.ExpiresAt = newExpiry
 		}

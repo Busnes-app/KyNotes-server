@@ -21,7 +21,7 @@ Verify the environment-gated application startup and release refusal through exp
 ## Verification
 
 - `go test -race ./e2e`
-- `go test -tags kye2e -race ./e2e` with a PostgreSQL test URL.
+- `bash e2e/check-runtime.sh` with a PostgreSQL test URL (also used by CI). The budget test tags the serving pool's sessions so `pg_stat_activity` excludes the observer.
 
 ## Child DOX Index
 

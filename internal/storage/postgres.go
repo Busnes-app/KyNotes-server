@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -90,6 +89,10 @@ func openPostgresContext(ctx context.Context, dsn, searchPath string, migrate bo
 }
 
 func openPostgresBound(ctx context.Context, dsn, searchPath string, migrate bool, tenancy *replicaBinding) (*Store, error) {
+	pool, err := postgresPoolFromEnv()
+	if err != nil {
+		return nil, err
+	}
 	where := pgdialect.Describe(dsn)
 	if searchPath != "" {
 		dsn = withSearchPath(dsn, searchPath)
@@ -99,14 +102,18 @@ func openPostgresBound(ctx context.Context, dsn, searchPath string, migrate bool
 		return nil, err
 	}
 	db := sql.OpenDB(c)
-	db.SetMaxOpenConns(runtime.NumCPU() + 4)
-	db.SetMaxIdleConns(4)
-	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetMaxOpenConns(pool.maxOpen)
+	db.SetMaxIdleConns(pool.maxIdle)
+	db.SetConnMaxLifetime(pool.lifetime)
+	db.SetConnMaxIdleTime(pool.idleTime)
 	if err = db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("connecting to PostgreSQL at %s: %w", where, err)
 	}
 	s := &Store{db: db, pg: true}
+	if pool.configured {
+		s.requestSlots = pool.maxOpen - postgresReservedConnections
+	}
 	_, s.migrationKey = pgdialect.LockKeys(searchPath)
 	if migrate {
 		err = s.migratePostgres(ctx, tenancy)

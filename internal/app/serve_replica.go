@@ -52,6 +52,9 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 		return err
 	}
 	store, err := storage.OpenPostgresReplica(ctx, in.DSN, in.Tenancy, in.Cells)
+	if errors.Is(err, storage.ErrPostgresPoolConfig) {
+		return err
+	}
 	if err != nil {
 		return errors.New("replicas: PostgreSQL open or immutable tenancy binding failed")
 	}
@@ -98,7 +101,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	directory := suitedir.Client{Issuer: in.SSO.IssuerURL, ClientID: in.SSO.ClientID, ClientSecret: in.SSO.ClientSecret}
 	orgs := orgsync.New(store.DB(), directory.Orgs)
 	ready := &health.Checker{}
-	srv := &http.Server{Addr: c.Server.Bind, Handler: httpapi.NewRouter(log, c.Server.MaxRequestBytes, ready.IsReady, store.DB(), c, fixed, push, orgs, stores), ReadHeaderTimeout: parse(c.Server.ReadHeaderTimeout), ReadTimeout: parse(c.Server.ReadTimeout), WriteTimeout: parse(c.Server.WriteTimeout), IdleTimeout: parse(c.Server.IdleTimeout)}
+	srv := &http.Server{Addr: c.Server.Bind, Handler: httpapi.NewRouter(log, c.Server.MaxRequestBytes, ready.IsReady, store.DB(), c, fixed, push, orgs, stores, httpapi.DatabaseRequestSlots(store.RequestSlots())), ReadHeaderTimeout: parse(c.Server.ReadHeaderTimeout), ReadTimeout: parse(c.Server.ReadTimeout), WriteTimeout: parse(c.Server.WriteTimeout), IdleTimeout: parse(c.Server.IdleTimeout)}
 	// Bind before starting any worker; a bind failure owns no background work.
 	listener, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
