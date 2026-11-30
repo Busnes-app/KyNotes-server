@@ -141,7 +141,7 @@ func BenchmarkPostgresOrgWriter(b *testing.B) {
 			`INSERT INTO orgs(id,status,home_region) VALUES(?,'active','local')`,
 			`INSERT INTO users(id,username,org_id,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?1,?1,?1,'','',0,'t','t')`,
 			`INSERT INTO containers(id,owner_user_id,org_id,kind,created_at,updated_at) VALUES(?1,?1,?1,'workbook','t','t')`,
-			`INSERT INTO objects(id,container_id,kind,created_at,updated_at) VALUES(?1,?1,'note','t','t')`,
+			`INSERT INTO objects(id,container_id,kind,change_seq,created_at,updated_at) VALUES(?1,?1,'note',0,'t','t')`,
 		} {
 			if _, err := db.Exec(q, id); err != nil {
 				b.Fatal(err)
