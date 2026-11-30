@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -89,7 +90,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		if t, e := blobs.Reopen(id); e == nil {
 			_ = t.Abort()
 		}
-		if _, e := blobExec(r.Context(), db, blobs, `UPDATE upload_sessions SET status='failed',updated_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), id); e != nil {
+		if _, e := blobExec(r, db, blobs, `UPDATE upload_sessions SET status='failed',updated_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), id); e != nil {
 			WriteError(w, r, 503, "unavailable", "upload unavailable")
 			return
 		}
@@ -153,7 +154,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		id, _ := ids.Mint("ups")
 		now := time.Now().UTC()
 		ttl := uploadTTL(cfg)
-		e := blobTransaction(db, blobs, func(tx *sql.Tx) error {
+		e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			if e := checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader)); e != nil {
 				return e
 			}
@@ -238,7 +239,8 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			if b, ok := blobs.(*requestObjects); ok {
 				b.upload, b.inherited = lease, true
 			}
-			query, exec = lease, lease.Exec
+			query = lease
+			exec = func(q string, args ...any) (sql.Result, error) { return lease.ExecOrg(s.OrgID, q, args...) }
 			r = r.WithContext(lease.Context)
 		} else {
 			defer lockUpload(id)()
@@ -379,7 +381,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if over {
-			_, _ = db.Exec(`UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
+			_, _ = blobExec(r, db, blobs, `UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
 			if doomed, openErr := blobs.Reopen(id); openErr == nil {
 				_ = doomed.Abort()
 			}
@@ -422,7 +424,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		var query rowQuerier = db
 		exec := db.Exec
 		if b, ok := blobs.(*requestObjects); ok && b.upload != nil {
-			query, exec = b.upload, b.upload.Exec
+			query, exec = b.upload, b.exec
 			// Another replica may have finalized while Reopen waited for its lock.
 			if err := query.QueryRow(`SELECT status,finalized_digest FROM upload_sessions WHERE id=?`, id).Scan(&status, &finalized); err != nil {
 				WriteError(w, r, 500, "internal", "internal server error")
@@ -446,7 +448,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		if kind == "preview" {
 			now := time.Now().UTC().Format(time.RFC3339)
-			e = blobTransaction(db, blobs, func(tx *sql.Tx) error {
+			e = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 				if e := checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader)); e != nil {
 					dropUnclaimed(tx, blobs, digest)
 					return e
@@ -482,7 +484,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		if in.PreviewUploadID != "" {
 			_ = query.QueryRow(`SELECT finalized_digest FROM upload_sessions WHERE id=? AND user_id=? AND container_id=? AND kind='preview' AND status='finalized'`, in.PreviewUploadID, s.UserID, cid).Scan(&previewDigest)
 		}
-		e = blobTransaction(db, blobs, func(tx *sql.Tx) error {
+		e = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			if e := checkWriteGate(tx, cid, s.UserID, in.KeyGeneration, r.Header.Get(keySchemeHeader)); e != nil {
 				dropUnclaimed(tx, blobs, digest)
 				return e
@@ -621,7 +623,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
-		result, e := db.Exec(`INSERT INTO attachment_refs(attachment_id,object_id,object_version,created_at) SELECT a.id,o.id,?,? FROM attachments a JOIN objects o ON o.id=? AND o.container_id=a.container_id AND o.deleted_at='' WHERE a.id=? AND a.container_id=? AND a.deleted_at=''
+		result, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `INSERT INTO attachment_refs(attachment_id,object_id,object_version,created_at) SELECT a.id,o.id,?,? FROM attachments a JOIN objects o ON o.id=? AND o.container_id=a.container_id AND o.deleted_at='' WHERE a.id=? AND a.container_id=? AND a.deleted_at=''
  ON CONFLICT(attachment_id,object_id,object_version) DO UPDATE SET object_version=excluded.object_version`, in.ObjectVersion, time.Now().UTC().Format(time.RFC3339), r.PathValue("id"), in.AttachmentID, cid)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
@@ -652,7 +654,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
-		if _, e := db.Exec(`DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), r.PathValue("attachmentId")); e != nil {
+		if _, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), r.PathValue("attachmentId")); e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}

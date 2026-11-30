@@ -794,8 +794,9 @@ Multi-tenant mode runs on PostgreSQL (tenancy spec N2); single-tenant stays on S
 this PR enables no PostgreSQL install (`KYNOTES_DB_DSN` is refused like the other multi-only
 variables until the spec's PR 6). `storage.OpenPostgres` opens it through
 `internal/storage/pgdialect`, a database/sql driver over pgx that translates the store's
-SQLite-dialect SQL token by token and takes one transaction advisory lock in every write
-transaction (N3), so writes are serialised as under SQLite's immediate transactions. Its
+SQLite-dialect SQL token by token. The original single PostgreSQL writer was replaced by
+[org-scoped writers](docs/superpowers/specs/2026-11-30-kynotes-per-org-locks.md) (N3): one
+org key for tenant invariants and an exclusive install gate for cross-org work. Its
 schema is `internal/storage/postgres/0032_schema.sql`, SQLite's after migration 0032, keyed
 `blobs(org_id, digest)` and without cleanup slots, row padding or `blob_replicas`. On
 PostgreSQL a comment delete or sealed-link revoke is a plain update with an ordinary audit row,
@@ -880,7 +881,7 @@ pending uploads, and the account. Pages it wrote in notebooks others keep stay.
 ## Tenancy amendment, PR 4e (the org storage pool)
 
 Multi mode checks net byte growth against a cached KyIdentity report-and-grant ceiling under the
-writer lock. PostgreSQL-only `org_usage` triggers keep durable content totals; reservations,
+org's writer lock. PostgreSQL-only `org_usage` triggers keep durable content totals; reservations,
 previews and live sealed links are summed at admission. `org_pool` holds grant/report state and
 uses a PostgreSQL sequence. A renewal pauses growth before sending, and only a matching validated
 response installs a new grant. Stopped orgs release headroom. Deletes and converting an existing

@@ -36,7 +36,7 @@ func AllowRate(ctx context.Context, db interface {
 	}
 	interval := int64(math.Max(1, math.Min(1e15, 1e6/rate)))
 	tolerance := int64(math.Min(1e18, float64(burst-1)*float64(interval)))
-	res, err := db.ExecContext(ctx, `WITH tick AS (SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint AS n)
+	res, err := db.ExecContext(AtomicWrite(ctx), `WITH tick AS (SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint AS n)
  INSERT INTO replica_rates(key_hash,tat_us) SELECT ?,n+? FROM tick
  ON CONFLICT(key_hash) DO UPDATE SET tat_us=GREATEST(replica_rates.tat_us,(SELECT n FROM tick))+?
  WHERE replica_rates.tat_us-(SELECT n FROM tick)<=?`, StateHash(namespace+"\x00"+key), interval, interval, tolerance)
@@ -156,7 +156,7 @@ func PutLogin(ctx context.Context, db *sql.DB, state string, payload []byte, ttl
 
 func TakeLogin(ctx context.Context, db *sql.DB, state string) ([]byte, bool, error) {
 	var payload []byte
-	err := db.QueryRowContext(ctx, `DELETE FROM replica_logins WHERE state_hash=? AND expires_at>extract(epoch FROM clock_timestamp()) RETURNING payload`, StateHash(state)).Scan(&payload)
+	err := db.QueryRowContext(AtomicWrite(ctx), `DELETE FROM replica_logins WHERE state_hash=? AND expires_at>extract(epoch FROM clock_timestamp()) RETURNING payload`, StateHash(state)).Scan(&payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}

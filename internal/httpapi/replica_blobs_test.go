@@ -172,10 +172,14 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 			t.Fatalf("chunk %d: %d %s", chunk.index, res.StatusCode, body)
 		}
 	}
-	// Hold the first PUT until the second replica has read pending state and is
-	// waiting on the upload lock. Both finalizers must return the same result.
-	var standbyPID int
+	// Both the retry and a sweep that saw the pending row must wait for the first PUT's lease.
+	maintenanceDB := replicaDB(t, u.db)
+	maintenanceDB.SetMaxOpenConns(1)
+	var standbyPID, maintenancePID int
 	if err := standbyDB.QueryRow(`SELECT pg_backend_pid()`).Scan(&standbyPID); err != nil {
+		t.Fatal(err)
+	}
+	if err := maintenanceDB.QueryRow(`SELECT pg_backend_pid()`).Scan(&maintenancePID); err != nil {
 		t.Fatal(err)
 	}
 	pauseFinalize.Store(true)
@@ -190,21 +194,34 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 	otherClient := *u
 	otherClient.url = standby.URL
 	go func() { replies <- otherClient.do(t, "POST", "/api/v1/uploads/"+id+"/finalize", finalizeBody, true) }()
-	waiting := false
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if err := writer.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=? AND wait_event='advisory')`, standbyPID).Scan(&waiting); err != nil {
+	maintenance := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	go func() {
+		maintenance <- storage.RunObjectMaintenance(ctx, maintenanceDB, stores, time.Now().Add(time.Hour))
+	}()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var waiting int
+		if err := writer.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity WHERE pid IN (?,?) AND wait_event='advisory'`, standbyPID, maintenancePID).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
-		if waiting {
+		if waiting == 2 {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !waiting {
-		t.Fatal("second finalizer never waited on upload ownership")
+		select {
+		case err := <-maintenance:
+			t.Fatalf("upload sweep ran before the finalizer released its lease: %v", err)
+		case <-ctx.Done():
+			t.Fatal("retry and sweep did not both wait on the upload lease")
+		case <-tick.C:
+		}
 	}
 	releaseFinalize()
+	if err := <-maintenance; err != nil {
+		t.Fatalf("upload sweep: %v", err)
+	}
 	res := <-replies
 	raw, _ := io.ReadAll(res.Body)
 	res.Body.Close()

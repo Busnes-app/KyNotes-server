@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -135,14 +136,14 @@ func linkAudited(db *sql.DB, event string, next http.Handler) http.Handler {
 		if rw.status >= 500 {
 			outcome = "failure"
 		}
-		recordAuditOutcome(db, s.UserID, event, "", id, outcome, strconv.Itoa(rw.status), RequestID(r))
+		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), s.OrgID), db, s.UserID, event, "", id, outcome, strconv.Itoa(rw.status), RequestID(r))
 	}))
 }
 
 // linkTx runs one relay step after rechecking the caller. Every miss is the same 404, so a caller
 // learns nothing about requests that are not its own.
 func linkTx(w http.ResponseWriter, r *http.Request, db *sql.DB, s auth.Session, recheck func(*sql.Tx, auth.Session, time.Time) error, step func(tx *sql.Tx, now time.Time) error) bool {
-	err := dbTx(db, func(tx *sql.Tx) error {
+	err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 		now := time.Now().UTC()
 		if err := recheck(tx, s, now); err != nil {
 			return err

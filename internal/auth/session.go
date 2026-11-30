@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -18,7 +19,7 @@ const sessionCookie = "kynotes_session"
 const csrfCookie = "csrf_token"
 
 type Session struct {
-	ID, UserID, CSRF                    string
+	ID, UserID, OrgID, CSRF             string
 	SSOIssuer, SSOClientID, SSOSubject  string
 	CreatedAt, ExpiresAt, HardExpiresAt time.Time
 	StepUpAt                            time.Time // zero until the login secret was re-proven
@@ -140,7 +141,7 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	var s Session
 	var created, expires, hard, revoked, status, stepup string
 	var adminKnown, exportOnly int
-	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly)
+	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly, &s.OrgID)
 	if err != nil || revoked != "" || status != "active" {
 		return Session{}, errors.New("unauthenticated")
 	}
@@ -161,14 +162,14 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 		newExpiry = s.HardExpiresAt
 	}
 	if renew && newExpiry.Sub(s.ExpiresAt) >= 5*time.Minute {
-		if _, e := db.Exec(`UPDATE sessions SET expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), s.ID); e == nil {
+		if _, e := db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), s.ID); e == nil {
 			s.ExpiresAt = newExpiry
 		}
 	}
 	return s, nil
 }
 
-func RevokeSession(db *sql.DB, id string) error {
-	_, err := db.Exec(`UPDATE sessions SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), id)
+func RevokeSession(db *sql.DB, s Session) error {
+	_, err := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `UPDATE sessions SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), s.ID)
 	return err
 }

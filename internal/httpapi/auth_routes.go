@@ -335,7 +335,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		s, _ := auth.SessionFromContext(r)
-		if err := auth.RevokeSession(db, s.ID); err != nil {
+		if err := auth.RevokeSession(db, s); err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
@@ -429,7 +429,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		// The identity is re-wrapped under the new userKEK in the same commit, or the change is refused.
 		now := time.Now().UTC().Format(time.RFC3339)
-		err = dbTx(db, func(tx *sql.Tx) error {
+		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			// Recovery or another password change may have committed since the verify.
 			current, err := auth.RecheckSessionTx(tx, s, time.Now().UTC())
 			if err != nil {
@@ -573,7 +573,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		var from int
-		err = dbTx(db, func(tx *sql.Tx) error {
+		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			current, err := auth.RecheckSessionTx(tx, s, time.Now().UTC())
 			if err != nil {
 				return err
@@ -635,7 +635,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 403, "forbidden", "re-authentication required")
 			return
 		}
-		if _, e := db.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
+		if _, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
@@ -687,7 +687,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		// Step-up and the identity it returns are bound to the hash just verified.
 		var identity map[string]string
-		err = dbTx(db, func(tx *sql.Tx) error {
+		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			now := time.Now().UTC()
 			current, err := auth.RecheckSessionTx(tx, s, now)
 			if err != nil {

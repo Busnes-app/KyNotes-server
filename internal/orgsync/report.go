@@ -108,7 +108,7 @@ func (r *Reporter) Report(ctx context.Context) error {
 // let this app spend headroom KyIdentity has already made available to another app.
 func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool, error) {
 	rep := storageReport{OrgID: org}
-	tx, err := r.DB.BeginTx(ctx, nil)
+	tx, err := r.DB.BeginTx(storage.OrgWrite(ctx, org), nil)
 	if err != nil {
 		return rep, false, err
 	}
@@ -247,7 +247,11 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport) error {
 			return errAnswer
 		}
 	}
-	tx, err := r.DB.BeginTx(ctx, nil)
+	orgs := make([]string, len(reports))
+	for i, report := range reports {
+		orgs[i] = report.OrgID
+	}
+	tx, err := r.DB.BeginTx(storage.OrgWrite(ctx, orgs...), nil)
 	if err != nil {
 		return err
 	}

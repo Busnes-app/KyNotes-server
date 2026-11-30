@@ -120,7 +120,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
-		e := blobTransaction(db, blobs, func(tx *sql.Tx) error {
+		e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			var cid, role string
 			if e := tx.QueryRow(`SELECT c.container_id,m.role FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.id=? AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&cid, &role); e != nil {
 				return e
@@ -159,7 +159,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
-		if e := blobTransaction(db, blobs, func(tx *sql.Tx) error {
+		if e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			var seq int64
 			if e := tx.QueryRow(`UPDATE containers SET change_seq=change_seq+1,updated_at=? WHERE id=? RETURNING change_seq`, now, cid).Scan(&seq); e != nil {
 				return e
@@ -342,7 +342,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
-		tx, e := blobBegin(db, blobs)
+		tx, e := blobBegin(r, db, blobs)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return

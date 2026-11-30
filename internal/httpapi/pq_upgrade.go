@@ -44,7 +44,7 @@ func pqUpgradeRoutes(mux RouteMux, db *sql.DB) {
 		sum := sha256.Sum256(pub)
 		fp := hex.EncodeToString(sum[:])
 		var recoveryID, orgID string
-		err = dbTx(db, func(tx *sql.Tx) error {
+		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			now := time.Now().UTC()
 			stamp := now.Format(time.RFC3339)
 			if err := auth.RecheckUserActionTx(tx, s, now); err != nil {

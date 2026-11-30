@@ -234,7 +234,7 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 			seen[v.DeviceID] = true
 		}
 		var next int64
-		err := dbTx(db, func(tx *sql.Tx) error {
+		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			now := time.Now().UTC()
 			if err := auth.RecheckUserActionTx(tx, s, now); err != nil {
 				return err

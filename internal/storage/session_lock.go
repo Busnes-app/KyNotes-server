@@ -60,7 +60,7 @@ func SessionLock(parent context.Context, db *sql.DB, name string, wait bool) (*S
 }
 
 // SessionLease keeps the request's reads and short write transaction on the lock's connection.
-// Exec's pgdialect autowrap still acquires N3. No extra pool connection is needed by a request.
+// The writer lock is inside the lease. Never acquire a lease from a write transaction.
 type SessionLease struct {
 	Context context.Context
 	conn    *sql.Conn
@@ -76,7 +76,12 @@ func (l *SessionLease) Query(q string, args ...any) (*sql.Rows, error) {
 func (l *SessionLease) Exec(q string, args ...any) (sql.Result, error) {
 	return l.conn.ExecContext(l.Context, q, args...)
 }
-func (l *SessionLease) Begin() (*sql.Tx, error) { return l.conn.BeginTx(l.Context, nil) }
+func (l *SessionLease) ExecOrg(org, q string, args ...any) (sql.Result, error) {
+	return l.conn.ExecContext(OrgWrite(l.Context, org), q, args...)
+}
+func (l *SessionLease) Begin(orgs ...string) (*sql.Tx, error) {
+	return l.conn.BeginTx(OrgWrite(l.Context, orgs...), nil)
+}
 
 // Ping is used by the elected worker only; request leases use this connection for their SQL.
 func (l *SessionLease) Ping(ctx context.Context) error { return l.conn.PingContext(ctx) }
