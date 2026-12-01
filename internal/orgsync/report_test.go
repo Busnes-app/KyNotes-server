@@ -183,10 +183,11 @@ func TestReportPausesOldGrantAndReleasesStoppedOrg(t *testing.T) {
 	if err := r.Report(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	_, _, oldExpiry := storedGrant(t, r, "org_a")
 	now = now.Add(451 * time.Second)
 	pool.answer = func(rep map[string]any) map[string]any {
-		if _, ceiling, expiry := storedGrant(t, r, "org_a"); ceiling != 0 || expiry != "" {
-			t.Errorf("old headroom usable in flight: %d %q", ceiling, expiry)
+		if _, ceiling, expiry := storedGrant(t, r, "org_a"); float64(ceiling) != rep["used_bytes"] || expiry != oldExpiry {
+			t.Errorf("in flight the old grant is not capped at the reported figure: %d %q, report %v", ceiling, expiry, rep)
 		}
 		return okAnswer(rep)
 	}
@@ -267,8 +268,8 @@ func TestReportRenewsExhaustedGrantsEachMinute(t *testing.T) {
 				free.Store(512)
 			}
 			pool := &fakePool{answer: func(rep map[string]any) map[string]any {
-				if _, ceiling, expiry := storedGrant(t, r, "org_a"); ceiling != 0 || expiry != "" {
-					t.Errorf("old grant remained usable in flight: %d %q", ceiling, expiry)
+				if _, ceiling, _ := storedGrant(t, r, "org_a"); float64(ceiling) > rep["used_bytes"].(float64) {
+					t.Errorf("in flight the grant exceeds the reported figure: %d %v", ceiling, rep)
 				}
 				answer := okAnswer(rep)
 				ceiling := int64(rep["used_bytes"].(float64)) + free.Load()
@@ -344,5 +345,132 @@ func TestReportRenewsExhaustedGrantsEachMinute(t *testing.T) {
 				t.Fatalf("recovered grant unusable: %v %v", refused, err)
 			}
 		})
+	}
+}
+
+// reserve adds n charged bytes to org_a as a live pending upload.
+func reserve(t *testing.T, r *Reporter, id string, n int64) {
+	t.Helper()
+	for _, q := range []string{
+		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_r','r','x','x',1,'t','t','org_a') ON CONFLICT(id) DO NOTHING`,
+		`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at,org_id) VALUES('cnt_r','workbook','usr_r','t','t','org_a') ON CONFLICT(id) DO NOTHING`,
+	} {
+		if _, err := r.DB.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.DB.Exec(`INSERT INTO upload_sessions(id,user_id,container_id,declared_bytes,chunk_bytes,created_at,updated_at,expires_at,org_id) VALUES(?,'usr_r','cnt_r',?,?,'t','t','2099-01-01T00:00:00Z','org_a')`, id, n, n); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A renewal does not refuse growth within the old grant (Run 6a: 413 quota_exceeded while a report
+// was in flight). The invariant the old reset protected still holds: growth admitted in flight
+// stays within the reported used_bytes, which KyIdentity's new ceiling always covers, even when it
+// grants no new headroom. A lost answer keeps that cap until the old grant expires, then refuses.
+func TestReportKeepsServingWithinTheReportedFigure(t *testing.T) {
+	r := poolStore(t)
+	start := time.Now()
+	now := start
+	r.now = func() time.Time { return now }
+	var headroom atomic.Int64
+	headroom.Store(1 << 30)
+	grantHeadroom := func(rep map[string]any) map[string]any {
+		a := okAnswer(rep)
+		a["ceiling_bytes"] = int64(rep["used_bytes"].(float64)) + headroom.Load()
+		return a
+	}
+	pool := &fakePool{answer: grantHeadroom}
+	issuer := pool.serve(t).URL
+	r.Dir = suitedir.Client{Issuer: issuer, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reserve(t, r, "ups_0", 1000)
+	refuses := func(n int64) bool {
+		t.Helper()
+		refused, err := storage.PoolRefuses(r.DB, r.DB, "org_a", "", n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return refused
+	}
+
+	// The next report is in flight; KyIdentity will grant nothing new.
+	now = start.Add(451 * time.Second)
+	headroom.Store(0)
+	var reported int64
+	pool.answer = func(rep map[string]any) map[string]any {
+		reported = int64(rep["used_bytes"].(float64))
+		if reported != 1000+flightBytes {
+			t.Errorf("used_bytes=%d, want charge plus flight %d", reported, 1000+flightBytes)
+		}
+		if refuses(4096) {
+			t.Error("a save within the old grant was refused while its renewal was in flight")
+		}
+		if !refuses(flightBytes + 1) {
+			t.Error("growth past the reported figure was admitted in flight")
+		}
+		reserve(t, r, "ups_flight", flightBytes) // lands in flight
+		a := okAnswer(rep)
+		a["ceiling_bytes"] = reported
+		return a
+	}
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	charged, err := storage.OrgChargedBytes(r.DB, r.DB, "org_a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ceiling, _ := storedGrant(t, r, "org_a"); charged > ceiling || ceiling != reported {
+		t.Fatalf("after a zero-headroom answer charged=%d ceiling=%d reported=%d", charged, ceiling, reported)
+	}
+	var stored int64
+	if err := r.DB.QueryRow(`SELECT reported_bytes FROM org_pool WHERE org_id='org_a'`).Scan(&stored); err != nil || stored != 1000 {
+		t.Fatalf("reported_bytes=%d %v, want the true charge 1000", stored, err)
+	}
+
+	// A lost answer keeps the capped grant until the old expiry, never past it.
+	headroom.Store(1 << 30)
+	pool.answer = grantHeadroom
+	if err := r.Report(context.Background()); err != nil { // fresh grant: 1 GiB over the charge
+		t.Fatal(err)
+	}
+	_, _, expiry := storedGrant(t, r, "org_a")
+	now = now.Add(451 * time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	defer srv.Close()
+	r.Dir.Issuer = srv.URL
+	if err := r.Report(context.Background()); err == nil {
+		t.Fatal("a failed renewal reported success")
+	}
+	if _, ceiling, e := storedGrant(t, r, "org_a"); e != expiry || ceiling != charged+flightBytes {
+		t.Fatalf("after a lost answer ceiling=%d expiry=%q, want %d %q", ceiling, e, charged+flightBytes, expiry)
+	}
+	if refuses(4096) || !refuses(flightBytes+1) {
+		t.Fatal("after a lost answer the cap is not the reported figure")
+	}
+	if _, err := r.DB.Exec(`UPDATE org_pool SET expires_at=? WHERE org_id='org_a'`, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if !refuses(1) {
+		t.Fatal("an expired grant whose renewal failed admitted growth")
+	}
+
+	// KyIdentity no longer knows the org: no grant at all.
+	if _, err := r.DB.Exec(`UPDATE org_pool SET expires_at=? WHERE org_id='org_a'`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour) // the renewal is due
+	r.Dir.Issuer = issuer
+	pool.answer = func(rep map[string]any) map[string]any {
+		return map[string]any{"org_id": rep["org_id"], "result": "unknown_org"}
+	}
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !refuses(1) {
+		t.Fatal("unknown_org left a usable grant")
 	}
 }

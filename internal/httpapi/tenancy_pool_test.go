@@ -2,17 +2,22 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/Busnes-app/kynotes-server/internal/storage"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kynotes-server/internal/orgsync"
+	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
 // grant gives org a pool grant of ceiling bytes until expires.
@@ -184,5 +189,64 @@ func TestPoolHistoryCountsAndDeleteFreesIt(t *testing.T) {
 	}
 	if _, code := b.save(t, cid, "", generation); code != http.StatusOK {
 		t.Fatalf("save after freeing history=%d", code)
+	}
+}
+
+// Run 6a: a save that lands while the org's grant renews passes when it fits the old grant, and the
+// bytes it adds stay within what the report told KyIdentity, so even a renewal granting no new
+// headroom leaves the org within its ceiling.
+func TestSaveDuringGrantRenewal(t *testing.T) {
+	p, b, cid, generation := orgBWriter(t)
+	var inFlight func(used int64)
+	var answers []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Reports []map[string]any }
+		if json.NewDecoder(r.Body).Decode(&in) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var out []map[string]any
+		for _, rep := range in.Reports {
+			used, headroom := int64(rep["used_bytes"].(float64)), int64(1<<20)
+			if rep["org_id"] == "org_b" {
+				answers = append(answers, "org_b")
+				if inFlight != nil {
+					inFlight(used)
+					headroom = 0
+				}
+			}
+			out = append(out, map[string]any{"org_id": rep["org_id"], "result": "ok", "seq": rep["seq"], "ceiling_bytes": used + headroom, "ttl_seconds": 900, "pool_bytes": 20 << 30, "org_used_bytes": used, "over_since": nil})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": out})
+	}))
+	defer srv.Close()
+	rep := &orgsync.Reporter{DB: p.db, Dir: suitedir.Client{Issuer: srv.URL, ClientID: "kynotes", ClientSecret: "suite-secret"}}
+	if err := rep.Report(context.Background()); err != nil || len(answers) != 1 {
+		t.Fatalf("first grant: %v %v", answers, err)
+	}
+	oid, code := b.save(t, cid, "", generation)
+	if code != http.StatusOK {
+		t.Fatalf("a save under the grant: %d", code)
+	}
+	if _, err := p.db.Exec(`UPDATE org_pool SET attempted_at='' WHERE org_id='org_b'`); err != nil { // renewal due now
+		t.Fatal(err)
+	}
+	inFlight = func(used int64) {
+		if _, code := b.save(t, cid, oid, generation); code != http.StatusOK {
+			t.Errorf("a save during renewal: %d", code)
+		}
+		if charged, err := storage.OrgChargedBytes(p.db, p.db, "org_b", ""); err != nil || charged > used {
+			t.Errorf("in flight charged=%d past the reported %d: %v", charged, used, err)
+		}
+	}
+	if err := rep.Report(context.Background()); err != nil || len(answers) != 2 {
+		t.Fatalf("renewal: %v %v", answers, err)
+	}
+	var ceiling int64
+	if err := p.db.QueryRow(`SELECT ceiling_bytes FROM org_pool WHERE org_id='org_b'`).Scan(&ceiling); err != nil {
+		t.Fatal(err)
+	}
+	if charged, err := storage.OrgChargedBytes(p.db, p.db, "org_b", ""); err != nil || charged > ceiling {
+		t.Fatalf("after renewal charged=%d ceiling=%d: %v", charged, ceiling, err)
 	}
 }
