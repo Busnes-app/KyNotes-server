@@ -6,11 +6,12 @@ import { downloadFile } from "../download";
 import type { HeldIdentity, IdentityStore, PublicIdentity } from "../identity";
 import { confirmRecoverySaved, parseRecoveryCode, prepareRecovery, recheck, recoveryRefusal, recoveryTypeBack, RESET_ACTION, RESET_CONFIRM, RESET_PHRASE, resetConfirmed, resetIdentity, restoreIdentity, saveRecovery, type PreparedRecovery } from "../recovery";
 import { generatePQIdentity } from "../pqIdentity";
+import { names } from "../brand";
 
 export { RESET_CONFIRM, resetConfirmed };
 
 export const RECOVERY_MISSING = "Save a recovery code so you can get your encryption key back if no browser holds it and your password cannot open it.";
-export const RECOVERY_INTRO = "A recovery code gets your encryption key back when no browser holds it and your password cannot open it: after an administrator resets your password, or always on a single sign-on account, whose key has no password copy. KyNotes shows it once and cannot show it again. The server keeps only a copy of your key locked with the code, which it cannot open.";
+export const RECOVERY_INTRO = `A recovery code gets your encryption key back when no browser holds it and your password cannot open it: after an administrator resets your password, or always on a single sign-on account, whose key has no password copy. ${names.notes} shows it once and cannot show it again. The server keeps only a copy of your key locked with the code, which it cannot open.`;
 export const RECOVERY_KEEP = "Write this code down or store it in a password manager. Anyone who has it and can sign in as you can read your notebooks.";
 export const RECOVERY_LAST = "If no browser holds your key and your password cannot open it, this code is the only way back to your notebooks.";
 export const RECOVERY_SAVED = "Recovery code saved. Keep it somewhere safe.";
@@ -25,7 +26,7 @@ export const RESET_WRONG_PASSWORD = "That password is not right. Nothing was res
 export const RESET_UNFINISHED = "A reset of your encryption key from this browser finished on the server, but its answer never arrived here, so this browser still holds your previous key. Use Forget this device, sign in again, then restore with the new recovery code the reset showed you, or link this browser from one that holds the new key.";
 export const RESET_RETRY = "The reset did not go through. Keep the code you saved: trying again sends the same new key.";
 export const TYPE_BACK_WRONG = "That group does not match. Check your saved copy, or go back to see the code again.";
-export const stepUpPrompt = (sso: boolean) => sso ? "Confirm it is you in the KySignOn window that opens." : "Confirming it is you…";
+export const stepUpPrompt = (sso: boolean) => sso ? `Confirm it is you in the ${names.account} window that opens.` : "Confirming it is you…";
 
 /** Code fields: no autofill, no form history, no password-manager capture, no spelling help. */
 const NO_FILL = { autoComplete: "off", spellCheck: false, autoCapitalize: "characters", autoCorrect: "off", "data-1p-ignore": "true", "data-lpignore": "true", "data-bwignore": "true", "data-form-type": "other" } as const;
@@ -33,7 +34,7 @@ const NO_FILL = { autoComplete: "off", spellCheck: false, autoCapitalize: "chara
 /** What is typed, upper-cased and in groups of four; parseRecoveryCode does the real folding (I, L, O). */
 export const normalizeCodeInput = (value: string) => value.normalize("NFKC").toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 28).match(/.{1,4}/g)?.join("-") ?? "";
 
-export const recoveryFileText = (code: string) => `KyNotes recovery code\n\n${code}\n\n${RECOVERY_KEEP}\n${RECOVERY_LAST}\n`;
+export const recoveryFileText = (code: string) => `${names.notes} recovery code\n\n${code}\n\n${RECOVERY_KEEP}\n${RECOVERY_LAST}\n`;
 
 /** Prints only the code sheet (styles.css .print-recovery), on the user's click. */
 function printCode() {
@@ -92,7 +93,7 @@ export function CodeShown({ code, onNext }: { code: string; onNext: () => void }
     <div className="recovery-step recovery-sheet">
       <p className="config-muted">{RECOVERY_INTRO}</p>
       <code className="recovery-code" aria-label="Recovery code">{code}</code>
-      <p className="config-muted">{RECOVERY_KEEP} KyNotes shows it once.</p>
+      <p className="config-muted">{RECOVERY_KEEP} {names.notes} shows it once.</p>
       <p role="note"><strong>{RECOVERY_LAST}</strong></p>
       <div className="recovery-actions">
         <button type="button" className="quiet" onClick={printCode}>Print</button>

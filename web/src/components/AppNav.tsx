@@ -4,6 +4,7 @@ import { appMark } from "../ky-ui/appmarks";
 import { initMenuButton } from "../ky-ui/menu";
 import { AppMark, NavIcon, type IconName } from "../NavIcon";
 import { LicenseFooter, UserBlock } from "./LicenseFooter";
+import { names } from "../brand";
 
 const PHONE = "(max-width: 720px)";
 const watchPhone = (change: () => void) => {
@@ -86,7 +87,7 @@ export function AppFrame({ label, nav, tree, user, settings, onSignOut, classNam
     <div className={`ky-app ${className}`}>
       <header className="ky-sidebar">
         <div className="ky-mobile-head">
-          <div className="ky-brand"><AppMark size={28} /><span>KyNotes</span></div>
+          <div className="ky-brand"><AppMark size={28} /><span>{names.notes}</span></div>
           <div className="ky-mobile-actions">{actions("settings-menu-header")}</div>
         </div>
         <nav className="ky-nav" aria-label={label}>{nav}</nav>

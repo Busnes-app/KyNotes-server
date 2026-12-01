@@ -99,10 +99,10 @@ describe("recovery code wiring (P5 Task 8)", () => {
   });
 
   it("tells users and administrators that a reset keeps the key and the recovery code restores it", () => {
-    expect(main).toMatch(/const FORGET_DEVICE = "[^"]*enter your recovery code[^"]*KySignOn have no password copy/);
+    expect(main).toMatch(/const FORGET_DEVICE = `[^`]*enter your recovery code[^`]*\$\{names\.account\} have no password copy/);
     const adminConsole = import.meta.glob<string>("./components/AdminConsole.tsx", { query: "?raw", import: "default", eager: true })["./components/AdminConsole.tsx"];
     expect(adminConsole).toContain("All existing sessions and paired device credentials were revoked.");
-    expect(adminConsole).toMatch(/RESET_DONE = "Password reset\.[^"]*keeps its encryption key[^"]*recovery code[^"]*KySignOn gets no password copy back/);
+    expect(adminConsole).toMatch(/RESET_DONE = `Password reset\.[^`]*keeps its encryption key[^`]*recovery code[^`]*\$\{names\.account\} gets no password copy back/);
     expect(adminConsole).toContain("alert(RESET_DONE)");
     expect(main).not.toMatch(/encryption identity was deleted|an administrator reset removes it/);
   });

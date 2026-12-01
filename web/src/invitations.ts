@@ -1,4 +1,5 @@
 import type { Invitation } from "./api";
+import { names } from "./brand";
 
 /** An invitation as its link carries it; the server checks the token and that the session is the invitee. */
 export type InviteLink = Pick<Invitation, "id" | "token">;
@@ -62,5 +63,5 @@ export const finalRefusal = (status: number | undefined, code: string | undefine
 export function keyRequestText(input: { notebook: string; stewards: string[]; fingerprint: string; link: string }): string {
   const who = input.stewards.length ? input.stewards.join(" or ") : "a team owner";
   const key = input.fingerprint ? ` My encryption key fingerprint is ${input.fingerprint}; please check it matches what your browser shows for me.` : "";
-  return `Hi ${who}: please open the team notebook "${input.notebook}" in KyNotes so your browser shares its key with me.${key} ${input.link}`;
+  return `Hi ${who}: please open the team notebook "${input.notebook}" in ${names.notes} so your browser shares its key with me.${key} ${input.link}`;
 }

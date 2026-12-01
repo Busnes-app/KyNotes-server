@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Self-hosted browser sign-in reads email domains from KyIdentity and keeps the password form and single sign-on button when the list is empty or unavailable. Existing installs need no new setting. `KYNOTES_SSO_EMAIL_DOMAINS` remains an explicit override. Hosted browsers still go straight to Zentri Account.
+- The web app shows as **Zentri.me Notes** (ky-ui 0.14.0 brand config): the page title, install name ("Notes" under the phone icon), sidebar, sign-in, About, reminders, push notifications and the web copy. Single sign-on is named Zentri.me Account in place of KySignOn and KyIdentity. About's "Developed by Busnes.app" becomes the brand line "Built on Ky Technologies.". A downloaded backup is now named `Zentri.me Notes.kycap` (same format) and a saved recovery code file starts "Zentri.me Notes recovery code". The page title and install names are set at build from ky-ui's generated `brand-build.json`. Server error text, env vars, the image, storage keys and the backup capsule identity stay KyNotes. CI runs ky-ui's `check-brand.mjs` on `web/`.
+
+- Self-hosted browser sign-in reads email domains from KyIdentity and keeps the password form and single sign-on button when the list is empty or unavailable. Existing installs need no new setting. `KYNOTES_SSO_EMAIL_DOMAINS` remains an explicit override. Hosted browsers still go straight to Zentri.me Account.
 
 - `KY_CELLS` is refused at startup in single-tenant mode, like the other multi-tenant settings. It lists the cells a multi-tenant deployment serves. Self-hosted installs need no change.
 

@@ -7,6 +7,7 @@ import { checkCode, confirmTypedCheckCode, discardLinkKey, isCheckCodeConfirmati
 import { sendLinkBundle } from "./outbound";
 import { publicKeyBytes } from "./pins";
 import { sameBytes, type Identity } from "./teamKeys";
+import { names } from "./brand";
 
 export class LinkStorageError extends Error {
   constructor() { super("This browser cannot keep an encryption key (site storage is blocked or unavailable), so it cannot be linked."); this.name = "LinkStorageError"; }
@@ -242,9 +243,9 @@ export function linkRefusal(error: unknown, action = "link a browser"): { messag
   const code = error instanceof APIRequestError ? error.code : undefined;
   if (code === "step_up_pending") {
     const challenge = (error as APIRequestError).challenge;
-    return { message: "A KySignOn confirmation is still open for this account. Finish it in its window, or cancel it and try again.", cancel: challenge ? () => cancelSSOStepUp(challenge) : undefined };
+    return { message: `A ${names.account} confirmation is still open for this account. Finish it in its window, or cancel it and try again.`, cancel: challenge ? () => cancelSSOStepUp(challenge) : undefined };
   }
-  if (code === "sso_sign_in_required") return { message: `Sign in with KySignOn to continue. This session signed in with a password an administrator set, so it cannot ${action}.` };
+  if (code === "sso_sign_in_required") return { message: `Sign in with ${names.account} to continue. This session signed in with a password an administrator set, so it cannot ${action}.` };
   if (code === "password_change_required") return { message: `An administrator set this account's password. Change your password before you ${action}.` };
   return { message: error instanceof Error ? error.message : "Linking failed." };
 }

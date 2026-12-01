@@ -1,3 +1,4 @@
+import { names } from "./brand";
 /** Keep the pending request in memory while the user proves this one action to KySignOn. */
 export async function confirmSSOAction(challenge: string, csrf: string): Promise<void> {
   const endpoint = `/api/v1/auth/oidc/step-up/${encodeURIComponent(challenge)}`;
@@ -10,9 +11,9 @@ export async function confirmSSOAction(challenge: string, csrf: string): Promise
   title.textContent = "Confirm this action";
   dialog.setAttribute("aria-labelledby", title.id);
   const explanation = document.createElement("p");
-  explanation.textContent = "Sign in again with KySignOn to authorize only the action you just requested.";
+  explanation.textContent = `Sign in again with ${names.account} to authorize only the action you just requested.`;
   const proceed = document.createElement("button");
-  proceed.textContent = "Continue to KySignOn";
+  proceed.textContent = `Continue to ${names.account}`;
   const cancel = document.createElement("button");
   cancel.textContent = "Cancel";
   dialog.append(title, explanation, proceed, cancel);
@@ -25,10 +26,10 @@ export async function confirmSSOAction(challenge: string, csrf: string): Promise
       cancel.onclick = stop;
       proceed.onclick = () => {
         opened.popup = window.open("about:blank", "_blank", "popup,width=600,height=750");
-        if (!opened.popup) { reject(new Error("Allow the KySignOn sign-in window to confirm this action")); return; }
+        if (!opened.popup) { reject(new Error(`Allow the ${names.account} sign-in window to confirm this action`)); return; }
         opened.popup.opener = null;
         proceed.disabled = true;
-        explanation.textContent = "Complete sign-in in the KySignOn window. You can cancel here at any time.";
+        explanation.textContent = `Complete sign-in in the ${names.account} window. You can cancel here at any time.`;
         resolve();
       };
       dialog.showModal();
@@ -40,7 +41,7 @@ export async function confirmSSOAction(challenge: string, csrf: string): Promise
       body: JSON.stringify({ challenge }),
     });
     const value: unknown = await started.json();
-    if (!started.ok || typeof value !== "object" || value === null || !("url" in value) || typeof value.url !== "string") throw new Error("Unable to start KySignOn confirmation");
+    if (!started.ok || typeof value !== "object" || value === null || !("url" in value) || typeof value.url !== "string") throw new Error(`Unable to start ${names.account} confirmation`);
     const url = new URL(value.url);
     if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) throw new Error("Invalid sign-in URL");
     // The window was opened synchronously from the user's click to avoid popup blockers.

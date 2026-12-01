@@ -34,7 +34,7 @@ Responses are `no-store`.
 
 ## Web sign-in
 
-Hosted KyNotes sends signed-out browsers straight to Zentri Account. The
+Hosted KyNotes sends signed-out browsers straight to Zentri.me Account. The
 existing OIDC login stores a validated same-origin return path in the PKCE
 transaction so a notebook link can reopen after the callback. A failed callback
 or a repeated automatic attempt with a recent browser cookie shows **Try again**

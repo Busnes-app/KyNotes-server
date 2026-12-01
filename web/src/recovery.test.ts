@@ -512,10 +512,10 @@ describe("a reset whose response was lost (M5)", () => {
 describe("refusals", () => {
   it("names every step-up refusal and the rate limit", async () => {
     const message = (code: string, status: number) => recoveryRefusal(apiError(code, status), "restore your key").message;
-    expect(message("step_up_pending", 409)).toMatch(/KySignOn confirmation is still open/);
+    expect(message("step_up_pending", 409)).toMatch(/Zentri.me Account confirmation is still open/);
     expect(recoveryRefusal(new APIRequestError("x", { error: { code: "step_up_pending", challenge: "chl_1" } }, 409), "restore your key").cancel).toBeTypeOf("function");
-    expect(message("sso_sign_in_required", 409)).toMatch(/Sign in with KySignOn.*restore your key/);
-    expect(message("sso_step_up_required", 403)).toMatch(/Confirm with KySignOn to restore your key/);
+    expect(message("sso_sign_in_required", 409)).toMatch(/Sign in with Zentri.me Account.*restore your key/);
+    expect(message("sso_step_up_required", 403)).toMatch(/Confirm with Zentri.me Account to restore your key/);
     expect(message("step_up_required", 403)).toMatch(/Confirm your password to restore your key/);
     expect(message("password_change_required", 409)).toMatch(/Change your password before you restore your key/);
     expect(message("rate_limited", 429)).toBe(RECOVERY_RATE_LIMITED);
@@ -528,7 +528,7 @@ describe("refusals", () => {
       const shown = message(code, status);
       expect(shown, code).toBe("Could not restore your key. Try again.");
     }
-    expect(recoveryRefusal(new TypeError("Failed to fetch"), "reset your encryption key").message).toMatch(/Could not reach KyNotes/);
+    expect(recoveryRefusal(new TypeError("Failed to fetch"), "reset your encryption key").message).toMatch(/Could not reach Zentri.me Notes/);
     expect(recoveryRefusal(new RecoveryMovedError(undefined), "save a recovery code").message).toBe(RECOVERY_MOVED);
     expect(recoveryRefusal("boom", "restore your key").message).toBe("Could not restore your key.");
   });

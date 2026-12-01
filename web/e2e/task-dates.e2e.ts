@@ -138,8 +138,8 @@ test("an enabled reminder fires once in the open tab, saying only that a task is
     await page.clock.install({ time: start });
     await signIn(page, OWNER.username, OWNER.password);
     await openSettings(page, "Reminders");
-    await page.getByLabel("Show reminders while KyNotes is open").check();
-    await expect(page.getByLabel("Show reminders while KyNotes is open")).toBeChecked();
+    await page.getByLabel("Show reminders while Zentri.me Notes is open").check();
+    await expect(page.getByLabel("Show reminders while Zentri.me Notes is open")).toBeChecked();
     await expect(page.getByLabel("Show task text in reminders")).not.toBeChecked();
     await shoot("task-dates", page, "settings", "reminders", page.locator("#reminders"));
     await backToNotes(page);
@@ -153,7 +153,7 @@ test("an enabled reminder fires once in the open tab, saying only that a task is
     const shown = () => page.evaluate(() => (window as unknown as { shown: unknown[] }).shown);
     expect(await shown()).toEqual([]);
     await page.clock.fastForward("10:00");
-    await expect.poll(shown).toEqual([{ title: "KyNotes", body: "A task is due" }]);
+    await expect.poll(shown).toEqual([{ title: "Zentri.me Notes", body: "A task is due" }]);
     await page.clock.fastForward("10:00");
     expect(await shown()).toHaveLength(1);
     await openNotebooks(page);
@@ -167,13 +167,13 @@ test("an enabled reminder fires once in the open tab, saying only that a task is
     await expect(page.getByLabel("Username")).toBeVisible();
     await signInAndChoose(page, "rem-bob", "temporary rem battery staple", "bob own rem battery staple");
     await openSettings(page, "Reminders");
-    await expect(page.getByLabel("Show reminders while KyNotes is open")).not.toBeChecked();
+    await expect(page.getByLabel("Show reminders while Zentri.me Notes is open")).not.toBeChecked();
     await expect(page.getByLabel("Show task text in reminders")).not.toBeChecked();
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
     await expect(page.getByLabel("Username")).toBeVisible();
     await signIn(page, OWNER.username, OWNER.password);
     await openSettings(page, "Reminders");
-    await expect(page.getByLabel("Show reminders while KyNotes is open")).toBeChecked();
+    await expect(page.getByLabel("Show reminders while Zentri.me Notes is open")).toBeChecked();
     expect(owner.unexpected).toEqual([]);
   } finally {
     await admin.page.context().close();
@@ -218,7 +218,7 @@ test("push reminders send the server only an opaque id and a UTC minute", async 
     expect(sent.filter((request) => request.method !== "GET")).toEqual([]);
 
     await openSettings(page, "Reminders");
-    const setting = page.getByLabel("Also remind me when KyNotes is closed (sends reminder times to the server)");
+    const setting = page.getByLabel("Also remind me when Zentri.me Notes is closed (sends reminder times to the server)");
     await expect(setting).not.toBeChecked();
     await setting.click(); // checked once the subscription is registered, so not check()
     await expect(setting).toBeChecked();

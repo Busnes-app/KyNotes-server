@@ -1,7 +1,7 @@
-// KyNotes reminder push. A push carries no data: show a fixed text, open KyNotes on a click.
+// KyNotes reminder push. A push carries no data: show a fixed text, open the app on a click.
 // No caching, no network, no storage: this worker only shows the notification.
 self.addEventListener("push", (event) => {
-  event.waitUntil(self.registration.showNotification("KyNotes", { body: "A reminder is due", tag: "kynotes-reminder" }));
+  event.waitUntil(self.registration.showNotification("Zentri.me Notes", { body: "A reminder is due", tag: "kynotes-reminder" }));
 });
 
 self.addEventListener("notificationclick", (event) => {

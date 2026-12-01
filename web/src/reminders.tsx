@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { deletePushSubscription, pushKey, putPushSubscription } from "./api";
 import { readChoice, saveChoice } from "./ky-ui/theme";
 import { planReminders } from "./taskDates";
+import { names } from "./brand";
 
 const ENABLED_KEY = "kynotes-reminders";
 const TEXT_KEY = "kynotes-reminder-text";
@@ -82,7 +83,7 @@ export function useReminders(tasks: ReminderTask[], prefs: ReminderPrefs): Set<s
       if (fired.current.has(key)) continue;
       fired.current.add(key);
       const text = tasks.find((task) => task.key === key)?.text;
-      new Notification("KyNotes", { body: prefs.showText && text ? `A task is due: ${text}` : "A task is due", tag: key });
+      new Notification(names.notes, { body: prefs.showText && text ? `A task is due: ${text}` : "A task is due", tag: key });
     }
     if (plan.next === undefined) return;
     const timer = window.setTimeout(() => setTick((value) => value + 1), Math.min(Math.max(plan.next - Date.now(), 0), DAY));
@@ -113,7 +114,7 @@ export function ReminderSettings({ userID, prefs, onChange }: { userID: string; 
         save({ ...prefs, push: false });
         return await dropPushSubscription();
       }
-      if (!pushSupported()) return setPushError("This browser cannot receive pushes for KyNotes.");
+      if (!pushSupported()) return setPushError(`This browser cannot receive pushes for ${names.notes}.`);
       if ((await Notification.requestPermission()) !== "granted") return setRefused(true);
       await ensurePushSubscription();
       save({ ...prefs, push: true });
@@ -124,10 +125,10 @@ export function ReminderSettings({ userID, prefs, onChange }: { userID: string; 
   return (
     <section id="reminders" className="config-card">
       <h2>Reminders</h2>
-      <p className="config-muted">Tasks with <code>remind:2026-11-01T09:00</code> notify you in this browser while a KyNotes tab is open. Reminders that pass with no tab open show as missed in the work queue.</p>
+      <p className="config-muted">Tasks with <code>remind:2026-11-01T09:00</code> notify you in this browser while a {names.notes} tab is open. Reminders that pass with no tab open show as missed in the work queue.</p>
       <label style={CHECK}>
         <input type="checkbox" checked={prefs.enabled} onChange={(event) => void toggle(event.target.checked)} />
-        <span>Show reminders while KyNotes is open</span>
+        <span>Show reminders while {names.notes} is open</span>
       </label>
       <label style={CHECK}>
         <input type="checkbox" checked={prefs.showText} onChange={(event) => save({ ...prefs, showText: event.target.checked })} />
@@ -136,11 +137,11 @@ export function ReminderSettings({ userID, prefs, onChange }: { userID: string; 
       <p className="config-muted">With task text off, a reminder says only "A task is due", so nothing from your notes shows on a locked screen.</p>
       <label style={CHECK}>
         <input type="checkbox" checked={prefs.push} onChange={(event) => void togglePush(event.target.checked)} />
-        <span>Also remind me when KyNotes is closed (sends reminder times to the server)</span>
+        <span>Also remind me when {names.notes} is closed (sends reminder times to the server)</span>
       </label>
       <p className="config-muted">For tasks you mark <code>push:yes</code>, the server learns each reminder's time and how many you have, never which task, and your browser's push service (Google, Mozilla, Apple or Microsoft) sees an empty push arrive; the notification says only "A reminder is due".</p>
       {pushError && <p role="status">{pushError}</p>}
-      {refused && <p role="status">This browser blocked notifications for KyNotes. Allow them in the site settings, then try again.</p>}
+      {refused && <p role="status">This browser blocked notifications for {names.notes}. Allow them in the site settings, then try again.</p>}
     </section>
   );
 }

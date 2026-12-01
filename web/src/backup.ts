@@ -1,4 +1,5 @@
 import { APIRequestError, actionFetch, csrfToken, request } from "./api";
+import { names } from "./brand";
 
 export type BackupStatus = {
   keyID: string; keyError: string; paired: boolean; remoteURL: string;
@@ -77,7 +78,7 @@ export async function downloadCapsule(): Promise<void> {
     throw new Error("Capsule download failed");
   }
   const url = URL.createObjectURL(await response.blob());
-  const link = document.createElement("a"); link.href = url; link.download = "KyNotes.kycap"; link.click();
+  const link = document.createElement("a"); link.href = url; link.download = `${names.notes}.kycap`; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
