@@ -48,6 +48,9 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
 - `DESIGN.md` is the current product and server architecture design.
 - Keep implementation changes aligned with its encryption, sync, storage, and
   self-hosting contracts; update `DESIGN.md` when those contracts change.
+- PostgreSQL writes: before changing quota, auth, lifecycle or database mutation paths, read the
+  [writer scope protocol and inventory](docs/superpowers/specs/2026-11-30-kynotes-per-org-locks.md).
+  Select the scope at the outer transaction; keep the existing authorization checks.
 
 ## Verification
 

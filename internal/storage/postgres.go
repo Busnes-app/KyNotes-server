@@ -28,6 +28,14 @@ var postgresFS embed.FS
 // Postgres reports whether the store runs on PostgreSQL (multi-tenant mode only).
 func (s *Store) Postgres() bool { return s.pg }
 
+// OrgWrite scopes PostgreSQL writes to known orgs. SQLite keeps its immediate transaction.
+func OrgWrite(ctx context.Context, orgs ...string) context.Context {
+	return pgdialect.OrgWrite(ctx, orgs...)
+}
+
+// AtomicWrite marks a standalone statement that needs no advisory fence.
+func AtomicWrite(ctx context.Context) context.Context { return pgdialect.AtomicWrite(ctx) }
+
 // IsPostgres reports whether db is a PostgreSQL store's handle, for code that holds only the
 // *sql.DB and must skip a SQLite-only mechanism.
 func IsPostgres(db interface{ Driver() driver.Driver }) bool {

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -75,7 +76,7 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		e := dbTx(db, func(tx *sql.Tx) error {
+		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			if _, e := tx.Exec(`DELETE FROM device_containers WHERE device_id=?`, id); e != nil {
 				return e
 			}
@@ -148,7 +149,7 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		err := dbTx(db, func(tx *sql.Tx) error {
+		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			now := time.Now().UTC()
 			if err := auth.RecheckUserActionTx(tx, s, now); err != nil {
 				return err
@@ -205,7 +206,7 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		auditID, _ := ids.Mint("aud")
-		e := dbTx(db, func(tx *sql.Tx) error {
+		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			var n int
 			if e := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE id=? AND user_id=? AND platform<>'identity'`, id, s.UserID).Scan(&n); e != nil || n == 0 {
 				return sql.ErrNoRows
@@ -290,8 +291,8 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		userID = claim.Sub
-		var everyday bool
-		if db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND account_kind='user' AND status='active')`, userID).Scan(&everyday) != nil || !everyday {
+		var org string
+		if db.QueryRow(`SELECT org_id FROM users WHERE id=? AND account_kind='user' AND status='active'`, userID).Scan(&org) != nil {
 			WriteError(w, r, 401, "unauthenticated", "invalid pairing token")
 			return
 		}
@@ -311,7 +312,7 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
-		e = dbTx(db, func(tx *sql.Tx) error {
+		e = dbTxContext(storage.OrgWrite(context.Background(), org), db, func(tx *sql.Tx) error {
 			// Recheck expiry after acquiring the writer lock.
 			currentTime := time.Now().UTC()
 			if !currentTime.Before(time.Unix(claim.Exp, 0)) {

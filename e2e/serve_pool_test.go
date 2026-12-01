@@ -14,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/kynotes-server/internal/app"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
+	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
 func TestMultiServeConnectionBudget(t *testing.T) {
@@ -57,18 +58,21 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 	}
 	await(func() bool { return f.polls.Load() > 0 })
 
-	// Hold the writer lock on the observer connection. The fixture is a different application
-	// name, so pg_stat_activity counts only the serving replica, including its elected worker.
+	// Login debits an atomic row, so hold the loopback client's bucket, not just the writer gate.
 	tx, err := f.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
+	key := storage.StateHash("http\x00login\x00127.0.0.1")
+	if _, err := tx.ExecContext(ctx, `INSERT INTO replica_rates(key_hash,tat_us) VALUES(?,0) ON CONFLICT(key_hash) DO UPDATE SET tat_us=0`, key); err != nil {
+		t.Fatal(err)
+	}
 	var peak int
 	activity := func() int {
 		t.Helper()
 		var sessions, blocked int
-		err := f.db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE wait_event='advisory')
+		err := f.db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE wait_event IN ('transactionid','tuple'))
 			FROM pg_stat_activity WHERE backend_type='client backend' AND application_name=?`, appName).Scan(&sessions, &blocked)
 		if err != nil {
 			t.Fatal(err)

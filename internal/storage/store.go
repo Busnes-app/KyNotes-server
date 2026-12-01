@@ -173,7 +173,7 @@ func (s *Store) migratePending(preflight bool) error {
 func (s *Store) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	opts := &sql.TxOptions{Isolation: sql.LevelSerializable}
 	if s.pg {
-		opts = nil // READ COMMITTED under the writer lock (N3): one writer, as on SQLite
+		opts = nil // READ COMMITTED sees the previous writer's commit after admission.
 	}
 	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {

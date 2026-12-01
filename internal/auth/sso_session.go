@@ -31,7 +31,16 @@ func MintSSOSession(ctx context.Context, db *sql.DB, w http.ResponseWriter, user
 	if err != nil {
 		return Session{}, err
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	var org string
+	if storage.IsPostgres(db) {
+		if err := db.QueryRowContext(ctx, `SELECT org_id FROM users WHERE id=?`, userID).Scan(&org); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Session{}, ErrSSOLoginRejected
+			}
+			return Session{}, err
+		}
+	}
+	tx, err := db.BeginTx(storage.OrgWrite(ctx, org), nil)
 	if err != nil {
 		return Session{}, err
 	}

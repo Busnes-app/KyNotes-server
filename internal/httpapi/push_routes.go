@@ -122,7 +122,7 @@ func PushRoutes(mux RouteMux, db *sql.DB) {
 			return
 		}
 		if shared {
-			res, err := db.ExecContext(r.Context(), `INSERT INTO replica_presence(user_id,container_id,state,expires_at) SELECT ?,?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+45 WHERE EXISTS(SELECT 1 FROM memberships WHERE user_id=? AND container_id=? AND revoked_at='') ON CONFLICT(user_id,container_id) DO UPDATE SET state=excluded.state,expires_at=excluded.expires_at`, s.UserID, in.ContainerID, in.State, s.UserID, in.ContainerID)
+			res, err := db.ExecContext(storage.OrgWrite(r.Context(), s.OrgID), `INSERT INTO replica_presence(user_id,container_id,state,expires_at) SELECT ?,?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+45 WHERE EXISTS(SELECT 1 FROM memberships WHERE user_id=? AND container_id=? AND revoked_at='') ON CONFLICT(user_id,container_id) DO UPDATE SET state=excluded.state,expires_at=excluded.expires_at`, s.UserID, in.ContainerID, in.State, s.UserID, in.ContainerID)
 			if err != nil {
 				WriteError(w, r, 500, "internal", "internal server error")
 				return

@@ -85,7 +85,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		err := dbTx(db, func(tx *sql.Tx) error {
+		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			var role, targetRole, invitedBy string
 			if tx.QueryRow(`SELECT role FROM memberships WHERE container_id=? AND user_id=? AND revoked_at=''`, cid, s.UserID).Scan(&role) != nil || !isSteward(role) {
 				return errInsufficientRole
@@ -116,7 +116,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		err := dbTx(db, func(tx *sql.Tx) error {
+		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			var role string
 			if err := tx.QueryRow(`SELECT m.role FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' AND c.team_id='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at='' AND m.approved=1`, cid, s.UserID).Scan(&role); err != nil {
 				return err
@@ -181,7 +181,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		sum := sha256.Sum256([]byte(token))
 		id, _ := ids.Mint("inv")
 		now := time.Now().UTC()
-		e := dbTx(db, func(tx *sql.Tx) error {
+		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			role, _, err := memberTx(tx, cid, s.UserID)
 			if err != nil {
 				return err
@@ -228,7 +228,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		sum := sha256.Sum256([]byte(in.Token))
 		id, tokenHash := r.PathValue("id"), hex.EncodeToString(sum[:])
-		e := dbTx(db, func(tx *sql.Tx) error {
+		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			now := time.Now().UTC().Format(time.RFC3339)
 			// One read, in the transaction that consumes it: invitee, status and expiry cannot change before the update.
 			var cid, inviter, role string
@@ -316,7 +316,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		id, _ := ids.Mint("cmt")
 		now := time.Now().UTC().Format(time.RFC3339)
-		e = dbTx(db, func(tx *sql.Tx) error {
+		e = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			if e := checkWriteGate(tx, cid, s.UserID, int64(in.KeyGeneration), r.Header.Get(keySchemeHeader)); e != nil {
 				return e
 			}
@@ -384,7 +384,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			return
 		}
 		s, _ := auth.SessionFromContext(r)
-		err := dbTx(db, func(tx *sql.Tx) error {
+		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			var cid, author, role, deleted string
 			// A server administrator has no notebook authority. A current approved member
 			// may delete its own comment; notebook owners/admins may delete any comment.

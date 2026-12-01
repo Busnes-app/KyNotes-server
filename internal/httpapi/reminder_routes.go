@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/ids"
+	"github.com/Busnes-app/kynotes-server/internal/storage"
 	"github.com/Busnes-app/kynotes-server/internal/webpush"
 )
 
@@ -39,8 +40,8 @@ func reminderHandler(db *sql.DB, h func(w http.ResponseWriter, r *http.Request, 
 }
 
 // writeTx runs fn in one transaction and answers its error.
-func writeTx(w http.ResponseWriter, r *http.Request, db *sql.DB, event string, fn func(tx *sql.Tx) error) bool {
-	tx, err := db.BeginTx(r.Context(), nil)
+func writeTx(w http.ResponseWriter, r *http.Request, db *sql.DB, org, event string, fn func(tx *sql.Tx) error) bool {
+	tx, err := db.BeginTx(storage.OrgWrite(r.Context(), org), nil)
 	if err == nil {
 		if err = fn(tx); err == nil {
 			err = tx.Commit()
@@ -96,7 +97,7 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 			writeInternal(w, r, "push.subscription.add", err)
 			return
 		}
-		if !writeTx(w, r, db, "subscription", func(tx *sql.Tx) error {
+		if !writeTx(w, r, db, "", "subscription", func(tx *sql.Tx) error {
 			var owner string
 			switch err := tx.QueryRow(`SELECT user_id FROM web_push_subscriptions WHERE endpoint=?`, endpoint).Scan(&owner); {
 			case err == nil && owner == s.UserID:
@@ -130,7 +131,7 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 		if !ok {
 			return
 		}
-		if !writeTx(w, r, db, "subscription", func(tx *sql.Tx) error {
+		if !writeTx(w, r, db, "", "subscription", func(tx *sql.Tx) error {
 			var id string
 			switch err := tx.QueryRow(`DELETE FROM web_push_subscriptions WHERE endpoint=? AND user_id=? RETURNING id`, endpoint, s.UserID).Scan(&id); {
 			case errors.Is(err, sql.ErrNoRows):
@@ -186,7 +187,7 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 			WriteError(w, r, 400, "invalid_request", "at must be a UTC minute within 400 days")
 			return
 		}
-		if !writeTx(w, r, db, "reminder", func(tx *sql.Tx) error {
+		if !writeTx(w, r, db, s.OrgID, "reminder", func(tx *sql.Tx) error {
 			var owner string
 			switch err := tx.QueryRow(`SELECT user_id FROM reminders WHERE id=?`, id).Scan(&owner); {
 			case err == nil && owner != s.UserID:
@@ -204,8 +205,14 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 			if n >= maxReminders {
 				return errTooMany
 			}
-			_, err := tx.Exec(`INSERT INTO reminders(id,user_id,at,created_at) VALUES(?,?,?,?)`, id, s.UserID, in.At, now.Format(time.RFC3339))
-			return err
+			res, err := tx.Exec(`INSERT INTO reminders(id,user_id,at,created_at) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, s.UserID, in.At, now.Format(time.RFC3339))
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 1 {
+				return err
+			}
+			return sql.ErrNoRows
 		}) {
 			return
 		}
@@ -217,7 +224,7 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		if _, err := db.ExecContext(r.Context(), `DELETE FROM reminders WHERE id=? AND user_id=?`, id, s.UserID); err != nil {
+		if _, err := db.ExecContext(storage.OrgWrite(r.Context(), s.OrgID), `DELETE FROM reminders WHERE id=? AND user_id=?`, id, s.UserID); err != nil {
 			writeInternal(w, r, "reminders.delete", err)
 			return
 		}

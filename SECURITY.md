@@ -56,6 +56,10 @@ days and coordinate a fix and disclosure.
   approved keyed members to upgrade and compare changed fingerprints. See [PQC](docs/PQC.md).
 - Team membership changes rotate keys for future content. Removed members may
   retain content they already downloaded.
+- PostgreSQL writer scope is not an authorization boundary. Membership, storage and session
+  guards still run under the affected org's lock; lifecycle updates and broad revocations
+  exclude all scoped transactions through the install gate. Only independently atomic
+  statements bypass it. See the [lock design and verification](docs/superpowers/specs/2026-11-30-kynotes-per-org-locks.md).
 - Deterministic attachment encryption may reveal that two ciphertexts are
   equal. This is an intentional deduplication trade-off.
 - Each ciphertext is bound to its notebook, its object (comments and attachments: their page) and

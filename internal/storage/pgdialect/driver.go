@@ -17,14 +17,9 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// The single writer. SQLite lets one writer in at a time and the store's correctness rests
-// on that, so on Postgres every read-write transaction takes one transaction-scoped
-// advisory lock right after BEGIN, and every write statement outside a transaction is run
-// in its own transaction under the same lock. Writes are therefore serialised across every
-// replica sharing the database; reads take no lock.
-//
-// writerLockKey is the key in production. A test schema derives its own key from its
-// name (LockKeys), so unrelated tests sharing one database do not queue on each other.
+// writerLockKey is shared by org writes and exclusive for global writes. The key must
+// stay compatible with older replicas, which acquire it exclusively for all writes.
+// LockKeys derives a separate gate for each test schema.
 const writerLockKey int64 = 0x4b79_4e6f_0001 // "KyNo", 1
 
 func init() { sql.Register("kynotespg", Driver{}) }
@@ -145,11 +140,6 @@ type conn struct {
 	inTx     bool
 }
 
-func (c *conn) lock(ctx context.Context) error {
-	_, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}})
-	return err
-}
-
 func (c *conn) Prepare(query string) (driver.Stmt, error) {
 	return &stmt{c: c, query: query}, nil
 }
@@ -204,8 +194,8 @@ func (t *txn) Rollback() error {
 
 // autoWrap reports whether a statement must run in its own locked transaction: a write
 // outside a transaction on a read-write pool.
-func (c *conn) autoWrap(query string) bool {
-	return !c.inTx && !c.readOnly && !IsRead(query)
+func (c *conn) autoWrap(ctx context.Context, query string) bool {
+	return !c.inTx && !c.readOnly && ctx.Value(atomicWriteKey{}) != true && !IsRead(query)
 }
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -231,7 +221,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 			return res, nil
 		}
 	}
-	if !c.autoWrap(query) {
+	if !c.autoWrap(ctx, query) {
 		return run()
 	}
 	tx, err := c.BeginTx(ctx, driver.TxOptions{})
@@ -248,7 +238,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	query, args = bind(query, args)
-	if !c.autoWrap(query) {
+	if !c.autoWrap(ctx, query) {
 		return c.inner.QueryContext(ctx, query, args)
 	}
 	tx, err := c.BeginTx(ctx, driver.TxOptions{})

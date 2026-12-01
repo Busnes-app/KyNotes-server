@@ -13,7 +13,7 @@ import (
 )
 
 // purgeBatch is the most rows one purge transaction deletes, so no batch holds the writer
-// lock (N3) long enough to stall other orgs (spec, Lifecycle, Deleted; C measured 500).
+// lock long enough to stall other transactions on the org.
 var purgeBatch = 500
 
 // A purge step deletes one table's rows of the org, keyed by key, children before parents, so
@@ -105,6 +105,7 @@ func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) err
 // every run. The tombstone is marked purged only by a run whose prefix delete started at least
 // LatePutWindow after the purge fenced the org's writers, so a late PUT cannot outlive it.
 func PurgeOrg(ctx context.Context, db *sql.DB, objects PurgeObjects, org string) error {
+	ctx = OrgWrite(ctx, org)
 	if objects == nil {
 		return errors.New("purge: no object store") // multi mode has no blobs anywhere else
 	}
@@ -328,31 +329,33 @@ func EraseMembers(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	// A scrubbed account (its username is its ID) is done; the rest resume.
-	rows, err := db.QueryContext(ctx, `SELECT id FROM users WHERE status='erased' AND username<>id`)
+	rows, err := db.QueryContext(ctx, `SELECT id,org_id FROM users WHERE status='erased' AND username<>id`)
 	if err != nil {
 		return err
 	}
-	var users []string
+	type erasedUser struct{ id, org string }
+	var users []erasedUser
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var user erasedUser
+		if err := rows.Scan(&user.id, &user.org); err != nil {
 			rows.Close()
 			return err
 		}
-		users = append(users, id)
+		users = append(users, user)
 	}
 	rows.Close()
 	for _, user := range users {
+		ctx := OrgWrite(ctx, user.org)
 		steps := eraseStepsFor(db)
 		for _, step := range steps {
-			if _, err := purgeTable(ctx, db, step, user, ""); err != nil {
+			if _, err := purgeTable(ctx, db, step, user.id, ""); err != nil {
 				return fmt.Errorf("erase %s: %w", step.table, err)
 			}
 		}
-		if err := eraseMember(ctx, db, user); err != nil {
+		if err := eraseMember(ctx, db, user.id); err != nil {
 			return err
 		}
-		if err := RecordAuditOutcome(db, "", "platform.member_erased", "", "", "success", "", "member-erase"); err != nil {
+		if err := RecordAuditOutcomeContext(ctx, db, "", "platform.member_erased", "", "", "success", "", "member-erase"); err != nil {
 			return err
 		}
 	}

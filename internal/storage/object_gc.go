@@ -170,7 +170,7 @@ func dropOrphan(ctx context.Context, db *sql.DB, org, lock, claimed, id string, 
 	defer lease.Release()
 	// Admit under the lock, in a short transaction (N3) that serialises with the org poll's
 	// status write: the org still serves and nothing claims the object. No I/O holds N3.
-	tx, err := lease.Begin()
+	tx, err := lease.Begin(org)
 	if err != nil {
 		return false, err
 	}
@@ -198,7 +198,7 @@ func sweepObject(ctx context.Context, db *sql.DB, stores ObjectStores, org, dige
 		return false, err
 	}
 	defer lease.Release()
-	tx, err := lease.Begin()
+	tx, err := lease.Begin(org)
 	if err != nil {
 		return false, err
 	}
@@ -293,7 +293,7 @@ func expireObjectUpload(ctx context.Context, db *sql.DB, stores ObjectStores, or
 		return err
 	}
 	defer lease.Release()
-	tx, err := lease.Begin()
+	tx, err := lease.Begin(org)
 	if err != nil {
 		return err
 	}
@@ -315,6 +315,6 @@ func expireObjectUpload(ctx context.Context, db *sql.DB, stores ObjectStores, or
 	if err := store.DeleteParts(lease.Context, id); err != nil {
 		return err
 	}
-	_, err = lease.Exec(`UPDATE upload_sessions SET status='expired',updated_at=? WHERE id=? AND org_id=? AND status='failed'`, now.UTC().Format(time.RFC3339), id, org)
+	_, err = lease.ExecOrg(org, `UPDATE upload_sessions SET status='expired',updated_at=? WHERE id=? AND org_id=? AND status='failed'`, now.UTC().Format(time.RFC3339), id, org)
 	return err
 }

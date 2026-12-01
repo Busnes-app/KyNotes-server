@@ -62,7 +62,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 		token := base64.RawURLEncoding.EncodeToString(tokenBytes[:])
 		sum := sha256.Sum256([]byte(token))
 		now := time.Now().UTC().Format(time.RFC3339)
-		err = blobTransaction(db, blobs, func(tx *sql.Tx) error {
+		err = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			var quota int64
 			var org string
 			if e := tx.QueryRow(`SELECT quota_bytes,org_id FROM users WHERE id=?`, s.UserID).Scan(&quota, &org); e != nil {
@@ -145,7 +145,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		err := blobTransaction(db, blobs, func(tx *sql.Tx) error {
+		err := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			now := time.Now().UTC().Format(time.RFC3339)
 			cleanup := storage.CleanupFor(db)
 			changed, e := cleanup.RevokeSealedLink(tx, id, s.UserID, now)
@@ -222,7 +222,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 			return
 		}
 		created := time.Now().UTC().Format(time.RFC3339)
-		err = blobTransaction(db, blobs, func(tx *sql.Tx) error {
+		err = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			if _, e := tx.Exec(`INSERT INTO share_links(id,token_hash,object_id,object_version,expires_at,created_at) VALUES(?,?,?,?,?,?)`, id, tokenHash, objectID, version, expires.UTC().Format(time.RFC3339), created); e != nil {
 				return e
 			}

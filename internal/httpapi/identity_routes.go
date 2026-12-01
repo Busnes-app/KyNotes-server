@@ -218,7 +218,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		now := time.Now().UTC().Format(time.RFC3339)
 		resetReason := ""
 		var orgID string
-		err = dbTx(db, func(tx *sql.Tx) error {
+		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			// Recovery or a password change may have committed since the middleware ran.
 			if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
 				return err
@@ -376,7 +376,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		err = dbTx(db, func(tx *sql.Tx) error {
+		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
 				return err
 			}
@@ -426,7 +426,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		}
 		s, _ := auth.SessionFromContext(r)
 		var out map[string]string
-		err := dbTx(db, func(tx *sql.Tx) error {
+		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
 				return err
 			}

@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -147,12 +146,12 @@ func (b *requestObjects) Reopen(id string) (blobstore.Temporary, error) {
 }
 func (b *requestObjects) begin() (*sql.Tx, error) {
 	if b.blob != nil {
-		return b.blob.Begin()
+		return b.blob.Begin(b.org)
 	}
 	if b.upload != nil {
-		return b.upload.Begin()
+		return b.upload.Begin(b.org)
 	}
-	return b.db.BeginTx(b.r.Context(), nil)
+	return b.db.BeginTx(storage.OrgWrite(b.r.Context(), credentialOrg(b.r)), nil)
 }
 func (b *requestObjects) checkServes(tx *sql.Tx, cid string) error {
 	var serves int
@@ -166,27 +165,30 @@ func (b *requestObjects) checkServes(tx *sql.Tx, cid string) error {
 }
 func (b *requestObjects) exec(q string, args ...any) (sql.Result, error) {
 	if b.blob != nil {
-		return b.blob.Exec(q, args...)
+		return b.blob.ExecOrg(b.org, q, args...)
 	}
 	if b.upload != nil {
-		return b.upload.Exec(q, args...)
+		return b.upload.ExecOrg(b.org, q, args...)
 	}
-	return b.db.ExecContext(b.r.Context(), q, args...)
+	return b.db.ExecContext(storage.OrgWrite(b.r.Context(), credentialOrg(b.r)), q, args...)
 }
-func blobExec(ctx context.Context, db *sql.DB, backend blobstore.Backend, q string, args ...any) (sql.Result, error) {
+func blobExec(r *http.Request, db *sql.DB, backend blobstore.Backend, q string, args ...any) (sql.Result, error) {
 	if b, ok := backend.(*requestObjects); ok {
 		return b.exec(q, args...)
 	}
-	return db.ExecContext(ctx, q, args...)
+	return db.ExecContext(storage.OrgWrite(r.Context(), credentialOrg(r)), q, args...)
 }
-func blobBegin(db *sql.DB, backend blobstore.Backend) (*sql.Tx, error) {
+func blobBegin(r *http.Request, db *sql.DB, backend blobstore.Backend) (*sql.Tx, error) {
 	if b, ok := backend.(*requestObjects); ok {
 		return b.begin()
 	}
-	return db.Begin()
+	if !storage.IsPostgres(db) {
+		return db.Begin()
+	}
+	return db.BeginTx(storage.OrgWrite(r.Context(), credentialOrg(r)), nil)
 }
-func blobTransaction(db *sql.DB, backend blobstore.Backend, fn func(*sql.Tx) error) error {
-	tx, err := blobBegin(db, backend)
+func blobTransaction(r *http.Request, db *sql.DB, backend blobstore.Backend, fn func(*sql.Tx) error) error {
+	tx, err := blobBegin(r, db, backend)
 	if err != nil {
 		return err
 	}

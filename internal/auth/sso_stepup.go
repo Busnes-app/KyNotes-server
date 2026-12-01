@@ -74,7 +74,7 @@ func requireSSOStepUp(db *sql.DB, s Session, scope string, next http.Handler, w 
 		next.ServeHTTP(w, r)
 		return
 	}
-	tx, err := db.BeginTx(r.Context(), nil)
+	tx, err := db.BeginTx(storage.OrgWrite(r.Context(), s.OrgID), nil)
 	if err != nil {
 		http.Error(w, "reauthentication unavailable", 500)
 		return
@@ -102,7 +102,11 @@ func requireSSOStepUp(db *sql.DB, s Session, scope string, next http.Handler, w 
 	}
 	id, err := ids.Mint("rea")
 	if err == nil {
-		_, err = tx.Exec(`DELETE FROM sso_stepup WHERE session_id=? OR expires_at<=?`, s.ID, now.Unix())
+		if storage.IsPostgres(db) && s.OrgID != "" {
+			_, err = tx.Exec(`DELETE FROM sso_stepup WHERE session_id=? OR (expires_at<=? AND session_id IN (SELECT s.id FROM sessions s JOIN users u ON u.id=s.user_id WHERE u.org_id=?))`, s.ID, now.Unix(), s.OrgID)
+		} else {
+			_, err = tx.Exec(`DELETE FROM sso_stepup WHERE session_id=? OR expires_at<=?`, s.ID, now.Unix())
+		}
 	}
 	if err == nil {
 		_, err = tx.Exec(`INSERT INTO sso_stepup(id,session_id,action,scope,created_at,expires_at) VALUES(?,?,?,?,?,?)`, id, s.ID, action, scope, now.Unix(), now.Add(SSOLoginLifetime).Unix())
@@ -125,12 +129,12 @@ func requireSSOStepUp(db *sql.DB, s Session, scope string, next http.Handler, w 
 // BeginSSOStepUp claims a challenge once. Cancellation deletes it; callback cannot recreate it.
 func BeginSSOStepUp(ctx context.Context, db *sql.DB, s Session, id string) (time.Time, error) {
 	var created int64
-	err := db.QueryRowContext(ctx, `UPDATE sso_stepup SET started=1 WHERE id=? AND session_id=? AND started=0 AND expires_at>? RETURNING created_at`, id, s.ID, time.Now().Unix()).Scan(&created)
+	err := db.QueryRowContext(storage.OrgWrite(ctx, s.OrgID), `UPDATE sso_stepup SET started=1 WHERE id=? AND session_id=? AND started=0 AND expires_at>? RETURNING created_at`, id, s.ID, time.Now().Unix()).Scan(&created)
 	return time.Unix(created, 0), err
 }
 
 func CancelSSOStepUp(ctx context.Context, db *sql.DB, s Session, id, requestID string) error {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(storage.OrgWrite(ctx, s.OrgID), nil)
 	if err != nil {
 		return err
 	}
@@ -167,7 +171,7 @@ func liveStepUpSession(tx *sql.Tx, s Session, now time.Time, scope string) error
 }
 
 func CompleteSSOStepUp(ctx context.Context, db *sql.DB, s Session, id string, identity SSOIdentity, authTime time.Time, assurance, requestID string) error {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(storage.OrgWrite(ctx, s.OrgID), nil)
 	if err != nil {
 		return err
 	}
@@ -210,7 +214,7 @@ func CompleteSSOStepUp(ctx context.Context, db *sql.DB, s Session, id string, id
 }
 
 func consumeSSOStepUp(ctx context.Context, db *sql.DB, s Session, id, action, scope, requestID string) error {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(storage.OrgWrite(ctx, s.OrgID), nil)
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -83,7 +84,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		id, _ := ids.Mint("cnt")
 		mem, _ := ids.Mint("mem")
 		now := time.Now().UTC().Format(time.RFC3339)
-		e := dbTx(db, func(tx *sql.Tx) error {
+		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			// The outer check precedes ID minting; deletion or steward removal
 			// may have committed since then. Admission and membership copying
 			// must observe the parent under the same writer lock.
@@ -112,7 +113,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		if writeTeamKeyError(w, r, e) {
 			return
 		}
-		recordAudit(db, s.UserID, "container.create", id, "", r.Header.Get("X-Request-Id"))
+		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), s.OrgID), db, s.UserID, "container.create", id, "", "success", "", r.Header.Get("X-Request-Id"))
 		writeJSON(w, map[string]any{"id": id, "kind": in.Kind, "teamId": in.TeamID, "metaCiphertext": "", "metaVersion": 0, "changeSeq": 1, "keyGeneration": 1, "sharedGeneration": 0})
 	})))
 	mux.Handle("PATCH /api/v1/containers/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +147,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		var seq int64
 		// Every check runs in the write transaction: a rename, rotation or removal
 		// committed after the request arrived must refuse this write, not be overwritten.
-		if e = dbTx(db, func(tx *sql.Tx) error {
+		if e = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			var role string
 			var generation, shared int64
 			if e := tx.QueryRow(`SELECT m.role,c.key_generation,c.shared_generation FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, s.UserID).Scan(&role, &generation, &shared); e != nil {
@@ -185,7 +186,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		e := dbTx(db, func(tx *sql.Tx) error {
+		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			// blank: this user created it, still stewards it, and it was never keyed or named and holds
 			// nothing (no rows of any kind, no invitations, no child notebooks; a team has no other active
 			// member). Its creator may undo a failed creation at any time: there is nothing to lose.
@@ -272,7 +273,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		id, _ := ids.Mint("obj")
 		now := time.Now().UTC().Format(time.RFC3339)
 		var seq int64
-		err := dbTx(db, func(tx *sql.Tx) error {
+		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			role, _, err := memberTx(tx, cid, s.UserID)
 			if err != nil {
 				return err
@@ -292,8 +293,27 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		writeJSON(w, map[string]any{"id": id, "version": 0, "changeSeq": seq})
 	})))
 }
+func credentialOrg(r *http.Request) string {
+	if d, ok := auth.DeviceFromContext(r); ok {
+		return d.OrgID
+	}
+	s, _ := auth.SessionFromContext(r)
+	return s.OrgID
+}
+
+func requestOrgTx(db *sql.DB, r *http.Request, fn func(*sql.Tx) error) error {
+	if !storage.IsPostgres(db) {
+		return dbTx(db, fn)
+	}
+	return dbTxContext(storage.OrgWrite(r.Context(), credentialOrg(r)), db, fn)
+}
+
 func dbTx(db *sql.DB, fn func(*sql.Tx) error) error {
-	tx, e := db.Begin()
+	return dbTxContext(context.Background(), db, fn)
+}
+
+func dbTxContext(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	tx, e := db.BeginTx(ctx, nil)
 	if e != nil {
 		return e
 	}
