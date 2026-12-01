@@ -1408,10 +1408,14 @@ contract (#290, `docs/SUITE-DIRECTORY.md`, Storage pool; owner decision 14).
   both finalization paths recheck inside the transaction. Single mode bypasses pool admission.
 - `orgsync.Reporter` reports ordinary changes once per minute, sooner for lower usage or a
   half-spent grant, and renews unchanged grants before expiry. Stopped orgs release grants with
-  `want_bytes: 0`. Requests contain at most 250 reports and stay within 64 KiB. A short
-  transaction snapshots usage and disables the old grant before sending, so no replica spends
-  headroom KyIdentity may reassign while the request is in flight. Failed requests leave growth
-  paused until a later valid grant; reads, deletes and reservation conversions remain available.
+  `want_bytes: 0`. Requests contain at most 250 reports and stay within 64 KiB. Invariant:
+  charged bytes never pass the ceiling KyIdentity holds for KyNotes, which it replaces on
+  receipt with `used_bytes` plus new headroom (possibly none). A short transaction snapshots
+  usage, reports it plus a flight reservation (at most 64 MiB, within the old grant), and caps
+  the old grant at that figure, keeping its expiry. Growth during the round trip, or after a lost
+  answer, stays within both the old and any new ceiling; once the old grant expires without a
+  valid answer, growth is refused. `reported_bytes` stores the true charge. (Run 6a: wiping the
+  grant before sending refused about 0.6% of saves with 413 while renewals were in flight.)
 - The response is bounded and validated as a whole; redirects are refused, credentials never
   enter an error, and expiry counts from the send. A stale answer only resynchronizes the
   sequence and requires a fresh report; it never renews the returned old grant. A late response

@@ -419,7 +419,9 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
 - Tenancy PR 4e: `org_pool` is report/grant state; PostgreSQL-only `org_usage.bytes` is
   maintained by content triggers. Keep new charged content in both the counter and the full-sum
   regression. Pool checks run inside each growth transaction; upload finalization subtracts its
-  live reservation. The reporter disables old headroom before sending, rejects redirects and
+  live reservation. The reporter caps the old grant at the reported figure (charge plus a flight
+  reservation, `TestReportKeepsServingWithinTheReportedFigure`, `TestSaveDuringGrantRenewal`)
+  instead of wiping it, rejects redirects and
   malformed replies, and treats stale responses as sequence resync only. Unchanged usage skips
   renewal until half TTL only while the ceiling exceeds all charged bytes (including pending
   reservations); exhausted grants retry once per minute, including after an org resumes. Verify `TestOrgUsage*`,

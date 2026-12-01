@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Multi-tenant mode: saves no longer fail with 413 `quota_exceeded` while an organisation's storage grant renews. Self-hosted installs are unaffected.
+
 - Self-hosted browser sign-in reads email domains from KyIdentity and keeps the password form and single sign-on button when the list is empty or unavailable. Existing installs need no new setting. `KYNOTES_SSO_EMAIL_DOMAINS` remains an explicit override. Hosted browsers still go straight to Zentri Account.
 
 - `KY_CELLS` is refused at startup in single-tenant mode, like the other multi-tenant settings. It lists the cells a multi-tenant deployment serves. Self-hosted installs need no change.
