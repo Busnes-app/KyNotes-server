@@ -18,7 +18,7 @@ describe("license footer", () => {
 
   it("names the app, the developer and the license, with the version badge only when known", () => {
     const withVersion = renderToStaticMarkup(<LicenseWindow version="0.5.0.2" onClose={() => undefined} />);
-    expect(withVersion).toContain("Zentri.me Notes");
+    expect(withVersion).toContain("Krotri Notes");
     expect(withVersion).toContain("v0.5.0.2");
     expect(withVersion).toContain("Built on Ky Technologies.");
     expect(withVersion).toContain("Licensed under the MIT License");

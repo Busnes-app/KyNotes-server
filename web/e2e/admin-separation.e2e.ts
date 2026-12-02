@@ -8,7 +8,7 @@ const TEAM = "Separated Team E2E";
 const ALICE_NOTEBOOK = "Alice First Notebook";
 const WAITING = "This notebook is read-only until its keys reach this browser.";
 // Copied from components/AdminConsole.tsx: a changed string fails the run.
-const ADMIN_ACCOUNT_NOTE = "This is an administrator account. It manages Zentri.me Notes and cannot open notes. Sign in with your everyday account to write.";
+const ADMIN_ACCOUNT_NOTE = "This is an administrator account. It manages Krotri Notes and cannot open notes. Sign in with your everyday account to write.";
 
 const apiStatus = (who: Person, path: string) => who.page.evaluate(async (p) => {
   const response = await fetch(p);
