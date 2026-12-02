@@ -21,6 +21,8 @@ const (
 	reportBatch  = 250 // below both the 500-report and 64 KiB wire limits, even at maximum integers
 	minWant      = 256 << 20
 	maxPoolBytes = 1 << 53
+	// flightBytes bounds the growth a report reserves for its own round trip (see prepare).
+	flightBytes = 64 << 20
 )
 
 // Reporter renews org grants on the elected worker. Call each second: ordinary changes report
@@ -36,6 +38,7 @@ type storageReport struct {
 	UsedBytes int64  `json:"used_bytes"`
 	Seq       int64  `json:"seq"`
 	WantBytes int64  `json:"want_bytes"`
+	charged   int64  // UsedBytes less the flight reservation
 }
 
 type storageResult struct {
@@ -103,9 +106,13 @@ func (r *Reporter) Report(ctx context.Context) error {
 	return nil
 }
 
-// prepare snapshots usage and stops growth in one short writer transaction. KyIdentity replaces
-// the old grant on receipt: allowing writes against it while the request is in flight would
-// let this app spend headroom KyIdentity has already made available to another app.
+// prepare snapshots usage and caps growth in one short writer transaction. KyIdentity replaces
+// the old grant on receipt with used_bytes plus new headroom, which may be none, and frees the
+// rest for other apps. Invariant: charged bytes never pass what KyIdentity holds for this app.
+// So the report reserves a flight allowance inside the old grant (used_bytes = charged + flight),
+// and until an answer, growth is capped at that figure and at the old grant's expiry. Both the
+// old grant and any new one cover the cap, so a save during the round trip, or after a lost
+// answer, still passes, and an expired grant still refuses.
 func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool, error) {
 	rep := storageReport{OrgID: org}
 	tx, err := r.DB.BeginTx(storage.OrgWrite(ctx, org), nil)
@@ -172,11 +179,15 @@ func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool
 			return rep, false, err
 		}
 	}
-	rep.UsedBytes = used
+	var flight int64
+	if serving && ceiling > used && now.Before(until) {
+		flight = min(ceiling-used, flightBytes)
+	}
+	rep.UsedBytes, rep.charged = used+flight, used
 	if serving {
 		rep.WantBytes = max(minWant, pool/10)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO org_pool(org_id,seq,attempted_at) VALUES(?,?,?) ON CONFLICT(org_id) DO UPDATE SET seq=excluded.seq,attempted_at=excluded.attempted_at,ceiling_bytes=0,expires_at=''`, org, rep.Seq, now.UTC().Format(time.RFC3339Nano))
+	_, err = tx.ExecContext(ctx, `INSERT INTO org_pool(org_id,seq,attempted_at) VALUES(?,?,?) ON CONFLICT(org_id) DO UPDATE SET seq=excluded.seq,attempted_at=excluded.attempted_at,ceiling_bytes=?`, org, rep.Seq, now.UTC().Format(time.RFC3339Nano), min(ceiling, rep.UsedBytes))
 	if err != nil {
 		return rep, false, err
 	}
@@ -238,7 +249,7 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport) error {
 			return errAnswer
 		}
 		if res.Result == "unknown_org" {
-			continue
+			continue // KyIdentity holds no grant: stored below as none
 		}
 		if (res.Result != "ok" && res.Result != "stale") || res.Seq == nil || res.CeilingBytes == nil || res.TTLSeconds == nil || res.PoolBytes == nil || res.OrgUsedBytes == nil {
 			return errAnswer
@@ -257,7 +268,8 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport) error {
 	}
 	defer tx.Rollback()
 	for i, res := range answer.Results {
-		seq, used, ceiling, expiry, pool, orgUsed := reports[i].Seq, reports[i].UsedBytes, int64(0), "", int64(0), int64(0)
+		// reported_bytes is the true charge, so the flight reservation alone never looks like a drop.
+		seq, used, ceiling, expiry, pool, orgUsed := reports[i].Seq, reports[i].charged, int64(0), "", int64(0), int64(0)
 		if res.Result == "ok" {
 			ceiling, expiry = *res.CeilingBytes, sent.Add(time.Duration(*res.TTLSeconds)*time.Second).UTC().Format(time.RFC3339Nano)
 			pool, orgUsed = *res.PoolBytes, *res.OrgUsedBytes
