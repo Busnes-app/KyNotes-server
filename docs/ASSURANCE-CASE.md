@@ -39,8 +39,8 @@ Out of scope: a server operator who changes the code the browser runs (they cont
 see [SECURITY.md](../SECURITY.md#trust-boundaries-and-limitations)), and content already
 downloaded by a member before revocation.
 
-**Hosted KyNotes (Zentri).** On the hosted service Zentri is the operator, so the line above
-means hosted users trust Zentri to serve honest page code. KyVerify (`Busnes-app/kyverify`) is
+**Hosted KyNotes (Krotri Notes).** On the hosted service busnes.app LLC is the operator, so the line above
+means hosted users trust busnes.app LLC to serve honest page code. Krotri Verify (`Busnes-app/kyverify`) is
 the planned check on that. Until it ships, hosted KyNotes is "encrypted, with an operator you
 trust", and not zero-knowledge. What the hosted web app already enforces against a database
 writer (owner decision D8):

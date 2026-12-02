@@ -25,17 +25,18 @@ import { AppFrame, NavItem } from "./AppNav";
 import { Appearance } from "./Appearance";
 import { StaffConsole } from "./StaffConsole";
 import { withStepUp } from "../stepup";
+import { names } from "../brand";
 
-export const ADMIN_ACCOUNT_NOTE = "This is an administrator account. It manages KyNotes and cannot open notes. Sign in with your everyday account to write.";
+export const ADMIN_ACCOUNT_NOTE = `This is an administrator account. It manages ${names.notes} and cannot open notes. Sign in with your everyday account to write.`;
 
 // The navigation: administration only. The footer's gear opens Settings (#account, #appearance).
 const SECTIONS = [
   ["users", "Users", "users", "Everyone who can sign in to this server."],
   ["teams", "Teams", "team", "A team belongs to an everyday owner, who names it and shares its keys. Administrators never see its name or its notes."],
-  ["sso", "Single sign-on", "sso", "Connect KyNotes to KySignOn Server for one-click single sign-on and automated user directory replication."],
+  ["sso", "Single sign-on", "sso", `Connect ${names.notes} to ${names.account} for one-click single sign-on and automated user directory replication.`],
   ["backups", "Backups", "backups", "Scheduled backups of this server, kept in a local directory or in KyRecovery."],
   ["audit", "Audit log", "audit", "Metadata-only records of administrative actions."],
-  ["server", "Server", "server", "Health and readiness of this KyNotes server, and the office networks that skip the sign-in limit."],
+  ["server", "Server", "server", `Health and readiness of this ${names.notes} server, and the office networks that skip the sign-in limit.`],
 ] as const satisfies ReadonlyArray<readonly [string, string, IconName, string]>;
 type SectionID = (typeof SECTIONS)[number][0] | "account" | "appearance";
 
@@ -82,7 +83,7 @@ function SingleAdminConsole({ username, sso, onLogout, password }: AdminConsoleP
           <header className="ky-page-head">
             <div>
               <h1 id="settings-heading" className="ky-page-title">Settings</h1>
-              <p className="ky-page-lede">{sso ? "How KyNotes looks in this browser." : "Your administrator password, and how KyNotes looks in this browser."}</p>
+              <p className="ky-page-lede">{sso ? `How ${names.notes} looks in this browser.` : `Your administrator password, and how ${names.notes} looks in this browser.`}</p>
             </div>
           </header>
           <nav className="ky-settings-tabs" aria-label="Settings sections">
@@ -193,7 +194,7 @@ function CreateUser({ username: admin, onCreated }: { username: string; onCreate
   );
 }
 
-const RESET_DONE = "Password reset. All existing sessions and paired device credentials were revoked. The account keeps its encryption key: after changing the temporary password, the user gets it back from a browser that holds it or with their recovery code (an account linked to KySignOn gets no password copy back). With neither, they can reset it themselves, and their personal notebooks are lost. If a browser holding the key was lost or stolen, ask the user to reset their encryption key in Settings: this reset does not cut that browser off.";
+const RESET_DONE = `Password reset. All existing sessions and paired device credentials were revoked. The account keeps its encryption key: after changing the temporary password, the user gets it back from a browser that holds it or with their recovery code (an account linked to ${names.account} gets no password copy back). With neither, they can reset it themselves, and their personal notebooks are lost. If a browser holding the key was lost or stolen, ask the user to reset their encryption key in Settings: this reset does not cut that browser off.`;
 
 /** Account / Role / Status, with each row's actions in a ⋯ menu. */
 function UserTable({ username: admin, users, onChange }: { username: string; users: AdminUser[]; onChange: (user: AdminUser) => void }) {
@@ -348,7 +349,7 @@ function AdminSSO({ username }: { username: string }) {
       const res = await withStepUp(username, () => pairAdminSSO(pairingIssuer.trim(), pairingToken.trim()));
       setSettings(res.settings);
       setPairingToken("");
-      setMessage({ text: `Successfully paired with KySignOn (System ID: ${res.systemId})!`, type: "success" });
+      setMessage({ text: `Successfully paired with ${names.account} (System ID: ${res.systemId})!`, type: "success" });
     } catch (err) {
       setMessage({ text: err instanceof Error ? err.message : "Pairing failed", type: "error" });
     } finally {
@@ -384,14 +385,14 @@ function AdminSSO({ username }: { username: string }) {
 
       <div style={{ background: "var(--accent-soft)", padding: "16px", borderRadius: "4px", margin: "18px 0" }}>
         <h3 style={{ margin: "0 0 8px", fontSize: "14px", font: "12px Mono, monospace", letterSpacing: ".1em", textTransform: "uppercase" }}>
-          Quick Pair with KySignOn
+          Quick Pair with {names.account}
         </h3>
         <p className="config-muted" style={{ margin: "0 0 14px", fontSize: "13px" }}>
-          Generate a 90-second system pairing token in KySignOn Admin Dashboard to pair KyNotes automatically.
+          Generate a 90-second system pairing token in the {names.account} admin dashboard to pair {names.notes} automatically.
         </p>
         <form onSubmit={handlePair} style={{ display: "grid", gap: "12px" }}>
           <label className="field" style={{ marginTop: 0 }}>
-            <span>KySignOn Issuer URL</span>
+            <span>{names.account} Issuer URL</span>
             <input
               placeholder="http://localhost:5867 or https://auth.example.com"
               value={pairingIssuer}
@@ -402,14 +403,14 @@ function AdminSSO({ username }: { username: string }) {
           <label className="field" style={{ marginTop: 0 }}>
             <span>90-Second Pairing Token</span>
             <input
-              placeholder="Enter pairing token from KySignOn UI"
+              placeholder={`Enter pairing token from ${names.account} UI`}
               value={pairingToken}
               onChange={(e) => setPairingToken(e.target.value)}
               required
             />
           </label>
           <button disabled={busy} style={{ width: "fit-content" }}>
-            {busy ? "Pairing…" : "Pair with KySignOn"}
+            {busy ? "Pairing…" : `Pair with ${names.account}`}
           </button>
         </form>
       </div>

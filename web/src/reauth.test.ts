@@ -57,7 +57,7 @@ it("detaches the popup opener before navigating to the issuer", async () => {
     .mockResolvedValueOnce(new Response('{"url":"https://issuer.example/authorize"}'))
     .mockResolvedValueOnce(new Response('{"verified":true}')));
   const pending = confirm("rea_popup", "csrf");
-  const proceed = elements.find(element => element.textContent === "Continue to KySignOn");
+  const proceed = elements.find(element => element.textContent === "Continue to Krotri Account");
   expect(proceed?.onclick).toBeTypeOf("function");
   proceed?.onclick?.();
   await pending;

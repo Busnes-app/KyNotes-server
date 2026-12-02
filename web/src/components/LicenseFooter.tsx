@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { session } from "../api";
 import mitLicenseText from "../mit.txt?raw";
+import { names, brandLine } from "../brand";
 
 /** The About dialog's contents (ky-ui shell); the version pill shows only once the server has named it. */
 export function LicenseWindow({ version, onClose }: { version: string; onClose: () => void }) {
@@ -9,8 +10,8 @@ export function LicenseWindow({ version, onClose }: { version: string; onClose: 
     <>
       <div className="ky-about-head">
         <div>
-          <h2 className="ky-about-name">KyNotes {version ? <span className="ky-about-version">v{version}</span> : null}</h2>
-          <p className="ky-about-meta">Developed by Busnes.app</p>
+          <h2 className="ky-about-name">{names.notes} {version ? <span className="ky-about-version">v{version}</span> : null}</h2>
+          <p className="ky-about-meta">{brandLine}</p>
           <p className="ky-about-meta">&copy; {year} &middot; Licensed under the MIT License</p>
         </div>
         <button type="button" className="ky-about-close" onClick={onClose}>Close</button>
@@ -37,7 +38,7 @@ export function LicenseFooter({ signedIn, className = "app-footer", children }: 
       <button type="button" className="ky-license-link" onClick={() => { dialogRef.current?.showModal(); setOpen(true); }}>
         &copy; {new Date().getFullYear()} &middot; MIT License
       </button>
-      <dialog ref={dialogRef} className="ky-about" aria-label="About KyNotes" onClose={() => setOpen(false)} onClick={(event) => { if (event.target === dialogRef.current) dialogRef.current.close(); }}>
+      <dialog ref={dialogRef} className="ky-about" aria-label={`About ${names.notes}`} onClose={() => setOpen(false)} onClick={(event) => { if (event.target === dialogRef.current) dialogRef.current.close(); }}>
         <LicenseWindow version={signedIn ? version : ""} onClose={() => dialogRef.current?.close()} />
       </dialog>
     </footer>

@@ -204,6 +204,8 @@ jobs:
           cache-dependency-path: |
             go.sum
             tools/go.sum
+      - name: No old product names in the web app (ky-ui check-brand)
+        run: node web/src/ky-ui/check-brand.mjs web
       - name: Verify frontend and embedded asset set
         run: |
           npm ci --prefix web

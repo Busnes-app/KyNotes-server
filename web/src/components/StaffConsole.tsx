@@ -6,12 +6,13 @@ import { Appearance } from "./Appearance";
 import { AdminBackup } from "./AdminBackup";
 import { OfficeNetworks } from "./OfficeNetworks";
 import type { IconName } from "../NavIcon";
+import { names } from "../brand";
 
 type Scoped<T> = { scope: string; state: Remote<T> };
 type Remote<T> = { kind: "loading" } | { kind: "failed"; message: string } | { kind: "ready"; value: T };
 const sections = [
   ["orgs", "Organizations", "team", "Organization status and shared storage-pool metadata."],
-  ["users", "Users", "users", "Select an organization to inspect its accounts. KyIdentity manages customer accounts."],
+  ["users", "Users", "users", `Select an organization to inspect its accounts. ${names.account} manages customer accounts.`],
   ["sso", "Single sign-on", "sso", "Shared sign-in configuration is managed by the deployment."],
   ["backups", "Backups", "backups", "Platform recovery configuration and scheduled backups."],
   ["audit", "Audit log", "audit", "Platform events or one organization's metadata-only audit history."],

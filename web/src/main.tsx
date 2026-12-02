@@ -78,6 +78,7 @@ import { keepShareLabel } from "./shareLabels";
 import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
+import { names } from "./brand";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -187,7 +188,7 @@ import "./ky-ui/appearance.css";
 import "./ky-ui/appearance-themes.css";
 
 const MAX_CHANGE_PAGES = 100;
-const MIGRATION_CONFLICTS = "This notebook's upgrade to the current encryption format is waiting on pages with conflicting versions saved by an older KyNotes. Open each page that says another device saved it first and choose Keep the other version as a copy; the upgrade finishes on a later visit. Until then, the notebook keeps working as it is.";
+const MIGRATION_CONFLICTS = `This notebook's upgrade to the current encryption format is waiting on pages with conflicting versions saved by an older ${names.notes}. Open each page that says another device saved it first and choose Keep the other version as a copy; the upgrade finishes on a later visit. Until then, the notebook keeps working as it is.`;
 const VIEW_ONLY = "You can read this notebook but not change its pages: your role here is viewer or commenter.";
 const ROLE_LOST = "You can no longer edit the page an unsent edit belongs to, so it cannot be saved. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const ROLE_UNKNOWN = "Your role in this notebook could not be loaded, so it is read-only for now. Reopen the notebook to try again.";
@@ -269,7 +270,7 @@ function noKeyHint(state: IdentityStatus | "unknown", sso: boolean): string {
   if (state === "create") return sso ? " Set up your encryption key from the notebook list." : " Sign in with your password to create it.";
   return "";
 }
-const FORGET_DEVICE = "Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. To get the key back here, link this browser from another one or enter your recovery code (or sign in with your password, if it still unlocks your key; accounts that use KySignOn have no password copy). Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.";
+const FORGET_DEVICE = `Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. To get the key back here, link this browser from another one or enter your recovery code (or sign in with your password, if it still unlocks your key; accounts that use ${names.account} have no password copy). Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.`;
 /** A password session's reset: its typed password gives the step-up and the new key's password copy (recovery.ts resetIdentity). */
 const passwordReset = (username: string) => ({
   derive: async (password: string) => { const params = await loginParams(username); return deriveLoginKeys(password, params.loginSalt, params.iterations, loginFloor(username)); },
@@ -334,7 +335,7 @@ function App() {
     channel.postMessage(signedIn);
     return () => channel.close();
   }, [signedIn]);
-  if (checking) return <main className="center">Loading KyNotes…</main>;
+  if (checking) return <main className="center">Loading {names.notes}…</main>;
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
   // A browser's push subscription belongs to the signed-in account: it ends with the session.
   const endSession = () => dropPushSubscription().catch(() => undefined).then(logout);
@@ -420,7 +421,7 @@ function SharedNote() {
   return (
     <main className="shared-page">
       <article className="shared-note">
-        <p className="shared-note-source">Shared from KyNotes · encrypted link</p>
+        <p className="shared-note-source">Shared from {names.notes} · encrypted link</p>
         <h1>{state.note.title}</h1>
         <div className="shared-note-body">{documentText(state.note.body)}</div>
       </article>
@@ -453,11 +454,11 @@ function HostedSignIn({ signedOut }: { signedOut: boolean }) {
       setBusy(false);
     }
   }
-  if (!stopped) return <main className="center">Opening Zentri Account…</main>;
+  if (!stopped) return <main className="center">Opening {names.account}…</main>;
   return (
-    <AuthScreen tagline="Sign in with your Zentri Account.">
+    <AuthScreen tagline={`Sign in with your ${names.account}.`}>
       <div className="ky-auth-card">
-        <p role={signedOut && !retryFailed ? "status" : "alert"}>{signedOut && !retryFailed ? "You signed out of KyNotes." : "KyNotes couldn’t complete sign-in."}</p>
+        <p role={signedOut && !retryFailed ? "status" : "alert"}>{signedOut && !retryFailed ? `You signed out of ${names.notes}.` : `${names.notes} couldn’t complete sign-in.`}</p>
         <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void retry()}>
           {signedOut && !retryFailed ? "Sign in" : "Try again"}
         </button>
@@ -579,13 +580,13 @@ function Login({
     }
   }
 
-  if (mode === "loading") return <main className="center">Loading KyNotes…</main>;
+  if (mode === "loading") return <main className="center">Loading {names.notes}…</main>;
   if (mode === "hosted") return <HostedSignIn signedOut={signedOut} />;
   if (mode === "error") {
     return (
-      <AuthScreen tagline="Sign in to KyNotes.">
+      <AuthScreen tagline={`Sign in to ${names.notes}.`}>
         <div className="ky-auth-card">
-          <p role="alert">KyNotes couldn’t complete sign-in.</p>
+          <p role="alert">{names.notes} couldn’t complete sign-in.</p>
           <button type="button" className="ky-auth-submit" onClick={() => location.reload()}>Try again</button>
         </div>
       </AuthScreen>
@@ -617,7 +618,7 @@ function Login({
     return (
       <AuthScreen tagline="Private notes on your own server." help="Each password stays in this browser. It derives that account's sign-in verifier and is never sent to or stored on the server.">
         <form className="ky-auth-card setup-form" onSubmit={submitSetup}>
-          <h2>Set up KyNotes</h2>
+          <h2>Set up {names.notes}</h2>
           <p className="setup-lede">Create two accounts: one to run the server and one to write notes with.</p>
           <label>
             Setup token
@@ -657,7 +658,7 @@ function Login({
             </label>
           </fieldset>
           {error && <p className="error" role="alert">{error}</p>}
-          <button className="ky-auth-submit" disabled={busy}>{busy ? "Initializing…" : "Initialize KyNotes"}</button>
+          <button className="ky-auth-submit" disabled={busy}>{busy ? "Initializing…" : `Initialize ${names.notes}`}</button>
         </form>
       </AuthScreen>
     );
@@ -667,7 +668,7 @@ function Login({
       <div className="ky-auth-card">
         {sessionUser && (
           <p className="auth-session" role="status">
-            Signed in as <strong>{sessionUser.username || sessionUser.id}</strong>. Enter your password to keep using KyNotes in this browser.
+            Signed in as <strong>{sessionUser.username || sessionUser.id}</strong>. Enter your password to keep using {names.notes} in this browser.
             {onClearSession && <button type="button" className="ky-auth-link" onClick={onClearSession}>Sign out</button>}
           </p>
         )}
@@ -689,7 +690,7 @@ function Login({
         </form>
         {!sessionUser && (mode === "manual-sso" || mode === "email") && (
           <>
-            {signInFailed() && <p role="alert">KyNotes couldn’t complete single sign-on.</p>}
+            {signInFailed() && <p role="alert">{names.notes} couldn’t complete single sign-on.</p>}
             <button type="button" className="ky-auth-link" onClick={() => startSignIn({ returnTo: signInFailed() ? lastSignInPath() : currentSignInPath() })}>Sign in with single sign-on</button>
           </>
         )}
@@ -709,7 +710,7 @@ function AuthScreen({ tagline, help, children }: { tagline: string; help?: strin
       <div className="ky-auth-body">
         <div className="ky-auth-brand">
           <AppMark size={56} />
-          <h1>KyNotes</h1>
+          <h1>{names.notes}</h1>
           <p>{tagline}</p>
         </div>
         {children}
@@ -1467,8 +1468,8 @@ function Workspace({
   }, []);
   useEffect(() => {
     document.title = notificationCount
-      ? `(${notificationCount}) KyNotes`
-      : "KyNotes";
+      ? `(${notificationCount}) ${names.notes}`
+      : names.notes;
   }, [notificationCount]);
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -3380,7 +3381,7 @@ function Workspace({
                 return <>{notice.text}{reset && <> {reset}</>}{notice.action === "ask" && <> <button className="quiet" onClick={() => void askForKeys()}>Ask an owner</button></>}{notice.action === "settings" && <> <button className="quiet" onClick={() => openSettings(identityState === "held" ? "account" : "devices")}>Open Settings</button></>}</>;
               })()}</p>}
               {!queueMode && keyNotice && <p className="workspace-kind" role="status">{keyNotice}</p>}
-              {!queueMode && keyDeferred && <p className="workspace-kind" role="status">This notebook's keys are not set up or shared yet. <button className="quiet" onClick={() => void shareKeysNow()}>Set up keys (confirm with {auth.sso ? "KySignOn" : "your password"})</button></p>}
+              {!queueMode && keyDeferred && <p className="workspace-kind" role="status">This notebook's keys are not set up or shared yet. <button className="quiet" onClick={() => void shareKeysNow()}>Set up keys (confirm with {auth.sso ? `${names.account}` : "your password"})</button></p>}
               {resetUnfinished && <div className="conflict-banner" role="status">{RESET_UNFINISHED} <button className="secondary" onClick={() => { if (confirm(FORGET_DEVICE)) onForgetDevice?.(); }}>Forget this device</button></div>}
               {identityState === "link" && !resetUnfinished && <div className="conflict-banner" role="status">This browser does not hold your encryption key, so your notebooks are read-only here. <button className="secondary" onClick={() => openSettings("devices")}>Link this browser</button></div>}
               {auth.sso && identityState === "create" && <div className="conflict-banner" role="status">Set up your encryption key so you can write in your notebooks and team owners can share theirs with you. <button className="secondary" onClick={() => void setUpSSOIdentity(false)}>Set up encryption key</button></div>}
@@ -3766,7 +3767,7 @@ function SettingsView({
       <header className="ky-page-head">
         <div>
           <h1 id="settings-heading" className="ky-page-title">Settings</h1>
-          <p className="ky-page-lede">Your account, the browsers linked to it, how KyNotes looks, and your reminders and keys.</p>
+          <p className="ky-page-lede">Your account, the browsers linked to it, how {names.notes} looks, and your reminders and keys.</p>
         </div>
       </header>
       <nav className="ky-settings-tabs" aria-label="Settings sections">
@@ -3834,7 +3835,7 @@ function SettingsView({
 
 // An invitation link opens the app at #/invite/…: keep it in this tab for after sign-in, out of the address bar.
 takeInviteLink(location, history, sessionStore());
-watchForUpdate({ name: "KyNotes" });
+watchForUpdate({ name: names.notes });
 createRoot(document.getElementById("root")!).render(
   hasWebCrypto() ? <React.StrictMode><App /></React.StrictMode> : <p role="alert">{NEEDS_HTTPS}</p>,
 );

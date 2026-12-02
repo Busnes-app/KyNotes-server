@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- Multi-tenant mode: saves no longer fail with 413 `quota_exceeded` while an organisation's storage grant renews. Self-hosted installs are unaffected.
+- The web app shows as **Krotri Notes** (ky-ui 0.15.0 brand config): the page title, install name ("Notes" under the phone icon), sidebar, sign-in, About, reminders, push notifications and the web copy. Single sign-on is named Krotri Account in place of KySignOn and KyIdentity. About's "Developed by Busnes.app" becomes the brand line "Built on Ky Technologies.". A downloaded backup is now named `Krotri Notes.kycap` (same format) and a saved recovery code file starts "Krotri Notes recovery code". The page title and install names are set at build from ky-ui's generated `brand-build.json`. Server error text, env vars, the image, storage keys and the backup capsule identity stay KyNotes. CI runs ky-ui's `check-brand.mjs` on `web/`.
 
-- Self-hosted browser sign-in reads email domains from KyIdentity and keeps the password form and single sign-on button when the list is empty or unavailable. Existing installs need no new setting. `KYNOTES_SSO_EMAIL_DOMAINS` remains an explicit override. Hosted browsers still go straight to Zentri Account.
+- Self-hosted browser sign-in reads email domains from KyIdentity and keeps the password form and single sign-on button when the list is empty or unavailable. Existing installs need no new setting. `KYNOTES_SSO_EMAIL_DOMAINS` remains an explicit override. Hosted browsers still go straight to Krotri Account.
+
+- Multi-tenant mode: saves no longer fail with 413 `quota_exceeded` while an organisation's storage grant renews. Self-hosted installs are unaffected.
 
 - `KY_CELLS` is refused at startup in single-tenant mode, like the other multi-tenant settings. It lists the cells a multi-tenant deployment serves. Self-hosted installs need no change.
 

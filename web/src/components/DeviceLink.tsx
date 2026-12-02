@@ -4,6 +4,7 @@ import type { HeldIdentity, IdentityStore } from "../identity";
 import { approveLink, claimLink, confirmTypedCode, endLink, awaitLinkBundle, keepClaim, finishNewcomerLink, LinkEndedError, linkRefusal, LinkTamperedError, OTHER_COPY, otherCopyHeld, revealedLink, startNewcomerLink, type ApproverLink, type NewcomerLink } from "../linkFlow";
 import { confirmCheckCode, type CheckCodeConfirmation } from "../linking";
 import { collectLinkBundle } from "../outbound";
+import { names } from "../brand";
 
 /** The six characters people match to pick the right request on the trusted browser; identification only. */
 export const linkCodeOf = (id: string) => id.slice(-6).toUpperCase();
@@ -24,7 +25,7 @@ export function LinkStatus({ status, set }: { status?: Status; set: (next?: Stat
   return (
     <p role="status" className="link-status">
       {status.message}
-      {cancel && <> <button className="quiet" onClick={() => void cancel().then(() => set(undefined), (error) => set(linkRefusal(error)))}>Cancel the KySignOn confirmation</button></>}
+      {cancel && <> <button className="quiet" onClick={() => void cancel().then(() => set(undefined), (error) => set(linkRefusal(error)))}>Cancel the {names.account} confirmation</button></>}
     </p>
   );
 }
@@ -112,7 +113,7 @@ export function LinkThisBrowser({ userID, canKeep, store, onLinked }: { userID: 
       <h2>Link this browser</h2>
       {!link && (
         <>
-          <p className="config-muted">This browser does not hold your encryption key, so it cannot open team notebooks. A browser where you already use KyNotes can send it here; KyNotes only relays it encrypted.</p>
+          <p className="config-muted">This browser does not hold your encryption key, so it cannot open team notebooks. A browser where you already use {names.notes} can send it here; {names.notes} only relays it encrypted.</p>
           <button onClick={() => void begin()}>Link this browser</button>
         </>
       )}

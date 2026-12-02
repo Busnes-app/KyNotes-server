@@ -139,7 +139,7 @@ export async function adminConsole(page: Page) {
   await page.goto("/");
   const required = await page.evaluate(async () => ((await (await fetch("/api/v1/setup")).json()) as { setupRequired: boolean }).setupRequired);
   if (required) {
-    await shoot("admin-separation", page, "setup", "first-run", page.getByRole("button", { name: "Initialize KyNotes" }));
+    await shoot("admin-separation", page, "setup", "first-run", page.getByRole("button", { name: "Initialize Krotri Notes" }));
     await page.getByLabel("Setup token").fill(SETUP_TOKEN);
     await page.getByLabel("Administrator username").fill(ADMIN.username);
     await page.getByLabel("Administrator password", { exact: true }).fill(ADMIN.password);
@@ -147,7 +147,7 @@ export async function adminConsole(page: Page) {
     await page.getByLabel("Everyday username").fill(OWNER.username);
     await page.getByLabel("Everyday password", { exact: true }).fill(OWNER.password);
     await page.getByLabel("Confirm everyday password").fill(OWNER.password);
-    await page.getByRole("button", { name: "Initialize KyNotes" }).click();
+    await page.getByRole("button", { name: "Initialize Krotri Notes" }).click();
   } else {
     await page.getByLabel("Username").fill(ADMIN.username);
     await page.getByLabel("Password", { exact: true }).fill(ADMIN.password);

@@ -380,13 +380,13 @@ describe("link refusals", () => {
   afterEach(() => { vi.unstubAllGlobals(); });
   const refused = (code: string, challenge?: string) => new APIRequestError("refused", { error: { code, message: "server text", challenge } }, 409);
 
-  it("offers to cancel an open KySignOn confirmation by its challenge ID", async () => {
+  it("offers to cancel an open Krotri Account confirmation by its challenge ID", async () => {
     const challenge = `rea_${"d".repeat(26)}`;
     const calls: Array<[string, RequestInit | undefined]> = [];
     vi.stubGlobal("document", { cookie: "csrf_token=t" });
     vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => { calls.push([path, init]); return new Response(null, { status: 204 }); }));
     const shown = linkRefusal(refused("step_up_pending", challenge));
-    expect(shown.message).toMatch(/KySignOn confirmation is still open/);
+    expect(shown.message).toMatch(/Krotri Account confirmation is still open/);
     await shown.cancel!();
     expect(calls).toHaveLength(1);
     expect(calls[0][0]).toBe(`/api/v1/auth/oidc/step-up/${challenge}`);
@@ -396,7 +396,7 @@ describe("link refusals", () => {
   });
 
   it("names the way out of a session that cannot link", () => {
-    expect(linkRefusal(refused("sso_sign_in_required")).message).toMatch(/^Sign in with KySignOn to continue\./);
+    expect(linkRefusal(refused("sso_sign_in_required")).message).toMatch(/^Sign in with Krotri Account to continue\./);
     expect(linkRefusal(refused("password_change_required")).message).toMatch(/administrator set.*change your password/i);
     expect(linkRefusal(refused("password_change_required")).cancel).toBeUndefined();
     expect(linkRefusal(new Error("offline")).message).toBe("offline");

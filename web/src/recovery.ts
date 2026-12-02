@@ -4,6 +4,7 @@ import { identityPublic } from "./pqIdentity";
 import { loadPQ, PQ_PRIVATE_BYTES } from "./pq";
 import { APIRequestError } from "./api";
 import { base64, deriveRecoveryKEK, fromBase64, sha256, type LoginKeys } from "./crypto";
+import { names } from "./brand";
 import { DEVICE_ONLY_WRAP, type HeldIdentity, type IdentityStore, type PublicIdentity } from "./identity";
 import { linkRefusal, LinkStorageError, OTHER_COPY } from "./linkFlow";
 import { publicKeyBytes } from "./pins";
@@ -145,7 +146,7 @@ export type RecoveryAPI = {
 export const CONFIRM_FIRST = "Type the asked group of your saved recovery code first.";
 export const RECOVERY_MOVED = "Your recovery code was changed in another tab or browser, so this one was not saved. Make a new code here only if you no longer have that one.";
 export const RECOVERY_STALE = "The server's recovery copy is not for your account's current key. Reload and try again.";
-export const RECOVERY_NEWER = "This recovery code was saved by a newer version of KyNotes. Update this browser's page and try again.";
+export const RECOVERY_NEWER = `This recovery code was saved by a newer version of ${names.notes}. Update this browser's page and try again.`;
 export const RECOVERY_RATE_LIMITED = "Too many attempts. Wait a few minutes and try again.";
 /** The action RecoveryCode.tsx names for the self-service reset; its rate limit is per day. */
 export const RESET_ACTION = "reset your encryption key";
@@ -333,7 +334,7 @@ export async function resetIdentity(api: Pick<RecoveryAPI, "replaceIdentity" | "
 export function recoveryRefusal(error: unknown, action: string): { message: string; cancel?: () => Promise<void> } {
   if (error instanceof APIRequestError) {
     if (error.status === 429 || error.code === "rate_limited") return { message: action === RESET_ACTION ? RESET_RATE_LIMITED : RECOVERY_RATE_LIMITED };
-    if (error.code === "sso_step_up_required") return { message: `Confirm with KySignOn to ${action}. The confirmation window did not finish; allow pop-ups for this site and try again.` };
+    if (error.code === "sso_step_up_required") return { message: `Confirm with ${names.account} to ${action}. The confirmation window did not finish; allow pop-ups for this site and try again.` };
     if (error.code === "step_up_required") return { message: `Confirm your password to ${action}.` };
     if (error.code === "already_exists") return { message: "Your encryption key changed in another tab or browser. Reload and check before trying again." };
     if (error.code === "identity_exists") return { message: "Start the reset again: a new key is needed." };
@@ -341,7 +342,7 @@ export function recoveryRefusal(error: unknown, action: string): { message: stri
     if (error.code === "step_up_pending" || error.code === "sso_sign_in_required" || error.code === "password_change_required") return linkRefusal(error, action);
     return { message: `Could not ${action}. Try again.` };
   }
-  if (error instanceof TypeError) return { message: `Could not reach KyNotes to ${action}. Check the connection and try again.` };
+  if (error instanceof TypeError) return { message: `Could not reach ${names.notes} to ${action}. Check the connection and try again.` };
   if (!(error instanceof Error)) return { message: `Could not ${action}.` };
   return { message: error.message };
 }

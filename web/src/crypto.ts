@@ -1,6 +1,7 @@
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { parseObjectPayload, type Legacy, type ObjectPayload } from "./pages";
+import { names } from "./brand";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -9,7 +10,7 @@ export { sha256 };
 /** HKDF-SHA256 (RFC 5869), synchronous for derivations that cannot await WebCrypto. */
 export const hkdfSha256 = (ikm: Uint8Array, length: number, salt: Uint8Array, info: Uint8Array) => hkdf(sha256, ikm, salt, info, length);
 
-export const NEEDS_HTTPS = "KyNotes needs a secure connection. Open it over HTTPS, or on localhost.";
+export const NEEDS_HTTPS = `${names.notes} needs a secure connection. Open it over HTTPS, or on localhost.`;
 /** WebCrypto exists only in secure contexts (HTTPS, localhost); there is no fallback. */
 export const hasWebCrypto = () => typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function" && typeof crypto.subtle?.importKey === "function";
 function subtle(): SubtleCrypto {
