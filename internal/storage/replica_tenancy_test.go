@@ -93,21 +93,14 @@ func TestReplicaOpenRefusesMismatchedTargetBeforePendingMigration(t *testing.T) 
 	if err := st.DB().QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
 		t.Fatal(err)
 	}
-	// Roll back migration 0036 so a real pending migration exists on this target.
-	rollback0036 := `
-		DROP TRIGGER IF EXISTS replica_presence_org_match ON replica_presence;
-		DROP FUNCTION IF EXISTS replica_presence_org_match();
-		DROP TRIGGER IF EXISTS reminders_release_claim ON reminders;
-		DROP FUNCTION IF EXISTS reminder_release_claim();
-		ALTER TABLE reminders DROP COLUMN IF EXISTS claim_token;
-		ALTER TABLE reminders DROP COLUMN IF EXISTS claimed_until;
-		DROP TABLE IF EXISTS replica_presence;
-		DROP TABLE IF EXISTS replica_lockouts;
-		DROP TABLE IF EXISTS replica_rates;
-		DROP TABLE IF EXISTS replica_logins;
-		DELETE FROM schema_migrations WHERE version >= 36;
-	`
-	if _, err := st.DB().Exec(rollback0036); err != nil {
+	// Leave the existing target one migration behind.
+	if _, err := st.DB().Exec(`
+		DROP FUNCTION dirty_org_usage() CASCADE;
+		DROP FUNCTION dirty_org_report() CASCADE;
+		DROP FUNCTION dirty_org_status_report() CASCADE;
+		ALTER TABLE org_usage DROP COLUMN report_after;
+		DELETE FROM schema_migrations WHERE version = 37;
+	`); err != nil {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(os.Getenv("KYNOTES_TEST_DATABASE_URL"))
@@ -124,17 +117,17 @@ func TestReplicaOpenRefusesMismatchedTargetBeforePendingMigration(t *testing.T) 
 		if err := st.DB().QueryRow(`SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&ver); err != nil {
 			t.Fatal(err)
 		}
-		var hasReplicaLogins bool
-		if err := st.DB().QueryRow(`SELECT to_regclass('replica_logins') IS NOT NULL`).Scan(&hasReplicaLogins); err != nil {
+		var hasDueIndex bool
+		if err := st.DB().QueryRow(`SELECT to_regclass('org_usage_report_due') IS NOT NULL`).Scan(&hasDueIndex); err != nil {
 			t.Fatal(err)
 		}
-		if ver != 35 || hasReplicaLogins {
-			t.Fatalf("%s mutated schema before refusal: version=%d hasReplicaLogins=%v", label, ver, hasReplicaLogins)
+		if ver != 36 || hasDueIndex {
+			t.Fatalf("%s mutated schema before refusal: version=%d hasDueIndex=%v", label, ver, hasDueIndex)
 		}
 	}
 
 	want := Tenancy{Mode: "multi", StaffOrg: "org_staff", Region: "local"}
-	// Case 1: existing single-mode database with pending migration 0036.
+	// Case 1: existing single-mode database with pending migration 0037.
 	if s, err := OpenPostgresReplica(context.Background(), u.String(), want, []string{"local"}); err == nil {
 		s.Close()
 		t.Fatal("single-mode database accepted by replica open")
@@ -156,7 +149,7 @@ func TestReplicaOpenRefusesMismatchedTargetBeforePendingMigration(t *testing.T) 
 	}
 	assertUntouched("mismatched multi-mode target")
 
-	// Case 3: matching multi-mode binding succeeds and applies pending migration 0036.
+	// Case 3: matching multi-mode binding succeeds and applies pending migration 0037.
 	matched := Tenancy{Mode: "multi", StaffOrg: "org_other", Region: "eu"}
 	replica, err := OpenPostgresReplica(context.Background(), u.String(), matched, []string{"eu"})
 	if err != nil {
@@ -164,7 +157,7 @@ func TestReplicaOpenRefusesMismatchedTargetBeforePendingMigration(t *testing.T) 
 	}
 	defer replica.Close()
 	var ver int
-	if err := replica.DB().QueryRow(`SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&ver); err != nil || ver < 36 {
+	if err := replica.DB().QueryRow(`SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&ver); err != nil || ver < 37 {
 		t.Fatalf("matching target did not migrate: ver=%d err=%v", ver, err)
 	}
 }
