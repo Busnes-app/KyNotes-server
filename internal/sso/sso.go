@@ -40,6 +40,9 @@ type Store struct {
 	discoveryMu        sync.Mutex
 	logoutDiscoveryAt  time.Time
 	logoutDiscoveryKey string
+	startDiscoveryMu   sync.Mutex
+	startAuthorizeURL  string
+	startDiscoveryTill time.Time
 	db                 *sql.DB
 	cached             SSOSettings
 	fixed              bool
@@ -236,6 +239,34 @@ func DiscoverEndpoints(ctx context.Context, issuerURL string) (*DiscoveryDoc, er
 		}
 	}
 	return &doc, nil
+}
+
+// LoginAuthorizationEndpoint caches only the start redirect of a fixed replica.
+// Callback and logout discovery must not rely on the cached redirect endpoint.
+func (s *Store) LoginAuthorizationEndpoint(ctx context.Context, issuer string) (string, error) {
+	if !s.fixed || issuer != s.cached.IssuerURL {
+		doc, err := DiscoverEndpoints(ctx, issuer)
+		if err != nil {
+			return "", err
+		}
+		return doc.AuthorizationEndpoint, nil
+	}
+
+	s.startDiscoveryMu.Lock()
+	defer s.startDiscoveryMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if time.Now().Before(s.startDiscoveryTill) {
+		return s.startAuthorizeURL, nil
+	}
+	doc, err := DiscoverEndpoints(ctx, issuer)
+	if err != nil {
+		return "", err
+	}
+	s.startAuthorizeURL = doc.AuthorizationEndpoint
+	s.startDiscoveryTill = time.Now().Add(time.Minute)
+	return s.startAuthorizeURL, nil
 }
 
 // GeneratePKCE creates a code_verifier and code_challenge (S256).

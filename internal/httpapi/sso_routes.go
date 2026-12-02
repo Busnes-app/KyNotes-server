@@ -243,7 +243,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			return
 		}
 
-		disc, err := sso.DiscoverEndpoints(r.Context(), settings.IssuerURL)
+		endpoint, err := ssoStore.LoginAuthorizationEndpoint(r.Context(), settings.IssuerURL)
 		if err != nil {
 			writeLogged(w, r, http.StatusBadGateway, "discovery_failed", "identity provider unreachable", "sso.discovery", err)
 			return
@@ -269,7 +269,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		http.SetCookie(w, &http.Cookie{Name: ssoCookieName, Value: state, Path: "/", HttpOnly: true, Secure: !cfg.Server.DevInsecureCookies && isRequestSecure(r), SameSite: http.SameSiteLaxMode, MaxAge: 300})
 
-		authURL, err := url.Parse(disc.AuthorizationEndpoint)
+		authURL, err := url.Parse(endpoint)
 		if err != nil {
 			WriteError(w, r, http.StatusInternalServerError, "invalid_endpoint", "invalid authorization endpoint")
 			return

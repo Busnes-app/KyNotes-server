@@ -480,6 +480,8 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   the complete keyed fingerprint and a bucket store-ID/probe (under
   `<app>/cells/<recorded cell>/control/`, owner D13) before binding HTTP or workers.
   It uses fixed SSO, staff-only bootstrap, per-request org object stores and elected schedules.
+  Fixed SSO caches only the validated authorization endpoint for one minute; callback and logout
+  keep their own discovery paths. Verify `TestLoginAuthorizationDiscovery`.
   Upload and digest session locks cover remote writes and short pinned-connection claims;
   finalize replays committed results after waiting for ownership. Failure and preview SQL
   also reuse the pinned connection, so a one-connection pool cannot deadlock;
