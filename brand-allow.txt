@@ -1,0 +1,3 @@
+# Old product names that stay, each with its reason (ky-ui check-brand.mjs).
+web/vite\.config\.ts:^const (profile|suffix) = .*"krotri"  # the build profile ID that KY_BRAND selects (ky-ui README "Brand"), not copy
+web/src/vite-env\.d\.ts:^declare const __KY_BRAND__: "ky" \| "krotri";$  # the build profile ID type, not copy

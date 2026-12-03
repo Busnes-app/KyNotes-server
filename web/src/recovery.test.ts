@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+// These assertions name the hosted (Krotri) products; brand.test.ts covers the public Ky profile.
+vi.mock("./ky-ui/brand.json", async () => ({ default: (await import("./ky-ui/brand-krotri.json")).default }));
 import { bytesToHex, hexToBytes as h } from "@noble/ciphers/utils.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import vectors from "../../testdata/protocol/recovery_vectors.json";

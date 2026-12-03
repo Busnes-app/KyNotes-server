@@ -1,16 +1,21 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import brandBuild from "./src/ky-ui/brand-build.json" with { type: "json" };
+
+// Only KY_BRAND=krotri (our private hosted build) selects Krotri; anything else is Ky (ky-ui
+// README "Brand"). The choice is made once here: the alias swaps every import of ky-ui's
+// brand.json and brand-build.json for the Krotri pair, so a build ships one profile only.
+const profile = process.env.KY_BRAND === "krotri" ? "krotri" : "ky";
+const suffix = profile === "krotri" ? "-krotri" : "";
 
 /**
- * The page title, the install names and the push title come from ky-ui's generated
- * brand-build.json, so a white-label sync (--brand-config) rebrands the static files too.
+ * The page title, the install names and the push title come from the selected generated
+ * brand-build JSON, so a white-label sync (--brand-config) rebrands the static files too.
  * Runs before kyverifyHashes, which hashes the rewritten files.
  */
-const brand = brandBuild.products.kynotes;
+const brand = JSON.parse(readFileSync(new URL(`./src/ky-ui/brand-build${suffix}.json`, import.meta.url), "utf8")).products.kynotes;
 const staticBrand = (): Plugin => ({
   name: "ky-brand",
   transformIndexHtml: (html) => html.replace(/<title>[^<]*<\/title>/, `<title>${brand.title}</title>`),
@@ -29,18 +34,20 @@ export const sri = (bytes: Buffer) => `sha384-${createHash("sha384").update(byte
  * by served path and SRI hash, the "documents" and "files" of a KyVerify release manifest. The
  * release signer adds the rest (app, sequence, CSP) and signs it.
  */
+let outDir = "dist";
 const kyverifyHashes = (): Plugin => ({
   name: "kyverify-hashes",
   apply: "build",
+  configResolved: (config) => { outDir = resolve(config.root, config.build.outDir); },
   closeBundle() {
     const out = { documents: {} as Record<string, string>, files: {} as Record<string, string> };
     const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? walk(join(dir, entry.name)) : [join(dir, entry.name)]));
-    for (const file of walk("dist").sort()) {
-      const path = `/${relative("dist", file).split("\\").join("/")}`;
+    for (const file of walk(outDir).sort()) {
+      const path = `/${relative(outDir, file).split("\\").join("/")}`;
       if (/\.html$/.test(path)) out.documents[path] = sri(readFileSync(file));
       else if (/\.(js|mjs|css|wasm|woff2?)$/.test(path)) out.files[path] = sri(readFileSync(file));
     }
-    writeFileSync("dist/kyverify-hashes.json", `${JSON.stringify(out, null, 2)}\n`);
+    writeFileSync(join(outDir, "kyverify-hashes.json"), `${JSON.stringify(out, null, 2)}\n`);
   },
 });
 
@@ -51,7 +58,8 @@ export default defineConfig(({ command, mode }) => {
   const wasm = pq("pq.wasm"), exec = pq("wasm_exec.js");
   return {
     plugins: [react(), staticBrand(), kyverifyHashes()],
-    define: { __PQ_ASSETS__: JSON.stringify(wasm && exec ? { wasm, exec } : null) },
+    define: { __PQ_ASSETS__: JSON.stringify(wasm && exec ? { wasm, exec } : null), __KY_BRAND__: JSON.stringify(profile) },
+    resolve: { alias: suffix ? [{ find: /^(.*\/ky-ui\/brand(?:-build)?)\.json$/, replacement: `$1${suffix}.json` }] : [] },
     // BlockNote's upstream locales/editor already produce ~620 KiB chunks; this
     // measured budget keeps the existing warning actionable above that baseline.
     build: { chunkSizeWarningLimit: 650 },
