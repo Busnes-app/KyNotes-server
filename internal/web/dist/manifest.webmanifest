@@ -1,6 +1,6 @@
 {
-  "name": "Krotri Notes",
-  "short_name": "Notes",
+  "name": "KyNotes",
+  "short_name": "KyNotes",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f8f6f0",

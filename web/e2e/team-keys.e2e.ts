@@ -40,7 +40,7 @@ const RESET_HELD = "This browser holds your encryption key, so you do not need a
 const RESET_CONFIRM = "Reset your encryption key? Your personal notebooks become unreadable for good, on every browser, and so does any team notebook whose keys no other owner or admin holds. Unsent edits waiting for a notebook's keys are never sent afterwards: export them first. Team owners must share each team's keys with you again, and colleagues are asked to trust your new key. Type RESET to continue.";
 const RESET_WRONG_PASSWORD = "That password is not right. Nothing was reset.";
 const RESET_DONE = "Your encryption key was reset. Team owners share their notebooks' keys with you again when they next open them.";
-const ADMIN_RESET = "Password reset. All existing sessions and paired device credentials were revoked. The account keeps its encryption key: after changing the temporary password, the user gets it back from a browser that holds it or with their recovery code (an account linked to Krotri Account gets no password copy back). With neither, they can reset it themselves, and their personal notebooks are lost. If a browser holding the key was lost or stolen, ask the user to reset their encryption key in Settings: this reset does not cut that browser off.";
+const ADMIN_RESET = "Password reset. All existing sessions and paired device credentials were revoked. The account keeps its encryption key: after changing the temporary password, the user gets it back from a browser that holds it or with their recovery code (an account linked to KyIdentity gets no password copy back). With neither, they can reset it themselves, and their personal notebooks are lost. If a browser holding the key was lost or stolen, ask the user to reset their encryption key in Settings: this reset does not cut that browser off.";
 /** On the administrator console: resets username's password to temporary (needs the users step-up). */
 async function resetPassword(admin: Person, username: string, temporary: string) {
   await adminSection(admin.page, "Users");
@@ -652,7 +652,7 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
 const LINK_BANNER = /This browser does not hold your encryption key/;
 const LINK_ENDED = "This link request ended: it was cancelled on the other browser or expired. Start again.";
 const UNCACHED = "Saved to the server, but this browser could not keep its local copy (site storage may be full or blocked).";
-const FORGET = "Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. To get the key back here, link this browser from another one or enter your recovery code (or sign in with your password, if it still unlocks your key; accounts that use Krotri Account have no password copy). Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.";
+const FORGET = "Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. To get the key back here, link this browser from another one or enter your recovery code (or sign in with your password, if it still unlocks your key; accounts that use KyIdentity have no password copy). Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.";
 const linkCode = (id: string) => id.slice(-6).toUpperCase();
 
 /** Starts a link on the newcomer's Settings card; returns the request ID the server issued. */

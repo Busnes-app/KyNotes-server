@@ -1,5 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+// These assertions name the hosted (Krotri) products; brand.test.ts covers the public Ky profile.
+vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import repoLicense from "../../../LICENSE.txt?raw";
 import mitLicenseText from "../mit.txt?raw";
 import { LicenseFooter, LicenseWindow } from "./LicenseFooter";

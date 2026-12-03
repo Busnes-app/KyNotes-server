@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- ky-ui 0.17.0: the public build shows as **KyNotes** (page title, install name, push title, Account shown as KyIdentity); only `KY_BRAND=krotri` at build (the hosted service) shows Krotri Notes. Appearance offers Busnes, Matter, Keystone, Forest, Damson and Nord; Keystone replaces Ocean and Damson replaces the Ky pair, and a saved Ocean or Ky choice moves to its replacement once. The hosted build offers Heather in place of Busnes and starts on it. Self-hosted installs need no change.
+
 - Hosted sign-in reuses the identity provider's validated redirect endpoint for up to one minute per replica. The callback still checks current provider metadata; self-hosted sign-in is unchanged.
 
 - The web app shows as **Krotri Notes** (ky-ui 0.15.0 brand config): the page title, install name ("Notes" under the phone icon), sidebar, sign-in, About, reminders, push notifications and the web copy. Single sign-on is named Krotri Account in place of KySignOn and KyIdentity. About's "Developed by Busnes.app" becomes the brand line "Built on Ky Technologies.". A downloaded backup is now named `Krotri Notes.kycap` (same format) and a saved recovery code file starts "Krotri Notes recovery code". The page title and install names are set at build from ky-ui's generated `brand-build.json`. Server error text, env vars, the image, storage keys and the backup capsule identity stay KyNotes. CI runs ky-ui's `check-brand.mjs` on `web/`.

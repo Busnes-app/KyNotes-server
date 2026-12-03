@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+// These assertions name the hosted (Krotri) products; brand.test.ts covers the public Ky profile.
+vi.mock("./ky-ui/brand.json", async () => ({ default: (await import("./ky-ui/brand-krotri.json")).default }));
 import { actionFetch } from "./api";
 import { confirmSSOAction } from "./reauth";
 vi.mock("./reauth", () => ({ confirmSSOAction: vi.fn() }));
