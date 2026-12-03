@@ -425,8 +425,12 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   instead of wiping it, rejects redirects and
   malformed replies, and treats stale responses as sequence resync only. Unchanged usage skips
   renewal until half TTL only while the ceiling exceeds all charged bytes (including pending
-  reservations); exhausted grants retry once per minute, including after an org resumes. Verify `TestOrgUsage*`,
-  `TestPool*`, `TestReport*`, `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.
+  reservations); exhausted grants retry once per minute, including after an org resumes. PostgreSQL's
+  elected reporter selects due orgs by `org_usage.report_after`; migration 0037 invalidates that hint
+  in the same transaction as charge, grant or org-state changes. Keep the next upload/share expiry
+  in the schedule even without a write; the worker reconciles on startup and every ten minutes.
+  The hint only selects work, never admits growth. Verify `TestOrgUsage*`, `TestPool*`, `TestReport*`,
+  `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.
 
 - Tenancy PR 5a-1: PostgreSQL `replica_logins`, `replica_rates`, `replica_lockouts` and
   `replica_presence` hold cross-replica security/presence state only in recorded multi mode;

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,9 +29,10 @@ const (
 // Reporter renews org grants on the elected worker. Call each second: ordinary changes report
 // at most once per minute; half-consumed grants and lower usage report at the next call.
 type Reporter struct {
-	DB  *sql.DB
-	Dir suitedir.Client
-	now func() time.Time
+	DB          *sql.DB
+	Dir         suitedir.Client
+	now         func() time.Time
+	reconcileAt time.Time
 }
 
 type storageReport struct {
@@ -64,9 +66,19 @@ func (r *Reporter) Report(ctx context.Context) error {
 	if err != nil || !tenancy.Multi() {
 		return err
 	}
-	// Keep stopped orgs with an old grant so their next report releases it. No customer data is
-	// served here; suspended orgs' retained bytes still count in KyIdentity.
-	rows, err := r.DB.QueryContext(ctx, `SELECT o.id FROM orgs o LEFT JOIN org_pool p ON p.org_id=o.id WHERE `+storage.InServedCell("o")+` AND o.id<>? AND ((o.status='active' AND o.enabled=1) OR p.org_id IS NOT NULL) ORDER BY o.id`, tenancy.StaffOrg)
+	// Keep stopped orgs with an old grant so their next report releases it.
+	query := `SELECT o.id FROM orgs o LEFT JOIN org_pool p ON p.org_id=o.id WHERE ` + storage.InServedCell("o") + ` AND o.id<>? AND ((o.status='active' AND o.enabled=1) OR p.org_id IS NOT NULL)`
+	args := []any{tenancy.StaffOrg}
+	if storage.IsPostgres(r.DB) {
+		now := r.clock()
+		if now.Before(r.reconcileAt) {
+			query += ` AND o.id IN (SELECT org_id FROM org_usage WHERE report_after<=?)`
+			args = append(args, now.UnixMicro())
+		} else {
+			r.reconcileAt = now.Add(10 * time.Minute)
+		}
+	}
+	rows, err := r.DB.QueryContext(ctx, query+` ORDER BY o.id`, args...)
 	if err != nil {
 		return err
 	}
@@ -120,6 +132,7 @@ func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool
 		return rep, false, err
 	}
 	defer tx.Rollback()
+	pg := storage.IsPostgres(r.DB)
 	var reported, ceiling, pool int64
 	var expires, attempted string
 	err = tx.QueryRowContext(ctx, `SELECT reported_bytes,ceiling_bytes,pool_bytes,expires_at,attempted_at FROM org_pool WHERE org_id=?`, org).Scan(&reported, &ceiling, &pool, &expires, &attempted)
@@ -131,32 +144,38 @@ func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool
 	if err := tx.QueryRowContext(ctx, `SELECT status='active' AND enabled=1 FROM orgs WHERE id=?`, org).Scan(&serving); err != nil {
 		return rep, false, err
 	}
-	used, err := storage.OrgChargedBytes(r.DB, tx, org, "")
+	now := r.clock()
+	used, err := storage.OrgChargedBytesAt(r.DB, tx, org, "", now)
 	if err != nil {
 		return rep, false, err
 	}
 	if used < 0 || used > maxPoolBytes {
 		return rep, false, errors.New("storage pool: usage outside wire limit")
 	}
-	now := r.clock()
 	until, _ := time.Parse(time.RFC3339Nano, expires)
 	tried, _ := time.Parse(time.RFC3339Nano, attempted)
+	retryAt, renewAt := tried.Add(time.Minute), until.Add(-450*time.Second)
 	halfSpent := ceiling > reported && used > reported && used-reported >= (ceiling-reported+1)/2
+	var next int64
 	if !fresh {
-		if !serving && used == reported && ceiling == 0 {
-			return rep, false, nil
-		}
+		switch {
+		case !serving && used == reported && ceiling == 0:
+			next = math.MaxInt64
+		// Only usable headroom earns the unchanged-usage shortcut.
+		case serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
+			next = max(retryAt.UnixMicro(), renewAt.UnixMicro())
 		// Retry failures and zero grants once per minute. A lower figure is reported immediately.
-		if used >= reported && now.Before(tried.Add(time.Minute)) && !halfSpent {
-			return rep, false, nil
-		}
-		// Only usable headroom earns the unchanged-usage shortcut. Charged bytes include
-		// pending reservations, so a positive ceiling can still be exhausted.
-		if serving && ceiling > used && used == reported && now.Before(until.Add(-450*time.Second)) {
-			return rep, false, nil
+		case used >= reported && now.Before(retryAt) && !halfSpent:
+			next = retryAt.UnixMicro()
 		}
 	}
-	if storage.IsPostgres(r.DB) {
+	if next != 0 {
+		if !pg {
+			return rep, false, nil
+		}
+		return rep, false, deferReport(ctx, tx, org, now, next)
+	}
+	if pg {
 		// Nontransactional sequence survives rollback. N3 serializes allocation and resync, including
 		// after a restored database has received a higher seq in a stale response.
 		if err := tx.QueryRowContext(ctx, `SELECT nextval('org_storage_report_seq')`).Scan(&rep.Seq); err != nil {
@@ -192,6 +211,25 @@ func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool
 		return rep, false, err
 	}
 	return rep, true, tx.Commit()
+}
+
+// The org writer lock covers both the usage snapshot and the new hint. Expiry can
+// change the charge without a write, so wake for the next live reservation or link.
+func deferReport(ctx context.Context, tx *sql.Tx, org string, now time.Time, next int64) error {
+	cutoff := now.UTC().Format(time.RFC3339)
+	var expiry sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT LEAST(
+	 (SELECT MIN(expires_at) FROM upload_sessions WHERE org_id=? AND status='pending' AND expires_at>?),
+	 (SELECT MIN(expires_at) FROM sealed_share_links WHERE org_id=? AND revoked_at='' AND expires_at>?))`, org, cutoff, org, cutoff).Scan(&expiry); err != nil {
+		return err
+	}
+	if at, err := time.Parse(time.RFC3339Nano, expiry.String); err == nil {
+		next = min(next, at.UnixMicro())
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE org_usage SET report_after=?1 WHERE org_id=?2 AND report_after<>?1`, next, org); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 var errAnswer = errors.New("storage pool: the answer does not match the reports")

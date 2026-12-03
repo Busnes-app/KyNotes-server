@@ -16,6 +16,10 @@ type rowQuerier interface {
 // charged until reclaimed, even when their notebook is deleted. A preview names its blob by org
 // and digest: the same ciphertext in two orgs is two blobs (N8).
 func ChargedBytes(q rowQuerier, scope, key, skip string) (int64, error) {
+	return chargedBytesAt(q, scope, key, skip, time.Now())
+}
+
+func chargedBytesAt(q rowQuerier, scope, key, skip string, at time.Time) (int64, error) {
 	var used int64
 	err := q.QueryRow(`SELECT
  (SELECT COALESCE(SUM(v.ciphertext_bytes),0) FROM object_versions v JOIN objects o ON o.id=v.object_id WHERE o.container_id IN (`+scope+`))
@@ -23,28 +27,34 @@ func ChargedBytes(q rowQuerier, scope, key, skip string) (int64, error) {
 +(SELECT COALESCE(SUM(length(body_ciphertext)),0) FROM comments WHERE deleted_at='' AND container_id IN (`+scope+`))
 +(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM attachments WHERE deleted_at='' AND container_id IN (`+scope+`))
 +(SELECT COALESCE(SUM(declared_bytes),0) FROM upload_sessions WHERE status='pending' AND expires_at>?2 AND id<>?3 AND container_id IN (`+scope+`))
-+(SELECT COALESCE(SUM(b.size_bytes),0) FROM blobs b WHERE (b.org_id,b.digest) IN (SELECT s.org_id,s.finalized_digest FROM upload_sessions s WHERE s.kind='preview' AND s.finalized_digest<>'' AND s.container_id IN (SELECT id FROM containers WHERE deleted_at='') AND s.container_id IN (`+scope+`)))`, key, time.Now().UTC().Format(time.RFC3339), skip).Scan(&used)
++(SELECT COALESCE(SUM(b.size_bytes),0) FROM blobs b WHERE (b.org_id,b.digest) IN (SELECT s.org_id,s.finalized_digest FROM upload_sessions s WHERE s.kind='preview' AND s.finalized_digest<>'' AND s.container_id IN (SELECT id FROM containers WHERE deleted_at='') AND s.container_id IN (`+scope+`)))`, key, at.UTC().Format(time.RFC3339), skip).Scan(&used)
 	return used, err
 }
 
 // OrgChargedBytes is the org's figure for its storage pool (tenancy N10): its notebooks'
 // charged bytes plus its live sealed share links.
 func OrgChargedBytes(db *sql.DB, q rowQuerier, org, skip string) (int64, error) {
+	return OrgChargedBytesAt(db, q, org, skip, time.Now())
+}
+
+// OrgChargedBytesAt uses the same cutoff for every time-limited charge in a snapshot.
+func OrgChargedBytesAt(db *sql.DB, q rowQuerier, org, skip string, at time.Time) (int64, error) {
+	cutoff := at.UTC().Format(time.RFC3339)
 	var used int64
 	var err error
 	if IsPostgres(db) {
 		err = q.QueryRow(`SELECT COALESCE((SELECT bytes FROM org_usage WHERE org_id=?1),0)
  +(SELECT COALESCE(SUM(declared_bytes),0) FROM upload_sessions WHERE org_id=?1 AND status='pending' AND expires_at>?2 AND id<>?3)
  +(SELECT COALESCE(SUM(b.size_bytes),0) FROM blobs b WHERE b.org_id=?1 AND b.digest IN
-   (SELECT s.finalized_digest FROM upload_sessions s JOIN containers c ON c.id=s.container_id WHERE s.org_id=?1 AND s.kind='preview' AND s.finalized_digest<>'' AND c.deleted_at=''))`, org, time.Now().UTC().Format(time.RFC3339), skip).Scan(&used)
+   (SELECT s.finalized_digest FROM upload_sessions s JOIN containers c ON c.id=s.container_id WHERE s.org_id=?1 AND s.kind='preview' AND s.finalized_digest<>'' AND c.deleted_at=''))`, org, cutoff, skip).Scan(&used)
 	} else {
-		used, err = ChargedBytes(q, `SELECT id FROM containers WHERE org_id=?1`, org, skip)
+		used, err = chargedBytesAt(q, `SELECT id FROM containers WHERE org_id=?1`, org, skip, at)
 	}
 	if err != nil {
 		return 0, err
 	}
 	var links int64
-	err = q.QueryRow(`SELECT COALESCE(SUM(length(ciphertext)),0) FROM sealed_share_links WHERE org_id=? AND revoked_at='' AND expires_at>?`, org, time.Now().UTC().Format(time.RFC3339)).Scan(&links)
+	err = q.QueryRow(`SELECT COALESCE(SUM(length(ciphertext)),0) FROM sealed_share_links WHERE org_id=? AND revoked_at='' AND expires_at>?`, org, cutoff).Scan(&links)
 	return used + links, err
 }
 

@@ -1653,8 +1653,14 @@ multi startup or complete the native backup/object/runtime prerequisites.
   of32 P-256 private-key bytes. `replicaFields` enumerates shared security/config/key identities;
   object credentials and per-host bind/proxy/backup path/keep/log settings stay excluded.
 - `runReplicaSchedules` prepares one elected app pass: minute org/lifecycle/state/reminder/
-  backup attempts, configured GC and per-tick pool reporting. GC/PG-backup callbacks are bound
-  only when their real adapters exist. Failed attempts wait their cadence; cancelled jobs stop.
+  backup attempts, configured GC and a per-tick lookup of due pool reports. PostgreSQL migration
+  0037 records when each org next needs a byte snapshot. Charge and grant writes invalidate the
+  hint in the same transaction, and the worker also checks when pending uploads or sealed links
+  expire without a write. Under normal worker progress, drops and half-spent grants still get
+  the next tick, ordinary growth keeps the one-minute cadence and unchanged usable grants renew
+  at half their 900-second TTL. Startup and ten-minute reconciliation recheck all eligible orgs.
+  GC/PG-backup callbacks are bound only when their real adapters exist. Failed attempts wait their
+  cadence; cancelled jobs stop.
 - `drainReplica` follows the pattern's readiness/cancel, five-second proxy delay, five-second
   HTTP drain and ten-second job drain. Single-mode loops and shutdown are unchanged.
 - Restore fencing retains permanent store identity and drops obsolete probe pointers as well
