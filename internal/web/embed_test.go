@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -45,7 +46,7 @@ func TestHandlerServesAppAndSPAPaths(t *testing.T) {
 	asset := ""
 	_ = fs.WalkDir(dist, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err == nil && !entry.IsDir() && strings.HasSuffix(path, ".js") {
-			asset = "/" + strings.TrimPrefix(path, "dist/")
+			asset = "/" + strings.TrimPrefix(path, distDir+"/")
 		}
 		return nil
 	})
@@ -77,5 +78,20 @@ func TestHandlerSetsExactCSP(t *testing.T) {
 	Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/", nil))
 	if got := res.Header().Get("Content-Security-Policy"); got != want {
 		t.Fatalf("CSP = %q, want %q", got, want)
+	}
+}
+
+// servedBrand checks that the served page title, install name and push title are the build's
+// brand and never the other one (embed_public.go: Ky; embed_hosted.go: Krotri).
+func servedBrand(t *testing.T, want, foreign string) {
+	t.Helper()
+	marks := map[string]string{"/": "<title>%s</title>", "/manifest.webmanifest": `"name": "%s"`, "/sw.js": `showNotification("%s"`}
+	for path, mark := range marks {
+		res := httptest.NewRecorder()
+		Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+		body := res.Body.String()
+		if !strings.Contains(body, fmt.Sprintf(mark, want)) || strings.Contains(body, fmt.Sprintf(mark, foreign)) {
+			t.Errorf("%s: want %q, got:\n%s", path, fmt.Sprintf(mark, want), body)
+		}
 	}
 }
