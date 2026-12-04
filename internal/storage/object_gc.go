@@ -38,19 +38,102 @@ func BlobLockName(org, digest string) string { return "blob/" + org + "/" + dige
 // UploadLockName is shared by object upload requests and the orphan sweep.
 func UploadLockName(org, id string) string { return "upload/" + org + "/" + id }
 
-// RunObjectGC is RunGC's blob sweep for multi mode, where blobs live in object storage keyed
-// by org. Each blob is re-checked and its rows deleted under its session lock, committed, and
-// only then is the object deleted, still under the lock. A delete that fails after the commit
-// leaves an object with no row; that costs storage only.
+// objectGCCursor is the server_settings row of a pass in progress: the last org it finished.
+const objectGCCursor = "object_gc_cursor"
+
+// RunObjectGC runs one whole pass of RunObjectGCSlice, for callers with no schedule to yield to.
 func RunObjectGC(ctx context.Context, db *sql.DB, stores ObjectStores, now time.Time, retention time.Duration) (int, error) {
+	total := 0
+	var errs error
+	for {
+		n, more, err := RunObjectGCSlice(ctx, db, stores, now, retention, time.Time{})
+		total, errs = total+n, errors.Join(errs, err)
+		if !more || ctx.Err() != nil {
+			return total, errs
+		}
+	}
+}
+
+// RunObjectGCSlice is RunGC's blob sweep for multi mode, where blobs live in object storage
+// keyed by org. A pass starts by deleting up to objectGCBatch due blobs: each is re-checked and
+// its rows deleted under its session lock, committed, and only then is the object deleted,
+// still under the lock. A delete that fails after the commit leaves an object with no row; that
+// costs storage only. The pass then walks the orgs in ID order, marking and unmarking each org's
+// blobs under its own write lock and sweeping its orphans. The slice stops after the first org
+// that ends past until (zero: no limit) or at objectGCBatch orphan deletions; the cursor row
+// resumes the pass on the next slice, on any replica. more reports an unfinished pass.
+func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now time.Time, retention time.Duration, until time.Time) (deleted int, more bool, err error) {
 	tenancy, err := TenancyOfContext(ctx, db)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if !tenancy.Multi() || !IsPostgres(db) {
-		return 0, errors.New("object gc: multi mode on PostgreSQL only")
+		return 0, false, errors.New("object gc: multi mode on PostgreSQL only")
 	}
-	cut := now.Add(-retention).UTC().Format(time.RFC3339)
+	var cursor string
+	var errs error
+	switch err := db.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, objectGCCursor).Scan(&cursor); {
+	case errors.Is(err, sql.ErrNoRows):
+		deleted, errs = sweepDueBlobs(ctx, db, stores, now.Add(-retention).UTC().Format(time.RFC3339))
+		if err := saveGCCursor(ctx, db, ""); err != nil {
+			return deleted, false, errors.Join(errs, err)
+		}
+	case err != nil:
+		return 0, false, err
+	}
+	var dbNow int64
+	if err := db.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&dbNow); err != nil {
+		return deleted, true, errors.Join(errs, err)
+	}
+	orgs, err := idList(ctx, db, `SELECT id FROM orgs WHERE id>? UNION SELECT org_id FROM blobs WHERE org_id>? ORDER BY 1`, cursor, cursor)
+	if err != nil {
+		return deleted, true, errors.Join(errs, err)
+	}
+	mark, cutoff, orphans := now.UTC().Format(time.RFC3339), time.Unix(dbNow, 0).Add(-orphanAge), 0
+	for i, org := range orgs {
+		if i > 0 && !until.IsZero() && time.Now().After(until) {
+			return deleted, true, errs
+		}
+		n, done, err := sweepOrg(ctx, db, stores, org, mark, cutoff, objectGCBatch-orphans, until)
+		deleted, orphans = deleted+n, orphans+n
+		if ctx.Err() != nil {
+			return deleted, true, errors.Join(errs, ctx.Err())
+		}
+		errs = errors.Join(errs, err) // a failing org waits for the next pass, not the others
+		if !done {
+			return deleted, true, errs
+		}
+		if err := saveGCCursor(ctx, db, org); err != nil {
+			return deleted, true, errors.Join(errs, err)
+		}
+	}
+	_, err = db.ExecContext(AtomicWrite(ctx), `DELETE FROM server_settings WHERE key=?`, objectGCCursor)
+	return deleted, false, errors.Join(errs, err)
+}
+
+func saveGCCursor(ctx context.Context, db *sql.DB, org string) error {
+	_, err := db.ExecContext(AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,'') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, objectGCCursor, org)
+	return err
+}
+
+func idList(ctx context.Context, db *sql.DB, q string, args ...any) ([]string, error) {
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func sweepDueBlobs(ctx context.Context, db *sql.DB, stores ObjectStores, cut string) (int, error) {
 	rows, err := db.QueryContext(ctx, `SELECT org_id,digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` ORDER BY unreferenced_since,org_id,digest LIMIT ?`, cut, objectGCBatch)
 	if err != nil {
 		return 0, err
@@ -78,88 +161,114 @@ func RunObjectGC(ctx context.Context, db *sql.DB, stores ObjectStores, now time.
 		}
 		sweepErr = errors.Join(sweepErr, err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE blobs AS b SET unreferenced_since='' WHERE unreferenced_since!='' AND NOT (`+orgUnreferenced+`)`); err != nil {
-		return deleted, errors.Join(sweepErr, err)
+	return deleted, sweepErr
+}
+
+// sweepOrg marks one org's newly unreferenced blobs and clears marks of referenced ones, under
+// the org's write lock only (the install-wide lock would stall every org's writes), then sweeps
+// its orphans if it serves. done is false when the budget or until stopped it early.
+func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark string, cutoff time.Time, budget int, until time.Time) (int, bool, error) {
+	scoped := OrgWrite(ctx, org)
+	if _, err := db.ExecContext(scoped, `UPDATE blobs AS b SET unreferenced_since='' WHERE b.org_id=? AND unreferenced_since!='' AND NOT (`+orgUnreferenced+`)`, org); err != nil {
+		return 0, true, err
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE blobs AS b SET unreferenced_since=? WHERE unreferenced_since='' AND `+orgUnreferenced, now.UTC().Format(time.RFC3339)); err != nil {
-		return deleted, errors.Join(sweepErr, err)
+	if _, err := db.ExecContext(scoped, `UPDATE blobs AS b SET unreferenced_since=? WHERE b.org_id=? AND unreferenced_since='' AND `+orgUnreferenced, mark, org); err != nil {
+		return 0, true, err
 	}
-	orphans, err := SweepOrphanObjects(ctx, db, stores)
-	return deleted + orphans, errors.Join(sweepErr, err)
+	var serving int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgServes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
+		return 0, true, err
+	}
+	return sweepOrgOrphans(ctx, db, stores, org, cutoff, budget, until)
 }
 
 // orphanAge is how old, by the provider's clock, an object no row claims must be before the
 // sweep deletes it (spec: an hour). It exceeds LatePutWindow, so no admitted PUT is in flight.
 const orphanAge = time.Hour
 
-// SweepOrphanObjects deletes serving orgs' objects that no row claims: a blob whose delete
-// failed after its commit, or one a late PUT wrote after GC or an erasure deleted it, and the
-// parts of an upload with no pending session. Each deletion is admitted under its session lock
-// (the org still serves, no claim), so a writer that holds the lock claims first and an org
-// stopped after the listing keeps its objects. Unknown provider age never deletes.
+// SweepOrphanObjects deletes serving orgs' objects that no row claims, at most objectGCBatch:
+// see sweepOrgOrphans. The elected worker runs it org by org inside RunObjectGCSlice.
 func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (int, error) {
 	var now int64
 	if err := db.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&now); err != nil {
 		return 0, err
 	}
-	cutoff := time.Unix(now, 0).Add(-orphanAge)
-	rows, err := db.QueryContext(ctx, `SELECT id FROM orgs o WHERE `+OrgServes("o.id")+` ORDER BY id`)
+	orgs, err := idList(ctx, db, `SELECT id FROM orgs o WHERE `+OrgServes("o.id")+` ORDER BY id`)
 	if err != nil {
-		return 0, err
-	}
-	var orgs []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		orgs = append(orgs, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return 0, err
 	}
 	deleted := 0
 	for _, org := range orgs {
-		store, err := stores(ctx, org)
-		if err != nil {
+		n, _, err := sweepOrgOrphans(ctx, db, stores, org, time.Unix(now, 0).Add(-orphanAge), objectGCBatch-deleted, time.Time{})
+		if deleted += n; err != nil || deleted >= objectGCBatch {
 			return deleted, err
-		}
-		blobs, uploads, err := store.Stored(ctx)
-		if err != nil {
-			return deleted, err
-		}
-		type orphan struct {
-			lock, claimed string
-			id            string
-			drop          func(context.Context, string) error
-		}
-		var due []orphan
-		for digest, at := range blobs {
-			if !at.IsZero() && at.Before(cutoff) {
-				due = append(due, orphan{BlobLockName(org, digest), `SELECT count(*) FROM blobs WHERE org_id=? AND digest=?`, digest, store.Delete})
-			}
-		}
-		for id, at := range uploads {
-			if !at.IsZero() && at.Before(cutoff) {
-				due = append(due, orphan{UploadLockName(org, id), `SELECT count(*) FROM upload_sessions WHERE org_id=? AND id=? AND status='pending'`, id, store.DeleteParts})
-			}
-		}
-		for _, o := range due {
-			if deleted >= objectGCBatch {
-				return deleted, nil
-			}
-			ok, err := dropOrphan(ctx, db, org, o.lock, o.claimed, o.id, o.drop)
-			if err != nil {
-				return deleted, err
-			}
-			if ok {
-				deleted++
-			}
 		}
 	}
 	return deleted, nil
+}
+
+// sweepOrgOrphans deletes one org's objects that no row claims: a blob whose delete failed after
+// its commit, or one a late PUT wrote after GC or an erasure deleted it, and the parts of an
+// upload with no pending session. One query per kind reads the org's claims; only objects
+// unclaimed there are candidates. Each deletion is admitted under its session lock (the org
+// still serves, no claim), so a writer that holds the lock claims first and an org stopped after
+// the listing keeps its objects. Unknown provider age never deletes. It tries at most budget
+// candidates and stops past until after the first; done is false if any candidate is left.
+func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org string, cutoff time.Time, budget int, until time.Time) (deleted int, done bool, err error) {
+	if budget <= 0 {
+		return 0, false, nil
+	}
+	store, err := stores(ctx, org)
+	if err != nil {
+		return 0, true, err
+	}
+	blobs, uploads, err := store.Stored(ctx)
+	if err != nil {
+		return 0, true, err
+	}
+	claimedBlobs, err := idList(ctx, db, `SELECT digest FROM blobs WHERE org_id=?`, org)
+	if err != nil {
+		return 0, true, err
+	}
+	pending, err := idList(ctx, db, `SELECT id FROM upload_sessions WHERE org_id=? AND status='pending'`, org)
+	if err != nil {
+		return 0, true, err
+	}
+	for _, d := range claimedBlobs {
+		delete(blobs, d)
+	}
+	for _, id := range pending {
+		delete(uploads, id)
+	}
+	type orphan struct {
+		lock, claimed string
+		id            string
+		drop          func(context.Context, string) error
+	}
+	var due []orphan
+	for digest, at := range blobs {
+		if !at.IsZero() && at.Before(cutoff) {
+			due = append(due, orphan{BlobLockName(org, digest), `SELECT count(*) FROM blobs WHERE org_id=? AND digest=?`, digest, store.Delete})
+		}
+	}
+	for id, at := range uploads {
+		if !at.IsZero() && at.Before(cutoff) {
+			due = append(due, orphan{UploadLockName(org, id), `SELECT count(*) FROM upload_sessions WHERE org_id=? AND id=? AND status='pending'`, id, store.DeleteParts})
+		}
+	}
+	for k, o := range due {
+		if k == budget || (k > 0 && !until.IsZero() && time.Now().After(until)) {
+			return deleted, false, nil
+		}
+		ok, err := dropOrphan(ctx, db, org, o.lock, o.claimed, o.id, o.drop)
+		if err != nil {
+			return deleted, true, err
+		}
+		if ok {
+			deleted++
+		}
+	}
+	return deleted, true, nil
 }
 
 func dropOrphan(ctx context.Context, db *sql.DB, org, lock, claimed, id string, drop func(context.Context, string) error) (bool, error) {

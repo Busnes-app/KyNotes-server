@@ -70,7 +70,7 @@ func testSchedules(t *testing.T, db *sql.DB, polls, gcs, backups, erasures *atom
 		_, _ = w.Write([]byte(`{"subjects":[]}`))
 	}))
 	t.Cleanup(srv.Close)
-	return replicaSchedules{db: db, directory: suitedir.Client{Issuer: srv.URL, HTTP: srv.Client()}, orgs: orgsync.New(db, func(context.Context, int64) ([]suitedir.Org, int64, error) { polls.Add(1); return nil, 0, nil }), reports: &orgsync.Reporter{DB: db}, push: push, gcInterval: time.Hour, gc: func(context.Context, time.Time) error { gcs.Add(1); return nil }, backup: func(context.Context, time.Time) error {
+	return replicaSchedules{db: db, directory: suitedir.Client{Issuer: srv.URL, HTTP: srv.Client()}, orgs: orgsync.New(db, func(context.Context, int64) ([]suitedir.Org, int64, error) { polls.Add(1); return nil, 0, nil }), report: (&orgsync.Reporter{DB: db}).Report, push: push, gcInterval: time.Hour, gc: func(context.Context, time.Time, bool) (bool, error) { gcs.Add(1); return false, nil }, backup: func(context.Context, time.Time) error {
 		backups.Add(1)
 		return errors.New("test destination unavailable")
 	}, log: logging.New(io.Discard, "info", "json")}
@@ -100,6 +100,49 @@ func TestReplicaScheduleCadenceCountsFailedAttempts(t *testing.T) {
 		t.Fatal("cancelled owner ran a scheduled job")
 	}
 }
+
+// A GC pass far longer than a grant's TTL never delays its renewal: each tick runs one GC
+// slice and reports grants first (Run 15: a 25-minute pass expired every org's grant, 413).
+// The clock is virtual: each slice stands for 30 s of sweeping, the pass for 50 minutes.
+func TestReplicaGCPassNeverLetsAGrantExpire(t *testing.T) {
+	a, _ := scheduleReplicas(t)
+	var polls, gcs, backups, erasures atomic.Int32
+	s := testSchedules(t, a, &polls, &gcs, &backups, &erasures)
+	clock := time.Unix(1_800_000_000, 0)
+	const ttl, renewAt = 900 * time.Second, 450 * time.Second // the reporter's grant and renewal
+	expires := time.Time{}
+	s.report = func(context.Context) error {
+		if expires.Sub(clock) <= renewAt {
+			expires = clock.Add(ttl)
+		}
+		return nil
+	}
+	var starts, slices int
+	s.gc = func(_ context.Context, _ time.Time, start bool) (bool, error) {
+		if start {
+			starts++
+		}
+		if !clock.Before(expires) {
+			t.Fatalf("grant expired %s into the pass", time.Duration(slices)*30*time.Second)
+		}
+		slices++
+		clock = clock.Add(30 * time.Second)
+		return slices < 100, nil
+	}
+	for slices < 100 {
+		s.tick(context.Background(), clock)
+		clock = clock.Add(time.Second)
+	}
+	if starts != 1 {
+		t.Fatalf("one pass started %d times", starts)
+	}
+	// The pass is done; the next starts an interval after the first began, not on the next tick.
+	s.tick(context.Background(), clock)
+	if slices != 100 {
+		t.Fatal("GC ran again before its interval")
+	}
+}
+
 func TestReplicaSchedulesHaveOneOwnerAndResumeOnStandby(t *testing.T) {
 	a, b := scheduleReplicas(t)
 	var polls, gcs, backups, erasures atomic.Int32
