@@ -48,7 +48,7 @@ func TestObjectGCPassAtScale(t *testing.T) {
 	}
 	statements := func() (int64, string) {
 		var n int64
-		if db.QueryRow(`SELECT COALESCE(sum(calls),0)::bigint FROM pg_stat_statements`).Scan(&n) == nil {
+		if db.QueryRow(`SELECT COALESCE(sum(calls),0)::bigint FROM public.pg_stat_statements`).Scan(&n) == nil {
 			return n, "statements (pg_stat_statements)"
 		}
 		// Without the extension: transactions, after every pooled backend has flushed its stats.
