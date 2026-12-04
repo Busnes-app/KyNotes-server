@@ -6,6 +6,8 @@
   writes the `KY_BRAND=krotri` build, committed as `internal/web/hosted/dist`, and only a
   `kyhosted` binary embeds it. Public and self-hosted binaries and images still serve KyNotes.
 
+- Multi-tenant mode: organisation storage grants no longer expire while storage cleanup runs, so saves no longer fail with 413 `quota_exceeded` for an hour-long window. Cleanup now runs in short slices that resume where they stopped, and it no longer pauses every organisation's writes when it starts. Self-hosted installs are unaffected.
+
 - ky-ui 0.17.0: the public build shows as **KyNotes** (page title, install name, push title, Account shown as KyIdentity); only `KY_BRAND=krotri` at build (the hosted service) shows Krotri Notes. Appearance offers Busnes, Matter, Keystone, Forest, Damson and Nord; Keystone replaces Ocean and Damson replaces the Ky pair, and a saved Ocean or Ky choice moves to its replacement once. The hosted build offers Heather in place of Busnes and starts on it. Self-hosted installs need no change.
 
 - Hosted sign-in reuses the identity provider's validated redirect endpoint for up to one minute per replica. The callback still checks current provider metadata; self-hosted sign-in is unchanged.
