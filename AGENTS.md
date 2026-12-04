@@ -319,10 +319,17 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   The purge takes the org's object-prefix delete (`storage.PurgeObjects`); without one, or if it
   fails, nothing is marked purged. Multi-mode blob GC is `storage.RunObjectGC`: candidates and the
   re-check are per `(org_id, digest)`, under `storage.BlobLockName`, rows commit before the object
-  delete. Verify `TestObjectGC*` and `TestPurgeDeletesOnlyTheDeletedOrgsPrefix` on PostgreSQL.
+  delete. The elected worker runs a pass as `RunObjectGCSlice` slices of about `gcSlice` (2 s),
+  resuming from `object_gc_cursor` (JSON: the remaining due-blob queue and last org done).
+  A one-minute hard limit cancels slow I/O or lock waits; that candidate/org waits for the next
+  pass so later work can progress. The whole-pass wrapper returns slice errors. Per org it marks
+  blobs under that org's write lock, never the install-wide one, and reads the org's claims in
+  one query; only an unclaimed object is re-checked under its lock. Verify `TestObjectGC*` and
+  `TestPurgeDeletesOnlyTheDeletedOrgsPrefix` on PostgreSQL; `KYNOTES_GC_SCALE=1` runs
+  `TestObjectGCPassAtScale` (52k blobs, logs pass time and statements).
   Late-PUT fence: the purge's first run records `purge_fence:<org>` (database time) with the
   started audit; it deletes the prefix every run but marks purged only on a run at least
-  `blobstore.LatePutWindow` later. `SweepOrphanObjects` (inside `RunObjectGC`) deletes unclaimed
+  `blobstore.LatePutWindow` later. `SweepOrphanObjects` (per org inside `RunObjectGCSlice`) deletes unclaimed
   objects over an hour old by provider time; each deletion re-reads the claim and that the org
   serves, under its session lock. The purge re-reads `deleted` before the prefix and at the mark. Verify
   `TestLatePutAfterPurge*` and `TestOrphanSweep*`.
@@ -471,8 +478,10 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `TestReplicaStoreIdentityRefusesARestoredLineage` and `...RefusesAnEmptiedStoreAndSaysWhy`.
   `app.readReplicaInputs` is environment-only preparation, with a base64 32-byte P-256 VAPID
   key and no local key mint. `replicaFields` excludes per-host settings and object credentials.
-  `runReplicaSchedules` serializes minute jobs plus immediate pool reporting; attempts count
-  even when destinations fail. `drainReplica` withdraws readiness, cancels work, waits five
+  `runReplicaSchedules` serializes pool reporting (first, every tick), minute jobs and one GC
+  slice; attempts count even when destinations fail. No job may delay the pool report: a
+  grant that lapses refuses every write in its org with 413 (Run 15, a 25-minute GC pass).
+  Verify `TestReplicaGCPassNeverLetsAGrantExpire`. `drainReplica` withdraws readiness, cancels work, waits five
   seconds for proxies, drains HTTP for five and jobs for ten. The test-only runtime binds
   these entry points after immutable tenancy, configuration and bucket identity verification. Verify `TestReplica*`, `TestBackendSeam*`,
   `TestObjectKeys*`, `TestStoreIdentitySingleMode*`, both backend suites and the golden.

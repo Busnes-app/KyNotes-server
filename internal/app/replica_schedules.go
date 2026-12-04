@@ -23,15 +23,23 @@ type replicaSchedules struct {
 	db           *sql.DB
 	orgs         *orgsync.Poller
 	directory    suitedir.Client
-	reports      *orgsync.Reporter
+	report       func(context.Context) error // orgsync.Reporter.Report
 	push         *webpush.Sender
 	gcInterval   time.Duration
-	gc           func(context.Context, time.Time) error
+	gc           func(ctx context.Context, now time.Time, start bool) (more bool, err error) // one slice of a pass
 	purge        storage.PurgeObjects
 	backup       func(context.Context, time.Time) error
 	log          *logging.Logger
 	minute, gcAt time.Time
+	gcMore       bool
 }
+
+// gcSlice bounds the GC work one tick does, so a long pass never holds up grant renewal.
+// gcSliceLimit cancels a slice whose single lock wait or listing outlasts it (grants renew 450 s
+// before expiry).
+const gcSlice = 2 * time.Second
+
+var gcSliceLimit = time.Minute
 
 func runReplicaSchedules(ctx context.Context, s replicaSchedules) {
 	worker.Run(ctx, s.db, time.Second, s.tick)
@@ -46,6 +54,9 @@ func (s *replicaSchedules) tick(owned context.Context, now time.Time) {
 			s.log.Error("replica_schedule_failed", "reason_code", label)
 		}
 	}
+	// Grant renewal first: no scheduled job may delay it (Run 15: a 25-minute GC pass expired
+	// every org's grant). Byte growth/lower usage can need an immediate report, even between minute jobs.
+	run("pool_report", func() error { return s.report(owned) })
 	if !now.Before(s.minute) {
 		s.minute = now.Add(time.Minute) // count attempts, including failures
 		run("org_poll", func() error { return s.orgs.Poll(owned) })
@@ -57,12 +68,19 @@ func (s *replicaSchedules) tick(owned context.Context, now time.Time) {
 		run("reminders", func() error { return s.push.Fire(owned, s.db, now) })
 		run("backup", func() error { return s.backup(owned, now) })
 	}
-	if !now.Before(s.gcAt) {
-		s.gcAt = now.Add(s.gcInterval)
-		run("gc", func() error { return s.gc(owned, now) })
+	// A pass runs one bounded slice per tick until done; the interval counts from its start.
+	if start := !s.gcMore && !now.Before(s.gcAt); start || s.gcMore {
+		if start {
+			s.gcAt = now.Add(s.gcInterval)
+		}
+		s.gcMore = false
+		run("gc", func() (err error) {
+			slice, cancel := context.WithTimeout(owned, gcSliceLimit)
+			defer cancel()
+			s.gcMore, err = s.gc(slice, now, start)
+			return err
+		})
 	}
-	// Byte growth/lower usage can need an immediate report, even between minute jobs.
-	run("pool_report", func() error { return s.reports.Report(owned) })
 }
 
 const replicaProxyDrain = 5 * time.Second

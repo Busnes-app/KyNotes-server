@@ -42,6 +42,7 @@ type objectFixture struct {
 	getEncoding      string
 	modified         map[string]time.Time // provider age; absent is unknown
 	onList           func()               // runs during each listing, outside the lock
+	page             int                  // keys per list page; zero is one
 }
 
 func newObjectFixture(t *testing.T) (*objectFixture, *shareds3.Client) {
@@ -116,9 +117,9 @@ func (f *objectFixture) serve(w http.ResponseWriter, r *http.Request) {
 					entries = append(entries, entry{Key: k, Size: int64(len(f.objects[k])), Modified: age(k)})
 				}
 			}
-			if len(entries) > 1 {
-				next = entries[0].Key
-				entries = entries[:1]
+			if page := max(f.page, 1); len(entries) > page {
+				next = entries[page-1].Key
+				entries = entries[:page]
 			}
 		}
 		f.mu.Unlock()
