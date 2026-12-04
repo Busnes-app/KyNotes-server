@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,5 +186,38 @@ func TestObjectGCSliceSkipsAnOrgPastTheHardLimit(t *testing.T) {
 	}
 	if !objectExists(t, client, "org_a", a) || objectExists(t, client, "org_b", b) {
 		t.Fatal("want the slow org left for the next pass and the next org swept")
+	}
+}
+
+// Slices past their soft deadline still finish an org's candidates from one listing: stopping
+// after each deletion would list a large org once per orphan.
+func TestObjectGCSliceListsAnOrgOncePerBatch(t *testing.T) {
+	db := runtimeDatabase(t)
+	fixture, client := newObjectFixture(t)
+	var orphans []string
+	for i := range 6 {
+		orphans = append(orphans, putOrphan(t, fixture, client, "org_a", fmt.Sprint("orphan ", i)))
+	}
+	var lists atomic.Int32
+	fixture.mu.Lock()
+	fixture.onList = func() { lists.Add(1) }
+	fixture.mu.Unlock()
+	st, past := stores(t, db, client), time.Now().Add(-time.Second)
+	for more, slices := true, 0; more; slices++ {
+		if slices == 10 {
+			t.Fatal("the pass never ended")
+		}
+		var err error
+		if _, more, err = storage.RunObjectGCSlice(t.Context(), db, st, time.Now(), time.Hour, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range orphans {
+		if objectExists(t, client, "org_a", d) {
+			t.Fatal("an orphan survived the pass")
+		}
+	}
+	if n := lists.Load(); n >= int32(len(orphans)) {
+		t.Fatalf("%d listings for %d orphans: the org was listed again per deletion", n, len(orphans))
 	}
 }

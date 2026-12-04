@@ -96,7 +96,7 @@ func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now 
 		if i > 0 && !until.IsZero() && time.Now().After(until) {
 			return deleted, true, errs
 		}
-		n, done, err := sweepOrg(ctx, db, stores, org, mark, cutoff, objectGCBatch-orphans, until)
+		n, done, err := sweepOrg(ctx, db, stores, org, mark, cutoff, objectGCBatch-orphans)
 		deleted, orphans = deleted+n, orphans+n
 		if ctx.Err() != nil && !expired(ctx) {
 			return deleted, true, errors.Join(errs, ctx.Err())
@@ -179,8 +179,8 @@ func sweepDueBlobs(ctx context.Context, db *sql.DB, stores ObjectStores, cut str
 
 // sweepOrg marks one org's newly unreferenced blobs and clears marks of referenced ones, under
 // the org's write lock only (the install-wide lock would stall every org's writes), then sweeps
-// its orphans if it serves. done is false when the budget or until stopped it early.
-func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark string, cutoff time.Time, budget int, until time.Time) (int, bool, error) {
+// its orphans if it serves. done is false when the budget stopped it early.
+func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark string, cutoff time.Time, budget int) (int, bool, error) {
 	scoped := OrgWrite(ctx, org)
 	if _, err := db.ExecContext(scoped, `UPDATE blobs AS b SET unreferenced_since='' WHERE b.org_id=? AND unreferenced_since!='' AND NOT (`+orgUnreferenced+`)`, org); err != nil {
 		return 0, true, err
@@ -192,7 +192,7 @@ func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark st
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgServes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
 		return 0, true, err
 	}
-	return sweepOrgOrphans(ctx, db, stores, org, cutoff, budget, until)
+	return sweepOrgOrphans(ctx, db, stores, org, cutoff, budget)
 }
 
 // orphanAge is how old, by the provider's clock, an object no row claims must be before the
@@ -212,7 +212,7 @@ func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (i
 	}
 	deleted := 0
 	for _, org := range orgs {
-		n, _, err := sweepOrgOrphans(ctx, db, stores, org, time.Unix(now, 0).Add(-orphanAge), objectGCBatch-deleted, time.Time{})
+		n, _, err := sweepOrgOrphans(ctx, db, stores, org, time.Unix(now, 0).Add(-orphanAge), objectGCBatch-deleted)
 		if deleted += n; err != nil || deleted >= objectGCBatch {
 			return deleted, err
 		}
@@ -226,8 +226,9 @@ func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (i
 // unclaimed there are candidates. Each deletion is admitted under its session lock (the org
 // still serves, no claim), so a writer that holds the lock claims first and an org stopped after
 // the listing keeps its objects. Unknown provider age never deletes. It tries at most budget
-// candidates and stops past until after the first; done is false if any candidate is left.
-func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org string, cutoff time.Time, budget int, until time.Time) (deleted int, done bool, err error) {
+// candidates, with no soft deadline: one listing serves up to budget deletions, and the caller's
+// hard limit still bounds it. done is false if any candidate is left.
+func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org string, cutoff time.Time, budget int) (deleted int, done bool, err error) {
 	if budget <= 0 {
 		return 0, false, nil
 	}
@@ -270,7 +271,7 @@ func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org s
 		}
 	}
 	for k, o := range due {
-		if k == budget || (k > 0 && !until.IsZero() && time.Now().After(until)) {
+		if k == budget {
 			return deleted, false, nil
 		}
 		ok, err := dropOrphan(ctx, db, org, o.lock, o.claimed, o.id, o.drop)
