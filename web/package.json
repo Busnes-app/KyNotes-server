@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && KY_BRAND=ky vite build && KY_BRAND=krotri vite build",
     "test": "vitest run",
     "prebuild": "bash ../scripts/build-pqwasm.sh && node src/ky-ui/check-vendor.mjs",
     "pretest": "bash ../scripts/build-pqwasm.sh && node src/ky-ui/check-vendor.mjs",

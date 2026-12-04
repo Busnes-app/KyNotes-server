@@ -1,0 +1,42 @@
+{
+  "documents": {
+    "/index.html": "sha384-XWKlibDBsXXlyFs1qKYMOAh4jDNa4FkEUVANt/YCVB2nz2Z/ulr9Vld8jFEzX1kf"
+  },
+  "files": {
+    "/assets/CanvasPage-EZlfyAbl.css": "sha384-8Mh4nrluLcBJwk0nTs5sOPABOlxbvvg5hUSjMZ4/qG0HcuYR2Ws7fVYs26c5dLLM",
+    "/assets/CanvasPage-w3ufYmPw.js": "sha384-l2xDWFXZBq1HQjadc3Lj0ZYyqy4T8oVWU/9J9/Fs/gRf1sHAXP2NInFFvPM1bDrb",
+    "/assets/ar-DPJDxCQI-DVxXrl8b.js": "sha384-pR3yI0Mqjrew6x/6O0tBRP8C8gAhQFMbJ5+tTaMwBnBrYk63SpqHjTib9UaBwLGf",
+    "/assets/blocknote-BePxcw92.js": "sha384-/ZHlx+tps/mWDC2ODG4WA3mV9YRYrxFNbXq8beVSwm51jzDG9KsJI+Ll7wARS0Zc",
+    "/assets/de-CakHBokE-Bc7uuGiX.js": "sha384-08Uyy11qbEzaD7BIt7xjKzDxjuYKaEguSR6AIsrwEfwKTUXLrdVMKnRbvGubhk/5",
+    "/assets/emoji-data-C5jOKl1k.js": "sha384-m7muGJli24Q9v4OxT8s1mOwm4P9qwj6cRlG2bXKa/0olKF90UmTaVFHq5ggGQxSK",
+    "/assets/en-BGdzE27X-TW1aad9S.js": "sha384-AMGJc4pZmyonmLde7ES7kN9HnMs0lYVWju/uxAEP6u4Tb/mmZmXOMmU0b9T1e3jy",
+    "/assets/es-VeBX6MEG-Kiej93jn.js": "sha384-/nZ6nxkQOUH7PrX5eDj/ujRvM7Y5xfnoiQsGDMI0lj9wBegCElqOwkPh/8lXQB2K",
+    "/assets/exportNotebook-B9KcZUle.js": "sha384-gROY99biO72BKnf4wGI1+XSC3G2PXaLrrFGPIuJWcIyv9WYZ3KGhEnVCKgOVoVIb",
+    "/assets/fa-Dt7EYtKf-B5W0KSh4.js": "sha384-sBfXPTV1olrbTDp4I/RQLVPoArA68JNZFD1+MQ1FJIrmIEucqveDGfoQjPGm3UiK",
+    "/assets/fr-DUhhjxrJ-ZlHjDAmJ.js": "sha384-sXOs7bFHakAAyVm1uTYHVB4Y5Eqk8UbzVcO1pXFbzhKCw50aQasM6Gofz8ieFxrg",
+    "/assets/he-BShJg1dK-LKJKt0F1.js": "sha384-mmHXLBKzO9LHzz4h0DH1ORHTsJ3qQBNKqE+ebiLWzzKjAklPPdJR5jnVgP2CRFI8",
+    "/assets/hr-BXtyqmwg-DyP3pX1K.js": "sha384-0KAVdhexgswgNPR2CuUMwohNMPeBljIhQzqnQ6yYsu72yCvxRORC9QvpNSQ2dVHb",
+    "/assets/index-Cpko-AMu.css": "sha384-wm/qq6BnRiJoiMzz3WofDd9743SctQQO/XKABuMGvBDx4TktxjthQ1XL/H5lo7Rk",
+    "/assets/index-Dh491HuB.js": "sha384-RUA/dZRqRHzdwdQoeBB5p1eAGvRS8ajQhEqeZvwd/3d/Y4mGYEis8sEL3QfRIdNR",
+    "/assets/is-2Fb-0w_j-BgcKBDLw.js": "sha384-g2g4+qC5ZjUAn8e8cT40JZRQJhIuqjAlYa3mX0LDoxrgWoIrYKrhypq4fTGxSCdx",
+    "/assets/it-CiZtVb3Y-DvxSJeVo.js": "sha384-t/tyH4m1QcDT3aMxk4DTzI/NIK0OFJ76jk79bY+zzq9JoQDsHnwxAfo6L9wSI061",
+    "/assets/ja-CsxD3kEL-CvaZrDnL.js": "sha384-MpaN5YuhSQJrsX3Z1tvM/8xpv52HnQWZPrsq1wQu8af7HzuDXHrGwidnz3O9Y57k",
+    "/assets/ko-It6g03Cy-ZSCK4kOT.js": "sha384-gHuBsoFgL25SZ2CU4aAvyTEly+/s2+5GxKD6siA3KGMUW9tZYjhnVJedQGCK65o0",
+    "/assets/nb-CLao87La-CG_xJQwn.js": "sha384-61sZ7E/dt965/qTHwrxr7R+e/hf+klT974qIw3RceoIy4i3EGgHF+etQupBAw2O0",
+    "/assets/nl-JQSo8dht-CaVSlD7w.js": "sha384-IhvNn4CV4PvvVUsApbUgGDuR/7oKdlFQGZfhMTBOm60WkUiRCboVvlU0gESh6str",
+    "/assets/pl-DEMBgHEP-Dj8IbNR0.js": "sha384-tJkRBgPSuHaBZPylC802HwPRuopd0hPkIcWSQLRHYKzDhjF72uNh75reTFGlA7xW",
+    "/assets/pq/pq.wasm": "sha384-2qDv+dmNMheXBxVJKb5ZZcO8TPD+j5XZTePcq0H9pCrfDwR/Rg/kRsCfLPOHPPbg",
+    "/assets/pq/wasm_exec.js": "sha384-PWCs+V4BDf9yY1yjkD/p+9xNEs4iEbuvq+HezAOJiY3XL5GI6VyJXMsvnjiwNbce",
+    "/assets/pt-CBCdYAax-CxE-Nyim.js": "sha384-zLdDAWtbTwpxTQxln36nMHnj84ev09IQHzl+8v5BEAjtBLyzs0o70cENgECHOeOh",
+    "/assets/rolldown-runtime-COiEfhsA.js": "sha384-zZvFfM8BnHBcf5sJ3mNu391uLVgW0DzReHOa9ZybJrCLkwH6jMsGwG450vH6jro4",
+    "/assets/ru-BQk_9Q-L-c3bOsG2P.js": "sha384-lWFAhqzaDZH0Jk8jXcbozUJNkukwUsPLd2tbjNmPQVnShnN0lXlEXyMlo65xd3PT",
+    "/assets/sk-kgB2DtDL-Dc169kAC.js": "sha384-9fZsnGUeAVkPDU5MlzN1tgzV341ByRp1QpV9ggTgCvAlYDG5Gk5Vzn+3qTYuZPq3",
+    "/assets/tr-DkcSXX8f-jMWTyLfk.js": "sha384-z5AkBGcigf1NlXKORmxYfzKGZAJS0e5RgoFQgYAwd9fq25TkBd9AXV4Quuy2d16d",
+    "/assets/uk-Bib-e6bV-ErQ7vi1L.js": "sha384-jTTvm07frlDE1/YB6ek5WACX50R9zHXobjX4EuJRbGnWP4Mi0OQs1q0UvramGqvH",
+    "/assets/uz-B2jaKhJb-BWnnlbUQ.js": "sha384-6JzE1xDzXIeEg4A/Xqdv/u24Y2voa4XDAIHFqUrT5VPmMd22X8MsI0kgYOFJ+BPh",
+    "/assets/vi-V_GFRxE8-B_ZUa_6s.js": "sha384-TALA5ZZfdd7SjQbBT7oZ8yA5WsL/1vVvLCLTWuKEGtYJRvtGa+FEvIBbb6isjDVy",
+    "/assets/zh-hant-2ZrAkFnC-CdiPnK-W.js": "sha384-bSXDZPbbKX4Dr9/nl/PCbZQ27lNcKrWew92ykfnTye5/x8TjUVCjIuE0wy766e+s",
+    "/assets/zh-jglyCmjs-BDbB1o9o.js": "sha384-VUicPGeYqgAzY0cqsw4OLOsvlCzluB9AejMVKbi/oJvINNcw389RdLjDFRU8rj/E",
+    "/sw.js": "sha384-dIm/yh8VnDW9VUu4fnHdCjf281G+uRkLWdk8XPijlu24SYk8/ywxwZYQIkD0V6M4"
+  }
+}

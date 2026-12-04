@@ -11,6 +11,7 @@ fail=0
 stray=$(git grep -l -i -e "$tag" -e kyhosted -- . \
   ':!internal/config/gate_release.go' ':!internal/config/gate_kye2e.go' ':!internal/config/gate_hosted.go' \
   ':!internal/config/gate_release_test.go' ':!internal/config/gate_kye2e_test.go' ':!internal/config/gate_hosted_test.go' \
+  ':!internal/web/embed_public.go' ':!internal/web/embed_public_test.go' ':!internal/web/embed_hosted.go' ':!internal/web/embed_hosted_test.go' \
   ':!e2e/' ':!*.md' ':!scripts/check-test-build-tag.sh' ':!scripts/check-release-image.sh' || true)
 if [ -n "$stray" ]; then
   echo "::error::the $tag or kyhosted build tag appears outside the gate files and e2e/:" >&2
@@ -47,7 +48,7 @@ go vet -tags "$tag" ./internal/config/... ./cmd/...
 go vet -tags kyhosted ./...
 go test -count=1 ./internal/config/...
 go test -count=1 -tags "$tag" ./internal/config/...
-go test -count=1 -tags kyhosted -run '^TestHostedBuild' ./internal/config/
+go test -count=1 -tags kyhosted -run '^TestHostedBuild' ./internal/config/ ./internal/web/
 if out=$(go build -tags "$tag",kyhosted ./internal/config/ 2>&1); then
   echo "::error::kye2e and kyhosted together compiled; they must not" >&2; exit 1
 fi

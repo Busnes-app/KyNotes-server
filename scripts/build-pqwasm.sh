@@ -14,5 +14,7 @@ module=$(go list -m -f '{{.Dir}}' github.com/Busnes-app/ky-primitives)
 test -n "$module"
 test -f "$module/cmd/pqwasm/hybridsig.go"
 
-mkdir -p internal/web/dist/assets/pq
-install -m 0644 web/public/assets/pq/pq.wasm web/public/assets/pq/wasm_exec.js internal/web/dist/assets/pq/
+for dist in dist hosted/dist; do
+  mkdir -p internal/web/$dist/assets/pq
+  install -m 0644 web/public/assets/pq/pq.wasm web/public/assets/pq/wasm_exec.js internal/web/$dist/assets/pq/
+done

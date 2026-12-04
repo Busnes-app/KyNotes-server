@@ -62,7 +62,8 @@ export default defineConfig(({ command, mode }) => {
     resolve: { alias: suffix ? [{ find: /^(.*\/ky-ui\/brand(?:-build)?)\.json$/, replacement: `$1${suffix}.json` }] : [] },
     // BlockNote's upstream locales/editor already produce ~620 KiB chunks; this
     // measured budget keeps the existing warning actionable above that baseline.
-    build: { chunkSizeWarningLimit: 650 },
+    // The Krotri build is the hosted binary's web app (internal/web/embed_hosted.go).
+    build: { chunkSizeWarningLimit: 650, outDir: suffix ? "hosted/dist" : "dist" },
     server: {
       proxy: { "/api": env.VITE_API_PROXY_TARGET || "http://127.0.0.1:8080" },
     },

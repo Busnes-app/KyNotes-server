@@ -1,7 +1,6 @@
 package web
 
 import (
-	"embed"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -9,14 +8,8 @@ import (
 	"strings"
 )
 
-// dist is generated from web/ during the Docker build and checked in so local
-// Go builds have the same embedded application as the release image.
-//
-//go:embed dist
-var dist embed.FS
-
 func Handler() http.Handler {
-	files, _ := fs.Sub(dist, "dist")
+	files, _ := fs.Sub(dist, distDir)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
