@@ -3,7 +3,7 @@
 ## Unreleased
 
 - The private hosted build (`-tags kyhosted`) now serves **Krotri Notes**. `npm run build` also
-  writes the `KY_BRAND=krotri` build, committed as `internal/web/dist-krotri`, and only a
+  writes the `KY_BRAND=krotri` build, committed as `internal/web/hosted/dist`, and only a
   `kyhosted` binary embeds it. Public and self-hosted binaries and images still serve KyNotes.
 
 - ky-ui 0.17.0: the public build shows as **KyNotes** (page title, install name, push title, Account shown as KyIdentity); only `KY_BRAND=krotri` at build (the hosted service) shows Krotri Notes. Appearance offers Busnes, Matter, Keystone, Forest, Damson and Nord; Keystone replaces Ocean and Damson replaces the Ky pair, and a saved Ocean or Ky choice moves to its replacement once. The hosted build offers Heather in place of Busnes and starts on it. Self-hosted installs need no change.

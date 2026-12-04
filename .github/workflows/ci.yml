@@ -212,7 +212,7 @@ jobs:
           npm test --prefix web
           npm run build --prefix web
           diff -qr web/dist internal/web/dist
-          diff -qr web/dist-krotri internal/web/dist-krotri
+          diff -qr web/hosted/dist internal/web/hosted/dist
       - name: Public (Ky) and hosted (Krotri) builds name their own brand
         run: scripts/check-brand-builds.sh
       - run: go build ./...

@@ -3,7 +3,7 @@
 /kynotes-probe
 /web/node_modules
 /web/dist
-/web/dist-krotri
+/web/hosted/dist
 
 # Local runtime data
 *.sqlite
@@ -23,4 +23,4 @@
 # Generated from pinned ky-primitives, never tracked.
 web/public/assets/pq/
 internal/web/dist/assets/pq/
-internal/web/dist-krotri/assets/pq/
+internal/web/hosted/dist/assets/pq/
