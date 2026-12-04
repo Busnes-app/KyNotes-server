@@ -3,6 +3,7 @@ package blobstore_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -40,7 +41,11 @@ func gcCursor(t *testing.T, db *sql.DB) (string, bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return v, true
+	var progress struct{ Org string }
+	if err := json.Unmarshal([]byte(v), &progress); err != nil {
+		t.Fatal(err)
+	}
+	return progress.Org, true
 }
 
 // A slice past its deadline still finishes one org, then stops; the next slice, on any replica,
@@ -199,10 +204,14 @@ func TestObjectGCSliceListsAnOrgOncePerBatch(t *testing.T) {
 		orphans = append(orphans, putOrphan(t, fixture, client, "org_a", fmt.Sprint("orphan ", i)))
 	}
 	var lists atomic.Int32
-	fixture.mu.Lock()
-	fixture.onList = func() { lists.Add(1) }
-	fixture.mu.Unlock()
-	st, past := stores(t, db, client), time.Now().Add(-time.Second)
+	open := stores(t, db, client)
+	st := func(ctx context.Context, org string) (*blobstore.Objects, error) {
+		if org == "org_a" {
+			lists.Add(1)
+		}
+		return open(ctx, org)
+	}
+	past := time.Now().Add(-time.Second)
 	for more, slices := true, 0; more; slices++ {
 		if slices == 10 {
 			t.Fatal("the pass never ended")
@@ -217,7 +226,52 @@ func TestObjectGCSliceListsAnOrgOncePerBatch(t *testing.T) {
 			t.Fatal("an orphan survived the pass")
 		}
 	}
-	if n := lists.Load(); n >= int32(len(orphans)) {
+	if n := lists.Load(); n != 1 {
 		t.Fatalf("%d listings for %d orphans: the org was listed again per deletion", n, len(orphans))
+	}
+}
+
+// The due-blob batch is a persisted queue: yielding after a slow delete must not abandon
+// the rest of the 100-blob batch until the next hourly pass.
+func TestObjectGCSliceResumesDueBlobs(t *testing.T) {
+	db := runtimeDatabase(t)
+	_, client := newObjectFixture(t)
+	now, st := time.Now(), stores(t, db, client)
+	for i := range 5 {
+		putBlob(t, db, client, "org_a", []byte(fmt.Sprint("due ", i)), now)
+	}
+	for i := range 5 {
+		n, more, err := storage.RunObjectGCSlice(t.Context(), db, st, now, time.Hour, time.Now().Add(-time.Second))
+		if err != nil || n != 1 || !more {
+			t.Fatalf("slice %d: deleted=%d more=%v err=%v", i, n, more, err)
+		}
+	}
+	var left int
+	if err := db.QueryRow(`SELECT count(*) FROM blobs WHERE org_id='org_a'`).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("due blobs left=%d err=%v", left, err)
+	}
+	if _, err := storage.RunObjectGC(t.Context(), db, st, now, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gcCursor(t, db); ok {
+		t.Fatal("the pass did not finish")
+	}
+}
+
+// A whole-pass caller must return a slice error rather than spin on an unchanged cursor.
+func TestObjectGCReturnsASliceError(t *testing.T) {
+	db := runtimeDatabase(t)
+	_, client := newObjectFixture(t)
+	if _, err := db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('object_gc_cursor','{"Org":"","Due":null}','')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`ALTER TABLE blobs RENAME TO missing_gc_blobs`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := storage.RunObjectGC(ctx, db, stores(t, db, client), time.Now(), time.Hour)
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("wrapper retried instead of returning the slice error: %v", err)
 	}
 }

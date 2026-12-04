@@ -320,7 +320,9 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   fails, nothing is marked purged. Multi-mode blob GC is `storage.RunObjectGC`: candidates and the
   re-check are per `(org_id, digest)`, under `storage.BlobLockName`, rows commit before the object
   delete. The elected worker runs a pass as `RunObjectGCSlice` slices of about `gcSlice` (2 s),
-  resuming from the `object_gc_cursor` server_settings row (the last org done). Per org it marks
+  resuming from `object_gc_cursor` (JSON: the remaining due-blob queue and last org done).
+  A one-minute hard limit cancels slow I/O or lock waits; that candidate/org waits for the next
+  pass so later work can progress. The whole-pass wrapper returns slice errors. Per org it marks
   blobs under that org's write lock, never the install-wide one, and reads the org's claims in
   one query; only an unclaimed object is re-checked under its lock. Verify `TestObjectGC*` and
   `TestPurgeDeletesOnlyTheDeletedOrgsPrefix` on PostgreSQL; `KYNOTES_GC_SCALE=1` runs

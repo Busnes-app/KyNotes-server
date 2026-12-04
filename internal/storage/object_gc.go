@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -25,7 +26,7 @@ func CellObjectStores(db *sql.DB, open func(cell, org string) (*blobstore.Object
 	}
 }
 
-// objectGCBatch caps one pass (spec, Blobs in S3-compatible storage: Delete).
+// objectGCBatch caps the due-blob queue per pass and orphan deletions per slice.
 const objectGCBatch = 100
 
 // orgUnreferenced is unreferenced for one org's blob b: in multi mode a digest is per org (N8).
@@ -38,8 +39,14 @@ func BlobLockName(org, digest string) string { return "blob/" + org + "/" + dige
 // UploadLockName is shared by object upload requests and the orphan sweep.
 func UploadLockName(org, id string) string { return "upload/" + org + "/" + id }
 
-// objectGCCursor is the server_settings row of a pass in progress: the last org it finished.
+// objectGCCursor holds the due-blob queue and last finished org of a pass in progress.
 const objectGCCursor = "object_gc_cursor"
+
+type gcBlob struct{ Org, Digest string }
+type objectGCProgress struct {
+	Org string
+	Due []gcBlob
+}
 
 // RunObjectGC runs one whole pass of RunObjectGCSlice, for callers with no schedule to yield to.
 func RunObjectGC(ctx context.Context, db *sql.DB, stores ObjectStores, now time.Time, retention time.Duration) (int, error) {
@@ -48,7 +55,7 @@ func RunObjectGC(ctx context.Context, db *sql.DB, stores ObjectStores, now time.
 	for {
 		n, more, err := RunObjectGCSlice(ctx, db, stores, now, retention, time.Time{})
 		total, errs = total+n, errors.Join(errs, err)
-		if !more || ctx.Err() != nil {
+		if err != nil || !more || ctx.Err() != nil {
 			return total, errs
 		}
 	}
@@ -61,7 +68,8 @@ func RunObjectGC(ctx context.Context, db *sql.DB, stores ObjectStores, now time.
 // costs storage only. The pass then walks the orgs in ID order, marking and unmarking each org's
 // blobs under its own write lock and sweeping its orphans. The slice stops after the first org
 // that ends past until (zero: no limit) or at objectGCBatch orphan deletions; the cursor row
-// resumes the pass on the next slice, on any replica. more reports an unfinished pass. If ctx's
+// resumes the due-blob queue and org walk on the next slice, on any replica. more reports an
+// unfinished pass. If ctx's
 // deadline (the caller's hard limit) passes mid-org, that org waits for the next pass, so one
 // slow listing or lock wait cannot stall the pass.
 func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now time.Time, retention time.Duration, until time.Time) (deleted int, more bool, err error) {
@@ -72,22 +80,58 @@ func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now 
 	if !tenancy.Multi() || !IsPostgres(db) {
 		return 0, false, errors.New("object gc: multi mode on PostgreSQL only")
 	}
-	var cursor string
+	var raw string
+	var progress objectGCProgress
 	var errs error
-	switch err := db.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, objectGCCursor).Scan(&cursor); {
+	switch err := db.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, objectGCCursor).Scan(&raw); {
 	case errors.Is(err, sql.ErrNoRows):
-		deleted, errs = sweepDueBlobs(ctx, db, stores, now.Add(-retention).UTC().Format(time.RFC3339), until)
-		if err := saveGCCursor(ctx, db, ""); err != nil {
-			return deleted, false, errors.Join(errs, err)
+		progress.Due, err = dueBlobs(ctx, db, now.Add(-retention).UTC().Format(time.RFC3339))
+		if err != nil {
+			return 0, false, err
+		}
+		if err := saveGCCursor(ctx, db, progress); err != nil {
+			return 0, false, err
 		}
 	case err != nil:
 		return 0, false, err
+	default:
+		if err := json.Unmarshal([]byte(raw), &progress); err != nil {
+			return 0, false, err
+		}
+	}
+	cut := now.Add(-retention).UTC().Format(time.RFC3339)
+	for i, b := range progress.Due {
+		if i > 0 && !until.IsZero() && time.Now().After(until) {
+			progress.Due = progress.Due[i:]
+			return deleted, true, errors.Join(errs, saveGCCursor(ctx, db, progress))
+		}
+		ok, err := sweepObject(ctx, db, stores, b.Org, b.Digest, cut)
+		if ok {
+			deleted++
+		}
+		errs = errors.Join(errs, err)
+		if ctx.Err() != nil {
+			if expired(ctx) { // skip the slow candidate until the next pass
+				progress.Due = progress.Due[i+1:]
+				return deleted, true, errors.Join(errs, saveGCCursor(ctx, db, progress))
+			}
+			return deleted, true, errs
+		}
+	}
+	if len(progress.Due) > 0 {
+		progress.Due = nil
+		if err := saveGCCursor(ctx, db, progress); err != nil {
+			return deleted, true, errors.Join(errs, err)
+		}
+		if !until.IsZero() && time.Now().After(until) {
+			return deleted, true, errs
+		}
 	}
 	var dbNow int64
 	if err := db.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&dbNow); err != nil {
 		return deleted, true, errors.Join(errs, err)
 	}
-	orgs, err := idList(ctx, db, `SELECT id FROM orgs WHERE id>? UNION SELECT org_id FROM blobs WHERE org_id>? ORDER BY 1`, cursor, cursor)
+	orgs, err := idList(ctx, db, `SELECT id FROM orgs WHERE id>? UNION SELECT org_id FROM blobs WHERE org_id>? ORDER BY 1`, progress.Org, progress.Org)
 	if err != nil {
 		return deleted, true, errors.Join(errs, err)
 	}
@@ -105,7 +149,8 @@ func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now 
 		if !done && !expired(ctx) {
 			return deleted, true, errs
 		}
-		if err := saveGCCursor(ctx, db, org); err != nil || expired(ctx) {
+		progress.Org = org
+		if err := saveGCCursor(ctx, db, progress); err != nil || expired(ctx) {
 			return deleted, true, errors.Join(errs, err, ctx.Err())
 		}
 	}
@@ -116,13 +161,17 @@ func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now 
 // expired is the caller's hard limit passing, as opposed to cancellation (lost ownership).
 func expired(ctx context.Context) bool { return errors.Is(ctx.Err(), context.DeadlineExceeded) }
 
-func saveGCCursor(ctx context.Context, db *sql.DB, org string) error {
+func saveGCCursor(ctx context.Context, db *sql.DB, progress objectGCProgress) error {
 	if expired(ctx) { // record progress past the limit, or the pass retries the same org forever
 		live, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		ctx = live
 	}
-	_, err := db.ExecContext(AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,'') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, objectGCCursor, org)
+	raw, err := json.Marshal(progress)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,'') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, objectGCCursor, string(raw))
 	return err
 }
 
@@ -143,38 +192,25 @@ func idList(ctx context.Context, db *sql.DB, q string, args ...any) ([]string, e
 	return ids, rows.Err()
 }
 
-func sweepDueBlobs(ctx context.Context, db *sql.DB, stores ObjectStores, cut string, until time.Time) (int, error) {
+func dueBlobs(ctx context.Context, db *sql.DB, cut string) ([]gcBlob, error) {
 	rows, err := db.QueryContext(ctx, `SELECT org_id,digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` ORDER BY unreferenced_since,org_id,digest LIMIT ?`, cut, objectGCBatch)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	type blob struct{ org, digest string }
-	var due []blob
+	var due []gcBlob
 	for rows.Next() {
-		var b blob
-		if err := rows.Scan(&b.org, &b.digest); err != nil {
+		var b gcBlob
+		if err := rows.Scan(&b.Org, &b.Digest); err != nil {
 			rows.Close()
-			return 0, err
+			return nil, err
 		}
 		due = append(due, b)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return nil, err
 	}
-	deleted := 0
-	var sweepErr error
-	for i, b := range due {
-		if i > 0 && !until.IsZero() && time.Now().After(until) {
-			break // the rest are due again next pass
-		}
-		ok, err := sweepObject(ctx, db, stores, b.org, b.digest, cut)
-		if ok {
-			deleted++
-		}
-		sweepErr = errors.Join(sweepErr, err)
-	}
-	return deleted, sweepErr
+	return due, nil
 }
 
 // sweepOrg marks one org's newly unreferenced blobs and clears marks of referenced ones, under
