@@ -2,6 +2,7 @@ import { prepareDraft, prepareObjectDraft, localDraft } from "./drafts";
 import { AdminConsole } from "./components/AdminConsole";
 import { Appearance, ThemeSwitcher } from "./components/Appearance";
 import { AppFrame, NavItem, usePhone } from "./components/AppNav";
+import { LegalFooter } from "./components/LegalFooter";
 import { setupProblem } from "./setup";
 import { PQUpgrade, IdentityReset, RECOVERY_MISSING, RECOVERY_RESTORED, RecoveryRestore, RecoverySetup, RESET_UNFINISHED } from "./components/RecoveryCode";
 import { downloadFile } from "./download";
@@ -419,13 +420,16 @@ function SharedNote() {
   if (!state.note)
     return <main className="center">Decrypting encrypted note…</main>;
   return (
-    <main className="shared-page">
-      <article className="shared-note">
-        <p className="shared-note-source">Shared from {names.notes} · encrypted link</p>
-        <h1>{state.note.title}</h1>
-        <div className="shared-note-body">{documentText(state.note.body)}</div>
-      </article>
-    </main>
+    <div className="ky-legal-page">
+      <main className="shared-page">
+        <article className="shared-note">
+          <p className="shared-note-source">Shared from {names.notes} · encrypted link</p>
+          <h1>{state.note.title}</h1>
+          <div className="shared-note-body">{documentText(state.note.body)}</div>
+        </article>
+      </main>
+      <LegalFooter />
+    </div>
   );
 }
 
@@ -716,6 +720,7 @@ function AuthScreen({ tagline, help, children }: { tagline: string; help?: strin
         {children}
         {help && <p className="ky-auth-help">{help}</p>}
       </div>
+      <LegalFooter />
     </main>
   );
 }

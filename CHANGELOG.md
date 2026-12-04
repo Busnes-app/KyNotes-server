@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- ky-ui 0.18.0 (`4dee897`): sign-in, setup, shared notes and the app shell end with the build's operator line. Hosted Krotri adds EULA and Privacy Policy links above it and keeps the legal names together; public Ky has no Krotri legal links. Enlarged text wraps without clipping. No account, storage or configuration migration is required.
+
 - The private hosted build (`-tags kyhosted`) now serves **Krotri Notes**. `npm run build` also
   writes the `KY_BRAND=krotri` build, committed as `internal/web/hosted/dist`, and only a
   `kyhosted` binary embeds it. Public and self-hosted binaries and images still serve KyNotes.
