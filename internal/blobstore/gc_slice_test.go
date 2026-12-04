@@ -1,8 +1,11 @@
 package blobstore_test
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,42 +133,56 @@ func TestOrphanSweepKeepsAnObjectClaimedDuringThePass(t *testing.T) {
 	}
 }
 
-// GC marks one org's blobs under that org's write lock. The install-wide lock it used to take
-// waited for every open write in every org and stalled all new ones (Run 15's 503 burst).
-func TestObjectGCMarksWithoutStallingOtherOrgsWrites(t *testing.T) {
+// GC marks one org's blobs under that org's write lock and records its cursor outside any
+// writer lock. The install-wide lock it used to take waited for every open write in every org
+// and stalled all new ones (Run 15's 503 burst): a whole pass finishes while another org's write
+// stays open.
+func TestObjectGCPassDoesNotWaitForOtherOrgsWrites(t *testing.T) {
 	db := runtimeDatabase(t)
 	_, client := newObjectFixture(t)
 	if _, err := db.Exec(`INSERT INTO blobs(org_id,digest,size_bytes,created_at) VALUES('org_a','d1',1,'t')`); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := db.BeginTx(storage.OrgWrite(t.Context(), "org_b"), nil)
+	tx, err := db.BeginTx(storage.OrgWrite(t.Context(), "org_elsewhere"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := storage.RunObjectGC(t.Context(), db, stores(t, db, client), time.Now(), time.Hour)
-		done <- err
-	}()
-	marked := func() bool {
-		var mark string
-		if err := db.QueryRow(`SELECT unreferenced_since FROM blobs WHERE org_id='org_a' AND digest='d1'`).Scan(&mark); err != nil {
-			t.Fatal(err)
-		}
-		return mark != ""
+	defer tx.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := storage.RunObjectGC(ctx, db, stores(t, db, client), time.Now(), time.Hour); err != nil {
+		t.Fatal("the pass waited on another org's open write:", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for !marked() && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	var mark string
+	if err := db.QueryRow(`SELECT unreferenced_since FROM blobs WHERE org_id='org_a' AND digest='d1'`).Scan(&mark); err != nil || mark == "" {
+		t.Fatalf("org_a's blob not marked: %q %v", mark, err)
 	}
-	ok := marked()
-	if err := tx.Rollback(); err != nil {
+}
+
+// A listing or lock wait that outlasts the caller's hard limit ends the slice, and that org waits
+// for the next pass: retrying it would stall every later org's sweep forever.
+func TestObjectGCSliceSkipsAnOrgPastTheHardLimit(t *testing.T) {
+	db := runtimeDatabase(t)
+	fixture, client := newObjectFixture(t)
+	a, b := putOrphan(t, fixture, client, "org_a", "slow org"), putOrphan(t, fixture, client, "org_b", "next org")
+	var slow sync.Once
+	fixture.mu.Lock()
+	fixture.onList = func() { slow.Do(func() { time.Sleep(time.Second) }) }
+	fixture.mu.Unlock()
+	st := stores(t, db, client)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	_, more, err := storage.RunObjectGCSlice(ctx, db, st, time.Now(), time.Hour, time.Time{})
+	if !errors.Is(err, context.DeadlineExceeded) || !more {
+		t.Fatalf("more=%v err=%v", more, err)
+	}
+	if cursor, _ := gcCursor(t, db); cursor != "org_a" {
+		t.Fatalf("cursor=%q: the slow org will be retried", cursor)
+	}
+	if _, err := storage.RunObjectGC(t.Context(), db, st, time.Now(), time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Fatal("GC waited on another org's open write to mark org_a's blob")
+	if !objectExists(t, client, "org_a", a) || objectExists(t, client, "org_b", b) {
+		t.Fatal("want the slow org left for the next pass and the next org swept")
 	}
 }

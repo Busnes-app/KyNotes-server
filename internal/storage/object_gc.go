@@ -61,7 +61,9 @@ func RunObjectGC(ctx context.Context, db *sql.DB, stores ObjectStores, now time.
 // costs storage only. The pass then walks the orgs in ID order, marking and unmarking each org's
 // blobs under its own write lock and sweeping its orphans. The slice stops after the first org
 // that ends past until (zero: no limit) or at objectGCBatch orphan deletions; the cursor row
-// resumes the pass on the next slice, on any replica. more reports an unfinished pass.
+// resumes the pass on the next slice, on any replica. more reports an unfinished pass. If ctx's
+// deadline (the caller's hard limit) passes mid-org, that org waits for the next pass, so one
+// slow listing or lock wait cannot stall the pass.
 func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now time.Time, retention time.Duration, until time.Time) (deleted int, more bool, err error) {
 	tenancy, err := TenancyOfContext(ctx, db)
 	if err != nil {
@@ -74,7 +76,7 @@ func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now 
 	var errs error
 	switch err := db.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, objectGCCursor).Scan(&cursor); {
 	case errors.Is(err, sql.ErrNoRows):
-		deleted, errs = sweepDueBlobs(ctx, db, stores, now.Add(-retention).UTC().Format(time.RFC3339))
+		deleted, errs = sweepDueBlobs(ctx, db, stores, now.Add(-retention).UTC().Format(time.RFC3339), until)
 		if err := saveGCCursor(ctx, db, ""); err != nil {
 			return deleted, false, errors.Join(errs, err)
 		}
@@ -96,22 +98,30 @@ func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now 
 		}
 		n, done, err := sweepOrg(ctx, db, stores, org, mark, cutoff, objectGCBatch-orphans, until)
 		deleted, orphans = deleted+n, orphans+n
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !expired(ctx) {
 			return deleted, true, errors.Join(errs, ctx.Err())
 		}
 		errs = errors.Join(errs, err) // a failing org waits for the next pass, not the others
-		if !done {
+		if !done && !expired(ctx) {
 			return deleted, true, errs
 		}
-		if err := saveGCCursor(ctx, db, org); err != nil {
-			return deleted, true, errors.Join(errs, err)
+		if err := saveGCCursor(ctx, db, org); err != nil || expired(ctx) {
+			return deleted, true, errors.Join(errs, err, ctx.Err())
 		}
 	}
 	_, err = db.ExecContext(AtomicWrite(ctx), `DELETE FROM server_settings WHERE key=?`, objectGCCursor)
 	return deleted, false, errors.Join(errs, err)
 }
 
+// expired is the caller's hard limit passing, as opposed to cancellation (lost ownership).
+func expired(ctx context.Context) bool { return errors.Is(ctx.Err(), context.DeadlineExceeded) }
+
 func saveGCCursor(ctx context.Context, db *sql.DB, org string) error {
+	if expired(ctx) { // record progress past the limit, or the pass retries the same org forever
+		live, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		ctx = live
+	}
 	_, err := db.ExecContext(AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,'') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, objectGCCursor, org)
 	return err
 }
@@ -133,7 +143,7 @@ func idList(ctx context.Context, db *sql.DB, q string, args ...any) ([]string, e
 	return ids, rows.Err()
 }
 
-func sweepDueBlobs(ctx context.Context, db *sql.DB, stores ObjectStores, cut string) (int, error) {
+func sweepDueBlobs(ctx context.Context, db *sql.DB, stores ObjectStores, cut string, until time.Time) (int, error) {
 	rows, err := db.QueryContext(ctx, `SELECT org_id,digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` ORDER BY unreferenced_since,org_id,digest LIMIT ?`, cut, objectGCBatch)
 	if err != nil {
 		return 0, err
@@ -154,7 +164,10 @@ func sweepDueBlobs(ctx context.Context, db *sql.DB, stores ObjectStores, cut str
 	}
 	deleted := 0
 	var sweepErr error
-	for _, b := range due {
+	for i, b := range due {
+		if i > 0 && !until.IsZero() && time.Now().After(until) {
+			break // the rest are due again next pass
+		}
 		ok, err := sweepObject(ctx, db, stores, b.org, b.digest, cut)
 		if ok {
 			deleted++

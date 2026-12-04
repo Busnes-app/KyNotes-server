@@ -35,7 +35,11 @@ type replicaSchedules struct {
 }
 
 // gcSlice bounds the GC work one tick does, so a long pass never holds up grant renewal.
+// gcSliceLimit cancels a slice whose single lock wait or listing outlasts it (grants renew 450 s
+// before expiry).
 const gcSlice = 2 * time.Second
+
+var gcSliceLimit = time.Minute
 
 func runReplicaSchedules(ctx context.Context, s replicaSchedules) {
 	worker.Run(ctx, s.db, time.Second, s.tick)
@@ -70,7 +74,12 @@ func (s *replicaSchedules) tick(owned context.Context, now time.Time) {
 			s.gcAt = now.Add(s.gcInterval)
 		}
 		s.gcMore = false
-		run("gc", func() (err error) { s.gcMore, err = s.gc(owned, now, start); return err })
+		run("gc", func() (err error) {
+			slice, cancel := context.WithTimeout(owned, gcSliceLimit)
+			defer cancel()
+			s.gcMore, err = s.gc(slice, now, start)
+			return err
+		})
 	}
 }
 

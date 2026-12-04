@@ -143,6 +143,34 @@ func TestReplicaGCPassNeverLetsAGrantExpire(t *testing.T) {
 	}
 }
 
+// A slice stuck past gcSliceLimit (an upload holds an object's lock for up to five minutes) is
+// cancelled, so the next tick still reports grants.
+func TestReplicaGCSliceHasAHardLimit(t *testing.T) {
+	a, _ := scheduleReplicas(t)
+	var polls, gcs, backups, erasures atomic.Int32
+	s := testSchedules(t, a, &polls, &gcs, &backups, &erasures)
+	defer func(old time.Duration) { gcSliceLimit = old }(gcSliceLimit)
+	gcSliceLimit = 200 * time.Millisecond
+	var reports atomic.Int32
+	s.report = func(context.Context) error { reports.Add(1); return nil }
+	s.gc = func(ctx context.Context, _ time.Time, _ bool) (bool, error) { <-ctx.Done(); return true, ctx.Err() }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		now := time.Unix(1_800_000_000, 0)
+		s.tick(context.Background(), now)
+		s.tick(context.Background(), now.Add(time.Second))
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a stuck GC slice held up the tick")
+	}
+	if reports.Load() != 2 {
+		t.Fatalf("reports=%d, want one per tick", reports.Load())
+	}
+}
+
 func TestReplicaSchedulesHaveOneOwnerAndResumeOnStandby(t *testing.T) {
 	a, b := scheduleReplicas(t)
 	var polls, gcs, backups, erasures atomic.Int32
