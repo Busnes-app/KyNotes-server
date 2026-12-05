@@ -104,12 +104,13 @@ describe("re-trusting a changed key", () => {
 // The frozen vectors of the pinned ky-primitives module (kt/testdata/safety-number.json), through
 // the pq.wasm this app serves.
 type SafetyCase = { note: string; app: string; a: string; b: string; digits?: string };
-declare const __KT_SAFETY_VECTORS__: { numbers: SafetyCase[]; invalid: SafetyCase[] }; // vitest.config.ts
-const vectors = __KT_SAFETY_VECTORS__;
+declare const __KT_SAFETY_VECTORS__: { numbers: SafetyCase[]; invalid: SafetyCase[] } | null; // vitest.config.ts
+const vectors = __KT_SAFETY_VECTORS__ ?? { numbers: [], invalid: [] };
 const hex = (text: string) => Uint8Array.from(text.match(/../g) ?? [], (byte) => parseInt(byte, 16));
 
 describe("safety number (ky-primitives kt v1)", () => {
   it("gives every shared vector, from either side, and refuses every invalid one", async () => {
+    expect(__KT_SAFETY_VECTORS__, "vitest.config.ts could not read the pinned ky-primitives vectors (needs Go)").not.toBeNull();
     const pq = await loadPQ();
     expect(vectors.numbers.length).toBeGreaterThanOrEqual(6);
     for (const c of vectors.numbers) {
