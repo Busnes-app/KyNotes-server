@@ -7,6 +7,7 @@ type PQ = {
   hybridsigGenerate(): Result<{ mldsaSeed: Uint8Array; ed25519Seed: Uint8Array; publicKey: Uint8Array }>;
   hybridsigSign(m: Uint8Array, e: Uint8Array, label: string, msg: Uint8Array): Result<Uint8Array>;
   hybridsigVerify(pub: Uint8Array, label: string, msg: Uint8Array, sig: Uint8Array): Result<boolean>;
+  ktSafetyNumber(app: string, a: Uint8Array, b: Uint8Array): Result<{ digest: Uint8Array; digits: string; qr: string }>;
 };
 declare global {
   var pqwasm: PQ | undefined;
