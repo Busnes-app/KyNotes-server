@@ -1151,7 +1151,10 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   invitation with copy saying why; re-invited members receive history like any newcomer;
   `memberKeyStatus` labels member rows (informational). Settings colleague keys (`components/PinnedKeys.tsx`,
   names via `displayName`, re-trust re-fetches the key and stores it compare-and-swap against the "Was" pin,
-  only via `confirmFingerprintChange` → `storeConfirmedPin`) and unsent edits (`components/UnsentEdits.tsx`,
+  only via `confirmFingerprintChange` → `storeConfirmedPin`; each pin shows ky-primitives' shared v1 safety number,
+  `pins.ts` `safetyNumber` = `pqwasm.ktSafetyNumber("kynotes", SHA-256 of both identity keys)`, vectors in `pins.test.ts`,
+  and Verified only for a stored verified key equal to the pin; "Mark as verified" takes the same re-trust path for the
+  pinned key) and unsent edits (`components/UnsentEdits.tsx`,
   `stuckEdits.ts`): edits are bound to the account; the note cache and save queue are keyed by
   `[owner, id]` (IndexedDB v6 cleared older rows once), so no save, replace, clear or
   read touches another account's entry; every entry carries its owner, and Unsent edits lists this
