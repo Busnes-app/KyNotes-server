@@ -9,12 +9,12 @@ import (
 
 // hostedIssuerHosts are the only issuers a hosted build serves (ky-kubernetes
 // docs/HOSTED-BUILD.md): production and the qualification cell. Exact hosts, no suffixes.
-var hostedIssuerHosts = []string{"id.zentri.me", "id.staging.zentri.me"}
+var hostedIssuerHosts = []string{"id.krotri.app", "id.staging.krotri.app"}
 
 // hostedIssuer refuses anything but exactly https://<a hosted issuer host>.
 func hostedIssuer(issuer string) error {
 	u, err := url.Parse(issuer)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || (u.Path != "" && u.Path != "/") ||
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host != u.Hostname() || (u.Path != "" && u.Path != "/") ||
 		u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || u.Opaque != "" ||
 		!slices.Contains(hostedIssuerHosts, strings.ToLower(u.Hostname())) {
 		return fmt.Errorf("KYNOTES_SSO_ISSUER: this is a hosted build: the issuer must be https://%s, got %q",

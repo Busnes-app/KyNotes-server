@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The private hosted build (`-tags kyhosted`) now accepts only the Krotri identity provider,
+  `https://id.krotri.app` and the qualification cell `https://id.staging.krotri.app`, matching
+  KyIdentity. The old Zentri issuers are refused. Public and end-to-end test builds are unchanged.
+
 - ky-ui 0.18.0 (`4dee897`): sign-in, setup, shared notes and the app shell end with the build's operator line. Hosted Krotri adds EULA and Privacy Policy links above it and keeps the legal names together; public Ky has no Krotri legal links. Enlarged text wraps without clipping. No account, storage or configuration migration is required.
 
 - The private hosted build (`-tags kyhosted`) now serves **Krotri Notes**. `npm run build` also
