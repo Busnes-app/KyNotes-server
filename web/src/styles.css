@@ -66,6 +66,12 @@ form button { padding: 10px 16px; margin-top: 20px; font-size: var(--ky-type-nav
 .config-card button + button { margin-left: 8px; }
 
 /* ---------- Sign-in, setup and shared links (ky-ui shell) ---------- */
+.ky-auth { grid-template-columns: minmax(0, 1fr); }
+.ky-auth :is(.ky-auth-body, .ky-auth-theme, .ky-auth-card, form, fieldset) { min-width: 0; }
+.ky-auth-theme { max-width: 100%; }
+.setup-hint { overflow-wrap: anywhere; }
+.setup-form legend { max-width: 100%; }
+.ky-legal-page > .shared-page { flex: 1; min-height: 0; }
 .ky-auth form label { margin: 0; }
 .auth-session { display: grid; gap: var(--ky-space-1); margin: 0; color: var(--ink); font-size: var(--ky-type-meta); line-height: 1.5; }
 .auth-session strong { color: var(--ink-strong); }

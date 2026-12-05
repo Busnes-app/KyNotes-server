@@ -4,6 +4,7 @@ import { appMark } from "../ky-ui/appmarks";
 import { initMenuButton } from "../ky-ui/menu";
 import { AppMark, NavIcon, type IconName } from "../NavIcon";
 import { LicenseFooter, UserBlock } from "./LicenseFooter";
+import { LegalFooter } from "./LegalFooter";
 import { names } from "../brand";
 
 const PHONE = "(max-width: 720px)";
@@ -84,20 +85,23 @@ export function AppFrame({ label, nav, tree, user, settings, onSignOut, classNam
     <button type="button" className="ky-icon-button" aria-label="Sign out" title="Sign out" onClick={onSignOut}><NavIcon name="signout" /></button>
   </>;
   return (
-    <div className={`ky-app ${className}`}>
-      <header className="ky-sidebar">
-        <div className="ky-mobile-head">
-          <div className="ky-brand"><AppMark size={28} /><span>{names.notes}</span></div>
-          <div className="ky-mobile-actions">{actions("settings-menu-header")}</div>
-        </div>
-        <nav className="ky-nav" aria-label={label}>{nav}</nav>
-        {tree}
-        <div className="ky-sidebar-foot">{rail}<UserBlock name={user.name} role={user.role} actions={actions("settings-menu-footer")} /><LicenseFooter signedIn /></div>
-      </header>
-      <main className="ky-content">
-        {children}
-        <LicenseFooter signedIn className="ky-content-foot">{rail}</LicenseFooter>
-      </main>
+    <div className="ky-legal-page">
+      <div className={`ky-app ${className}`}>
+        <header className="ky-sidebar">
+          <div className="ky-mobile-head">
+            <div className="ky-brand"><AppMark size={28} /><span>{names.notes}</span></div>
+            <div className="ky-mobile-actions">{actions("settings-menu-header")}</div>
+          </div>
+          <nav className="ky-nav" aria-label={label}>{nav}</nav>
+          {tree}
+          <div className="ky-sidebar-foot">{rail}<UserBlock name={user.name} role={user.role} actions={actions("settings-menu-footer")} /><LicenseFooter signedIn /></div>
+        </header>
+        <main className="ky-content">
+          {children}
+          <LicenseFooter signedIn className="ky-content-foot">{rail}</LicenseFooter>
+        </main>
+      </div>
+      <LegalFooter />
     </div>
   );
 }
