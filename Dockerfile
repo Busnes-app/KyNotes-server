@@ -1,4 +1,4 @@
-FROM golang:1.27.4@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS pqbuild
+FROM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS pqbuild
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -16,7 +16,7 @@ COPY --from=pqbuild /src/web/public/assets/pq ./public/assets/pq
 # The Go build stage above owns WASM generation.
 RUN node src/ky-ui/check-vendor.mjs && npx tsc --noEmit && npx vite build
 
-FROM golang:1.27.4@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS build
+FROM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
 WORKDIR /src
 RUN mkdir -p /data /tmp && chown 65532:65532 /data /tmp
 COPY go.mod go.sum ./
