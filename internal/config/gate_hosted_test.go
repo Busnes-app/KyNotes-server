@@ -22,7 +22,7 @@ func hostedSetup(t *testing.T) string {
 		"KYNOTES_STAFF_ORG_ID":            "org-staff",
 		"KY_CELLS":                        "us-east-2",
 		"KYNOTES_DB_DSN":                  "postgres://notes:pw@db/notes",
-		"KYNOTES_SSO_ISSUER":              "https://id.zentri.me",
+		"KYNOTES_SSO_ISSUER":              "https://id.krotri.app",
 		"KYNOTES_SSO_CLIENT_ID":           "kynotes",
 		"KYNOTES_SSO_CLIENT_SECRET":       "secret",
 		"KYNOTES_SSO_HMAC_SECRET":         strings.Repeat("h", 32),
@@ -37,23 +37,28 @@ func hostedSetup(t *testing.T) string {
 // The hosted build serves exactly the compiled-in issuer hosts, nothing near them.
 func TestHostedBuildIssuer(t *testing.T) {
 	for issuer, ok := range map[string]bool{
-		"https://id.zentri.me":             true,
-		"https://id.zentri.me/":            true,
-		"https://ID.Zentri.ME":             true,
-		"https://id.staging.zentri.me":     true,
-		"":                                 false,
-		"https://id.e2e.test":              false,
-		"https://zentri.me":                false,
-		"https://evil.id.zentri.me":        false,
-		"https://id.zentri.me.example.com": false,
-		"https://id.zentri.me:8443":        false,
-		"https://id.zentri.me:443":         false,
-		"http://id.zentri.me":              false,
-		"https://user@id.zentri.me":        false,
-		"https://id.zentri.me/realm":       false,
-		"https://id.zentri.me?x=1":         false,
-		"https://id.zentri.me#x":           false,
-		"://bad":                           false,
+		"https://id.krotri.app":             true,
+		"https://id.krotri.app/":            true,
+		"https://ID.Krotri.APP":             true,
+		"https://id.staging.krotri.app":     true,
+		"":                                  false,
+		"https://id.e2e.test":               false,
+		"https://id.krotri.test":            false,
+		"https://krotri.app":                false,
+		"https://evil.id.krotri.app":        false,
+		"https://id.krotri.app.example.com": false,
+		"https://id-krotri.app":             false,
+		"https://id.krotri.apps":            false,
+		"https://id.krotri.app.":            false,
+		"https://id.krotri.app:8443":        false,
+		"https://id.krotri.app:443":         false,
+		"https://id.krotri.app:":            false,
+		"http://id.krotri.app":              false,
+		"https://user@id.krotri.app":        false,
+		"https://id.krotri.app/realm":       false,
+		"https://id.krotri.app?x=1":         false,
+		"https://id.krotri.app#x":           false,
+		"://bad":                            false,
 	} {
 		t.Run(issuer, func(t *testing.T) {
 			path := hostedSetup(t)
@@ -67,9 +72,22 @@ func TestHostedBuildIssuer(t *testing.T) {
 				if ok && err != nil {
 					t.Errorf("%s: %v", name, err)
 				}
-				if !ok && (err == nil || !strings.Contains(err.Error(), "this is a hosted build: the issuer must be https://id.zentri.me or https://id.staging.zentri.me")) {
+				if !ok && (err == nil || !strings.Contains(err.Error(), "this is a hosted build: the issuer must be https://id.krotri.app or https://id.staging.krotri.app")) {
 					t.Errorf("%s: got %v, want the hosted issuer refusal", name, err)
 				}
+			}
+		})
+	}
+}
+
+// The suite moved from Zentri to Krotri (2 Dec 2026): the old issuer hosts are refused.
+func TestHostedBuildRefusesZentri(t *testing.T) {
+	for _, issuer := range []string{"https://id.zentri.me", "https://id.zentri.me/", "https://id.staging.zentri.me"} {
+		t.Run(issuer, func(t *testing.T) {
+			path := hostedSetup(t)
+			t.Setenv("KYNOTES_SSO_ISSUER", issuer)
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "this is a hosted build: the issuer must be") {
+				t.Errorf("got %v, want the hosted issuer refusal", err)
 			}
 		})
 	}
