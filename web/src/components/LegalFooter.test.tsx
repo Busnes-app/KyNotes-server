@@ -14,8 +14,7 @@ describe('legal footer', () => {
       const html = renderToStaticMarkup(<LegalFooter />);
       expect(html).toContain(`<p class="ky-legal-line">${build.strings.operatorLine}</p>`);
       if (profile === 'Krotri') {
-        expect(build.strings.operatorLine).toContain('busnes.app LLC');
-        expect(build.strings.operatorLine).toContain('Ky Technologies');
+        expect(build.strings.operatorLine).toBe('Krotri, built on Ky\u00a0Technologies.');
         expect(html).toContain(`<a href="${krotri.legal.eula}" target="_blank" rel="noopener noreferrer">EULA</a>`);
         expect(html).toContain(`<a href="${krotri.legal.privacy}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>`);
         expect(html.indexOf('ky-legal-links')).toBeLessThan(html.indexOf('ky-legal-line'));
