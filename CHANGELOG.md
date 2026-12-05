@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- ky-ui 0.19.0: the brand profiles' slug is now `ky` / `krotri` (was `zentri`); no visible change. The browser legal check now also pins each build's name, brand line and default theme (Busnes for Ky, Heather for Krotri) to ky-launch#11, and CI keeps both builds' legal screenshots as the `brand-gallery` artifact.
 - The private hosted build (`-tags kyhosted`) now accepts only the Krotri identity provider,
   `https://id.krotri.app` and the qualification cell `https://id.staging.krotri.app`, matching
   KyIdentity. The old Zentri issuers are refused. Public and end-to-end test builds are unchanged.

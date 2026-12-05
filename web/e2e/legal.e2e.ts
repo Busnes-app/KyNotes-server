@@ -5,6 +5,11 @@ import { ADMIN, OWNER, SETUP_TOKEN, signIn } from './people';
 
 const krotri = process.env.KYNOTES_BROWSER_BRAND === 'krotri';
 const brand = krotri ? hosted : ky;
+// ky-launch#11, written out so a drift in the vendored profile fails here too. `bg` is the
+// default theme's page background (Busnes for Ky, Heather for Krotri), light then dark.
+const want = krotri
+  ? { title: 'Krotri Notes', line: 'Krotri is operated by busnes.app LLC. Built on Ky Technologies.', bg: ['rgb(243, 244, 247)', 'rgb(30, 33, 43)'] }
+  : { title: 'KyNotes', line: 'Built on Ky Technologies.', bg: ['rgb(248, 246, 240)', 'rgb(24, 35, 38)'] };
 
 async function checkFooter(page: Page, auth: boolean, zoom = false) {
   const footer = page.locator('.ky-legal-footer');
@@ -98,6 +103,12 @@ test('selected build legal footer on real first-run, sign-in and Notes pages', a
   const response = await page.goto('/');
   expect(response!.headers()['content-security-policy']).toContain("script-src 'self'");
   await expect(page).toHaveTitle(brand.products.kynotes.title);
+  await expect(page).toHaveTitle(want.title);
+  for (const [i, colorScheme] of (['light', 'dark'] as const).entries()) {
+    await page.emulateMedia({ colorScheme });
+    await expect(page.locator('body')).toHaveCSS('background-color', want.bg[i]);
+  }
+  expect((await page.locator('.ky-legal-line').textContent())!.replace(/\u00a0/g, ' ')).toBe(want.line);
   await expect(page.getByLabel('Username', { exact: true }).or(page.getByLabel('Setup token'))).toBeVisible();
   if (await page.getByLabel('Setup token').isVisible()) {
     await captures(page, 'setup', true, name => testInfo.outputPath(name));
