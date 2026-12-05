@@ -1,6 +1,6 @@
 import { isPQPublic } from "./pqIdentity";
-import { PQ_PUBLIC_BYTES } from "./pq";
-import { digestSha256Hex, fromBase64 } from "./crypto";
+import { loadPQ, result, PQ_PUBLIC_BYTES } from "./pq";
+import { digestSha256, digestSha256Hex, fromBase64 } from "./crypto";
 import type { PublicIdentity } from "./identity";
 import type { MemberKey } from "./keyring";
 
@@ -90,6 +90,15 @@ export function displayName(username: string, userId: string): string {
 /** Computed locally from the key, never taken from the server: SHA-256, hex in groups of four. */
 export async function fingerprint(publicKey: string): Promise<string> {
   return (await digestSha256Hex(publicKeyBytes(publicKey))).match(/.{4}/g)!.join(" ");
+}
+
+/**
+ * The suite's shared v1 safety number (ky-primitives kt.SafetyNumber, app "kynotes") over both
+ * identity keys' fingerprints: sixty digits, the same in either order, from either side.
+ */
+export async function safetyNumber(own: string, theirs: string): Promise<string> {
+  const [a, b] = await Promise.all([own, theirs].map((key) => digestSha256(publicKeyBytes(key))));
+  return result((await loadPQ()).ktSafetyNumber("kynotes", a, b)).digits;
 }
 
 export type PinRow = { userId: string; pinned: string; current?: string; state: "same" | "changed" | "unseen" };

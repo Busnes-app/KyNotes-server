@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { comparePins, confirmFingerprintChange, displayName, fingerprint, isPinConfirmation, PinConfirmation, pinRows, retrustMessage, retrustTarget, sameKey } from "./pins";
+import { digestSha256, fromBase64 } from "./crypto";
+import { comparePins, confirmFingerprintChange, displayName, fingerprint, isPinConfirmation, PinConfirmation, pinRows, retrustMessage, retrustTarget, safetyNumber, sameKey } from "./pins";
+import { loadPQ, result } from "./pq";
 
 const key = (fill: number) => btoa(String.fromCharCode(...new Uint8Array(32).fill(fill)));
 const member = (id: string, publicKey?: string) => ({ userId: id, username: id, role: "editor", identity: publicKey ? { deviceId: "dev", publicKey } : undefined });
@@ -96,5 +98,43 @@ describe("re-trusting a changed key", () => {
     expect(lines.filter((line) => line.startsWith("New:"))).toEqual(["New: aaaa bbbb"]);
     expect(lines.filter((line) => line.startsWith("Was:"))).toEqual(["Was: cccc dddd"]);
     expect(text).toContain("usr_alice · bob New: 1111 2222 Was: 1111 2222");
+  });
+});
+
+// The frozen vectors of the pinned ky-primitives module (kt/testdata/safety-number.json), through
+// the pq.wasm this app serves.
+type SafetyCase = { note: string; app: string; a: string; b: string; digits?: string };
+declare const __KT_SAFETY_VECTORS__: { numbers: SafetyCase[]; invalid: SafetyCase[] } | null; // vitest.config.ts
+const vectors = __KT_SAFETY_VECTORS__ ?? { numbers: [], invalid: [] };
+const hex = (text: string) => Uint8Array.from(text.match(/../g) ?? [], (byte) => parseInt(byte, 16));
+
+describe("safety number (ky-primitives kt v1)", () => {
+  it("gives every shared vector, from either side, and refuses every invalid one", async () => {
+    expect(__KT_SAFETY_VECTORS__, "vitest.config.ts could not read the pinned ky-primitives vectors (needs Go)").not.toBeNull();
+    const pq = await loadPQ();
+    expect(vectors.numbers.length).toBeGreaterThanOrEqual(6);
+    for (const c of vectors.numbers) {
+      expect(result(pq.ktSafetyNumber(c.app, hex(c.a), hex(c.b))).digits, c.note).toBe(c.digits);
+      expect(result(pq.ktSafetyNumber(c.app, hex(c.b), hex(c.a))).digits, c.note).toBe(c.digits);
+    }
+    expect(vectors.invalid.length).toBeGreaterThanOrEqual(8);
+    for (const c of vectors.invalid) expect(() => result(pq.ktSafetyNumber(c.app, hex(c.a), hex(c.b))), c.note).toThrow(/safety number needs/);
+  });
+
+  it("is the kynotes number over both keys' SHA-256 fingerprints, in either order", async () => {
+    // Independent: Python hashlib over SHA-256(32 x 0x01) and SHA-256(32 x 0x02).
+    const want = "49622 99354 88088 02627 32716 55401 05065 18484 12236 68042 07148 83237";
+    expect(await safetyNumber(key(1), key(2))).toBe(want);
+    expect(await safetyNumber(key(2), key(1))).toBe(want);
+    const [a, b] = await Promise.all([key(1), key(2)].map((k) => digestSha256(fromBase64(k))));
+    expect(result((await loadPQ()).ktSafetyNumber("kynotes", a, b)).digits).toBe(want);
+  });
+
+  it("changes when either key is substituted, and refuses a key paired with itself", async () => {
+    const n = await safetyNumber(key(1), key(2));
+    expect(await safetyNumber(key(1), key(3))).not.toBe(n);
+    expect(await safetyNumber(key(3), key(2))).not.toBe(n);
+    await expect(safetyNumber(key(1), key(1))).rejects.toThrow(/safety number needs/);
+    await expect(safetyNumber(key(1), btoa("short"))).rejects.toThrow();
   });
 });

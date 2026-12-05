@@ -565,6 +565,32 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   await expect(owner.page.locator(".pin-row", { hasText: "editor" })).toContainText(editorOwn.fingerprint);
   await withDialog(owner, { type: "confirm", text: new RegExp(`^Trust the new encryption key of ${newcomerOwn.userId} · newcomer\\?`) }, () => pin.getByRole("button", { name: "Trust new key" }).click());
   await expect(pin).toContainText("matches the server");
+  // D5: trusting a key verifies it; the editor's pin is not verified until the owner compares the
+  // shared safety number (ky-primitives kt v1 over both fingerprints) and marks it.
+  await expect(pin).toContainText("Verified");
+  await expect(pin).not.toContainText("Not verified");
+  const editorPin = owner.page.locator(".pin-row", { hasText: "editor" });
+  await expect(editorPin).toContainText("Not verified");
+  const bytes = (print: string) => Uint8Array.from(print.replace(/ /g, "").match(/../g)!, (byte) => parseInt(byte, 16));
+  const pq = (globalThis as unknown as { pqwasm: { ktSafetyNumber(app: string, a: Uint8Array, b: Uint8Array): { digits: string } } }).pqwasm;
+  const editorNumber = pq.ktSafetyNumber("kynotes", bytes(editorOwn.fingerprint), bytes(ownerOwn.fingerprint)).digits;
+  await expect(editorPin.getByTestId("safety-number")).toHaveText(editorNumber);
+  await withDialog(owner, { type: "confirm", text: new RegExp(`^Mark ${editorOwn.userId} · editor as verified\\?\\n\\nSafety number: ${editorNumber}\\n`) }, () => editorPin.getByRole("button", { name: "Mark as verified" }).click());
+  await expect(editorPin).not.toContainText("Not verified");
+  await expect(editorPin).toContainText("Verified");
+  await expect(editorPin.getByRole("button", { name: "Mark as verified" })).toHaveCount(0);
+  // Stored in this browser's vault (what a reload reads), for exactly the pinned key.
+  const records = await owner.page.evaluate(() => new Promise<Array<{ pins?: { keys: Record<string, string> }; verified?: { keys: Record<string, string> } }>>((resolve, reject) => {
+    const open = indexedDB.open("kynotes-web");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const all = open.result.transaction("keys").objectStore("keys").getAll();
+      all.onsuccess = () => { open.result.close(); resolve(all.result); };
+      all.onerror = () => reject(all.error);
+    };
+  }));
+  const ownerVault = records.find((record) => record.verified?.keys[editorOwn.userId] !== undefined);
+  expect(ownerVault?.verified?.keys[editorOwn.userId]).toBe(ownerVault?.pins?.keys[editorOwn.userId]);
   // No fingerprint dialog may appear now (unexpected dialogs fail the run): the sweep wraps for the new key.
   await openTeam(owner.page, TEAM, cid);
   await expect(owner.page.locator(".member-row", { hasText: "newcomer" })).toContainText("has key");
