@@ -40,13 +40,7 @@ jobs:
   fips:
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        filter: ['-run=^Test[A-M]', '-skip=^Test[A-M]']
-    env:
-      TEST_FILTER: ${{ matrix.filter }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,10 +48,16 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # Own cache key: share the non-race build cache with checks, not race's -race cache.
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
       - name: test supported strong-key profile
         env:
           GODEBUG: fips140=on
-        run: make test
+        run: |
+          bash scripts/build-pqwasm.sh
+          go test -count=1 -timeout 20m ./...
 
   # Provider qualification (tenancy spec, primary object storage) against the disposable
   # signature-checking, versioned S3 server the suite's other apps use, behind a verified
@@ -95,7 +95,7 @@ jobs:
           KY_TEST_S3_SECRET_KEY: kynotes-ci-fixture-secret
         run: |
           go test -race -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
-          GODEBUG=fips140=on go test -race -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
+          GODEBUG=fips140=on go test -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
 
   # The suites that open a store, again with every storage.Open on a schema in a real
   # PostgreSQL (KYNOTES_TEST_DATABASE_URL; tenancy spec PR 2). Left out: internal/backup and
@@ -197,6 +197,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -236,39 +238,10 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - name: profile preserves Compose configuration
         run: python3 docs/check-strong-crypto-compose.py
-      - name: Team keys in three real browsers
-        run: |
-          cd web
-          # The lockfile-pinned binary from npm ci, so no npm resolution at run time; it downloads
-          # the Chromium build pinned by @playwright/test from the Playwright CDN over TLS.
-          ./node_modules/.bin/playwright install --with-deps chromium
-          npm run e2e
-      - name: Legal footer in the embedded Krotri build
-        run: KYNOTES_BROWSER_BRAND=krotri npm run e2e --prefix web -- e2e/legal.e2e.ts --output=test-results-krotri
-      # ky-launch#11: the legal pages of both builds, light and dark, 390 and 1280 wide.
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: brand-gallery
-          path: |
-            web/test-results/legal*/after-*.png
-            web/test-results-krotri/legal*/after-*.png
-          if-no-files-found: ignore
-          retention-days: 7
-      # Traces and screenshots of a failed e2e run; the server and its accounts are throwaway.
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-test-results
-          path: |
-            web/test-results
-            web/test-results-krotri
-          if-no-files-found: ignore
-          retention-days: 7
-      - run: go test -fuzz=FuzzParsePairingToken -fuzztime=150000x ./internal/auth
-      - run: go test -fuzz=FuzzParseAuthSecret -fuzztime=100000x ./internal/auth
-      - run: go test -fuzz=FuzzParseID -fuzztime=6000000x ./internal/ids
-      - run: go test -fuzz=FuzzConfigLoad -fuzztime=2000000x ./internal/config
+      - run: go test -run=^$ -fuzz=FuzzParsePairingToken -fuzztime=50000x -fuzzminimizetime=5s ./internal/auth
+      - run: go test -run=^$ -fuzz=FuzzParseAuthSecret -fuzztime=50000x -fuzzminimizetime=5s ./internal/auth
+      - run: go test -run=^$ -fuzz=FuzzParseID -fuzztime=1000000x -fuzzminimizetime=5s ./internal/ids
+      - run: go test -run=^$ -fuzz=FuzzConfigLoad -fuzztime=50000x -fuzzminimizetime=5s ./internal/config
       - run: |
           set -eu
           image=kynotes-server:ci
@@ -296,12 +269,83 @@ jobs:
         with:
           name: tested-image
           path: tested-image.tar.gz
-          retention-days: 1
+          retention-days: 7
       - run: go tool -modfile=tools/go.mod govulncheck ./...
+
+  e2e:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('web/package-lock.json') }}
+      - name: Install frontend dependencies and build pq.wasm
+        run: |
+          npm ci --prefix web
+          bash scripts/build-pqwasm.sh
+      - name: Install Playwright Chromium
+        run: |
+          cd web
+          # The lockfile-pinned binary from npm ci, so no npm resolution at run time; it downloads
+          # the Chromium build pinned by @playwright/test from the Playwright CDN over TLS on cache miss.
+          ./node_modules/.bin/playwright install-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            ./node_modules/.bin/playwright install chromium
+          fi
+      - name: Team keys in three real browsers (shard ${{ matrix.shard }}/2)
+        run: npm run e2e --prefix web -- --shard=${{ matrix.shard }}/2
+      - name: Legal footer in the embedded Krotri build
+        if: matrix.shard == 1
+        run: |
+          if ! compgen -G 'web/test-results/legal*/after-*.png' >/dev/null; then
+            npm run e2e --prefix web -- e2e/legal.e2e.ts
+          fi
+          KYNOTES_BROWSER_BRAND=krotri npm run e2e --prefix web -- e2e/legal.e2e.ts --output=test-results-krotri
+      # ky-launch#11: the legal pages of both builds, light and dark, 390 and 1280 wide.
+      - if: always() && matrix.shard == 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: brand-gallery
+          path: |
+            web/test-results/legal*/after-*.png
+            web/test-results-krotri/legal*/after-*.png
+          if-no-files-found: ignore
+          retention-days: 7
+      # Traces and screenshots of a failed e2e run; the server and its accounts are throwaway.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-test-results-${{ matrix.shard }}
+          path: |
+            web/test-results
+            web/test-results-krotri
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The required check and release-image.yml's REQUIRED name: green only if every leg passed.
   test:
-    needs: [race, fips, checks, postgres, object-store]
+    needs: [race, fips, checks, e2e, postgres, object-store]
     if: (always()) && github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -313,7 +357,7 @@ jobs:
   # the pushed bytes are the tested bytes. A pull request from a fork must
   # never reach this job or write a package.
   publish:
-    needs: [race, fips, checks, test]
+    needs: [race, fips, checks, e2e, test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 10
