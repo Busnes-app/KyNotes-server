@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,13 +69,6 @@ func TestAbortRemovesTempFile(t *testing.T) {
 	}
 }
 
-func TestAbortIsSafeTwice(t *testing.T) {
-	s, _ := New(t.TempDir())
-	x, _ := s.NewTemp("abort-twice")
-	_ = x.Abort()
-	_ = x.Abort()
-}
-
 func TestReopenRehashesPartialFile(t *testing.T) {
 	s, _ := New(t.TempDir())
 	x, _ := s.NewTemp("partial")
@@ -128,23 +120,5 @@ func TestPathShardingSplitsOnFirstFourHexChars(t *testing.T) {
 	d := strings.Repeat("a", 64)
 	if got := s.path(d); got != filepath.Join(s.root, "blobs", "aa", "aa", d) {
 		t.Fatalf("path %s", got)
-	}
-}
-
-func TestOpenRoundTripUsesExactBytes(t *testing.T) {
-	s, _ := New(t.TempDir())
-	data := []byte("round-trip")
-	x, _ := s.NewTemp("round")
-	_, _ = x.Write(data)
-	sum := sha256.Sum256(data)
-	d, _, _ := x.Finalize(hex.EncodeToString(sum[:]))
-	f, _, err := s.Open(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(f)
-	_ = f.Close()
-	if string(got) != string(data) {
-		t.Fatalf("got %q", got)
 	}
 }

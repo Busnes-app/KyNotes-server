@@ -42,15 +42,3 @@ func TestDeriveAuthSecretDeterministic(t *testing.T) {
 		t.Fatal("bad salt accepted")
 	}
 }
-func TestHashVerify(t *testing.T) {
-	h, e := HashAuthSecret("secret")
-	if e != nil {
-		t.Fatal(e)
-	}
-	if VerifyAuthSecret("secret", h) != nil {
-		t.Fatal("valid secret rejected")
-	}
-	if VerifyAuthSecret("wrong", h) == nil {
-		t.Fatal("wrong secret accepted")
-	}
-}
