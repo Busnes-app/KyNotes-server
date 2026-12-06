@@ -66,7 +66,40 @@ func newStack(t *testing.T) stack {
 // browser is a person's KyNotes web client: an everyday account with a password-wrapped identity.
 type browser struct {
 	*client
-	salt string
+	salt   string
+	secret string
+}
+
+type cachedBrowserCred struct {
+	secret, hash string
+	kek          []byte
+}
+
+var (
+	browserCredMu    sync.Mutex
+	browserCredCache = map[string]cachedBrowserCred{}
+)
+
+func deriveBrowserCred(t *testing.T, password, salt string) cachedBrowserCred {
+	t.Helper()
+	key := password + "\x00" + salt
+	browserCredMu.Lock()
+	c, ok := browserCredCache[key]
+	browserCredMu.Unlock()
+	if ok {
+		return c
+	}
+	secret, err := auth.DeriveAuthSecret(password, salt, iterations)
+	must(t, err)
+	hash, err := auth.HashAuthSecret(secret)
+	must(t, err)
+	kek, err := teamkeys.UserKEK(password, salt, iterations)
+	must(t, err)
+	c = cachedBrowserCred{secret: secret, hash: hash, kek: kek}
+	browserCredMu.Lock()
+	browserCredCache[key] = c
+	browserCredMu.Unlock()
+	return c
 }
 
 func (s stack) browser(t *testing.T, username, password string) browser {
@@ -74,9 +107,8 @@ func (s stack) browser(t *testing.T, username, password string) browser {
 	ctx := context.Background()
 	id, _ := ids.Mint("usr")
 	salt := base64.StdEncoding.EncodeToString([]byte(username + "-salt-0123456789")[:16])
-	secret, _ := auth.DeriveAuthSecret(password, salt, iterations)
-	hash, _ := auth.HashAuthSecret(secret)
-	if _, err := s.db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,?,?,?,'now','now')`, id, username, hash, salt, iterations); err != nil {
+	cred := deriveBrowserCred(t, password, salt)
+	if _, err := s.db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,?,?,?,'now','now')`, id, username, cred.hash, salt, iterations); err != nil {
 		t.Fatal(err)
 	}
 	c := newClient(s.url, username, password)
@@ -84,9 +116,8 @@ func (s stack) browser(t *testing.T, username, password string) browser {
 		t.Fatalf("first sign-in: %v", err)
 	}
 	key, _ := teamkeys.NewIdentity()
-	kek, _ := teamkeys.UserKEK(password, salt, iterations)
-	wrapped, _ := teamkeys.SealIdentity(kek, key.Bytes(), id)
-	b := browser{c, salt}
+	wrapped, _ := teamkeys.SealIdentity(cred.kek, key.Bytes(), id)
+	b := browser{c, salt, cred.secret}
 	b.stepUp(t)
 	must(t, c.call(ctx, http.MethodPut, "/api/v1/me/identity", map[string]string{"publicKey": base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()), "wrapAlg": "aes-256-gcm", "wrappedPrivateKey": base64.StdEncoding.EncodeToString(wrapped)}, nil, false))
 	must(t, c.login(ctx))
@@ -109,8 +140,7 @@ func must(t *testing.T, err error) {
 
 func (b browser) stepUp(t *testing.T) {
 	t.Helper()
-	secret, _ := auth.DeriveAuthSecret(b.password, b.salt, iterations)
-	must(t, b.call(context.Background(), http.MethodPost, "/api/v1/auth/step-up", map[string]string{"authSecret": secret}, nil, false))
+	must(t, b.call(context.Background(), http.MethodPost, "/api/v1/auth/step-up", map[string]string{"authSecret": b.secret}, nil, false))
 }
 
 func (b browser) envelope(t *testing.T, cid string, generation int64, key []byte, to *client) map[string]any {
@@ -166,9 +196,13 @@ func (b browser) open(t *testing.T, cid string, key []byte, id string) (notecryp
 
 // agentSession runs the bridge for cid and connects an MCP client to it in memory.
 func agentSession(t *testing.T, s stack, password, cid string, readOnly bool, stateDir string, log io.Writer) (*bridge, *mcp.ClientSession) {
+	return agentSessionFor(t, s, "agent", password, cid, readOnly, stateDir, log)
+}
+
+func agentSessionFor(t *testing.T, s stack, username, password, cid string, readOnly bool, stateDir string, log io.Writer) (*bridge, *mcp.ClientSession) {
 	t.Helper()
 	ctx := context.Background()
-	b, err := newBridge(ctx, config{server: s.url, username: "agent", password: password, notebook: cid, stateDir: stateDir, readOnly: readOnly}, log)
+	b, err := newBridge(ctx, config{server: s.url, username: username, password: password, notebook: cid, stateDir: stateDir, readOnly: readOnly}, log)
 	must(t, err)
 	t.Cleanup(b.close)
 	st, ct := mcp.NewInMemoryTransports()
@@ -232,6 +266,7 @@ const (
 )
 
 func TestBridgeEndToEnd(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStack(t)
 	owner := s.browser(t, "owner", "owner password")
@@ -453,13 +488,14 @@ func grep(t *testing.T, dir, s string) string {
 // A second bridge on the same state directory is refused while the first runs: each replaces
 // trust.json whole, so the stale one would erase the newer pins and generation floors.
 func TestOneBridgePerStateDirectory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStack(t)
-	owner := s.browser(t, "owner", "owner password")
-	agent := s.browser(t, "agent", "agent password")
+	owner := s.browser(t, "owner-lock", "owner password")
+	agent := s.browser(t, "agent-lock", "agent password")
 	cid, _ := owner.team(t, agent, "editor")
 	stateDir := privateDir(t)
-	c := config{server: s.url, username: "agent", password: "agent password", notebook: cid, stateDir: stateDir}
+	c := config{server: s.url, username: "agent-lock", password: "agent password", notebook: cid, stateDir: stateDir}
 
 	first, err := newBridge(ctx, c, io.Discard)
 	must(t, err)
@@ -494,10 +530,11 @@ func sealV1(t *testing.T, key []byte, cid, label string, plaintext []byte) []byt
 // The bridge reads v1 pages only until it sees the migration marker, pins the marker in
 // trust.json, and from then on refuses a name without it, across restarts.
 func TestBridgeFollowsTheMigrationMarker(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newStack(t)
-	owner := s.browser(t, "owner", "owner password")
-	agent := s.browser(t, "agent", "agent password")
+	owner := s.browser(t, "owner-mig", "owner password")
+	agent := s.browser(t, "agent-mig", "agent password")
 	cid, key := owner.team(t, agent, "editor")
 	const gen = 2
 	var obj struct{ ID string }
@@ -523,7 +560,7 @@ func TestBridgeFollowsTheMigrationMarker(t *testing.T) {
 	unmarked, _ := notecrypto.SealContainerName(key, cid, "Notes", false)
 	name(unmarked)
 	stateDir := privateDir(t)
-	b, cs := agentSession(t, s, "agent password", cid, false, stateDir, io.Discard)
+	b, cs := agentSessionFor(t, s, "agent-mig", "agent password", cid, false, stateDir, io.Discard)
 	if got, msg := titles(cs); msg != "" || !slices.Equal(got, []string{"New", "Old"}) {
 		t.Fatalf("before the marker: %v %s", got, msg)
 	}
@@ -541,7 +578,7 @@ func TestBridgeFollowsTheMigrationMarker(t *testing.T) {
 	// A server serving the older name again, unmarked v2 or v1, is refused, also after a restart.
 	for _, older := range [][]byte{unmarked, sealV1(t, key, cid, "kynotes/container-meta/v1", []byte(`{"name":"Notes"}`))} {
 		name(older)
-		if _, err := newBridge(ctx, config{server: s.url, username: "agent", password: "agent password", notebook: cid, stateDir: stateDir}, io.Discard); !errors.Is(err, errOlderMeta) {
+		if _, err := newBridge(ctx, config{server: s.url, username: "agent-mig", password: "agent password", notebook: cid, stateDir: stateDir}, io.Discard); !errors.Is(err, errOlderMeta) {
 			t.Fatalf("older name after the marker: %v", err)
 		}
 	}
@@ -551,8 +588,9 @@ func TestBridgeFollowsTheMigrationMarker(t *testing.T) {
 // password, and a multi-mode server signs in no everyday account with one. MCP returns as a paired
 // device with its own scoped credential (docs/superpowers/specs/2026-11-29-mcp-paired-device-design.md).
 func TestHostedRefusesTheBridge(t *testing.T) {
+	t.Parallel()
 	s := newStack(t)
-	s.browser(t, "agent", "agent password") // an everyday account the bridge signs in today
+	s.browser(t, "agent-host", "agent password") // an everyday account the bridge signs in today
 	for _, q := range []string{
 		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
 		`INSERT INTO server_settings(key,value,updated_at) VALUES('staff_org_id','org_staff','t'),('region','local','t'),('cell:local','','t')`,
@@ -563,7 +601,7 @@ func TestHostedRefusesTheBridge(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	c := newClient(s.url, "agent", "agent password")
+	c := newClient(s.url, "agent-host", "agent password")
 	if err := c.login(context.Background()); err == nil || c.userID != "" || c.identity != nil {
 		t.Fatalf("hosted bridge signed in: %v", err)
 	}

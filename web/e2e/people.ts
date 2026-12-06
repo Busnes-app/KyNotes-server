@@ -134,6 +134,20 @@ export const OWNER = { username: "owner", password: "my own horse battery staple
 /** The first-run setup token e2e/server.sh leaves in the throwaway data directory. */
 export const SETUP_TOKEN = "e2e0setup0token0000000000000000";
 
+/** Ensures first-run setup has run once per server without signing an admin in for tests that never use the console. */
+export async function ensureSetup(browser: Browser) {
+  const url = process.env.KYNOTES_E2E_URL ?? "http://127.0.0.1:18080";
+  const res = await fetch(`${url}/api/v1/setup`);
+  const { setupRequired } = (await res.json()) as { setupRequired: boolean };
+  if (!setupRequired) return;
+  const admin = await person(browser);
+  try {
+    await adminConsole(admin.page);
+  } finally {
+    await admin.page.context().close();
+  }
+}
+
 /** The administrator console in page: first-run setup once per server (every e2e file shares it), else a sign-in. */
 export async function adminConsole(page: Page) {
   await page.goto("/");

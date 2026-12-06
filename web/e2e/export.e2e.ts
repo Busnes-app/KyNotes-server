@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { expect, test, type Page, type Request } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
+import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
 
 const NOTEBOOK = "Export E2E";
 const BODY = "Plaintext only in this browser";
@@ -29,10 +29,9 @@ function unzip(bytes: Buffer): Map<string, Buffer> {
 }
 
 test("a notebook exports as Markdown and attachments, decrypted only in the browser", async ({ browser }) => {
-  const admin = await person(browser);
   const owner = await person(browser);
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     await signIn(owner.page, OWNER.username, OWNER.password);
     const { page } = owner;
     await openNotebooks(page);
@@ -97,7 +96,6 @@ test("a notebook exports as Markdown and attachments, decrypted only in the brow
     expect(markdown).toContain(`](../attachments/${attachment.id}/notes.txt)`);
     expect(owner.unexpected).toEqual([]);
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

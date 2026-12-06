@@ -26,6 +26,10 @@ func legacyCleanupDatabase(t *testing.T, path string, comments, actorBytes int) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i, f := range rows {
 		if i+1 >= cleanupSchemaVersion {
 			break
@@ -34,16 +38,12 @@ func legacyCleanupDatabase(t *testing.T, path string, comments, actorBytes int) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = s.db.Exec(string(b)); err != nil {
+		if _, err = tx.Exec(string(b)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = s.db.Exec(`INSERT INTO schema_migrations VALUES(?,?)`, i+1, "2026-01-01T00:00:00Z"); err != nil {
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(?,?)`, i+1, "2026-01-01T00:00:00Z"); err != nil {
 			t.Fatal(err)
 		}
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		t.Fatal(err)
 	}
 	for _, id := range []string{"usr_00000000000000000000000000", strings.Repeat("x", max(30, actorBytes))} {
 		if _, err = tx.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?, 'opaque','opaque',100000,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, id, id); err != nil {

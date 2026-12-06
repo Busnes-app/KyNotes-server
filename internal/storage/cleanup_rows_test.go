@@ -19,7 +19,7 @@ func TestCleanupRecordSizeMatchesSQLite(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if _, err = db.Exec(`PRAGMA encoding='` + encoding + `'; CREATE TABLE sizing(a,b,c,d)`); err != nil {
+			if _, err = db.Exec(`PRAGMA encoding='` + encoding + `'; PRAGMA synchronous=OFF; CREATE TABLE sizing(a,b,c,d)`); err != nil {
 				t.Fatal(err)
 			}
 			var actualEncoding string
@@ -88,6 +88,7 @@ func TestCleanupRowsReleaseOverflowWithoutGrowingLeafCells(t *testing.T) {
 		pageSize := scenario.pageSize
 		for _, order := range []string{"forward", "reverse", "permuted"} {
 			t.Run(fmt.Sprintf("page%d/%s/%s", pageSize, scenario.encoding, order), func(t *testing.T) {
+				t.Parallel()
 				path := filepath.Join(t.TempDir(), "db.sqlite")
 				createCleanupDatabaseFile(t, path, pageSize, scenario.encoding)
 				s, err := Open(path)

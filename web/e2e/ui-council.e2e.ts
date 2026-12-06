@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
-import { adminConsole, OWNER, person, signIn, withDialog, openNotebooks, openSettings } from "./people";
+import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks, openSettings } from "./people";
 
 test.use({ actionTimeout: 15_000 });
 
@@ -14,7 +14,6 @@ test("notebook reading, phone page navigation and shared editor typography", asy
   const councilRound = Number(process.env.KYNOTES_COUNCIL_REVIEW_ROUND ?? Number(round) - 1);
   const output = "../docs/ui-notes-eight/screenshots";
   const files: object[] = [];
-  const admin = await person(browser, { viewport: { width: 1280, height: 900 } });
   const owner = await person(browser, { viewport: { width: 1280, height: 900 } });
   const { page } = owner;
     const shot = async (surface: string, device: string, theme: "light" | "dark") => {
@@ -43,7 +42,7 @@ test("notebook reading, phone page navigation and shared editor typography", asy
       files.push({ file, surface, device, theme, sha256: createHash("sha256").update(png).digest("hex"), bytes: png.length, ...facts });
     };
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     const containersLoaded = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/containers" && response.request().method() === "GET");
     await signIn(page, OWNER.username, OWNER.password);
     const initialContainers: unknown = await (await containersLoaded).json();
@@ -228,7 +227,6 @@ test("notebook reading, phone page navigation and shared editor typography", asy
       await expect(page.locator("#notebook-navigation")).toBeHidden();
     }
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

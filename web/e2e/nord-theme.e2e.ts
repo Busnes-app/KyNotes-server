@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { THEME_PALETTES } from "../src/ky-ui/themes";
 import { THEME_STORAGE_KEY } from "../src/theme";
-import { adminConsole, backToNotes, OWNER, openNotebooks, openSettings, person, signIn, withDialog } from "./people";
+import { ensureSetup, backToNotes, OWNER, openNotebooks, openSettings, person, signIn, withDialog } from "./people";
 
 const NOTEBOOK = "Nord E2E";
 const objectSave = (page: Page) => page.waitForResponse((response) => response.request().method() === "PUT" && /\/api\/v1\/objects\/obj_/.test(response.url()) && response.ok());
@@ -30,11 +30,10 @@ const lowContrast = (page: Page) => page.evaluate(() => {
 });
 
 test("Nord Dark and Nord Light theme a notebook with an open page at WCAG AA", async ({ browser }) => {
-  const admin = await person(browser, { viewport: { width: 1280, height: 900 } });
   const owner = await person(browser, { viewport: { width: 1280, height: 900 } });
   const { page } = owner;
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     await signIn(page, OWNER.username, OWNER.password);
     await openNotebooks(page);
     await withDialog(owner, { type: "prompt", text: "Notebook name", answer: NOTEBOOK }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
@@ -66,7 +65,6 @@ test("Nord Dark and Nord Light theme a notebook with an open page at WCAG AA", a
       if (dir) await page.screenshot({ path: `${dir}/kynotes-${id}-open-note.png` });
     }
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

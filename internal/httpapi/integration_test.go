@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
@@ -34,10 +33,7 @@ func TestLoginContainerObjectLifecycle(t *testing.T) {
 		t.Fatal(e)
 	}
 	secret := strings.Repeat("a", 64)
-	hash, e := auth.HashAuthSecret(secret)
-	if e != nil {
-		t.Fatal(e)
-	}
+	hash := testAuthSecretHash(t, secret)
 	salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
 	_, e = s.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`, "usr_integration", "alice", hash, salt, 100000, "user", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
 	if e != nil {

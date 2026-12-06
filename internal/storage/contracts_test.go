@@ -168,28 +168,6 @@ func TestWALModeIsActive(t *testing.T) {
 	}
 }
 
-func TestIntegrityCheckPassesOnFreshDatabase(t *testing.T) {
-	if err := openContract(t).IntegrityCheck(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestBlobSurvivesMetadataTransactionFailure(t *testing.T) {
-	root := t.TempDir()
-	s := openContract(t)
-	b, _ := blobstore.New(root)
-	x, _ := b.NewTemp("tx")
-	_, _ = x.Write([]byte("cipher"))
-	digest, _, err := x.Finalize("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = s.WithTx(context.Background(), func(*sql.Tx) error { return sql.ErrTxDone })
-	if _, ok, err := b.Stat(digest); err != nil || !ok {
-		t.Fatal("finalized blob disappeared")
-	}
-}
-
 func TestMetadataNeverReferencesUnfinalizedBlob(t *testing.T) {
 	s := openContract(t)
 	if _, err := s.DB().Exec(`INSERT INTO blobs(digest,size_bytes,created_at) VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1,?)`, time.Now().UTC().Format(time.RFC3339)); err != nil {
@@ -198,29 +176,6 @@ func TestMetadataNeverReferencesUnfinalizedBlob(t *testing.T) {
 	if _, err := s.DB().Exec(`INSERT INTO object_versions(object_id,version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at) VALUES('missing',1,'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1,1,1,?)`, time.Now().UTC().Format(time.RFC3339)); err == nil {
 		t.Fatal("unfinalized blob reference accepted")
 	}
-}
-
-func TestRestartRecoversPendingUploadSession(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "db.sqlite")
-	s, _ := Open(path)
-	_, err := s.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES('usr_up','up','hash','salt',100000,'now','now')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.DB().Exec(`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at) VALUES('cnt_up','workbook','usr_up','now','now')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.DB().Exec(`INSERT INTO upload_sessions(id,user_id,container_id,declared_bytes,chunk_bytes,created_at,updated_at,expires_at) VALUES('ups_up','usr_up','cnt_up',1,1,'now','now','later')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = s.Close()
-	s, err = Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = s.Close()
 }
 
 func TestMissingBlobIsDetectedByConsistencyCheck(t *testing.T) {

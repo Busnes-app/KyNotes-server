@@ -117,12 +117,16 @@ func legacyOrgDatabase(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i, f := range files[:cleanupSchemaVersion] {
 		b, _ := migrationFS.ReadFile("migrations/" + f.Name())
-		if _, err = s.db.Exec(string(b)); err != nil {
+		if _, err = tx.Exec(string(b)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = s.db.Exec(`INSERT INTO schema_migrations VALUES(?,'2026-01-01T00:00:00Z')`, i+1); err != nil {
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(?,'2026-01-01T00:00:00Z')`, i+1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -139,9 +143,12 @@ func legacyOrgDatabase(t *testing.T, path string) {
 		`INSERT INTO sealed_share_links(id,token_hash,ciphertext,expires_at,created_at,owner_user_id) VALUES('shl_00000000000000000000000000','h',X'00000000000000000000000000000000','2099-01-01T00:00:00Z','t','usr_00000000000000000000000000')`,
 		`INSERT INTO audit_events(id,user_id,event,created_at,at,outcome) VALUES('aud_00000000000000000000000000','usr_00000000000000000000000000','prior','t','t','success')`,
 	} {
-		if _, err = s.db.Exec(q); err != nil {
+		if _, err = tx.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 

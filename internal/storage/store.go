@@ -76,7 +76,19 @@ func open(path string, migrate bool) (*Store, error) {
 	return openSQLite(path, migrate)
 }
 
+// seedFreshSQLite is an optional hook installed only by test binaries via
+// SetTestSQLiteSeeder. Production binaries leave it nil and never link testing
+// or template-seeding code.
+var seedFreshSQLite func(path string)
+
+// SetTestSQLiteSeeder installs a hook called before opening a migrated SQLite
+// database. Intended for test binaries only.
+func SetTestSQLiteSeeder(fn func(path string)) { seedFreshSQLite = fn }
+
 func openSQLite(path string, migrate bool) (*Store, error) {
+	if migrate && seedFreshSQLite != nil {
+		seedFreshSQLite(path)
+	}
 	// synchronous(FULL): a commit the server acknowledged survives power loss; clients drop their
 	// queued copy on that acknowledgement.
 	d, err := sql.Open("sqlite", fmt.Sprintf("file:%s?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)", path))

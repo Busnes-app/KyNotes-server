@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { adminConsole, backToNotes, OWNER, person, signIn, withDialog, openNotebooks, openSettings } from "./people";
+import { ensureSetup, backToNotes, OWNER, person, signIn, withDialog, openNotebooks, openSettings } from "./people";
 
 // Owner answers Q10 (Delete notebook) and Q11 (share links name their page in the browser that made them).
 const objectSave = (page: Page) => page.waitForResponse((response) => response.request().method() === "PUT" && /\/api\/v1\/objects\/obj_/.test(response.url()) && response.ok(), { timeout: 15_000 });
@@ -8,11 +8,10 @@ const prompted = (name: string) => `Delete "${name}"? This deletes its pages, co
 const REAUTH = "Deleting a notebook needs a sign-in from the last 5 minutes. Sign out now, sign in again, then delete it?";
 
 test("Share links name their page, and an owner deletes a notebook by typing its name", async ({ browser }) => {
-  const admin = await person(browser, { viewport: { width: 1440, height: 900 } });
   const owner = await person(browser, { viewport: { width: 1440, height: 900 }, permissions: ["clipboard-read", "clipboard-write"] });
   const { page } = owner;
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     await signIn(page, OWNER.username, OWNER.password);
     await openNotebooks(page);
     for (const name of ["Pass 4 kept", "Pass 4 removed"]) {
@@ -84,7 +83,6 @@ test("Share links name their page, and an owner deletes a notebook by typing its
     await expect(row).toContainText("Made in this browser, page no longer readable");
     expect(owner.unexpected).toEqual([]);
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

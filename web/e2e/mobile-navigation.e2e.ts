@@ -1,11 +1,10 @@
 import { expect, test } from "@playwright/test";
-import { adminConsole, OWNER, openSettings, person, signIn } from "./people";
+import { ensureSetup, OWNER, openSettings, person, signIn } from "./people";
 
 test("one frame on desktop; on phones the shared header and tabs, with the notebook tree under Notes", async ({ browser }) => {
-  const admin = await person(browser);
   const owner = await person(browser, { viewport: { width: 390, height: 844 } });
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     await signIn(owner.page, OWNER.username, OWNER.password);
     const page = owner.page;
     const tabs = page.getByRole("navigation", { name: "Primary" });
@@ -55,7 +54,6 @@ test("one frame on desktop; on phones the shared header and tabs, with the noteb
     await expect(foot.getByRole("button", { name: "Settings", exact: true })).toHaveAttribute("aria-current", "page");
     await expect(page.locator('.ky-nav [aria-current="page"]')).toHaveCount(0);
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

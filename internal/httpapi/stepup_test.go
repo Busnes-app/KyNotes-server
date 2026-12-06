@@ -110,7 +110,7 @@ func TestStepUpIsNotAdminByItself(t *testing.T) {
 	AuthRoutes(mux, db, cfg)
 	mux.Handle("POST /api/v1/admin/_destructive", auth.RequireStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })))
 	now := time.Now().UTC().Format(time.RFC3339)
-	h, _ := auth.HashAuthSecret(strings.Repeat("a", 64))
+	h := testAuthSecretHash(t, strings.Repeat("a", 64))
 	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,status,created_at,updated_at) VALUES('usr_plain','carol',?,'salt',600000,'user','active',?,?)`, h, now, now); err != nil {
 		t.Fatal(err)
 	}

@@ -1,15 +1,14 @@
 import { expect, test } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn } from "./people";
+import { ensureSetup, OWNER, person, signIn } from "./people";
 
 declare global {
   interface Window { persistAsked?: number }
 }
 
 test("signing in asks the browser to keep the storage that holds the encryption key", async ({ browser }) => {
-  const admin = await person(browser);
   const owner = await person(browser);
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     const { page } = owner;
     // Counts the requests; the browser still answers them itself.
     await page.addInitScript(() => {
@@ -26,7 +25,6 @@ test("signing in asks the browser to keep the storage that holds the encryption 
     await expect.poll(() => page.evaluate(async () => (window.persistAsked ?? 0) > 0 || (await navigator.storage.persisted()))).toBe(true);
     expect(owner.unexpected).toEqual([]);
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

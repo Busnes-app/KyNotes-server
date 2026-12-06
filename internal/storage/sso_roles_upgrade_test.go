@@ -21,9 +21,13 @@ func TestSSOAppRoleUpgradeDoesNotPreserveGlobalAdmin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
 			exec := func(q string, args ...any) {
 				t.Helper()
-				if _, err := db.Exec(q, args...); err != nil {
+				if _, err := tx.Exec(q, args...); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -56,6 +60,9 @@ func TestSSOAppRoleUpgradeDoesNotPreserveGlobalAdmin(t *testing.T) {
 			}
 			exec(`INSERT INTO users(id,username,role,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES('plain','plain','user','hash','salt',1,'now','now')`)
 			exec(`INSERT INTO containers(id,kind,owner_user_id,meta_ciphertext,created_at,updated_at) VALUES('kept','workbook','plain',x'010203','now','now')`)
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -100,7 +107,9 @@ func TestSSOAppRoleUpgradeDoesNotPreserveGlobalAdmin(t *testing.T) {
 				_ = st.Close()
 				return
 			}
-			exec(`UPDATE sessions SET revoked_at='',sso_app_admin=1 WHERE id='linked'`)
+			if _, err := db.Exec(`UPDATE sessions SET revoked_at='',sso_app_admin=1 WHERE id='linked'`); err != nil {
+				t.Fatal(err)
+			}
 			if err := st.Close(); err != nil {
 				t.Fatal(err)
 			}

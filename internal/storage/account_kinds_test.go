@@ -89,6 +89,10 @@ func openBefore(t *testing.T, version int) (*sql.DB, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, f := range files {
 		var v int
 		if _, err := fmt.Sscanf(f.Name(), "%04d_", &v); err != nil {
@@ -101,12 +105,15 @@ func openBefore(t *testing.T, version int) (*sql.DB, string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(string(b)); err != nil {
+		if _, err := tx.Exec(string(b)); err != nil {
 			t.Fatal(f.Name(), err)
 		}
-		if _, err := db.Exec(`INSERT INTO schema_migrations VALUES(?,'now')`, v); err != nil {
+		if _, err := tx.Exec(`INSERT INTO schema_migrations VALUES(?,'now')`, v); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	return db, path
 }

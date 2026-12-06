@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
+import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
 
 const objectSave = (page: Page) => page.waitForResponse(r => r.request().method() === "PUT" && /\/api\/v1\/objects\/obj_/.test(r.url()) && r.ok());
 async function queued(page: Page, id: string): Promise<boolean> {
@@ -32,9 +32,9 @@ async function createNotebook(owner: Awaited<ReturnType<typeof person>>, name: s
 }
 for (const kind of ["section", "group"] as const) {
   test(`unchanged ${kind} retry reuses a committed write after its response is lost`, async ({ browser }) => {
-    const admin = await person(browser), owner = await person(browser), page = owner.page;
+    const owner = await person(browser), page = owner.page;
     try {
-      await adminConsole(admin.page); await signIn(page, OWNER.username, OWNER.password);
+      await ensureSetup(browser); await signIn(page, OWNER.username, OWNER.password);
       await createNotebook(owner, `Retry ${kind}`);
       const created = objectSave(page);
       await page.getByRole("button", { name: "Notebook options" }).click();
@@ -72,14 +72,14 @@ for (const kind of ["section", "group"] as const) {
       expect(sent[2].key).not.toBe(sent[1].key);
       const conflicts = await page.evaluate(async url => (await fetch(url + "/conflicts")).json(), url);
       expect(conflicts).toEqual([]);
-    } finally { await admin.page.context().close(); await page.context().close(); }
+    } finally { await page.context().close(); }
   });
 }
 for (const failure of ["before-save", "after-conflict"] as const) {
   test(`a real conflict remains actionable when local storage fails ${failure}`, async ({ browser }) => {
-    const admin = await person(browser), owner = await person(browser), page = owner.page;
+    const owner = await person(browser), page = owner.page;
     try {
-      await adminConsole(admin.page); await signIn(page, OWNER.username, OWNER.password);
+      await ensureSetup(browser); await signIn(page, OWNER.username, OWNER.password);
       await createNotebook(owner, `Conflict ${failure}`);
       const created = objectSave(page); await page.getByRole("button", { name: "New page", exact: true }).click();
       const first = await created, url = first.url();
@@ -102,16 +102,16 @@ for (const failure of ["before-save", "after-conflict"] as const) {
       await expect(page.locator(".title-input")).toHaveValue("Kept in memory");
       await page.waitForTimeout(16_000); // Observe the real periodic drain, without altering time.
       expect(writes).toBe(1);
-    } finally { await admin.page.context().close(); await page.context().close(); }
+    } finally { await page.context().close(); }
   });
 }
 
 for (const mixed of [false, true]) {
 test(`export reads another tab's ${mixed ? "mixed legacy" : "unqueued unsent"} text without activating an upload`, async ({ browser }) => {
-  const admin = await person(browser), owner = await person(browser), page = owner.page;
+  const owner = await person(browser), page = owner.page;
   let second: Page | undefined;
   try {
-    await adminConsole(admin.page); await signIn(page, OWNER.username, OWNER.password);
+    await ensureSetup(browser); await signIn(page, OWNER.username, OWNER.password);
     const name = "Read-only export";
     await createNotebook(owner, name);
     const created = objectSave(page); await page.getByRole("button", { name: "New page", exact: true }).click();
@@ -161,7 +161,7 @@ test(`export reads another tab's ${mixed ? "mixed legacy" : "unqueued unsent"} t
     await page.waitForTimeout(16_000); // Cover an actual periodic drain after export.
     expect(writes).toBe(0);
     expect(await queued()).toBe(mixed ? 1 : 0);
-  } finally { if (second && !second.isClosed()) await second.close(); await admin.page.context().close(); await page.context().close(); }
+  } finally { if (second && !second.isClosed()) await second.close(); await page.context().close(); }
 });
 
 }

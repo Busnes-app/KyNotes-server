@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
@@ -43,7 +42,7 @@ func newUploadClient(t *testing.T, opts ...func(*config.Config)) *uploadClient {
 	}
 	b, _ := blobstore.New(root)
 	secret := strings.Repeat("a", 64)
-	hash, _ := auth.HashAuthSecret(secret)
+	hash := testAuthSecretHash(t, secret)
 	salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
 	_, err = s.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, "usr_upload_test", "upload", hash, salt, 100000, "now", "now")
 	if err != nil {

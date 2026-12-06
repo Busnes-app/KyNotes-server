@@ -1,12 +1,11 @@
 import { expect, test } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn, withDialog, openNotebooks, shoot } from "./people";
+import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks, shoot } from "./people";
 
 test("comment deletion confirms, reports failure and leaves a newly selected page alone", async ({ browser }) => {
- const admin = await person(browser);
  const owner = await person(browser, { viewport: { width: 1280, height: 900 } });
  const { page } = owner;
  try {
-  await adminConsole(admin.page);
+  await ensureSetup(browser);
   await signIn(page, OWNER.username, OWNER.password);
   await openNotebooks(page);
   await withDialog(owner,{ type:"prompt",text:"Notebook name",answer:"Comment deletion" },()=>page.getByRole("button",{name:"＋ New notebook"}).click());
@@ -53,5 +52,5 @@ test("comment deletion confirms, reports failure and leaves a newly selected pag
   await page.locator(".note-row").filter({hasText:"Second comment page"}).click();
   await expect(page.locator(".comment")).toHaveCount(0);
   expect(owner.unexpected).toEqual([]);
- } finally {await admin.page.context().close();await owner.page.context().close();}
+ } finally {await owner.page.context().close();}
 });

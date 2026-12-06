@@ -47,7 +47,7 @@ func (p *pairClient) stepUp(t *testing.T) string {
 // createIdentity returns the identity device ID.
 func (p *pairClient) createIdentity(t *testing.T) string {
 	t.Helper()
-	p.stepUp(t)
+	p.markSteppedUp(t)
 	res := p.do(t, http.MethodPut, "/api/v1/me/identity", identityBody(identityPub, identityWrapped), true, false)
 	var out struct {
 		DeviceID string `json:"deviceId"`

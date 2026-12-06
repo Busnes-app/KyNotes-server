@@ -23,7 +23,7 @@ func TestRecoverRotatesCodeAndRevokesSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	oldHash, _ := auth.HashAuthSecret(strings.Repeat("0", 64))
+	oldHash := testAuthSecretHash(t, strings.Repeat("0", 64))
 	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,recovery_hash,role,status,created_at,updated_at) VALUES('usr_r','alice',?,'salt',600000,?,'user','active',?,?)`, oldHash, hash, now, now); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestRecoverRefusesUserWithoutRecoveryCode(t *testing.T) {
 	mux := http.NewServeMux()
 	AuthRoutes(mux, db, cfg)
 	now := time.Now().UTC().Format(time.RFC3339)
-	h, _ := auth.HashAuthSecret(strings.Repeat("0", 64))
+	h := testAuthSecretHash(t, strings.Repeat("0", 64))
 	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,status,created_at,updated_at) VALUES('usr_n','bob',?,'salt',600000,'user','active',?,?)`, h, now, now); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestRecoverRejectPathIsUniformCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	oldHash, _ := auth.HashAuthSecret(strings.Repeat("0", 64))
+	oldHash := testAuthSecretHash(t, strings.Repeat("0", 64))
 	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,recovery_hash,role,status,created_at,updated_at) VALUES('usr_cost','costed',?,'salt',600000,?,'user','active',?,?)`, oldHash, hash, now, now); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestRecoveryCodeIsSpentOnceUnderRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	oldHash, _ := auth.HashAuthSecret(strings.Repeat("0", 64))
+	oldHash := testAuthSecretHash(t, strings.Repeat("0", 64))
 	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,recovery_hash,role,status,created_at,updated_at) VALUES('usr_race','racer',?,'salt',600000,?,'user','active',?,?)`, oldHash, hash, now, now); err != nil {
 		t.Fatal(err)
 	}

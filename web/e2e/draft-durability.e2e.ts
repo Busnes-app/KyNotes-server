@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
+import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
 
 const objectSave = (page: Page) => page.waitForResponse(r=>r.request().method()==="PUT" && /\/api\/v1\/objects\/obj_/.test(r.url()) && r.ok());
 async function cached(page: Page, id: string): Promise<string> {
@@ -10,9 +10,9 @@ async function cached(page: Page, id: string): Promise<string> {
 }
 for (const mode of ["unsent reload","legacy unsent reload","lost response","post-conflict reload"] as const) {
  test(mode,async({browser})=>{
-  const admin=await person(browser);const owner=await person(browser);let page=owner.page;
+  const owner=await person(browser);let page=owner.page;
   try {
-   await adminConsole(admin.page);await signIn(page,OWNER.username,OWNER.password);await openNotebooks(page);
+   await ensureSetup(browser);await signIn(page,OWNER.username,OWNER.password);await openNotebooks(page);
    await withDialog(owner,{type:"prompt",text:"Notebook name",answer:`Draft ${mode}`},()=>page.getByRole("button",{name:"＋ New notebook"}).click());
    await expect(page.locator(".note-list")).toHaveAttribute("aria-busy","false");
    const created=objectSave(page);await page.getByRole("button",{name:"New page",exact:true}).click();const first=await created;
@@ -77,6 +77,6 @@ for (const mode of ["unsent reload","legacy unsent reload","lost response","post
       expect(kept).toBe(sealed);
     }
    }
-  } finally {await admin.page.context().close();await page.context().close();}
+  } finally {await page.context().close();}
  });
 }
