@@ -93,8 +93,12 @@ func (p *pairClient) markSteppedUp(t *testing.T) {
 			break
 		}
 		sum := sha256.Sum256(raw)
-		if _, err := p.db.Exec(`UPDATE sessions SET stepup_at=? WHERE token_hash=?`, time.Now().UTC().Format(time.RFC3339), hex.EncodeToString(sum[:])); err != nil {
+		res, err := p.db.Exec(`UPDATE sessions SET stepup_at=? WHERE token_hash=?`, time.Now().UTC().Format(time.RFC3339), hex.EncodeToString(sum[:]))
+		if err != nil {
 			t.Fatalf("mark stepped up: %v", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("mark stepped up: rows affected = %d, err = %v", n, err)
 		}
 		return
 	}

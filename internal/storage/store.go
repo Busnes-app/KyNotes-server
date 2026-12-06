@@ -10,9 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -78,75 +76,19 @@ func open(path string, migrate bool) (*Store, error) {
 	return openSQLite(path, migrate)
 }
 
-// loadTestSQLiteTemplate builds one migrated SQLite database image per test binary so
-// fresh test Open calls do not re-run all migrations hundreds of times under -race.
-// Existing files (upgrade/restore/encoding fixtures) bypass this and migrate normally.
-var (
-	testSQLiteTemplateOnce  sync.Once
-	testSQLiteTemplateBytes []byte
-	testSQLiteTemplateErr   error
-)
+// seedFreshSQLite is an optional hook installed only by test binaries via
+// SetTestSQLiteSeeder. Production binaries leave it nil and never link testing
+// or template-seeding code.
+var seedFreshSQLite func(path string)
 
-func loadTestSQLiteTemplate() ([]byte, error) {
-	testSQLiteTemplateOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "kynotes-sqlite-tmpl-*")
-		if err != nil {
-			testSQLiteTemplateErr = err
-			return
-		}
-		defer os.RemoveAll(dir)
-		p := filepath.Join(dir, "tmpl.sqlite")
-		s, err := openSQLiteRaw(p, true)
-		if err != nil {
-			testSQLiteTemplateErr = err
-			return
-		}
-		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;`)
-		if err := s.Close(); err != nil {
-			testSQLiteTemplateErr = err
-			return
-		}
-		testSQLiteTemplateBytes, testSQLiteTemplateErr = os.ReadFile(p)
-	})
-	return testSQLiteTemplateBytes, testSQLiteTemplateErr
-}
-
-func seedTestSQLite(path string) {
-	if !testing.Testing() || path == "" || strings.HasPrefix(path, ":memory:") || strings.Contains(path, "?") {
-		return
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		return
-	}
-	data, err := loadTestSQLiteTemplate()
-	if err != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".kynotes-tmpl-*")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		return
-	}
-	// Link atomically creates path only if absent; if a concurrent Open beat us, keep theirs.
-	_ = os.Link(tmpName, path)
-}
+// SetTestSQLiteSeeder installs a hook called before opening a migrated SQLite
+// database. Intended for test binaries only.
+func SetTestSQLiteSeeder(fn func(path string)) { seedFreshSQLite = fn }
 
 func openSQLite(path string, migrate bool) (*Store, error) {
-	if migrate {
-		seedTestSQLite(path)
+	if migrate && seedFreshSQLite != nil {
+		seedFreshSQLite(path)
 	}
-	return openSQLiteRaw(path, migrate)
-}
-
-func openSQLiteRaw(path string, migrate bool) (*Store, error) {
 	// synchronous(FULL): a commit the server acknowledged survives power loss; clients drop their
 	// queued copy on that acknowledgement.
 	d, err := sql.Open("sqlite", fmt.Sprintf("file:%s?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)", path))
