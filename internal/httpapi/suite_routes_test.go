@@ -96,7 +96,7 @@ func TestSuiteAppsForSSOUser(t *testing.T) {
 func TestSuiteAppsEmptyForLocalUser(t *testing.T) {
 	f := newSuiteFixture(t)
 	userID, _ := ids.Mint("usr")
-	secret, _ := auth.HashAuthSecret(strings.Repeat("a", 64))
+	secret := testAuthSecretHash(t, strings.Repeat("a", 64))
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := f.db.Exec(`INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, created_at, updated_at) VALUES(?, 'local', ?, 'salt', 600000, 'user', 'user', 'active', ?, ?)`, userID, secret, now, now); err != nil {
 		t.Fatal(err)

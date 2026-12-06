@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/ids"
 	"github.com/Busnes-app/kynotes-server/internal/teamkeys"
 )
@@ -37,15 +36,13 @@ func mint(t *testing.T, prefix string) string {
 func (p *pairClient) addUser(t *testing.T, username string) member {
 	t.Helper()
 	id := mint(t, "usr")
-	hash, _ := auth.HashAuthSecret(strings.Repeat("a", 64))
+	hash := testAuthSecretHash(t, strings.Repeat("a", 64))
 	if _, err := p.db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,?,?,?,'now','now')`, id, username, hash, base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")), 100000); err != nil {
 		t.Fatal(err)
 	}
 	jar, _ := cookiejar.New(nil)
 	q := &pairClient{hc: &http.Client{Jar: jar}, db: p.db, url: p.url}
-	if code, body := status(t, q.do(t, http.MethodPost, "/api/v1/auth/login", []byte(`{"username":`+quote(username)+`,"authSecret":"`+strings.Repeat("a", 64)+`"}`), false, false)); code != http.StatusOK {
-		t.Fatalf("login %s=%d %s", username, code, body)
-	}
+	mintClientSession(t, q, id)
 	return member{q, id}
 }
 
@@ -54,15 +51,13 @@ func (p *pairClient) addUser(t *testing.T, username string) member {
 func (p *pairClient) addAdmin(t *testing.T, username string) member {
 	t.Helper()
 	id := mint(t, "usr")
-	hash, _ := auth.HashAuthSecret(strings.Repeat("a", 64))
+	hash := testAuthSecretHash(t, strings.Repeat("a", 64))
 	if _, err := p.db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,created_at,updated_at) VALUES(?,?,?,?,?,'admin','admin','now','now')`, id, username, hash, base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")), 100000); err != nil {
 		t.Fatal(err)
 	}
 	jar, _ := cookiejar.New(nil)
 	q := &pairClient{hc: &http.Client{Jar: jar}, db: p.db, url: p.url}
-	if code, body := status(t, q.do(t, http.MethodPost, "/api/v1/auth/login", []byte(`{"username":`+quote(username)+`,"authSecret":"`+strings.Repeat("a", 64)+`"}`), false, false)); code != http.StatusOK {
-		t.Fatalf("login %s=%d %s", username, code, body)
-	}
+	mintClientSession(t, q, id)
 	return member{q, id}
 }
 

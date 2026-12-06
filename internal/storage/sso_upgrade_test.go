@@ -14,9 +14,13 @@ func TestSSOUpgradeRevokesOnlyUntraceableCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
 	mustExec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := db.Exec(query, args...); err != nil {
+		if _, err := tx.Exec(query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -52,6 +56,9 @@ func TestSSOUpgradeRevokesOnlyUntraceableCredentials(t *testing.T) {
 	}
 	mustExec(`INSERT INTO containers(id,kind,owner_user_id,meta_ciphertext,created_at,updated_at) VALUES('container','workbook','linked',x'010203','now','now')`)
 	mustExec(`INSERT INTO key_envelopes(id,container_id,device_id,key_generation,alg,envelope,created_at) VALUES('key','container','linked',1,'fixture',x'040506','now')`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +99,9 @@ func TestSSOUpgradeRevokesOnlyUntraceableCredentials(t *testing.T) {
 		t.Fatalf("upgrade audit: %d %v", audits, err)
 	}
 	// A later startup must not revoke newly established SSO credentials.
-	mustExec(`UPDATE sessions SET revoked_at='',sso_issuer=?,sso_subject='subject',sso_sid='new' WHERE id='linked'`, issuer)
+	if _, err := db.Exec(`UPDATE sessions SET revoked_at='',sso_issuer=?,sso_subject='subject',sso_sid='new' WHERE id='linked'`, issuer); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}

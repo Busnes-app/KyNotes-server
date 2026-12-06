@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
@@ -46,7 +45,7 @@ func newShareFixture(t *testing.T) shareFixture {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	secret := strings.Repeat("a", 64)
-	hash, _ := auth.HashAuthSecret(secret)
+	hash := testAuthSecretHash(t, secret)
 	_, err = store.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`, "usr_share", "share", hash, base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")), 100000, "user", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
 	if err != nil {
 		t.Fatal(err)

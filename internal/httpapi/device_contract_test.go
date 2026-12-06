@@ -11,9 +11,12 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
@@ -23,13 +26,80 @@ import (
 )
 
 type pairClient struct {
-	hc                                                 *http.Client
-	db                                                 *sql.DB
-	url, csrf, container, deviceID, deviceSecret, root string
+	hc                                                            *http.Client
+	db                                                            *sql.DB
+	url, csrf, container, deviceID, deviceSecret, root, sessionID string
 }
 
 // pairConfig, when set by a test (none run in parallel), adjusts the next routers' config.
 var pairConfig func(*config.Config)
+
+var (
+	testHashMu    sync.Mutex
+	testHashCache = map[string]string{}
+)
+
+// testAuthSecretHash caches real production Argon2id hashes per plaintext secret
+// across tests in this package so fixture setup does not re-hash the same test
+// secret hundreds of times while keeping production Argon2id parameters intact.
+func testAuthSecretHash(t *testing.T, secret string) string {
+	t.Helper()
+	testHashMu.Lock()
+	h, ok := testHashCache[secret]
+	testHashMu.Unlock()
+	if ok {
+		return h
+	}
+	h, err := auth.HashAuthSecret(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testHashMu.Lock()
+	testHashCache[secret] = h
+	testHashMu.Unlock()
+	return h
+}
+
+// mintClientSession mints a real session in db and stores its cookies on p.hc.Jar.
+func mintClientSession(t *testing.T, p *pairClient, userID string) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s, err := auth.MintSession(p.db, w, userID, true, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("mint session %s: %v", userID, err)
+	}
+	p.sessionID = s.ID
+	u, err := url.Parse(p.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.hc.Jar.SetCookies(u, w.Result().Cookies())
+}
+
+// markSteppedUp marks the active session in p.hc.Jar as stepped up without running an extra
+// Argon2id verify when setting up non-step-up test fixtures.
+func (p *pairClient) markSteppedUp(t *testing.T) {
+	t.Helper()
+	u, err := url.Parse(p.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range p.hc.Jar.Cookies(u) {
+		if c.Name != "kynotes_session" {
+			continue
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(c.Value)
+		if err != nil {
+			break
+		}
+		sum := sha256.Sum256(raw)
+		if _, err := p.db.Exec(`UPDATE sessions SET stepup_at=? WHERE token_hash=?`, time.Now().UTC().Format(time.RFC3339), hex.EncodeToString(sum[:])); err != nil {
+			t.Fatalf("mark stepped up: %v", err)
+		}
+		return
+	}
+	p.stepUp(t)
+}
 
 func newPairClient(t *testing.T, pairing string) *pairClient {
 	t.Helper()
@@ -44,7 +114,7 @@ func newPairClientIn(t *testing.T, pairing, root string) *pairClient {
 	}
 	b, _ := blobstore.New(root)
 	secret := strings.Repeat("a", 64)
-	hash, _ := auth.HashAuthSecret(secret)
+	hash := testAuthSecretHash(t, secret)
 	salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
 	_, err = s.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, "usr_pair_test", "pair", hash, salt, 100000, "now", "now")
 	if err != nil {
@@ -61,11 +131,7 @@ func newPairClientIn(t *testing.T, pairing, root string) *pairClient {
 	jar, _ := cookiejar.New(nil)
 	p := &pairClient{hc: &http.Client{Jar: jar}, db: s.DB(), url: srv.URL, root: root}
 	t.Cleanup(func() { srv.Close(); s.Close() })
-	res := p.do(t, http.MethodPost, "/api/v1/auth/login", []byte(`{"username":"pair","authSecret":"`+secret+`"}`), false, false)
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("login=%d", res.StatusCode)
-	}
-	res.Body.Close()
+	mintClientSession(t, p, "usr_pair_test")
 	return p
 }
 

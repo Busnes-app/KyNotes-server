@@ -264,7 +264,7 @@ func TestExemptNetworksAreAdminOnly(t *testing.T) {
 	db, cfg := setupTestDB(t)
 	h := exemptRouter(db, cfg)
 	id, _ := ids.Mint("usr")
-	hash, _ := auth.HashAuthSecret(strings.Repeat("a", 64))
+	hash := testAuthSecretHash(t, strings.Repeat("a", 64))
 	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,created_at,updated_at) VALUES(?,'eve',?,'salt',600000,'user','user','active','now','now')`, id, hash); err != nil {
 		t.Fatal(err)
 	}

@@ -16,50 +16,55 @@ func seedPurgeOrg(t *testing.T, s *Store, org, tag string) []string {
 	id := func(kind string) string { return kind + "_" + tag }
 	u, u2, c, o, cm, a, d, ses, inv := id("usr"), id("usr2"), id("cnt"), id("obj"), id("cmt"), id("att"), id("dev"), id("ses"), id("inv")
 	digest := strings.Repeat(tag[:1], 64)
-	for _, q := range []string{
-		`INSERT INTO orgs(id,status,home_region) VALUES('` + org + `','active','eu') ON CONFLICT(id) DO NOTHING`,
-		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id,sso_issuer,sso_subject) VALUES('` + u + `','name-` + u + `','x','x',1,'t','t','` + org + `','iss','sub-` + tag + `'),('` + u2 + `','name-` + u2 + `','x','x',1,'t','t','` + org + `','','')`,
-		`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at,org_id) VALUES('` + c + `','team','` + u + `','t','t','` + org + `')`,
-		`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES('` + id("mem") + `','` + c + `','` + u + `','owner','t'),('` + id("mem2") + `','` + c + `','` + u2 + `','editor','t')`,
-		`INSERT INTO objects(id,container_id,kind,current_version,change_seq,created_at,updated_at) VALUES('` + o + `','` + c + `','note',1,1,'t','t')`,
-		`INSERT INTO blobs(digest,size_bytes,created_at,org_id) VALUES('` + digest + `',2,'t','` + org + `')`,
-		`INSERT INTO blob_containers(digest,container_id,first_seen_at,org_id) VALUES('` + digest + `','` + c + `','t','` + org + `')`,
-		`INSERT INTO object_versions(object_id,version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at,org_id) VALUES('` + o + `',1,'` + digest + `',2,1,1,'t','` + org + `')`,
-		`INSERT INTO conflicts(id,object_id,container_id,base_version,current_version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at,org_id) VALUES('` + id("cfl") + `','` + o + `','` + c + `',0,1,'` + digest + `',2,1,1,'t','` + org + `')`,
-		`INSERT INTO comments(id,container_id,object_id,author_user_id,body_ciphertext,key_generation,change_seq,created_at) VALUES('` + cm + `','` + c + `','` + o + `','` + u + `',X'6374',1,1,'t')`,
-		`INSERT INTO mentions(comment_id,mentioned_user_id) VALUES('` + cm + `','` + u2 + `')`,
-		`INSERT INTO activity(id,container_id,actor_user_id,event,change_seq,created_at) VALUES('` + id("act") + `','` + c + `','` + u + `','e',1,'t')`,
-		`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at,org_id) VALUES('` + a + `','` + c + `','` + digest + `',2,X'',1,1,'t','` + org + `')`,
-		`INSERT INTO attachment_refs(attachment_id,object_id,object_version,created_at) VALUES('` + a + `','` + o + `',1,'t')`,
-		`INSERT INTO share_links(id,token_hash,object_id,object_version,expires_at,created_at) VALUES('` + id("lnk") + `','th-` + tag + `','` + o + `',1,'2099','t')`,
-		`INSERT INTO upload_sessions(id,user_id,container_id,declared_bytes,chunk_bytes,created_at,updated_at,expires_at,org_id) VALUES('` + id("ups") + `','` + u + `','` + c + `',2,2,'t','t','t','` + org + `')`,
-		`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at) VALUES('` + d + `','` + u + `','k','f-` + tag + `','h','unknown','t'),('` + id("idk") + `','` + u + `','k','g-` + tag + `','h','identity','t')`,
-		`INSERT INTO user_identities(user_id,device_id,wrapped_private_key,wrap_alg,created_at,updated_at) VALUES('` + u + `','` + id("idk") + `',X'00','none','t','t')`,
-		`INSERT INTO key_envelopes(id,container_id,device_id,key_generation,alg,envelope,created_at) VALUES('` + id("env") + `','` + c + `','` + d + `',1,'a',X'00','t')`,
-		`INSERT INTO device_containers(device_id,container_id,selected_at) VALUES('` + d + `','` + c + `','t')`,
-		`INSERT INTO push_registrations(device_id,transport,token,updated_at) VALUES('` + d + `','apns','tok','t')`,
-		`INSERT INTO invitations(id,container_id,inviter_id,invitee_id,token_hash,role,created_at,expires_at) VALUES('` + inv + `','` + c + `','` + u + `','` + u2 + `','it-` + tag + `','viewer','t','2099')`,
-		`INSERT INTO invitation_envelopes(invitation_id,container_id,device_id,key_generation,alg,envelope) VALUES('` + inv + `','` + c + `','` + d + `',1,'a',X'00')`,
-		`INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at) VALUES('` + ses + `','` + u + `','sh-` + tag + `','c','t','2099','2099')`,
-		`INSERT INTO sso_stepup(id,session_id,action,created_at,expires_at) VALUES('` + id("rea") + `','` + ses + `','user',1,2)`,
-		`INSERT INTO link_requests(id,user_id,newcomer_session_id,commitment,created_at,expires_at) VALUES('` + id("lrq") + `','` + u + `','` + ses + `',X'00','t','2099')`,
-		`INSERT INTO reminders(id,user_id,at,created_at) VALUES('` + id("rmd") + `','` + u + `','2099','t')`,
-		`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at) VALUES('` + id("wps") + `','` + u + `','https://push.example/` + tag + `','t')`,
-		`INSERT INTO sealed_share_links(id,token_hash,ciphertext,expires_at,created_at,owner_user_id,org_id) VALUES('` + id("shl") + `','st-` + tag + `',X'00','2099','t','` + u + `','` + org + `')`,
-		`INSERT INTO pairing_nonces(nonce,purpose,user_id,used_at,expires_at) VALUES('n-` + tag + `','p','` + u + `','t','2099')`,
-		`INSERT INTO sso_directory_state(issuer,subject,revision,digest,active,event_id) VALUES('iss','sub-` + tag + `',1,'d',1,'e')`,
-		`INSERT INTO sso_login_cutoffs(issuer,subject,revoked_before) VALUES('iss','sub-` + tag + `',1)`,
-		`INSERT INTO audit_events(id,user_id,event,created_at,at,outcome,org_id) VALUES('` + id("aud") + `','` + u + `','e','t','t','success','` + org + `')`,
-		`INSERT INTO org_pool(org_id,seq,expires_at) VALUES('` + org + `',1,'pool-` + tag + `')`,
-	} {
-		if _, err := s.db.Exec(q); err != nil {
-			t.Fatalf("%.90s: %v", q, err)
+	if err := s.WithTx(context.Background(), func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`INSERT INTO orgs(id,status,home_region) VALUES('` + org + `','active','eu') ON CONFLICT(id) DO NOTHING`,
+			`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id,sso_issuer,sso_subject) VALUES('` + u + `','name-` + u + `','x','x',1,'t','t','` + org + `','iss','sub-` + tag + `'),('` + u2 + `','name-` + u2 + `','x','x',1,'t','t','` + org + `','','')`,
+			`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at,org_id) VALUES('` + c + `','team','` + u + `','t','t','` + org + `')`,
+			`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES('` + id("mem") + `','` + c + `','` + u + `','owner','t'),('` + id("mem2") + `','` + c + `','` + u2 + `','editor','t')`,
+			`INSERT INTO objects(id,container_id,kind,current_version,change_seq,created_at,updated_at) VALUES('` + o + `','` + c + `','note',1,1,'t','t')`,
+			`INSERT INTO blobs(digest,size_bytes,created_at,org_id) VALUES('` + digest + `',2,'t','` + org + `')`,
+			`INSERT INTO blob_containers(digest,container_id,first_seen_at,org_id) VALUES('` + digest + `','` + c + `','t','` + org + `')`,
+			`INSERT INTO object_versions(object_id,version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at,org_id) VALUES('` + o + `',1,'` + digest + `',2,1,1,'t','` + org + `')`,
+			`INSERT INTO conflicts(id,object_id,container_id,base_version,current_version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at,org_id) VALUES('` + id("cfl") + `','` + o + `','` + c + `',0,1,'` + digest + `',2,1,1,'t','` + org + `')`,
+			`INSERT INTO comments(id,container_id,object_id,author_user_id,body_ciphertext,key_generation,change_seq,created_at) VALUES('` + cm + `','` + c + `','` + o + `','` + u + `',X'6374',1,1,'t')`,
+			`INSERT INTO mentions(comment_id,mentioned_user_id) VALUES('` + cm + `','` + u2 + `')`,
+			`INSERT INTO activity(id,container_id,actor_user_id,event,change_seq,created_at) VALUES('` + id("act") + `','` + c + `','` + u + `','e',1,'t')`,
+			`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at,org_id) VALUES('` + a + `','` + c + `','` + digest + `',2,X'',1,1,'t','` + org + `')`,
+			`INSERT INTO attachment_refs(attachment_id,object_id,object_version,created_at) VALUES('` + a + `','` + o + `',1,'t')`,
+			`INSERT INTO share_links(id,token_hash,object_id,object_version,expires_at,created_at) VALUES('` + id("lnk") + `','th-` + tag + `','` + o + `',1,'2099','t')`,
+			`INSERT INTO upload_sessions(id,user_id,container_id,declared_bytes,chunk_bytes,created_at,updated_at,expires_at,org_id) VALUES('` + id("ups") + `','` + u + `','` + c + `',2,2,'t','t','t','` + org + `')`,
+			`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at) VALUES('` + d + `','` + u + `','k','f-` + tag + `','h','unknown','t'),('` + id("idk") + `','` + u + `','k','g-` + tag + `','h','identity','t')`,
+			`INSERT INTO user_identities(user_id,device_id,wrapped_private_key,wrap_alg,created_at,updated_at) VALUES('` + u + `','` + id("idk") + `',X'00','none','t','t')`,
+			`INSERT INTO key_envelopes(id,container_id,device_id,key_generation,alg,envelope,created_at) VALUES('` + id("env") + `','` + c + `','` + d + `',1,'a',X'00','t')`,
+			`INSERT INTO device_containers(device_id,container_id,selected_at) VALUES('` + d + `','` + c + `','t')`,
+			`INSERT INTO push_registrations(device_id,transport,token,updated_at) VALUES('` + d + `','apns','tok','t')`,
+			`INSERT INTO invitations(id,container_id,inviter_id,invitee_id,token_hash,role,created_at,expires_at) VALUES('` + inv + `','` + c + `','` + u + `','` + u2 + `','it-` + tag + `','viewer','t','2099')`,
+			`INSERT INTO invitation_envelopes(invitation_id,container_id,device_id,key_generation,alg,envelope) VALUES('` + inv + `','` + c + `','` + d + `',1,'a',X'00')`,
+			`INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at) VALUES('` + ses + `','` + u + `','sh-` + tag + `','c','t','2099','2099')`,
+			`INSERT INTO sso_stepup(id,session_id,action,created_at,expires_at) VALUES('` + id("rea") + `','` + ses + `','user',1,2)`,
+			`INSERT INTO link_requests(id,user_id,newcomer_session_id,commitment,created_at,expires_at) VALUES('` + id("lrq") + `','` + u + `','` + ses + `',X'00','t','2099')`,
+			`INSERT INTO reminders(id,user_id,at,created_at) VALUES('` + id("rmd") + `','` + u + `','2099','t')`,
+			`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at) VALUES('` + id("wps") + `','` + u + `','https://push.example/` + tag + `','t')`,
+			`INSERT INTO sealed_share_links(id,token_hash,ciphertext,expires_at,created_at,owner_user_id,org_id) VALUES('` + id("shl") + `','st-` + tag + `',X'00','2099','t','` + u + `','` + org + `')`,
+			`INSERT INTO pairing_nonces(nonce,purpose,user_id,used_at,expires_at) VALUES('n-` + tag + `','p','` + u + `','t','2099')`,
+			`INSERT INTO sso_directory_state(issuer,subject,revision,digest,active,event_id) VALUES('iss','sub-` + tag + `',1,'d',1,'e')`,
+			`INSERT INTO sso_login_cutoffs(issuer,subject,revoked_before) VALUES('iss','sub-` + tag + `',1)`,
+			`INSERT INTO audit_events(id,user_id,event,created_at,at,outcome,org_id) VALUES('` + id("aud") + `','` + u + `','e','t','t','success','` + org + `')`,
+			`INSERT INTO org_pool(org_id,seq,expires_at) VALUES('` + org + `',1,'pool-` + tag + `')`,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return fmt.Errorf("%.90s: %w", q, err)
+			}
 		}
-	}
-	if s.pg {
-		if _, err := s.db.Exec(`INSERT INTO replica_presence(user_id,container_id,state,expires_at) VALUES(?,?,?,9999999999)`, u, c, "editing"); err != nil {
-			t.Fatal(err)
+		if s.pg {
+			if _, err := tx.Exec(`INSERT INTO replica_presence(user_id,container_id,state,expires_at) VALUES(?,?,?,9999999999)`, u, c, "editing"); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	return []string{u, u2, c, o, cm, a, d, ses, inv, digest, "sub-" + tag, "pool-" + tag}
 }

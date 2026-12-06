@@ -52,7 +52,7 @@ const testSetupToken = "0123456789abcdef0123456789abcdef"
 
 func createAdminUser(t *testing.T, db *sql.DB) (string, string) {
 	userID, _ := ids.Mint("usr")
-	secret, _ := auth.HashAuthSecret(strings.Repeat("a", 64))
+	secret := testAuthSecretHash(t, strings.Repeat("a", 64))
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := db.Exec(`INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, created_at, updated_at) VALUES(?, 'admin', ?, 'salt', 600000, 'admin', 'admin', 'active', ?, ?)`, userID, secret, now, now)
 	if err != nil {

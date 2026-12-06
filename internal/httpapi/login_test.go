@@ -48,7 +48,7 @@ func TestLoginRejectPathIsUniformCost(t *testing.T) {
 	mux := http.NewServeMux()
 	AuthRoutes(mux, db, cfg)
 	now := time.Now().UTC().Format(time.RFC3339)
-	h, _ := auth.HashAuthSecret(strings.Repeat("a", 64))
+	h := testAuthSecretHash(t, strings.Repeat("a", 64))
 	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,status,created_at,updated_at) VALUES('usr_login_cost','login-cost',?,'salt',600000,'user','active',?,?)`, h, now, now); err != nil {
 		t.Fatal(err)
 	}

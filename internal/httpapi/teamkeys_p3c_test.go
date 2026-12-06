@@ -338,10 +338,7 @@ func TestSSOGrantIsRecheckedInTheWriteTransaction(t *testing.T) {
 func TestAdminKnownPasswordCannotActForDeviceOnlyIdentity(t *testing.T) {
 	f, _, bob, device, cid := ssoTeam(t)
 	secret := strings.Repeat("a", 64)
-	hash, err := auth.HashAuthSecret(secret)
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := testAuthSecretHash(t, secret)
 	if _, err := f.db.Exec(`UPDATE users SET auth_secret_hash=?,password_admin_known=1 WHERE id=?`, hash, bob); err != nil {
 		t.Fatal(err)
 	}
@@ -1093,10 +1090,7 @@ func TestLinkCollectIsOnceUnderConcurrency(t *testing.T) {
 func TestAdminKnownPasswordChangeNeedsKySignOn(t *testing.T) {
 	f, cookies, bob, device, cid := ssoTeam(t)
 	secret := strings.Repeat("a", 64)
-	hash, err := auth.HashAuthSecret(secret)
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := testAuthSecretHash(t, secret)
 	if _, err := f.db.Exec(`UPDATE users SET auth_secret_hash=?,password_admin_known=1 WHERE id=?`, hash, bob); err != nil {
 		t.Fatal(err)
 	}
