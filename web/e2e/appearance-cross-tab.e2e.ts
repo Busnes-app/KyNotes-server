@@ -1,12 +1,11 @@
 import { expect, test } from "@playwright/test";
 import { THEME_STORAGE_KEY } from "../src/theme";
-import { adminConsole, OWNER, openSettings, person, signIn } from "./people";
+import { ensureSetup, OWNER, openSettings, person, signIn } from "./people";
 
 test("Appearance follows a theme chosen in another tab", async ({ browser }) => {
-  const admin = await person(browser);
   const owner = await person(browser);
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     await signIn(owner.page, OWNER.username, OWNER.password);
     await openSettings(owner.page, "Appearance");
     const choice = (value: string) => owner.page.locator(`input[name="kynotes-theme"][value="${value}"]`);
@@ -27,7 +26,6 @@ test("Appearance follows a theme chosen in another tab", async ({ browser }) => 
     expect(await other.evaluate((key) => localStorage.getItem(key), THEME_STORAGE_KEY)).toBe("forest-light");
     await other.close();
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

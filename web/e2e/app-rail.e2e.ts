@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn } from "./people";
+import { ensureSetup, OWNER, person, signIn } from "./people";
 
 // The list KyIdentity would give an SSO user, served in place of /api/v1/suite/apps: the throwaway
 // server has no KyIdentity. The server side is covered by internal/httpapi/suite_routes_test.go.
@@ -31,10 +31,9 @@ async function shots(page: Page) {
 }
 
 test("the app rail links the suite from the sidebar foot, and the page end on phones", async ({ browser }) => {
-  const admin = await person(browser);
   const owner = await person(browser, { viewport: { width: 1440, height: 900 } });
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     const { page } = owner;
     await serveApps(page, APPS);
     await signIn(page, OWNER.username, OWNER.password);
@@ -74,6 +73,6 @@ test("the app rail links the suite from the sidebar foot, and the page end on ph
     await expect(page.locator(".ky-app-rail")).toHaveCount(0);
   } finally {
     expect(owner.unexpected).toEqual([]);
-    expect(admin.unexpected).toEqual([]);
+    await owner.page.context().close();
   }
 });

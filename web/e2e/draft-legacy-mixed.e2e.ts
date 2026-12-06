@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
+import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
 
 const saved = (page: Page) => page.waitForResponse(r => r.request().method() === "PUT" && /\/api\/v1\/objects\/obj_/.test(r.url()) && r.ok());
 async function row(page: Page, id: string) {
@@ -11,9 +11,9 @@ async function row(page: Page, id: string) {
 }
 for (const variant of ["same-base", "lower-base", "equal-time", "held-conflict"] as const) {
   test(`mixed legacy cache wins over older pending: ${variant}`, async ({ browser }) => {
-    const admin = await person(browser), owner = await person(browser); let page = owner.page;
+    const owner = await person(browser); let page = owner.page;
     try {
-      await adminConsole(admin.page); await signIn(page, OWNER.username, OWNER.password); await openNotebooks(page);
+      await ensureSetup(browser); await signIn(page, OWNER.username, OWNER.password); await openNotebooks(page);
       await withDialog(owner, { type: "prompt", text: "Notebook name", answer: `Mixed ${variant}` }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
       await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
       const created = saved(page); await page.getByRole("button", { name: "New page", exact: true }).click();
@@ -61,6 +61,6 @@ for (const variant of ["same-base", "lower-base", "equal-time", "held-conflict"]
       release(); expect((await response).status()).toBe(200);
       await expect.poll(async () => Array.from((await row(page, id)).payload).join(",")).toBe(bytes);
       await page.reload(); await expect(page.locator(".title-input")).toHaveValue("LATEST unmarked legacy text");
-    } finally { await admin.page.context().close(); await page.context().close(); }
+    } finally { await page.context().close(); }
   });
 }

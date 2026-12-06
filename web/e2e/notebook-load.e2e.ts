@@ -1,14 +1,13 @@
 import { expect, test } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
+import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
 
 const EARLIER = "Load race earlier";
 const FRESH = "Load race fresh";
 
 test("a notebook created while the notebook list loads stays open", async ({ browser }) => {
-  const admin = await person(browser);
   const owner = await person(browser);
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     await signIn(owner.page, OWNER.username, OWNER.password);
     const { page } = owner;
     const title = page.locator(".workspace-title");
@@ -50,7 +49,6 @@ test("a notebook created while the notebook list loads stays open", async ({ bro
     await expect(title).toHaveText(FRESH);
     expect(owner.unexpected).toEqual([]);
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

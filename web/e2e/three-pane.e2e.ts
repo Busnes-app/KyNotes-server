@@ -1,15 +1,14 @@
 import { expect, test, type Page } from "@playwright/test";
-import { adminConsole, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
+import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
 
 const NOTEBOOK = "Three pane E2E";
 const objectSave = (page: Page) => page.waitForResponse((response) => response.request().method() === "PUT" && /\/api\/v1\/objects\/obj_/.test(response.url()) && response.ok());
 
 test("formatting comes first, ink sits behind Draw, and sections open their first page", async ({ browser }) => {
-  const admin = await person(browser, { viewport: { width: 1440, height: 900 } });
   const owner = await person(browser, { viewport: { width: 1440, height: 900 } });
   const { page } = owner;
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     await signIn(page, OWNER.username, OWNER.password);
     await openNotebooks(page);
     await withDialog(owner, { type: "prompt", text: "Notebook name", answer: NOTEBOOK }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
@@ -79,7 +78,6 @@ test("formatting comes first, ink sits behind Draw, and sections open their firs
     await expect(page.locator(".title-input")).toHaveValue("Formatting");
     expect(owner.unexpected).toEqual([]);
   } finally {
-    await admin.page.context().close();
     await owner.page.context().close();
   }
 });

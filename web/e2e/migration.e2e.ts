@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { adminConsole, heldKeys, OWNER, person, signIn, vaultOf, withDialog, openNotebooks } from "./people";
+import { ensureSetup, heldKeys, OWNER, person, signIn, vaultOf, withDialog, openNotebooks } from "./people";
 import { base64, decryptContainerMeta, decryptObject, hkdfSha256, type KeyRef } from "../src/crypto";
 
 const NOTEBOOK = "Migration E2E";
@@ -33,11 +33,10 @@ const objectBytes = (page: Page, id: string) => page.evaluate(async (oid) => {
 }, id);
 
 test("an older notebook migrates to bound content in the background, and older forms are refused after", async ({ browser }) => {
-  const admin = await person(browser);
   const first = await person(browser);
   const second = await person(browser);
   try {
-    await adminConsole(admin.page);
+    await ensureSetup(browser);
     await signIn(first.page, OWNER.username, OWNER.password);
     const { page } = first;
     await openNotebooks(page);
@@ -109,6 +108,6 @@ test("an older notebook migrates to bound content in the background, and older f
     await second.page.unrouteAll();
     expect([...first.unexpected, ...second.unexpected]).toEqual([]);
   } finally {
-    for (const who of [admin, first, second]) await who.page.context().close();
+    for (const who of [first, second]) await who.page.context().close();
   }
 });
