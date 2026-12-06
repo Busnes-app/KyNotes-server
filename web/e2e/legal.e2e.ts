@@ -8,7 +8,7 @@ const brand = krotri ? hosted : ky;
 // ky-launch#11, written out so a drift in the vendored profile fails here too. `bg` is the
 // default theme's page background (Busnes for Ky, Heather for Krotri), light then dark.
 const want = krotri
-  ? { title: 'Krotri Notes', line: 'Krotri is operated by busnes.app LLC. Built on Ky Technologies.', bg: ['rgb(243, 244, 247)', 'rgb(30, 33, 43)'] }
+  ? { title: 'Krotri Notes', line: 'Krotri, built on Ky Technologies.', bg: ['rgb(243, 244, 247)', 'rgb(30, 33, 43)'] }
   : { title: 'KyNotes', line: 'Built on Ky Technologies.', bg: ['rgb(248, 246, 240)', 'rgb(24, 35, 38)'] };
 
 async function checkFooter(page: Page, auth: boolean, zoom = false) {
@@ -65,7 +65,7 @@ async function checkFooter(page: Page, auth: boolean, zoom = false) {
   expect(metrics.contrast).toBeGreaterThanOrEqual(4.5);
   if (zoom && krotri) {
     expect(metrics.size).toBeGreaterThanOrEqual(20);
-    const phrases = await line.evaluate(el => ['busnes.app LLC', 'Ky Technologies'].map(name => {
+    const phrases = await line.evaluate(el => ['Ky Technologies'].map(name => {
       const start = el.textContent!.indexOf(name);
       const range = document.createRange();
       range.setStart(el.firstChild!, start);
