@@ -292,11 +292,11 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		body := io.Reader(r.Body)
-		if max > 0 {
-			body = io.LimitReader(r.Body, max+1)
-		}
-		e, admitted := readStreamedBody(w, r, func() error {
+		e, admitted := readStreamedBody(w, r, func(raw io.Reader) error {
+			body := raw
+			if max > 0 {
+				body = io.LimitReader(raw, max+1)
+			}
 			_, err := io.Copy(tmp, body)
 			return err
 		})

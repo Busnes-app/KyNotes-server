@@ -20,12 +20,15 @@ import (
 func TestMultiServeConnectionBudget(t *testing.T) {
 	f := runtimeSetup(t)
 	const maxOpen = "KYNOTES_DB_MAX_OPEN_CONNS"
-	t.Setenv(maxOpen, "3")
 	t.Setenv("KYNOTES_DB_MAX_IDLE_CONNS", "2")
-	startup, stopStartup := context.WithTimeout(t.Context(), time.Second)
-	defer stopStartup()
-	if err := app.Serve(startup, f.c, logging.New(io.Discard, "info", "json"), "runtime-test"); err == nil || !strings.Contains(err.Error(), maxOpen) {
-		t.Fatalf("startup accepted impossible budget: %v", err)
+	for _, invalid := range []string{"3", "4"} {
+		t.Setenv(maxOpen, invalid)
+		startup, stopStartup := context.WithTimeout(t.Context(), time.Second)
+		err := app.Serve(startup, f.c, logging.New(io.Discard, "info", "json"), "runtime-test")
+		stopStartup()
+		if err == nil || !strings.Contains(err.Error(), maxOpen) {
+			t.Fatalf("startup accepted impossible budget %s=%s: %v", maxOpen, invalid, err)
+		}
 	}
 	if f.identityCalls.Load() != 0 {
 		t.Fatal("invalid configuration reached object storage")

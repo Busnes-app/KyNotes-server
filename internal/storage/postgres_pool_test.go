@@ -39,11 +39,11 @@ func TestPostgresPoolEnvironment(t *testing.T) {
 			t.Fatal("the unconfigured store did not keep legacy pool size and admission")
 		}
 	}
-	t.Setenv(maxOpenEnv, "4")
+	t.Setenv(maxOpenEnv, "5")
 	t.Setenv(maxIdleEnv, "2")
 	for _, tc := range []struct{ name, value string }{
-		{maxOpenEnv, "3"}, {maxOpenEnv, "0"}, {maxOpenEnv, "99999999999999999999"},
-		{maxIdleEnv, "5"}, {maxIdleEnv, "-1"}, {maxIdleEnv, ""},
+		{maxOpenEnv, "4"}, {maxOpenEnv, "3"}, {maxOpenEnv, "0"}, {maxOpenEnv, "99999999999999999999"},
+		{maxIdleEnv, "6"}, {maxIdleEnv, "-1"}, {maxIdleEnv, ""},
 		{lifetimeEnv, "-1s"}, {lifetimeEnv, "300"}, {idleTimeEnv, "-1s"}, {idleTimeEnv, "bad"},
 	} {
 		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
@@ -56,7 +56,7 @@ func TestPostgresPoolEnvironment(t *testing.T) {
 	t.Setenv(maxIdleEnv, "0")
 	t.Setenv(lifetimeEnv, "0")
 	t.Setenv(idleTimeEnv, "10s")
-	want = postgresPool{maxOpen: 4, idleTime: 10 * time.Second, configured: true}
+	want = postgresPool{maxOpen: 5, idleTime: 10 * time.Second, configured: true}
 	if got, err := postgresPoolFromEnv(); err != nil || got != want {
 		t.Fatalf("overrides: %+v, want %+v (%v)", got, want, err)
 	}
@@ -67,7 +67,7 @@ func TestPostgresPoolEnvironment(t *testing.T) {
 		}
 		defer s.Close()
 		stats := s.DB().Stats()
-		if stats.MaxOpenConnections != 4 || stats.Idle != 0 || s.RequestSlots() != 1 {
+		if stats.MaxOpenConnections != 5 || stats.Idle != 0 || s.RequestSlots() != 2 {
 			t.Fatalf("budget not applied to real pool: %+v, slots %d", stats, s.RequestSlots())
 		}
 	}
@@ -85,7 +85,7 @@ func TestPostgresPoolRecyclesConnections(t *testing.T) {
 		{idleTimeEnv, func(s sql.DBStats) int64 { return s.MaxIdleTimeClosed }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(maxOpenEnv, "4")
+			t.Setenv(maxOpenEnv, "5")
 			t.Setenv(maxIdleEnv, "2")
 			t.Setenv(lifetimeEnv, "0")
 			t.Setenv(idleTimeEnv, "0")

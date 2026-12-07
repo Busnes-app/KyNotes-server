@@ -6,19 +6,30 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
+	"github.com/Busnes-app/kynotes-server/internal/logging"
 )
 
 // DatabaseRequestSlots enables bounded admission for a budgeted PostgreSQL replica.
 type DatabaseRequestSlots int
 
-const databaseAdmissionWait = 250 * time.Millisecond
+const (
+	databaseAdmissionWait     = 250 * time.Millisecond
+	minDatabaseRequestSlots   = 2
+	anonymousBodyTimeout      = 5 * time.Second
+	verifiedBodyIdleTimeout   = 5 * time.Second
+	verifiedBodyProgressBytes = 16 << 10
+	streamedBodyIdleTimeout   = 5 * time.Second
+	streamedBodyProgressBytes = 64 << 10
+)
 
 type databaseAdmission struct {
 	active, waiting chan struct{}
@@ -59,39 +70,159 @@ func (a databaseAdmission) admit(ctx context.Context) bool {
 
 func (a databaseAdmission) release() { <-a.active }
 
+// perUserAdmissionCap keeps every single account strictly below the replica's total slots.
+func perUserAdmissionCap(slots int) int {
+	return max(1, slots/2)
+}
+
+type userAdmissionPool struct {
+	mu    sync.Mutex
+	cap   int
+	wait  int
+	users map[string]*userSlot
+}
+
+type userSlot struct {
+	lane databaseAdmission
+	refs int
+}
+
+func newUserAdmissionPool(cap, wait int) *userAdmissionPool {
+	return &userAdmissionPool{cap: cap, wait: wait, users: make(map[string]*userSlot)}
+}
+
+func (p *userAdmissionPool) acquire(userID string) *userSlot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.users[userID]
+	if s == nil {
+		s = &userSlot{lane: databaseAdmission{
+			active:  make(chan struct{}, p.cap),
+			waiting: make(chan struct{}, p.wait),
+		}}
+		p.users[userID] = s
+	}
+	s.refs++
+	return s
+}
+
+func (p *userAdmissionPool) drop(userID string, s *userSlot) {
+	p.mu.Lock()
+	s.refs--
+	if s.refs == 0 && p.users[userID] == s {
+		delete(p.users, userID)
+	}
+	p.mu.Unlock()
+}
+
+func (p *userAdmissionPool) admit(ctx context.Context, userID string) (func(), bool) {
+	if p == nil || userID == "" {
+		return func() {}, true
+	}
+	s := p.acquire(userID)
+	if !s.lane.admit(ctx) {
+		p.drop(userID, s)
+		return nil, false
+	}
+	return sync.OnceFunc(func() {
+		s.lane.release()
+		p.drop(userID, s)
+	}), true
+}
+
+func (p *userAdmissionPool) tryAdmit(userID string) (func(), bool) {
+	if p == nil || userID == "" {
+		return func() {}, true
+	}
+	s := p.acquire(userID)
+	select {
+	case s.lane.active <- struct{}{}:
+		return sync.OnceFunc(func() {
+			s.lane.release()
+			p.drop(userID, s)
+		}), true
+	default:
+		p.drop(userID, s)
+		return nil, false
+	}
+}
+
 type requestAdmissionKey struct{}
 
 type requestAdmission struct {
-	db, bodies databaseAdmission
-	held       bool
+	db, bodies          databaseAdmission
+	userAPI, userBodies *userAdmissionPool
+	userID              string
+	releaseUser         func()
+	readTimeout         time.Duration
+	held                bool
 }
 
 func (a *requestAdmission) release() {
 	if a.held {
 		a.db.release()
+		if a.releaseUser != nil {
+			a.releaseUser()
+			a.releaseUser = nil
+		}
 		a.held = false
 	}
 }
 
 // readStreamedBody runs before the save or chunk handler pins a PostgreSQL lease.
-func readStreamedBody(w http.ResponseWriter, r *http.Request, read func() error) (error, bool) {
+func readStreamedBody(w http.ResponseWriter, r *http.Request, read func(io.Reader) error) (error, bool) {
 	a, ok := r.Context().Value(requestAdmissionKey{}).(*requestAdmission)
 	if !ok {
-		return read(), true
+		return read(r.Body), true
+	}
+	userID := a.userID
+	if userID == "" {
+		if id, ok := auth.CredentialUserID(r); ok {
+			userID = id
+			a.userID = id
+		}
 	}
 	a.release()
+	releaseUserBody, ok := a.userBodies.admit(r.Context(), userID)
+	if !ok {
+		writeAdmissionBusy(w, r)
+		return nil, false
+	}
 	if !a.bodies.admit(r.Context()) {
+		releaseUserBody()
 		writeAdmissionBusy(w, r)
 		return nil, false
 	}
 	err := func() error {
+		defer releaseUserBody()
 		defer a.bodies.release()
-		return read()
+		guard := startBodyDeadline(w, a.readTimeout, streamedBodyIdleTimeout, streamedBodyProgressBytes)
+		reader := &progressBodyReader{Reader: r.Body, guard: guard}
+		err := read(reader)
+		if err == nil && reader.sawEOF {
+			guard.clear()
+		} else if !reader.sawEOF {
+			w.Header().Set("Connection", "close")
+			guard.abort()
+		}
+		return err
 	}()
-	if !a.db.admit(r.Context()) {
+	if err != nil && isReadTimeout(err) {
+		w.Header().Set("Connection", "close")
+		WriteError(w, r, http.StatusRequestTimeout, "request_timeout", "request body timed out")
+		return nil, false
+	}
+	releaseUserAPI, ok := a.userAPI.admit(r.Context(), userID)
+	if !ok {
 		writeAdmissionBusy(w, r)
 		return nil, false
 	}
+	if !a.db.admit(r.Context()) {
+		releaseUserAPI()
+		writeAdmissionBusy(w, r)
+		return nil, false
+	}
+	a.releaseUser = releaseUserAPI
 	a.held = true
 	return err, true
 }
@@ -99,29 +230,169 @@ func readStreamedBody(w http.ResponseWriter, r *http.Request, read func() error)
 func writeAdmissionBusy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Retry-After", "1")
 	w.Header().Set("Cache-Control", "no-store")
+	if r.Body != nil && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) {
+		// Prevent net/http from draining up to 256 KiB of a slow unread body before flushing 503.
+		w.Header().Set("Connection", "close")
+	}
 	WriteError(w, r, http.StatusServiceUnavailable, "temporarily_unavailable", "service busy; retry shortly")
 }
 
-const anonymousBodyTimeout = 5 * time.Second
+// bodyDeadlineGuard enforces a short idle/no-progress read deadline (never exceeding server
+// ReadTimeout) and clears it once the body is read so net/http's post-EOF background probe
+// cannot cancel r.Context() while the handler runs.
+type bodyDeadlineGuard struct {
+	ctrl          *http.ResponseController
+	idle          time.Duration
+	ceiling       time.Time
+	progressBytes int64
+	sinceExtend   int64
+	active        bool
+}
 
-func bufferControlBody(w http.ResponseWriter, r *http.Request, maxBytes int64) bool {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+func startBodyDeadline(w http.ResponseWriter, readTimeout, idle time.Duration, progressBytes int64) *bodyDeadlineGuard {
+	now := time.Now()
+	g := &bodyDeadlineGuard{
+		ctrl:          http.NewResponseController(w),
+		idle:          idle,
+		progressBytes: progressBytes,
+	}
+	if readTimeout > 0 {
+		g.ceiling = now.Add(readTimeout)
+	}
+	if readTimeout == 0 || readTimeout > idle {
+		g.set(now.Add(idle))
+	}
+	return g
+}
+
+func (g *bodyDeadlineGuard) set(deadline time.Time) {
+	if !g.ceiling.IsZero() && deadline.After(g.ceiling) {
+		deadline = g.ceiling
+	}
+	if g.ctrl.SetReadDeadline(deadline) == nil {
+		g.active = true
+	}
+}
+
+func (g *bodyDeadlineGuard) onRead(n int) {
+	if !g.active || g.progressBytes <= 0 || n <= 0 {
+		return
+	}
+	g.sinceExtend += int64(n)
+	if g.sinceExtend >= g.progressBytes {
+		g.sinceExtend = 0
+		g.set(time.Now().Add(g.idle))
+	}
+}
+
+func (g *bodyDeadlineGuard) clear() {
+	if g.active {
+		_ = g.ctrl.SetReadDeadline(time.Time{})
+		g.active = false
+	}
+}
+
+// abort expires the connection read deadline immediately when unread body bytes remain so
+// net/http's post-handler r.Body.Close drain terminates without waiting on a stalled peer.
+func (g *bodyDeadlineGuard) abort() {
+	_ = g.ctrl.SetReadDeadline(time.Now())
+	g.active = false
+}
+
+type progressBodyReader struct {
+	io.Reader
+	guard  *bodyDeadlineGuard
+	sawEOF bool
+}
+
+func (r *progressBodyReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 && r.guard != nil {
+		r.guard.onRead(n)
+	}
+	if errors.Is(err, io.EOF) {
+		r.sawEOF = true
+	}
+	return n, err
+}
+
+func isReadTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
+}
+
+func bufferControlBody(w http.ResponseWriter, r *http.Request, maxBytes int64, guard *bodyDeadlineGuard) bool {
+	reader := &progressBodyReader{Reader: http.MaxBytesReader(w, r.Body, maxBytes), guard: guard}
+	body, err := io.ReadAll(reader)
 	if err != nil {
 		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			w.Header().Set("Connection", "close")
 			WriteError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
+		} else if isReadTimeout(err) {
+			w.Header().Set("Connection", "close")
+			WriteError(w, r, http.StatusRequestTimeout, "request_timeout", "request body timed out")
 		} else {
+			w.Header().Set("Connection", "close")
 			WriteError(w, r, http.StatusBadRequest, "invalid_request", "could not read request body")
 		}
 		return false
+	}
+	if guard != nil {
+		if reader.sawEOF {
+			guard.clear()
+		} else {
+			w.Header().Set("Connection", "close")
+			guard.abort()
+		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	return true
 }
 
-func limitDatabaseRequests(slots DatabaseRequestSlots, maxControlBytes int64, server config.Server, db *sql.DB, next http.Handler) http.Handler {
-	api, probe := newDatabaseAdmission(int(slots)), newDatabaseAdmission(1)
-	verifiedBodies := newDatabaseAdmission(int(slots))
-	publicBodies := newDatabaseAdmission(max(2, int(slots)))
+func hasAdmissionCredential(r *http.Request) bool {
+	return auth.HasSessionCookie(r) || auth.HasDeviceHeaders(r)
+}
+
+func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool) {
+	if db == nil {
+		return "", false
+	}
+	now := time.Now().UTC()
+	if auth.HasSessionCookie(r) {
+		session, err := auth.CheckSession(db, r, now)
+		if err == nil {
+			if admin {
+				role, err := auth.SessionRole(db, session)
+				return session.UserID, err == nil && role == "admin"
+			}
+			return session.UserID, true
+		}
+	}
+	if !admin && auth.HasDeviceHeaders(r) {
+		if d, ok := auth.CheckDevice(db, r, now); ok {
+			return d.UserID, true
+		}
+	}
+	return "", false
+}
+
+func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxControlBytes int64, server config.Server, db *sql.DB, next http.Handler) http.Handler {
+	n := int(slots)
+	if n < minDatabaseRequestSlots {
+		if log != nil {
+			log.Warn("database admission slots clamped to minimum", "event", "admission_slots_clamped", "count", minDatabaseRequestSlots, "reason_code", "below_minimum")
+		}
+		n = minDatabaseRequestSlots
+	}
+	api, probe := newDatabaseAdmission(n), newDatabaseAdmission(1)
+	verifiedBodies := newDatabaseAdmission(n)
+	publicBodies := newDatabaseAdmission(n)
+	perUser := perUserAdmissionCap(n)
+	userBodies := newUserAdmissionPool(perUser, n)
+	userAPI := newUserAdmissionPool(perUser, n)
 	var publicReaders sync.Map
 	proxies := parseTrustedProxies(server.TrustedProxies)
 	readTimeout, _ := time.ParseDuration(server.ReadTimeout)
@@ -138,62 +409,118 @@ func limitDatabaseRequests(slots DatabaseRequestSlots, maxControlBytes int64, se
 			}
 			defer probe.release()
 		case strings.HasPrefix(path, "/api/") || path == "/auth/oidc/login" || path == "/auth/oidc/callback":
+			ip := rateLimitClientIP(r, server.BehindProxy, proxies)
+			checkReq := r.WithContext(auth.WithClientIP(r.Context(), ip))
+			var userID string
+			checkedCaller := false
 			if r.Body != nil && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !ciphertextRequest(r) {
 				var verified bool
 				admin := strings.HasPrefix(canonicalAPIPath(path), "/api/v1/admin/")
-				if db != nil && auth.HasSessionCookie(r) {
+				if db != nil && hasAdmissionCredential(r) {
 					if !api.admit(r.Context()) {
 						writeAdmissionBusy(w, r)
 						return
 					}
 					func() {
 						defer api.release()
-						session, err := auth.CheckSession(db, r, time.Now().UTC())
-						verified = err == nil
-						if admin && verified {
-							role, err := auth.SessionRole(db, session)
-							verified = err == nil && role == "admin"
-						}
+						checkedCaller = true
+						userID, verified = checkAdmissionCaller(db, checkReq, admin)
 					}()
 				}
 				if admin && !verified {
+					w.Header().Set("Connection", "close")
 					auth.WriteAuthError(w, "unauthenticated", "authentication required")
 					return
 				}
-				lane := publicBodies
-				if verified {
-					lane = verifiedBodies
-				}
-				if !lane.admit(r.Context()) {
-					writeAdmissionBusy(w, r)
-					return
-				}
-				defer lane.release()
 				if !verified {
-					ip := rateLimitClientIP(r, server.BehindProxy, proxies)
 					if _, busy := publicReaders.LoadOrStore(ip, struct{}{}); busy {
 						writeAdmissionBusy(w, r)
 						return
 					}
 					ok := func() bool {
 						defer publicReaders.Delete(ip)
-						if readTimeout == 0 || readTimeout > anonymousBodyTimeout {
-							_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(anonymousBodyTimeout))
+						if !publicBodies.admit(r.Context()) {
+							writeAdmissionBusy(w, r)
+							return false
 						}
-						return bufferControlBody(w, r, maxControlBytes)
+						defer publicBodies.release()
+						guard := startBodyDeadline(w, readTimeout, anonymousBodyTimeout, 0)
+						return bufferControlBody(w, r, maxControlBytes, guard)
 					}()
 					if !ok {
 						return
 					}
-				} else if !bufferControlBody(w, r, maxControlBytes) {
-					return
+				} else {
+					ok := func() bool {
+						releaseUser, ok := userBodies.admit(r.Context(), userID)
+						if !ok {
+							writeAdmissionBusy(w, r)
+							return false
+						}
+						defer releaseUser()
+						if !verifiedBodies.admit(r.Context()) {
+							writeAdmissionBusy(w, r)
+							return false
+						}
+						defer verifiedBodies.release()
+						guard := startBodyDeadline(w, readTimeout, verifiedBodyIdleTimeout, verifiedBodyProgressBytes)
+						return bufferControlBody(w, r, maxControlBytes, guard)
+					}()
+					if !ok {
+						return
+					}
 				}
 			}
-			if !api.admit(r.Context()) {
-				writeAdmissionBusy(w, r)
-				return
+			var releaseUserAPI func()
+			if userID != "" {
+				var ok bool
+				releaseUserAPI, ok = userAPI.admit(r.Context(), userID)
+				if !ok {
+					writeAdmissionBusy(w, r)
+					return
+				}
+				if !api.admit(r.Context()) {
+					releaseUserAPI()
+					writeAdmissionBusy(w, r)
+					return
+				}
+			} else {
+				if !api.admit(r.Context()) {
+					writeAdmissionBusy(w, r)
+					return
+				}
+				if !checkedCaller && db != nil && hasAdmissionCredential(r) {
+					if id, ok := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
+						userID = id
+						var admitted bool
+						releaseUserAPI, admitted = userAPI.tryAdmit(userID)
+						if !admitted {
+							// Release the global API slot before waiting on this user's own cap.
+							api.release()
+							releaseUserAPI, admitted = userAPI.admit(r.Context(), userID)
+							if !admitted {
+								writeAdmissionBusy(w, r)
+								return
+							}
+							if !api.admit(r.Context()) {
+								releaseUserAPI()
+								writeAdmissionBusy(w, r)
+								return
+							}
+						}
+					}
+				}
 			}
-			permit := requestAdmission{db: api, bodies: verifiedBodies, held: true}
+			permit := requestAdmission{
+				db:          api,
+				bodies:      verifiedBodies,
+				userAPI:     userAPI,
+				userBodies:  userBodies,
+				userID:      userID,
+				releaseUser: releaseUserAPI,
+				readTimeout: readTimeout,
+				held:        true,
+			}
 			defer permit.release()
 			r = r.WithContext(context.WithValue(r.Context(), requestAdmissionKey{}, &permit))
 		}

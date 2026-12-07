@@ -210,9 +210,9 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		// Read before locking: a slow body must not stall other chunks.
 		var body []byte
-		e, admitted := readStreamedBody(w, r, func() error {
+		e, admitted := readStreamedBody(w, r, func(raw io.Reader) error {
 			var err error
-			body, err = io.ReadAll(io.LimitReader(r.Body, chunk+1))
+			body, err = io.ReadAll(io.LimitReader(raw, chunk+1))
 			return err
 		})
 		if !admitted {

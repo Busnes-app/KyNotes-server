@@ -102,6 +102,16 @@ func ReserveLockout(ctx context.Context, db *sql.DB, namespace, key string, limi
 	return generation, true, tx.Commit()
 }
 
+// LockoutActive reports whether a key is currently locked out without reserving a failure.
+func LockoutActive(ctx context.Context, db *sql.DB, namespace, key string) (bool, error) {
+	var locked bool
+	err := db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM replica_lockouts WHERE namespace=? AND key_hash=? AND locked_until > floor(extract(epoch FROM clock_timestamp()))::bigint)`,
+		namespace, StateHash(key),
+	).Scan(&locked)
+	return locked, err
+}
+
 func ReleaseLockout(ctx context.Context, db *sql.DB, namespace, key, generation string, limit int, success bool) error {
 	key = StateHash(key)
 	if success {
