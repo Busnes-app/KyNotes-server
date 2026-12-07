@@ -267,8 +267,23 @@ func WriteAuthError(w http.ResponseWriter, code, message string) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": message, "requestId": w.Header().Get("X-Request-Id")}})
 }
+
+// HasDeviceHeaders reports whether the request carries paired-device credentials.
+func HasDeviceHeaders(r *http.Request) bool {
+	return r.Header.Get("X-Kynotes-Device-Id") != "" && r.Header.Get("X-Kynotes-Device-Secret") != ""
+}
+
+// CheckDevice validates a paired-device credential for intake priority without updating lockouts or last_seen_at.
+func CheckDevice(db *sql.DB, r *http.Request, now time.Time) (Device, bool) {
+	return lookupDevice(db, r, now, false)
+}
+
 func resolveDevice(db *sql.DB, r *http.Request) (Device, bool) {
-	deviceLockout := deviceLockout.For(db, "device")
+	return lookupDevice(db, r, time.Now().UTC(), true)
+}
+
+func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Device, bool) {
+	lockout := deviceLockout.For(db, "device")
 	id := r.Header.Get("X-Kynotes-Device-Id")
 	secret := r.Header.Get("X-Kynotes-Device-Secret")
 	if len(id) == 0 || len(id) > 128 || len(secret) > 512 {
@@ -276,21 +291,24 @@ func resolveDevice(db *sql.DB, r *http.Request) (Device, bool) {
 	}
 	var d Device
 	var stored, status, revoked string
-	now := time.Now().UTC()
 	if e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' WHERE d.id=? AND d.platform<>'identity' AND (d.sso_session_id='' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>?)) AND `+storage.OrgServes("u.org_id"), id, now.Format(time.RFC3339), now.Format(time.RFC3339)).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID); e != nil || status != "active" || revoked != "" {
 		return Device{}, false
 	}
 	key := id + "\x00" + ClientIP(r)
-	if !deviceLockout.Try(key, now) {
+	if !lockout.Try(key, now) {
 		return Device{}, false
 	}
 	sum := sha256.Sum256([]byte(secret))
 	if subtle.ConstantTimeCompare([]byte("sha256:"+hex.EncodeToString(sum[:])), []byte(stored)) != 1 {
-		deviceLockout.Fail(key, now)
+		if mutate {
+			lockout.Fail(key, now)
+		}
 		return Device{}, false
 	}
-	deviceLockout.Success(key)
-	_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET last_seen_at=? WHERE id=?`, now.Format(time.RFC3339), d.ID)
+	if mutate {
+		lockout.Success(key)
+		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET last_seen_at=? WHERE id=?`, now.Format(time.RFC3339), d.ID)
+	}
 	return d, true
 }
 

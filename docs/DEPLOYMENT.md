@@ -298,7 +298,7 @@ settings also apply to PostgreSQL maintenance commands; they do not tune self-ho
 
 | Environment variable | Default | Accepted values |
 | --- | --- | --- |
-| `KYNOTES_DB_MAX_OPEN_CONNS` | Visible CPUs + 4 | Integer, at least 4 |
+| `KYNOTES_DB_MAX_OPEN_CONNS` | Visible CPUs + 4 | Integer, at least 5 |
 | `KYNOTES_DB_MAX_IDLE_CONNS` | `4` | Integer from 0 to max open; 0 keeps no idle connections |
 | `KYNOTES_DB_CONN_MAX_LIFETIME` | `5m` | Nonnegative Go duration such as `10m`; 0 disables expiry by age |
 | `KYNOTES_DB_CONN_MAX_IDLE_TIME` | `0` | Nonnegative Go duration such as `30s`; 0 disables expiry by idle time |
@@ -309,18 +309,23 @@ they do not interrupt a checked-out connection or revoke the worker's election l
 
 Setting any of the four enables admission before API and OIDC requests touch the database.
 Three slots are reserved: one for worker election, one for scheduled work, and one shared by
-`/healthz` and `/readyz`. The remaining slots serve API and OIDC requests. At most one request
-per slot can wait in the application for up to 250 ms; a full queue or expired wait returns
-HTTP 503 with `Retry-After: 1`. Static assets and `/livez` are not queued. This bounds admission
-wait, not the execution time of an admitted request.
+`/healthz` and `/readyz`. The remaining slots (at least two) serve API and OIDC requests. At most
+one request per slot can wait in the application for up to 250 ms; a full queue or expired wait
+returns HTTP 503 with `Retry-After: 1`. Each authenticated user is capped strictly below the
+replica's total slots (`max(1, slots/2)`) on both body intake and API execution, so one account
+cannot hold every slot. Static assets and `/livez` are not queued. This bounds admission wait,
+not the execution time of an admitted request.
 
-Body intake is separate from database work. A verified session uses its own intake slots, the
-same number as for API work. Public control bodies use a separate lane with at least two slots,
-one reader per trusted client IP and a five-second read deadline (or the shorter server limit).
-Admin endpoints require admin authorization before reading a body and check it again afterward.
-Incoming ciphertext releases its database slot while the client sends bytes and reacquires it
-before locking or writing metadata. Control bodies use `server.max_request_bytes` (16 MiB if it
-is zero); ciphertext keeps its object and chunk limits. Bodyless requests bypass intake.
+Body intake is separate from database work and releases its slot as soon as reading finishes. A
+verified session or paired device uses its own intake lane, sized to the API slots, with a
+five-second read deadline for control bodies (or the shorter server limit) and a twenty-second
+read deadline for streamed ciphertext uploads. Public control bodies use a separate lane with at
+least two slots, one reader per trusted client IP and a five-second read deadline (or the shorter
+server limit). Admin endpoints require admin authorization before reading a body and check it
+again afterward. Incoming ciphertext releases its database slot while the client sends bytes and
+reacquires it before locking or writing metadata. Control bodies use `server.max_request_bytes`
+(16 MiB if it is zero); ciphertext keeps its object and chunk limits. Bodyless requests bypass
+intake.
 
 Use PgBouncer **session** mode: KyNotes relies on PostgreSQL session advisory locks. Size the
 per-database pool so **replicas × `KYNOTES_DB_MAX_OPEN_CONNS` ≤ PgBouncer pool size**. For example,

@@ -12,6 +12,9 @@ import (
 // Reserve one connection each for election, scheduled work, and a database probe.
 const postgresReservedConnections = 3
 
+// Keep at least two request slots so one slow caller cannot hold every slot (audit F-2-03).
+const minPostgresRequestSlots = 2
+
 var ErrPostgresPoolConfig = errors.New("PostgreSQL pool configuration")
 
 type postgresPool struct {
@@ -27,7 +30,7 @@ func postgresPoolFromEnv() (postgresPool, error) {
 		dst      *int
 		minValue int
 	}{
-		{"KYNOTES_DB_MAX_OPEN_CONNS", &p.maxOpen, postgresReservedConnections + 1},
+		{"KYNOTES_DB_MAX_OPEN_CONNS", &p.maxOpen, postgresReservedConnections + minPostgresRequestSlots},
 		{"KYNOTES_DB_MAX_IDLE_CONNS", &p.maxIdle, 0},
 	} {
 		if raw, set := os.LookupEnv(setting.name); set {
