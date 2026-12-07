@@ -197,9 +197,13 @@ func readStreamedBody(w http.ResponseWriter, r *http.Request, read func(io.Reade
 		defer releaseUserBody()
 		defer a.bodies.release()
 		guard := startBodyDeadline(w, a.readTimeout, streamedBodyIdleTimeout, streamedBodyProgressBytes)
-		err := read(&progressBodyReader{Reader: r.Body, guard: guard})
-		if err == nil {
+		reader := &progressBodyReader{Reader: r.Body, guard: guard}
+		err := read(reader)
+		if err == nil && reader.sawEOF {
 			guard.clear()
+		} else if !reader.sawEOF {
+			w.Header().Set("Connection", "close")
+			guard.abort()
 		}
 		return err
 	}()
@@ -288,15 +292,26 @@ func (g *bodyDeadlineGuard) clear() {
 	}
 }
 
+// abort expires the connection read deadline immediately when unread body bytes remain so
+// net/http's post-handler r.Body.Close drain terminates without waiting on a stalled peer.
+func (g *bodyDeadlineGuard) abort() {
+	_ = g.ctrl.SetReadDeadline(time.Now())
+	g.active = false
+}
+
 type progressBodyReader struct {
 	io.Reader
-	guard *bodyDeadlineGuard
+	guard  *bodyDeadlineGuard
+	sawEOF bool
 }
 
 func (r *progressBodyReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
-	if n > 0 {
+	if n > 0 && r.guard != nil {
 		r.guard.onRead(n)
+	}
+	if errors.Is(err, io.EOF) {
+		r.sawEOF = true
 	}
 	return n, err
 }
@@ -310,13 +325,11 @@ func isReadTimeout(err error) bool {
 }
 
 func bufferControlBody(w http.ResponseWriter, r *http.Request, maxBytes int64, guard *bodyDeadlineGuard) bool {
-	src := io.Reader(http.MaxBytesReader(w, r.Body, maxBytes))
-	if guard != nil && guard.progressBytes > 0 {
-		src = &progressBodyReader{Reader: src, guard: guard}
-	}
-	body, err := io.ReadAll(src)
+	reader := &progressBodyReader{Reader: http.MaxBytesReader(w, r.Body, maxBytes), guard: guard}
+	body, err := io.ReadAll(reader)
 	if err != nil {
 		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			w.Header().Set("Connection", "close")
 			WriteError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
 		} else if isReadTimeout(err) {
 			w.Header().Set("Connection", "close")
@@ -328,7 +341,12 @@ func bufferControlBody(w http.ResponseWriter, r *http.Request, maxBytes int64, g
 		return false
 	}
 	if guard != nil {
-		guard.clear()
+		if reader.sawEOF {
+			guard.clear()
+		} else {
+			w.Header().Set("Connection", "close")
+			guard.abort()
+		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	return true

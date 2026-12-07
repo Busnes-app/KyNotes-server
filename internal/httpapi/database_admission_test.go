@@ -575,6 +575,24 @@ func TestDatabaseAdmissionStreamedBodySharesPerUserCapAndDeadline(t *testing.T) 
 	if timedOutRec.Code != http.StatusRequestTimeout || timedOutRec.Header().Get("Connection") != "close" {
 		t.Fatalf("expected 408 + Connection: close on streamed body timeout, got %d conn=%q body=%s", timedOutRec.Code, timedOutRec.Header().Get("Connection"), timedOutRec.Body)
 	}
+	// A streamed read that stops before EOF (e.g. LimitReader on oversized upload) must NOT clear the read deadline.
+	shortReadHandler := limitDatabaseRequests(logging.New(io.Discard, "info", "json"), DatabaseRequestSlots(2), cfg.Server.MaxRequestBytes, cfg.Server, s.DB(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, admitted := readStreamedBody(w, r, func(body io.Reader) error {
+			_, err := io.ReadAll(io.LimitReader(body, 4))
+			return err
+		})
+		if !admitted {
+			return
+		}
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	overReq := httptest.NewRequest(http.MethodPatch, "/api/v1/uploads/ups_short", strings.NewReader("0123456789"))
+	overReq.Header.Set("Cookie", vCookie)
+	overRec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	shortReadHandler.ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusRequestEntityTooLarge || overRec.finalDeadline.IsZero() || overRec.Header().Get("Connection") != "close" {
+		t.Fatalf("partial streamed read cleared deadline or omitted Connection: close: code=%d final=%v conn=%q", overRec.Code, overRec.finalDeadline, overRec.Header().Get("Connection"))
+	}
 }
 
 // Real http.Server proof for Security P2 and Reviewer Guide:
@@ -590,7 +608,9 @@ func TestDatabaseAdmissionStreamedBodySteadyUploadAndStall(t *testing.T) {
 	cookie1, _ := mintAdmissionUser(t, s, "usr_stream_steady", "streamsteady")
 	cookie2, _ := mintAdmissionUser(t, s, "usr_stream_stall", "streamstall")
 	cookie3, csrf3 := mintAdmissionUser(t, s, "usr_slow_handler", "slowhandler")
+	cookie4, _ := mintAdmissionUser(t, s, "usr_stream_over", "streamover")
 
+	const testChunkLimit int64 = 1024
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/objects/"):
@@ -609,6 +629,21 @@ func TestDatabaseAdmissionStreamedBodySteadyUploadAndStall(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusOK)
 			fmt.Fprintf(w, "%d", got)
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/v1/uploads/"):
+			var body []byte
+			err, admitted := readStreamedBody(w, r, func(raw io.Reader) error {
+				var e error
+				body, e = io.ReadAll(io.LimitReader(raw, testChunkLimit+1))
+				return e
+			})
+			if !admitted {
+				return
+			}
+			if err != nil || int64(len(body)) > testChunkLimit {
+				WriteError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
+				return
+			}
+			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/slow-handler":
 			// Wait past verifiedBodyIdleTimeout after body was already buffered; r.Context() must stay alive.
 			timer := time.NewTimer(verifiedBodyIdleTimeout + 500*time.Millisecond)
@@ -625,7 +660,7 @@ func TestDatabaseAdmissionStreamedBodySteadyUploadAndStall(t *testing.T) {
 	})
 
 	cfg := config.Defaults() // ReadTimeout = 60s
-	h := limitDatabaseRequests(logging.New(io.Discard, "info", "json"), DatabaseRequestSlots(3), cfg.Server.MaxRequestBytes, cfg.Server, s.DB(), handler)
+	h := limitDatabaseRequests(logging.New(io.Discard, "info", "json"), DatabaseRequestSlots(4), cfg.Server.MaxRequestBytes, cfg.Server, s.DB(), handler)
 	sock := filepath.Join(t.TempDir(), "s")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -644,9 +679,9 @@ func TestDatabaseAdmissionStreamedBodySteadyUploadAndStall(t *testing.T) {
 		},
 	}
 
-	// Run steady streamed upload, stalled streamed upload, and slow post-body handler concurrently to keep wall time ~7s.
+	// Run steady streamed upload, stalled streamed upload, slow post-body handler, and oversized stalled PATCH concurrently.
 	const totalBytes = 640 << 10 // 640 KiB at ~100 KiB/s => ~6.4s (> 5s streamedBodyIdleTimeout)
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
 
 	// 1) Steady ~100 KiB/s PUT upload -> must succeed with 200.
 	go func() {
@@ -723,7 +758,42 @@ func TestDatabaseAdmissionStreamedBodySteadyUploadAndStall(t *testing.T) {
 		errCh <- nil
 	}()
 
-	for range 3 {
+	// 4) Oversized PATCH upload (stops after chunk+1 bytes while unread bytes remain):
+	// deadline must NOT be cleared without EOF, and server must return 413 + close connection promptly.
+	go func() {
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+		partial := strings.Repeat("x", int(testChunkLimit+1))
+		if _, err := fmt.Fprintf(conn, "PATCH /api/v1/uploads/ups_over HTTP/1.1\r\nHost: x\r\nCookie: %s\r\nContent-Length: %d\r\n\r\n%s", cookie4, testChunkLimit+500, partial); err != nil {
+			errCh <- err
+			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			errCh <- fmt.Errorf("oversized PATCH did not return 413 promptly: %w", err)
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
+			errCh <- fmt.Errorf("oversized PATCH got status=%d close=%v, want 413 close=true", resp.StatusCode, resp.Close)
+			return
+		}
+		// Server must close the connection rather than hanging trying to drain the remaining 499 bytes.
+		if _, err := br.ReadByte(); err != io.EOF {
+			errCh <- fmt.Errorf("server did not close oversized stalled connection promptly: %v", err)
+			return
+		}
+		errCh <- nil
+	}()
+
+	for range 4 {
 		if err := <-errCh; err != nil {
 			t.Error(err)
 		}
