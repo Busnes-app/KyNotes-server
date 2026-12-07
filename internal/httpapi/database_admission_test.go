@@ -114,15 +114,22 @@ func TestDatabaseAdmissionAnonymousBodiesDoNotBlockSessionWrites(t *testing.T) {
 	if deadline.Code != 200 || deadline.readDeadline.Before(started) || deadline.readDeadline.After(time.Now().Add(anonymousBodyTimeout)) {
 		t.Fatalf("anonymous intake did not set a short read deadline: %d %v", deadline.Code, deadline.readDeadline)
 	}
+	if !deadline.finalDeadline.IsZero() {
+		t.Fatalf("anonymous intake did not clear read deadline after buffering: %v", deadline.finalDeadline)
+	}
 }
 
 type deadlineRecorder struct {
 	*httptest.ResponseRecorder
-	readDeadline time.Time
+	readDeadline  time.Time
+	finalDeadline time.Time
 }
 
 func (w *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
-	w.readDeadline = deadline
+	if !deadline.IsZero() && w.readDeadline.IsZero() {
+		w.readDeadline = deadline
+	}
+	w.finalDeadline = deadline
 	return nil
 }
 
@@ -262,8 +269,11 @@ func TestDatabaseAdmissionVerifiedBodyShortReadDeadline(t *testing.T) {
 	if deadline.Code != http.StatusOK {
 		t.Fatalf("verified write failed: %d %s", deadline.Code, deadline.Body)
 	}
-	if deadline.readDeadline.Before(started) || deadline.readDeadline.After(time.Now().Add(verifiedBodyTimeout)) {
+	if deadline.readDeadline.Before(started) || deadline.readDeadline.After(time.Now().Add(verifiedBodyIdleTimeout)) {
 		t.Fatalf("verified body intake did not set a short read deadline: %v (started %v)", deadline.readDeadline, started)
+	}
+	if !deadline.finalDeadline.IsZero() {
+		t.Fatalf("verified body intake did not clear read deadline after buffering: %v", deadline.finalDeadline)
 	}
 
 	// A shorter server ReadTimeout must not be extended.
@@ -480,8 +490,8 @@ func TestDatabaseAdmissionSlowLorisVerifiedBodyRealServer(t *testing.T) {
 		}
 	}
 
-	// Attacker session 1 must be cut off by verifiedBodyTimeout (~5s), far before the 60s ReadTimeout.
-	_ = conn1.SetReadDeadline(time.Now().Add(verifiedBodyTimeout + 3*time.Second))
+	// Attacker session 1 must be cut off by verifiedBodyIdleTimeout (~5s), far before the 60s ReadTimeout.
+	_ = conn1.SetReadDeadline(time.Now().Add(verifiedBodyIdleTimeout + 3*time.Second))
 	resp1, err := http.ReadResponse(bufio.NewReader(conn1), nil)
 	if err != nil {
 		t.Fatalf("stalled verified body was not cut off by short read deadline: %v", err)
@@ -509,8 +519,8 @@ func TestDatabaseAdmissionStreamedBodySharesPerUserCapAndDeadline(t *testing.T) 
 	streamHit := make(chan struct{}, 1)
 	streamHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/objects/") {
-			_, admitted := readStreamedBody(w, r, func() error {
-				_, err := io.ReadAll(r.Body)
+			_, admitted := readStreamedBody(w, r, func(body io.Reader) error {
+				_, err := io.ReadAll(body)
 				return err
 			})
 			if !admitted {
@@ -538,7 +548,7 @@ func TestDatabaseAdmissionStreamedBodySharesPerUserCapAndDeadline(t *testing.T) 
 	if streamRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("same user's streamed upload bypassed per-user body cap: %d %s", streamRec.Code, streamRec.Body)
 	}
-	// Victim's streamed upload still succeeds and gets a short read deadline (< 60s ReadTimeout).
+	// Victim's streamed upload still succeeds, sets a short read deadline, and clears it after EOF.
 	victimStream := httptest.NewRequest(http.MethodPut, "/api/v1/objects/obj_victim", strings.NewReader("ciphertext"))
 	victimStream.Header.Set("Cookie", vCookie)
 	victimStream.Header.Set("X-CSRF-Token", vCSRF)
@@ -548,8 +558,11 @@ func TestDatabaseAdmissionStreamedBodySharesPerUserCapAndDeadline(t *testing.T) 
 	if deadline.Code != http.StatusOK {
 		t.Fatalf("victim streamed upload failed while attacker stalled control body: %d %s", deadline.Code, deadline.Body)
 	}
-	if deadline.readDeadline.Before(started) || deadline.readDeadline.After(time.Now().Add(streamedBodyTimeout)) {
+	if deadline.readDeadline.Before(started) || deadline.readDeadline.After(time.Now().Add(streamedBodyIdleTimeout)) {
 		t.Fatalf("streamed upload did not set a short read deadline: %v (started %v)", deadline.readDeadline, started)
+	}
+	if !deadline.finalDeadline.IsZero() {
+		t.Fatalf("streamed upload did not clear read deadline after EOF: %v", deadline.finalDeadline)
 	}
 	if out := finishControl(); out.Code != http.StatusOK {
 		t.Fatalf("attacker control body did not finish: %d", out.Code)
@@ -561,5 +574,158 @@ func TestDatabaseAdmissionStreamedBodySharesPerUserCapAndDeadline(t *testing.T) 
 	h.ServeHTTP(timedOutRec, timedOutStream)
 	if timedOutRec.Code != http.StatusRequestTimeout || timedOutRec.Header().Get("Connection") != "close" {
 		t.Fatalf("expected 408 + Connection: close on streamed body timeout, got %d conn=%q body=%s", timedOutRec.Code, timedOutRec.Header().Get("Connection"), timedOutRec.Body)
+	}
+}
+
+// Real http.Server proof for Security P2 and Reviewer Guide:
+// 1) A steady ~100 KiB/s streamed ciphertext PUT lasting longer than streamedBodyIdleTimeout (5s) succeeds (200).
+// 2) A stalled streamed ciphertext PUT that stops sending after headers is cut off with 408 in ~5s (<< 60s ReadTimeout).
+// 3) A verified control POST whose handler runs longer than verifiedBodyIdleTimeout (5s) after a fast body is NOT cancelled.
+func TestDatabaseAdmissionStreamedBodySteadyUploadAndStall(t *testing.T) {
+	s, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	cookie1, _ := mintAdmissionUser(t, s, "usr_stream_steady", "streamsteady")
+	cookie2, _ := mintAdmissionUser(t, s, "usr_stream_stall", "streamstall")
+	cookie3, csrf3 := mintAdmissionUser(t, s, "usr_slow_handler", "slowhandler")
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/objects/"):
+			var got int64
+			err, admitted := readStreamedBody(w, r, func(body io.Reader) error {
+				n, e := io.Copy(io.Discard, body)
+				got = n
+				return e
+			})
+			if !admitted {
+				return
+			}
+			if err != nil {
+				WriteError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, "%d", got)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/slow-handler":
+			// Wait past verifiedBodyIdleTimeout after body was already buffered; r.Context() must stay alive.
+			timer := time.NewTimer(verifiedBodyIdleTimeout + 500*time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+				w.WriteHeader(http.StatusRequestTimeout)
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	cfg := config.Defaults() // ReadTimeout = 60s
+	h := limitDatabaseRequests(logging.New(io.Discard, "info", "json"), DatabaseRequestSlots(3), cfg.Server.MaxRequestBytes, cfg.Server, s.DB(), handler)
+	sock := filepath.Join(t.TempDir(), "s")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 120 * time.Second}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	client := &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return net.Dial("unix", sock)
+			},
+		},
+	}
+
+	// Run steady streamed upload, stalled streamed upload, and slow post-body handler concurrently to keep wall time ~7s.
+	const totalBytes = 640 << 10 // 640 KiB at ~100 KiB/s => ~6.4s (> 5s streamedBodyIdleTimeout)
+	errCh := make(chan error, 3)
+
+	// 1) Steady ~100 KiB/s PUT upload -> must succeed with 200.
+	go func() {
+		pr, pw := io.Pipe()
+		go func() {
+			chunk := bytes.Repeat([]byte("a"), 16<<10) // 16 KiB every 160ms => 100 KiB/s
+			for sent := 0; sent < totalBytes; sent += len(chunk) {
+				if _, err := pw.Write(chunk); err != nil {
+					return
+				}
+				time.Sleep(160 * time.Millisecond)
+			}
+			_ = pw.Close()
+		}()
+		req, _ := http.NewRequest(http.MethodPut, "http://x/api/v1/objects/obj_steady", pr)
+		req.ContentLength = totalBytes
+		req.Header.Set("Cookie", cookie1)
+		resp, err := client.Do(req)
+		if err != nil {
+			errCh <- fmt.Errorf("steady streamed upload error: %w", err)
+			return
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(raw) != fmt.Sprint(totalBytes) {
+			errCh <- fmt.Errorf("steady streamed upload got %d %q, want 200 %d", resp.StatusCode, raw, totalBytes)
+			return
+		}
+		errCh <- nil
+	}()
+
+	// 2) Stalled PUT upload (stops after headers) -> must receive 408 in ~5s (<< 60s ReadTimeout).
+	go func() {
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+		if _, err := fmt.Fprintf(conn, "PUT /api/v1/objects/obj_stall HTTP/1.1\r\nHost: x\r\nCookie: %s\r\nContent-Length: 100000\r\n\r\n", cookie2); err != nil {
+			errCh <- err
+			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(streamedBodyIdleTimeout + 3*time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			errCh <- fmt.Errorf("stalled streamed upload was not cut off: %w", err)
+			return
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestTimeout {
+			errCh <- fmt.Errorf("stalled streamed upload got %d, want 408", resp.StatusCode)
+			return
+		}
+		errCh <- nil
+	}()
+
+	// 3) Fast verified POST whose handler sleeps > verifiedBodyIdleTimeout -> must NOT be cancelled.
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, "http://x/api/v1/slow-handler", strings.NewReader(`{"ok":true}`))
+		req.Header.Set("Cookie", cookie3)
+		req.Header.Set("X-CSRF-Token", csrf3)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			errCh <- fmt.Errorf("slow post-body handler error: %w", err)
+			return
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			errCh <- fmt.Errorf("slow post-body handler was cancelled or refused: got %d, want 200", resp.StatusCode)
+			return
+		}
+		errCh <- nil
+	}()
+
+	for range 3 {
+		if err := <-errCh; err != nil {
+			t.Error(err)
+		}
 	}
 }

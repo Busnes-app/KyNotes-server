@@ -22,11 +22,13 @@ import (
 type DatabaseRequestSlots int
 
 const (
-	databaseAdmissionWait   = 250 * time.Millisecond
-	minDatabaseRequestSlots = 2
-	anonymousBodyTimeout    = 5 * time.Second
-	verifiedBodyTimeout     = 5 * time.Second
-	streamedBodyTimeout     = 20 * time.Second
+	databaseAdmissionWait     = 250 * time.Millisecond
+	minDatabaseRequestSlots   = 2
+	anonymousBodyTimeout      = 5 * time.Second
+	verifiedBodyIdleTimeout   = 5 * time.Second
+	verifiedBodyProgressBytes = 16 << 10
+	streamedBodyIdleTimeout   = 5 * time.Second
+	streamedBodyProgressBytes = 64 << 10
 )
 
 type databaseAdmission struct {
@@ -168,10 +170,10 @@ func (a *requestAdmission) release() {
 }
 
 // readStreamedBody runs before the save or chunk handler pins a PostgreSQL lease.
-func readStreamedBody(w http.ResponseWriter, r *http.Request, read func() error) (error, bool) {
+func readStreamedBody(w http.ResponseWriter, r *http.Request, read func(io.Reader) error) (error, bool) {
 	a, ok := r.Context().Value(requestAdmissionKey{}).(*requestAdmission)
 	if !ok {
-		return read(), true
+		return read(r.Body), true
 	}
 	userID := a.userID
 	if userID == "" {
@@ -194,8 +196,12 @@ func readStreamedBody(w http.ResponseWriter, r *http.Request, read func() error)
 	err := func() error {
 		defer releaseUserBody()
 		defer a.bodies.release()
-		setBodyReadDeadline(w, a.readTimeout, streamedBodyTimeout)
-		return read()
+		guard := startBodyDeadline(w, a.readTimeout, streamedBodyIdleTimeout, streamedBodyProgressBytes)
+		err := read(&progressBodyReader{Reader: r.Body, guard: guard})
+		if err == nil {
+			guard.clear()
+		}
+		return err
 	}()
 	if err != nil && isReadTimeout(err) {
 		w.Header().Set("Connection", "close")
@@ -227,10 +233,72 @@ func writeAdmissionBusy(w http.ResponseWriter, r *http.Request) {
 	WriteError(w, r, http.StatusServiceUnavailable, "temporarily_unavailable", "service busy; retry shortly")
 }
 
-func setBodyReadDeadline(w http.ResponseWriter, readTimeout, bodyTimeout time.Duration) {
-	if readTimeout == 0 || readTimeout > bodyTimeout {
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyTimeout))
+// bodyDeadlineGuard enforces a short idle/no-progress read deadline (never exceeding server
+// ReadTimeout) and clears it once the body is read so net/http's post-EOF background probe
+// cannot cancel r.Context() while the handler runs.
+type bodyDeadlineGuard struct {
+	ctrl          *http.ResponseController
+	idle          time.Duration
+	ceiling       time.Time
+	progressBytes int64
+	sinceExtend   int64
+	active        bool
+}
+
+func startBodyDeadline(w http.ResponseWriter, readTimeout, idle time.Duration, progressBytes int64) *bodyDeadlineGuard {
+	now := time.Now()
+	g := &bodyDeadlineGuard{
+		ctrl:          http.NewResponseController(w),
+		idle:          idle,
+		progressBytes: progressBytes,
 	}
+	if readTimeout > 0 {
+		g.ceiling = now.Add(readTimeout)
+	}
+	if readTimeout == 0 || readTimeout > idle {
+		g.set(now.Add(idle))
+	}
+	return g
+}
+
+func (g *bodyDeadlineGuard) set(deadline time.Time) {
+	if !g.ceiling.IsZero() && deadline.After(g.ceiling) {
+		deadline = g.ceiling
+	}
+	if g.ctrl.SetReadDeadline(deadline) == nil {
+		g.active = true
+	}
+}
+
+func (g *bodyDeadlineGuard) onRead(n int) {
+	if !g.active || g.progressBytes <= 0 || n <= 0 {
+		return
+	}
+	g.sinceExtend += int64(n)
+	if g.sinceExtend >= g.progressBytes {
+		g.sinceExtend = 0
+		g.set(time.Now().Add(g.idle))
+	}
+}
+
+func (g *bodyDeadlineGuard) clear() {
+	if g.active {
+		_ = g.ctrl.SetReadDeadline(time.Time{})
+		g.active = false
+	}
+}
+
+type progressBodyReader struct {
+	io.Reader
+	guard *bodyDeadlineGuard
+}
+
+func (r *progressBodyReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.guard.onRead(n)
+	}
+	return n, err
 }
 
 func isReadTimeout(err error) bool {
@@ -241,8 +309,12 @@ func isReadTimeout(err error) bool {
 	return ok && ne.Timeout()
 }
 
-func bufferControlBody(w http.ResponseWriter, r *http.Request, maxBytes int64) bool {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+func bufferControlBody(w http.ResponseWriter, r *http.Request, maxBytes int64, guard *bodyDeadlineGuard) bool {
+	src := io.Reader(http.MaxBytesReader(w, r.Body, maxBytes))
+	if guard != nil && guard.progressBytes > 0 {
+		src = &progressBodyReader{Reader: src, guard: guard}
+	}
+	body, err := io.ReadAll(src)
 	if err != nil {
 		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
 			WriteError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
@@ -254,6 +326,9 @@ func bufferControlBody(w http.ResponseWriter, r *http.Request, maxBytes int64) b
 			WriteError(w, r, http.StatusBadRequest, "invalid_request", "could not read request body")
 		}
 		return false
+	}
+	if guard != nil {
+		guard.clear()
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	return true
@@ -351,8 +426,8 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 							return false
 						}
 						defer publicBodies.release()
-						setBodyReadDeadline(w, readTimeout, anonymousBodyTimeout)
-						return bufferControlBody(w, r, maxControlBytes)
+						guard := startBodyDeadline(w, readTimeout, anonymousBodyTimeout, 0)
+						return bufferControlBody(w, r, maxControlBytes, guard)
 					}()
 					if !ok {
 						return
@@ -370,8 +445,8 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 							return false
 						}
 						defer verifiedBodies.release()
-						setBodyReadDeadline(w, readTimeout, verifiedBodyTimeout)
-						return bufferControlBody(w, r, maxControlBytes)
+						guard := startBodyDeadline(w, readTimeout, verifiedBodyIdleTimeout, verifiedBodyProgressBytes)
+						return bufferControlBody(w, r, maxControlBytes, guard)
 					}()
 					if !ok {
 						return

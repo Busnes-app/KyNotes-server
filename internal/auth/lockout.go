@@ -198,6 +198,27 @@ func (l *Lockout) releaseShared(key string, success bool) {
 	_ = storage.ReleaseLockout(ctx, l.db, l.namespace, key, l.generation, l.limit, success)
 }
 
+// Locked reports whether key is currently locked out without reserving a failure.
+func (l *Lockout) Locked(key string, now time.Time) bool {
+	if l.fallback != nil {
+		shared, err := l.shared()
+		if err != nil {
+			return true
+		}
+		if shared {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			locked, err := storage.LockoutActive(ctx, l.db, l.namespace, key)
+			return err != nil || locked
+		}
+		return l.fallback.Locked(key, now)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.items[key]
+	return now.Before(e.LockedUntil) || (e.LockedUntil.IsZero() && e.Failures >= l.limit)
+}
+
 // ReleasePending refunds Try only on PostgreSQL, where Try reserves before verification.
 // The memory implementation's Try did not spend an attempt.
 func (l *Lockout) ReleasePending(key string) {

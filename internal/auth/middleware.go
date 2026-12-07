@@ -295,7 +295,11 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 		return Device{}, false
 	}
 	key := id + "\x00" + ClientIP(r)
-	if !lockout.Try(key, now) {
+	if mutate {
+		if !lockout.Try(key, now) {
+			return Device{}, false
+		}
+	} else if lockout.Locked(key, now) {
 		return Device{}, false
 	}
 	sum := sha256.Sum256([]byte(secret))

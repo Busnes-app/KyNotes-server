@@ -259,12 +259,15 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   existing write transaction. Reserve three slots for worker election, serial jobs and probes,
   and require at least two request slots (`KYNOTES_DB_MAX_OPEN_CONNS >= 5`; HTTP admission also
   clamps `< 2` with a warning log). Keep client body reads out of database admission: buffer
-  controls in separate public and verified-session lanes with short read deadlines (`5s` control,
-  `20s` streamed ciphertext), release body slots before handler execution, cap each authenticated
-  user strictly below total slots (`max(1, slots/2)`) across both body intake and API execution,
-  and yield on streamed uploads before pinning a lease. Intake priority does not replace route
-  authorization. Verify `TestDatabaseAdmission*`,
-  `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` and `TestMultiServeConnectionBudget`.
+  controls in separate public and verified-session lanes with short read deadlines (5 s fixed for
+  anonymous; 5 s idle/no-progress extended on 16 KiB control / 64 KiB streamed progress, capped
+  at `server.read_timeout`, and cleared once the body is read), release body slots before handler
+  execution, cap each authenticated user strictly below total slots (`max(1, slots/2)`) across
+  both body intake and API execution, and yield on streamed uploads before pinning a lease.
+  Intake priority does not replace route authorization, and intake device checks read lockout
+  state without reserving failures (`Lockout.Locked`). Verify `TestDatabaseAdmission*`,
+  `TestCheckDevice*`, `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` and
+  `TestMultiServeConnectionBudget`.
 - Tenancy PR 3a, isolation between orgs (DESIGN.md "Tenancy amendment, PR 3a"). N7: migration 0033's
   `*_org_match` triggers keep members, invitees and envelope devices in the container's org; they are a
   backstop, and handlers compare the org in their own query first so another org's ID answers as a
