@@ -318,15 +318,17 @@ not the execution time of an admitted request.
 
 Body intake is separate from database work and releases its slot as soon as reading finishes. A
 verified session or paired device uses its own intake lane, sized to the API slots, with a
-five-second idle/no-progress read deadline (extended as bytes arrive — per 16 KiB on control
-bodies and per 64 KiB on streamed ciphertext uploads — never exceeding `server.read_timeout`, and
-cleared once the body finishes so slow handlers are not cancelled). Public control bodies use a
-separate lane with at least two slots, one reader per trusted client IP and a five-second read
-deadline (or the shorter server limit, cleared after reading). Admin endpoints require admin
-authorization before reading a body and check it again afterward. Incoming ciphertext releases its
-database slot while the client sends bytes and reacquires it before locking or writing metadata.
-Control bodies use `server.max_request_bytes` (16 MiB if it is zero); ciphertext keeps its object
-and chunk limits. Bodyless requests bypass intake.
+five-second idle/no-progress read deadline (extended by five seconds for each 16 KiB received on
+control bodies — ~3.2 KiB/s minimum — and each 64 KiB on streamed ciphertext uploads — ~12.8 KiB/s
+minimum — to stop slow-loris dribbling while allowing slow steady uploads, never exceeding
+`server.read_timeout`, and cleared only after the body reaches EOF so slow handlers are not
+cancelled). Public control bodies use a separate lane with at least two slots, one reader per
+trusted client IP and a five-second read deadline (or the shorter server limit, cleared after
+reading). Admin endpoints require admin authorization before reading a body and check it again
+afterward. Incoming ciphertext releases its database slot while the client sends bytes and
+reacquires it before locking or writing metadata. Control bodies use `server.max_request_bytes`
+(16 MiB if it is zero); ciphertext keeps its object and chunk limits. Bodyless requests bypass
+intake.
 
 Use PgBouncer **session** mode: KyNotes relies on PostgreSQL session advisory locks. Size the
 per-database pool so **replicas × `KYNOTES_DB_MAX_OPEN_CONNS` ≤ PgBouncer pool size**. For example,
