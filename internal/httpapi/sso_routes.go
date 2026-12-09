@@ -243,12 +243,17 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			return
 		}
 
+		retake := yieldAdmission(r.Context())
 		endpoint, err := ssoStore.LoginAuthorizationEndpoint(r.Context(), settings.IssuerURL)
 		if err != nil {
 			writeLogged(w, r, http.StatusBadGateway, "discovery_failed", "identity provider unreachable", "sso.discovery", err)
 			return
 		}
 
+		if !retake() {
+			writeAdmissionBusy(w, r)
+			return
+		}
 		scheme := requestScheme(r, viaProxy(r))
 		redirectURI := settings.RedirectURI
 		if redirectURI == "" {
@@ -403,6 +408,8 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		codeVerifier := transaction.Verifier
 
+		// Discovery, token exchange and JWKS are calls to the identity provider: no slot while they run.
+		retake := yieldAdmission(r.Context())
 		disc, err := sso.DiscoverEndpoints(r.Context(), settings.IssuerURL)
 		if err != nil {
 			writeLogged(w, r, http.StatusBadGateway, "discovery_failed", "identity provider unreachable", "sso.discovery", err)
@@ -420,6 +427,10 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		claims, err := ssoStore.VerifyClaims(r.Context(), settings, disc, tok.IDToken, transaction.Nonce)
 		if err != nil {
 			WriteError(w, r, http.StatusBadGateway, "invalid_claims", "ID token verification failed")
+			return
+		}
+		if !retake() {
+			writeAdmissionBusy(w, r)
 			return
 		}
 		tenancy, err := storage.TenancyOf(db)

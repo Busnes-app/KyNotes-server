@@ -263,7 +263,7 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   anonymous; 5 s idle/no-progress extended on 16 KiB control / 64 KiB streamed progress, capped
   at `server.read_timeout`, and cleared once the body is read), release body slots before handler
   execution, cap each authenticated user strictly below total slots (`max(1, slots/2)`) across
-  both body intake and API execution, and yield on streamed uploads before pinning a lease.
+  both body intake and API execution, and yield on streamed uploads before pinning a lease. SSO login and callback give their slots back across identity-provider calls (`yieldAdmission`) and retake them through the bounded queue (`TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`).
   Intake priority does not replace route authorization, and intake device checks read lockout
   state without reserving failures (`Lockout.Locked`). Verify `TestDatabaseAdmission*`,
   `TestCheckDevice*`, `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` and
