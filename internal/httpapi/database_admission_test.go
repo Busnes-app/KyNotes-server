@@ -799,3 +799,81 @@ func TestDatabaseAdmissionStreamedBodySteadyUploadAndStall(t *testing.T) {
 		}
 	}
 }
+
+// A request waiting on another service (the SSO identity provider) holds no database slot.
+func TestDatabaseAdmissionYieldsSlotsAcrossExternalCall(t *testing.T) {
+	const slots = 2
+	idp := make(chan struct{})
+	inIDP := make(chan struct{}, 64)
+	h := limitDatabaseRequests(nil, slots, 0, config.Server{}, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/slow" {
+			retake := yieldAdmission(r.Context())
+			inIDP <- struct{}{}
+			<-idp
+			if !retake() {
+				writeAdmissionBusy(w, r)
+			}
+		}
+	}))
+	var wg sync.WaitGroup
+	for range 12 { // far past slots and the waiter queue
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v1/slow", nil))
+		}()
+	}
+	for range 12 {
+		select {
+		case <-inIDP:
+		case <-time.After(10 * time.Second):
+			t.Fatal("sign-ins queued behind held slots instead of yielding them")
+		}
+	}
+	for range 2 * slots { // list requests still run while all 12 wait on the identity provider
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/notebooks", nil))
+		if rec.Code != 200 {
+			t.Fatalf("notebook list answered %d while sign-ins waited on the identity provider", rec.Code)
+		}
+	}
+	close(idp)
+	wg.Wait()
+}
+
+// Yielding must not turn into queueing without bound: retake sheds when the slots are taken.
+func TestDatabaseAdmissionRetakeShedsUnderOverload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slots = 2
+		idp, hold := make(chan struct{}), make(chan struct{})
+		h := limitDatabaseRequests(nil, slots, 0, config.Server{}, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/slow":
+				retake := yieldAdmission(r.Context())
+				<-idp
+				if !retake() {
+					writeAdmissionBusy(w, r)
+				}
+			case "/api/v1/hold":
+				<-hold
+			}
+		}))
+		serve := func(path string) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+			return rec
+		}
+		slow := make(chan int, 1)
+		go func() { slow <- serve("/api/v1/slow").Code }()
+		synctest.Wait()
+		for range slots {
+			go serve("/api/v1/hold")
+		}
+		synctest.Wait()
+		close(idp)
+		if code := <-slow; code != 503 {
+			t.Fatalf("retake with every slot held answered %d, want 503", code)
+		}
+		close(hold)
+	})
+}

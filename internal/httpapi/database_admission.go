@@ -212,19 +212,38 @@ func readStreamedBody(w http.ResponseWriter, r *http.Request, read func(io.Reade
 		WriteError(w, r, http.StatusRequestTimeout, "request_timeout", "request body timed out")
 		return nil, false
 	}
-	releaseUserAPI, ok := a.userAPI.admit(r.Context(), userID)
-	if !ok {
+	if !a.reacquire(r.Context()) {
 		writeAdmissionBusy(w, r)
 		return nil, false
 	}
-	if !a.db.admit(r.Context()) {
-		releaseUserAPI()
-		writeAdmissionBusy(w, r)
-		return nil, false
-	}
-	a.releaseUser = releaseUserAPI
-	a.held = true
 	return err, true
+}
+
+// reacquire waits, bounded like any admission, for the user and API slots release gave up.
+func (a *requestAdmission) reacquire(ctx context.Context) bool {
+	releaseUser, ok := a.userAPI.admit(ctx, a.userID)
+	if !ok {
+		return false
+	}
+	if !a.db.admit(ctx) {
+		releaseUser()
+		return false
+	}
+	a.releaseUser = releaseUser
+	a.held = true
+	return true
+}
+
+// yieldAdmission gives the request's slots back across a call to another service, which
+// holds no database connection. The returned func takes them again through the bounded
+// queue; false means the server is overloaded and the caller must answer busy.
+func yieldAdmission(ctx context.Context) func() bool {
+	a, ok := ctx.Value(requestAdmissionKey{}).(*requestAdmission)
+	if !ok || !a.held {
+		return func() bool { return true }
+	}
+	a.release()
+	return func() bool { return a.reacquire(ctx) }
 }
 
 func writeAdmissionBusy(w http.ResponseWriter, r *http.Request) {
