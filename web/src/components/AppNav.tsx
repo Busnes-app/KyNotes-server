@@ -85,8 +85,7 @@ export function AppFrame({ label, nav, tree, user, settings, onSignOut, classNam
     <button type="button" className="ky-icon-button" aria-label="Sign out" title="Sign out" onClick={onSignOut}><NavIcon name="signout" /></button>
   </>;
   return (
-    <div className="ky-legal-page">
-      <div className={`ky-app ${className}`}>
+    <div className={`ky-app ${className}`}>
         <header className="ky-sidebar">
           <div className="ky-mobile-head">
             <div className="ky-brand"><AppMark size={28} /><span>{names.notes}</span></div>
@@ -99,9 +98,8 @@ export function AppFrame({ label, nav, tree, user, settings, onSignOut, classNam
         <main className="ky-content">
           {children}
           <LicenseFooter signedIn className="ky-content-foot">{rail}</LicenseFooter>
+          <LegalFooter />
         </main>
-      </div>
-      <LegalFooter />
     </div>
   );
 }
