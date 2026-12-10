@@ -133,3 +133,16 @@ func TestHostedBuildCommands(t *testing.T) {
 		}
 	}
 }
+
+// A hosted start refuses a bad, missing or empty (`[]`) assetlinks value.
+func TestHostedBuildRefusesBadAssetLinks(t *testing.T) {
+	for name, raw := range map[string]string{"bad": `{"not":"an array"}`, "missing": filepath.Join(t.TempDir(), "none.json"), "empty": `[]`} {
+		t.Run(name, func(t *testing.T) {
+			path := hostedSetup(t)
+			t.Setenv("KY_ANDROID_ASSETLINKS_JSON", raw)
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "KY_ANDROID_ASSETLINKS_JSON") {
+				t.Fatalf("hosted start accepted %s assetlinks: %v", name, err)
+			}
+		})
+	}
+}
