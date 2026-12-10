@@ -139,7 +139,10 @@ func TestPageBlocksUnhashedScriptsAndPinsItsOwn(t *testing.T) {
 		t.Errorf("a non-document sets Integrity-Policy %q", got)
 	}
 	page := serve("/").Body.String()
-	tags := regexp.MustCompile(`<(?:script|link rel="(?:stylesheet|modulepreload)")\b[^>]*>`).FindAllString(page, -1)
+	tags := regexp.MustCompile(`<(?:script\b|link\b[^>]*\brel="(?:stylesheet|modulepreload)")[^>]*>`).FindAllString(page, -1)
+	if len(tags) != 2 {
+		t.Fatalf("want one script and one stylesheet tag, got %d", len(tags))
+	}
 	scripts := 0
 	for _, tag := range tags {
 		src := regexp.MustCompile(`(?:src|href)="(/[^"]+)"`).FindStringSubmatch(tag)
