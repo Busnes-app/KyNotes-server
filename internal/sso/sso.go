@@ -359,6 +359,17 @@ type Claims struct {
 	// the token admits export alone. Read from the verified token only.
 	OrgID      string `json:"-"`
 	ExportOnly bool   `json:"-"`
+	// Keyring is the keyring_handoff claim, present only on a token for an authorization that carried
+	// keyring_pk. Delivered is KyIdentity's own verdict that the browser got the subkey; never a browser's.
+	Keyring *KeyringClaim `json:"-"`
+}
+
+// KeyringClaim is the keyring_handoff ID-token claim.
+type KeyringClaim struct {
+	OrgID          string `json:"org_id"`
+	KeyringVersion string `json:"keyring_version"`
+	KeyVersion     int64  `json:"key_version"`
+	Delivered      bool   `json:"delivered"`
 }
 
 // VerifyClaims accepts identity only from a signed ID token bound to this login.
@@ -389,6 +400,10 @@ func (s *Store) VerifyClaims(ctx context.Context, settings SSOSettings, doc *Dis
 	claims.AppAdmin = HasAdminRole(verified.Raw["roles"])
 	claims.OrgID = verified.String("org_id")
 	_ = json.Unmarshal(verified.Raw["export_only"], &claims.ExportOnly) // anything but JSON true is false
+	var keyring KeyringClaim
+	if json.Unmarshal(verified.Raw["keyring_handoff"], &keyring) == nil && keyring.OrgID != "" {
+		claims.Keyring = &keyring // a malformed claim is no claim: delivered stays false
+	}
 	var authTime int64
 	if json.Unmarshal(verified.Raw["auth_time"], &authTime) == nil && authTime > 0 {
 		claims.AuthTime = time.Unix(authTime, 0)

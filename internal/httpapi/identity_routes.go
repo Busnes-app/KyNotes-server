@@ -118,7 +118,8 @@ func loadIdentity(db interface {
 	if addable {
 		out["passwordCopy"] = "addable"
 	}
-	if withWrapped {
+	// A keyring/1 copy sits under a 256-bit key no one can guess offline, so a session may read it.
+	if withWrapped || alg == keyringWrapAlg {
 		out["wrappedPrivateKey"] = base64.StdEncoding.EncodeToString(wrapped)
 	}
 	return out, nil
@@ -140,12 +141,13 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, identity)
 	})))
-	mux.Handle("PUT /api/v1/me/identity", auth.RequireUserActionStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	putIdentity := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
 		s, _ := auth.SessionFromContext(r)
+		setup := r.Context().Value(keyringSetupKey{}) != nil
 		var in struct {
 			PublicKey         string `json:"publicKey"`
 			WrapAlg           string `json:"wrapAlg"`
@@ -167,7 +169,21 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		pub, err := base64.StdEncoding.DecodeString(in.PublicKey)
 		var wrapped, recovery []byte
 		ok := err == nil && keyprotocol.ValidatePublicIdentity(pub) == nil
+		hosted := false
+		if in.WrapAlg == keyringWrapAlg {
+			tenancy, err := storage.TenancyOfContext(r.Context(), db)
+			if err != nil {
+				WriteError(w, r, 503, "unavailable", "temporarily unavailable")
+				return
+			}
+			hosted = hostedClient(tenancy)
+		}
 		switch {
+		case sso && hosted && !in.Replace && in.WrapAlg == keyringWrapAlg:
+			// Insert-only first write under the KyIdentity app subkey (keyring spec 1.3).
+			var good bool
+			wrapped, good = decodeKeyringIdentity(in.WrappedPrivateKey)
+			ok = ok && good
 		case !sso && in.WrapAlg == identityWrapAlg:
 			var good bool
 			wrapped, good = decodeWrappedIdentity(in.WrappedPrivateKey)
@@ -225,6 +241,11 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 			}
 			if err := tx.QueryRow(`SELECT org_id FROM users WHERE id=?`, s.UserID).Scan(&orgID); err != nil {
 				return err
+			}
+			if in.WrapAlg == keyringWrapAlg {
+				if err := consumeKeyringSetupTx(tx, s.ID, setup, time.Now().UTC()); err != nil {
+					return err
+				}
 			}
 			if in.Replace && !sso {
 				var linked bool
@@ -307,7 +328,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 			auth.WriteAuthError(w, "unauthenticated", "authentication required")
 			return
 		}
-		if errors.Is(err, auth.ErrStepUpInvalid) {
+		if errors.Is(err, auth.ErrStepUpInvalid) || errors.Is(err, errKeyringAllowance) {
 			auth.WriteAuthError(w, "step_up_required", "re-enter your password to continue")
 			return
 		}
@@ -347,7 +368,8 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 			return
 		}
 		writeJSON(w, map[string]string{"orgId": orgID, "deviceId": deviceID, "fingerprint": fingerprint})
-	})))
+	})
+	mux.Handle("PUT /api/v1/me/identity", keyringFirstWrite(db, auth.RequireUserActionStepUp(db, putIdentity), putIdentity))
 	// The recovery-code copy is set and fetched only behind a user-action step-up (a local password
 	// re-proof, or KySignOn for this exact request); the server never sees the code.
 	mux.Handle("PUT /api/v1/me/identity/recovery", auth.RequireUserActionStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

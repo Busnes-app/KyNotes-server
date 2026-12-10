@@ -6,7 +6,7 @@ import type { LoginUpgrade } from "./loginUpgrade";
 import type { Legacy } from "./pages";
 export type AccountKind = "user" | "admin";
 export type User = { id: string; role: string; username?: string; accountKind: AccountKind } & ({ tenancy: "multi" } | { tenancy?: never });
-export type Session = { version?: string; sso?: boolean; user: User; passwordChangeRequired?: boolean; expiresAt: string; hardExpiresAt: string };
+export type Session = { version?: string; sso?: boolean; /** Hosted member: [issuer, org_id, user_id, client_id], the scope of a cached app key. */ keyringScope?: string[]; user: User; passwordChangeRequired?: boolean; expiresAt: string; hardExpiresAt: string };
 export type Container = { id: string; kind: string; teamId?: string; metaCiphertext: string; metaVersion: number; changeSeq: number; keyGeneration: number; sharedGeneration: number };
 export type Comment = { id: string; authorUserId: string; username: string; bodyCiphertext: string; keyGeneration?: number; createdAt: string };
 export type Invitation = { id: string; token: string; expiresAt: string };
@@ -107,8 +107,9 @@ export type SSOSettings = {
 };
 
 export const ssoConfig = () => request<{ enabled: boolean; issuerUrl: string; clientId: string; hosted?: true; domainRouting?: true }>("/api/v1/auth/sso-config?browser=1");
-export const retryHostedSignIn = (returnTo: string) => request<{ authorizeUrl: string }>("/api/v1/auth/oidc/login", {
-  method: "POST", body: JSON.stringify({ returnTo }), redirect: "error",
+/** auto: the page's own automatic launch, which the server limits to one attempt a minute; a click is never limited. */
+export const retryHostedSignIn = (returnTo: string, keyringPk?: string, auto?: boolean) => request<{ authorizeUrl: string }>("/api/v1/auth/oidc/login", {
+  method: "POST", body: JSON.stringify({ returnTo, ...(keyringPk ? { keyring_pk: keyringPk } : {}), ...(auto ? { auto: true } : {}) }), redirect: "error",
 });
 export const signInRoute = (email: string) => request<{ kind: "sso" | "password" }>("/api/v1/auth/sign-in-route", {
   method: "POST", body: JSON.stringify({ email }),
@@ -175,6 +176,17 @@ export async function myIdentity(): Promise<PublicIdentity | undefined> {
   catch (error) { if (error instanceof APIRequestError && error.code === "not_found") return undefined; throw error; }
 }
 export const putMyIdentity = (input: IdentityUpload) => request<{ deviceId: string; fingerprint: string; orgId: string }>("/api/v1/me/identity", { method: "PUT", body: JSON.stringify(input) });
+/**
+ * The silent first write of a hosted member's keyring/1 identity. A bare fetch: a 403 (no delivery
+ * proof, or the 60 s allowance spent) must never open the KySignOn confirmation behind the user's back.
+ */
+export async function putKeyringIdentity(body: { publicKey: string; wrapAlg: string; wrappedPrivateKey: string }): Promise<{ deviceId: string; orgId?: string } | "refused" | "exists"> {
+  const res = await fetch("/api/v1/me/identity", { method: "PUT", credentials: "include", body: JSON.stringify(body), headers: { "Content-Type": "application/json", Accept: "application/json", "X-CSRF-Token": csrfToken(), "X-Kynotes-Key-Scheme": KEY_SCHEME } });
+  if (res.status === 403) return "refused";
+  if (res.status === 409) return "exists";
+  if (!res.ok) throw new APIRequestError(`Request failed (${res.status})`, {}, res.status);
+  return res.json();
+}
 export const putDeviceOnlyIdentity = (publicKey: string) => request<{ deviceId: string; fingerprint: string; orgId: string }>("/api/v1/me/identity", { method: "PUT", body: JSON.stringify({ publicKey, wrapAlg: "none" }) });
 /** Sets or replaces the recovery-code copy (compare-and-swap); recovery.ts saveRecovery is the only caller. */
 export const putRecovery: RecoveryAPI["putRecovery"] = (input) => request<{ recoveryId: string }>("/api/v1/me/identity/recovery", { method: "PUT", body: JSON.stringify(input) });

@@ -3,7 +3,7 @@ import { APIRequestError, recoveryAPI, upgradeIdentity } from "../api";
 import { base64, type LoginKeys } from "../crypto";
 import { wrapIdentity, IDENTITY_WRAP_ALG } from "../teamKeys";
 import { downloadFile } from "../download";
-import type { HeldIdentity, IdentityStore, PublicIdentity } from "../identity";
+import { KEYRING_WRAP, type HeldIdentity, type IdentityStore, type PublicIdentity } from "../identity";
 import { confirmRecoverySaved, parseRecoveryCode, prepareRecovery, recheck, recoveryRefusal, recoveryTypeBack, RESET_ACTION, RESET_CONFIRM, RESET_PHRASE, resetConfirmed, resetIdentity, restoreIdentity, saveRecovery, type PreparedRecovery } from "../recovery";
 import { generatePQIdentity } from "../pqIdentity";
 import { names } from "../brand";
@@ -125,7 +125,7 @@ export function TypeBack({ prepared, onBack, onConfirmed }: { prepared: Prepared
 }
 
 /** Create or replace the account's recovery code (held identity required). */
-export function RecoverySetup({ userID, held, live, sso, stepUp, autoStart = false, onSaved }: { userID: string; held: () => Promise<HeldIdentity | undefined>; live: PublicIdentity | null | undefined; sso: boolean; stepUp: () => Promise<void>; autoStart?: boolean; onSaved: () => void }) {
+function RecoverySetupBody({ userID, held, live, sso, stepUp, autoStart = false, onSaved }: { userID: string; held: () => Promise<HeldIdentity | undefined>; live: PublicIdentity | null | undefined; sso: boolean; stepUp: () => Promise<void>; autoStart?: boolean; onSaved: () => void }) {
   const { prepared, hold, forget, showAgain } = usePrepared(false);
   const [hidden, setHidden] = useState(false);
   const [status, setStatus] = useState("");
@@ -207,7 +207,7 @@ export function RecoveryRestore({ userID, sso, store, stepUp, onRestored }: { us
  * password, from which the new key's password copy and the step-up are derived (resetIdentity). A new key
  * and its recovery code replace the listed key (live.deviceId, compare-and-swap) in one request.
  */
-export function IdentityReset({ userID, store, live, held, stepUp, exportWaiting, onReset, password, startOpen = false }: {
+function IdentityResetBody({ userID, store, live, held, stepUp, exportWaiting, onReset, password, startOpen = false }: {
   userID: string; store: IdentityStore; live: PublicIdentity | null | undefined; held: boolean; stepUp: () => Promise<void>;
   /** Downloads this browser's unsent edits; returns how many were exported. */
   exportWaiting: () => Promise<number>;
@@ -355,3 +355,7 @@ export function PQUpgrade({ userID, held, store, stepUp, password, onUpgraded }:
     {status && <p role="status">{status}</p>}
   </section>;
 }
+
+/** A hosted member's key is a keyring/1 copy under the KyIdentity app key: there is no recovery code to save or reset to offer. */
+export const RecoverySetup = (props: Parameters<typeof RecoverySetupBody>[0]) => (props.live?.wrapAlg === KEYRING_WRAP ? null : <RecoverySetupBody {...props} />);
+export const IdentityReset = (props: Parameters<typeof IdentityResetBody>[0]) => (props.live?.wrapAlg === KEYRING_WRAP ? null : <IdentityResetBody {...props} />);

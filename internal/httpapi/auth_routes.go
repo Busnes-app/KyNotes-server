@@ -324,7 +324,13 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		auth.RefreshCSRFCookie(w, r, cfg.Server.DevInsecureCookies)
 		// The About window's version badge: signed-in callers only.
-		writeJSON(w, map[string]any{"version": appversion.String(), "sso": s.SSOIssuer != "", "user": user, "passwordChangeRequired": s.PasswordChangeRequired, "expiresAt": s.ExpiresAt.UTC().Format(time.RFC3339), "hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339)})
+		out := map[string]any{"version": appversion.String(), "sso": s.SSOIssuer != "", "user": user, "passwordChangeRequired": s.PasswordChangeRequired, "expiresAt": s.ExpiresAt.UTC().Format(time.RFC3339), "hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339)}
+		// Hosted member: the coordinates a cached app key is scoped to. A wrong answer only drops the cache.
+		var org string
+		if hostedClient(tenancy) && s.SSOIssuer != "" && !s.ExportOnly && s.AccountKind == auth.KindEveryday && db.QueryRow(`SELECT org_id FROM users WHERE id=?`, s.UserID).Scan(&org) == nil {
+			out["keyringScope"] = []string{s.SSOIssuer, org, s.SSOSubject, s.SSOClientID}
+		}
+		writeJSON(w, out)
 	}))
 	mux.Handle("GET /api/v1/auth/session", handleSession)
 	mux.Handle("GET /api/auth/session", handleSession)

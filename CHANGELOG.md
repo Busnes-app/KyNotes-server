@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Hosted (multi-tenant) sign-in now takes the account's encryption key from the Krotri Account keyring: the browser starts sign-in by POST with a one-time X-Wing `keyring_pk`, and KyIdentity returns Notes' own subkey in the URL fragment. A first open makes the post-quantum identity silently and stores it as a `keyring/1` copy under that subkey, so a hosted member sees no encryption-key banner and no recovery code, and the Emergency Kit restores Notes on any browser. The server never sees the subkey; an administrator, a member signed out of KyIdentity's keyring or a browser that continues without the key stays locked. Migration 0038 adds two small tables (SQLite and PostgreSQL). Self-hosted installs are unchanged.
 - ky-ui 0.19.1: the Krotri operator line now reads "Krotri, built on Ky Technologies." (Krotri is a registered D/B/A), replacing "Krotri is operated by busnes.app LLC. Built on Ky Technologies." The Ky line, the `operator` field and the legal pages are unchanged.
 - ky-ui 0.19.0: the brand profiles' slug is now `ky` / `krotri` (was `zentri`); no visible change. The browser legal check now also pins each build's name, brand line and default theme (Busnes for Ky, Heather for Krotri) to ky-launch#11, and CI keeps both builds' legal screenshots as the `brand-gallery` artifact.
 - The private hosted build (`-tags kyhosted`) now accepts only the Krotri identity provider,

@@ -7,8 +7,10 @@ import { IDENTITY_WRAP_ALG, sameBytes, unwrapIdentity, wrapIdentity, type Identi
 export type IdentityRecord = { orgId?: string; deviceId: string; publicKey: string; fingerprint: string; wrapAlg: string; wrappedPrivateKey: string };
 /** wrapAlg of an identity created from a single sign-on session: no server copy (P5 adds a recovery code). */
 export const DEVICE_ONLY_WRAP = "none";
+/** wrapAlg of a hosted member's identity: sealed under the KyIdentity app subkey (appKeyring.ts); the server copy outlives every browser. */
+export const KEYRING_WRAP = "keyring/1";
 /** passwordCopy "addable": a reset stripped the password copy; the user's own password change may re-add it. */
-export type PublicIdentity = { deviceId: string; publicKey: string; fingerprint: string; orgId?: string; wrapAlg?: string; recoveryId?: string; recoverySetAt?: string; passwordCopy?: string };
+export type PublicIdentity = { wrappedPrivateKey?: string; deviceId: string; publicKey: string; fingerprint: string; orgId?: string; wrapAlg?: string; recoveryId?: string; recoverySetAt?: string; passwordCopy?: string };
 export type IdentityUpload = { publicKey: string; orgId?: string; wrapAlg: string; wrappedPrivateKey: string };
 export type HeldIdentity = Identity & { deviceId: string; orgId?: string };
 export type IdentityAPI = {
@@ -145,11 +147,11 @@ export const unfinishedReset = (local: HeldIdentity | undefined, live: PublicIde
   Boolean(local && live && sent && sameBytes(sent, fromBase64(live.publicKey)) && !sameBytes(local.publicKey, sent));
 
 /**
- * The account's key outlives every browser: the server holds a password copy or a recovery-code copy.
+ * The account's key outlives every browser: the server holds a password copy, a keyring/1 copy or a recovery-code copy.
  * A notebook's first key waits for this (keyring.ts planSweep), so no notebook becomes lost with a browser.
  */
 export const recoverable = (live: PublicIdentity | null | undefined): boolean =>
-  Boolean(live && (live.wrapAlg === IDENTITY_WRAP_ALG || live.recoveryId));
+  Boolean(live && (live.wrapAlg === IDENTITY_WRAP_ALG || live.wrapAlg === KEYRING_WRAP || live.recoveryId));
 
 const holdsLive = (local: HeldIdentity | undefined, live: PublicIdentity) => local !== undefined && sameBytes(local.publicKey, fromBase64(live.publicKey));
 
