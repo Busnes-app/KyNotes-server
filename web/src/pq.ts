@@ -39,6 +39,7 @@ export function loadPQ(): Promise<PQ> {
         const script = document.createElement("script");
         script.src = "/assets/pq/wasm_exec.js";
         script.integrity = pinned.exec; // the browser refuses other bytes (SRI)
+        script.crossOrigin = "anonymous"; // Integrity-Policy also refuses a script fetched in no-cors mode
         script.onload = () => resolve();
         script.onerror = () => {
           script.remove();

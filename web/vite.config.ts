@@ -54,7 +54,8 @@ const kyverifyHashes = (): Plugin => ({
 /**
  * SRI on every tag the built index.html loads (Integrity-Policy blocks a script without it), and one
  * script only: a dynamic import() would fetch a chunk with no integrity metadata, so the build is
- * a single bundle (inlineDynamicImports). Hashes the files as written, after every other plugin.
+ * a single bundle (inlineDynamicImports), named *.min.js because its inlined emoji data breaks the
+ * minified-file heuristic that keeps CodeQL out of vendored code. Hashes the files as written, after every other plugin.
  */
 const integrityTags = (): Plugin => ({
   name: "ky-integrity-tags",
@@ -80,7 +81,7 @@ export default defineConfig(({ command, mode }) => {
     // One bundle (integrityTags): BlockNote and the locales sit in it, ~4.9 MB; this
     // measured budget keeps the existing warning actionable above that baseline.
     // The Krotri build is the hosted binary's web app (internal/web/embed_hosted.go).
-    build: { chunkSizeWarningLimit: 5000, outDir: suffix ? "hosted/dist" : "dist", rollupOptions: { output: { inlineDynamicImports: true } } },
+    build: { chunkSizeWarningLimit: 5000, outDir: suffix ? "hosted/dist" : "dist", rollupOptions: { output: { inlineDynamicImports: true, entryFileNames: "assets/[name]-[hash].min.js" } } },
     server: {
       proxy: { "/api": env.VITE_API_PROXY_TARGET || "http://127.0.0.1:8080" },
     },
