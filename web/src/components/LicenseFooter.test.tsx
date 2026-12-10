@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import repoLicense from "../../../LICENSE.txt?raw";
 import mitLicenseText from "../mit.txt?raw";
-import { LicenseFooter, LicenseWindow } from "./LicenseFooter";
+import { LicenseFooter, LicenseWindow, UserBlock } from "./LicenseFooter";
 
 describe("license footer", () => {
   it("ships the repository's LICENSE.txt unchanged", () => {
@@ -26,5 +26,36 @@ describe("license footer", () => {
     expect(withVersion).toContain("Licensed under the MIT License");
     expect(withVersion).toContain("Permission is hereby granted");
     expect(renderToStaticMarkup(<LicenseWindow version="" onClose={() => undefined} />)).not.toContain("ky-about-version");
+  });
+});
+
+describe("UserBlock", () => {
+  it("keeps the Everyday account and Administrator role lines on the Ky profile", () => {
+    const everyday = renderToStaticMarkup(<UserBlock name="alice" role="Everyday account" actions={null} />);
+    expect(everyday).toContain('<p class="ky-user-name">alice</p>');
+    expect(everyday).toContain('<p class="ky-user-role">Everyday account</p>');
+
+    const admin = renderToStaticMarkup(<UserBlock name="root" role="Administrator" actions={null} />);
+    expect(admin).toContain('<p class="ky-user-name">root</p>');
+    expect(admin).toContain('<p class="ky-user-role">Administrator</p>');
+  });
+
+  it("omits the Everyday account role line on Krotri while keeping Administrator", async () => {
+    vi.resetModules();
+    vi.doMock("../brand", async (original: () => Promise<object>) => ({ ...(await original()), profile: "krotri" }));
+    try {
+      const { UserBlock: KrotriUserBlock } = await import("./LicenseFooter");
+      const everyday = renderToStaticMarkup(<KrotriUserBlock name="alice" role="Everyday account" actions={null} />);
+      expect(everyday).toContain('<p class="ky-user-name">alice</p>');
+      expect(everyday).not.toContain("Everyday account");
+      expect(everyday).not.toContain("ky-user-role");
+
+      const admin = renderToStaticMarkup(<KrotriUserBlock name="root" role="Administrator" actions={null} />);
+      expect(admin).toContain('<p class="ky-user-name">root</p>');
+      expect(admin).toContain('<p class="ky-user-role">Administrator</p>');
+    } finally {
+      vi.doUnmock("../brand");
+      vi.resetModules();
+    }
   });
 });
