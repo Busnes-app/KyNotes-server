@@ -185,6 +185,10 @@ func TestNativeStartAndExchange(t *testing.T) {
 	if res := f.asDevice(creds, "GET", "/device-protected", ""); res.Code != 204 {
 		t.Fatalf("device route: %d %s", res.Code, res.Body)
 	}
+	// ...and no cookie route accepts it: resolveSession and CheckCSRF stay cookie-only.
+	if res := f.asDevice(creds, "GET", "/protected", ""); res.Code != 401 {
+		t.Fatalf("a device credential on a session route: %d", res.Code)
+	}
 	var issuer, sid, subject, expires, hard, session string
 	if err := f.db.QueryRow(`SELECT sso_issuer,sso_sid,sso_subject,expires_at,hard_expires_at,sso_session_id FROM devices WHERE id=?`, creds.ID).Scan(&issuer, &sid, &subject, &expires, &hard, &session); err != nil {
 		t.Fatal(err)
