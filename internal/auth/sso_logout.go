@@ -75,7 +75,24 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
 	if err != nil {
 		return err
 	}
-	counts := fmt.Sprintf("sessions=%d,devices=%d", sessions, devices)
+	// A native device carries the same scope columns itself. Its pending binding and first-key
+	// allowance go with it, so a revoked sign-in can never finish setting up a key.
+	nativeScope := `sso_issuer<>'' AND ` + scope
+	if _, err = tx.Exec(`DELETE FROM sso_device_keyring_bindings WHERE device_id IN (SELECT id FROM devices WHERE revoked_at='' AND `+nativeScope+`)`, args[1:]...); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM sso_device_key_setup WHERE device_id IN (SELECT id FROM devices WHERE revoked_at='' AND `+nativeScope+`)`, args[1:]...); err != nil {
+		return err
+	}
+	result, err = tx.Exec(`UPDATE devices SET revoked_at=? WHERE revoked_at='' AND `+nativeScope, args...)
+	if err != nil {
+		return err
+	}
+	native, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	counts := fmt.Sprintf("sessions=%d,devices=%d", sessions, devices+native)
 	if err = storage.RecordAuditOutcomeTx(tx, "", "auth.sso_logout", "", c.JWTID, "success", counts, requestID); err != nil {
 		return err
 	}

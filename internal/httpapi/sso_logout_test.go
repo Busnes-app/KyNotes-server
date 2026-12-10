@@ -94,6 +94,11 @@ func newLogoutFixtureWithSessionSupport(t *testing.T, sessionSupport bool) *logo
 			f.mu.Lock()
 			claims := f.proofs[r.PostForm.Get("code")]
 			f.mu.Unlock()
+			if claims != nil && claims["invalid_grant"] != nil { // a spent or expired code
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
 			token := f.sign("JWT", claims)
 			if f.tokenHook != nil {
 				f.tokenHook()

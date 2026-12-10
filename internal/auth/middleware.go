@@ -18,7 +18,10 @@ import (
 
 type sessionKey struct{}
 type deviceKey struct{}
-type Device struct{ ID, UserID, OrgID string }
+type Device struct {
+	ID, UserID, OrgID string
+	Native            bool // minted by a native SSO sign-in (devices.sso_issuer<>'')
+}
 
 var deviceLockout = NewLockout(10, 15*time.Minute, 50000)
 
@@ -220,20 +223,26 @@ func SessionFromContext(r *http.Request) (Session, bool) {
 }
 func RequireDevice(db *sql.DB, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if d, ok := resolveDevice(db, r); !ok {
-			unauthenticated(w)
+		d, code := resolveDevice(db, r)
+		if code != "" {
+			writeDeviceFailure(w, code)
 			return
-		} else {
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), deviceKey{}, d)))
 		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), deviceKey{}, d)))
 	})
 }
 
 func RequireEither(db *sql.DB, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Kynotes-Device-Id") != "" || r.Header.Get("X-Kynotes-Device-Secret") != "" {
-			if d, ok := resolveDevice(db, r); ok {
+			d, code := resolveDevice(db, r)
+			if code == "" {
 				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), deviceKey{}, d)))
+				return
+			}
+			// A native device's verified revocation, expiry or a database fault is its own answer.
+			if code != codeUnauthenticated {
+				writeDeviceFailure(w, code)
 				return
 			}
 		}
@@ -247,6 +256,33 @@ func RequireEither(db *sql.DB, next http.Handler) http.Handler {
 		unauthenticated(w)
 	})
 }
+
+// Device failure codes. Only a native SSO device (devices.sso_issuer<>”), and only after its
+// secret verified, gets a code other than codeUnauthenticated: nothing else tells a caller which
+// device IDs exist. A database fault is codeInternal, a 500 and never a 401, so a transient outage
+// cannot make an app wipe its key.
+const (
+	codeUnauthenticated = "unauthenticated"
+	CodeDeviceRevoked   = "device_revoked"
+	CodeSessionExpired  = "session_expired"
+	codeInternal        = "internal"
+)
+
+func writeDeviceFailure(w http.ResponseWriter, code string) {
+	switch code {
+	case codeInternal:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "internal", "message": "internal server error", "requestId": w.Header().Get("X-Request-Id")}})
+	case CodeDeviceRevoked:
+		WriteAuthError(w, code, "this device was signed out")
+	case CodeSessionExpired:
+		WriteAuthError(w, code, "sign in again")
+	default:
+		unauthenticated(w)
+	}
+}
+
 func unauthenticated(w http.ResponseWriter) {
 	WriteAuthError(w, "unauthenticated", "authentication required")
 }
@@ -275,45 +311,115 @@ func HasDeviceHeaders(r *http.Request) bool {
 
 // CheckDevice validates a paired-device credential for intake priority without updating lockouts or last_seen_at.
 func CheckDevice(db *sql.DB, r *http.Request, now time.Time) (Device, bool) {
-	return lookupDevice(db, r, now, false)
+	d, code := lookupDevice(db, r, now, false)
+	return d, code == ""
 }
 
-func resolveDevice(db *sql.DB, r *http.Request) (Device, bool) {
+func resolveDevice(db *sql.DB, r *http.Request) (Device, string) {
 	return lookupDevice(db, r, time.Now().UTC(), true)
 }
 
-func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Device, bool) {
+const (
+	// NativeDeviceIdle renews on use, at most every NativeDeviceRenewEvery, and never past NativeDeviceHard.
+	NativeDeviceIdle       = 30 * 24 * time.Hour
+	NativeDeviceHard       = 90 * 24 * time.Hour
+	NativeDeviceRenewEvery = 5 * time.Minute
+	// NativeDeviceTombstone outlives NativeDeviceHard: a revoked native device keeps answering
+	// device_revoked this long after its revocation.
+	NativeDeviceTombstone = 100 * 24 * time.Hour
+)
+
+func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Device, string) {
 	lockout := deviceLockout.For(db, "device")
 	id := r.Header.Get("X-Kynotes-Device-Id")
 	secret := r.Header.Get("X-Kynotes-Device-Secret")
 	if len(id) == 0 || len(id) > 128 || len(secret) > 512 {
-		return Device{}, false
+		return Device{}, codeUnauthenticated
 	}
 	var d Device
-	var stored, status, revoked string
-	if e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' WHERE d.id=? AND d.platform<>'identity' AND (d.sso_session_id='' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>?)) AND `+storage.OrgServes("u.org_id"), id, now.Format(time.RFC3339), now.Format(time.RFC3339)).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID); e != nil || status != "active" || revoked != "" {
-		return Device{}, false
+	var stored, status, revoked, issuer, expires, hard string
+	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.expires_at,d.hard_expires_at FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' WHERE d.id=? AND d.platform<>'identity' AND (d.sso_session_id='' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>?)) AND `+storage.OrgServes("u.org_id"), id, now.Format(time.RFC3339), now.Format(time.RFC3339)).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &expires, &hard)
+	if errors.Is(e, sql.ErrNoRows) {
+		return Device{}, codeUnauthenticated
+	}
+	if e != nil {
+		return Device{}, codeInternal
+	}
+	native := issuer != ""
+	d.Native = native
+	// A native device's refusal waits for its secret, so only its holder learns it was revoked.
+	if !native && (status != "active" || revoked != "") {
+		return Device{}, codeUnauthenticated
 	}
 	key := id + "\x00" + ClientIP(r)
 	if mutate {
 		if !lockout.Try(key, now) {
-			return Device{}, false
+			return Device{}, codeUnauthenticated
 		}
 	} else if lockout.Locked(key, now) {
-		return Device{}, false
+		return Device{}, codeUnauthenticated
 	}
 	sum := sha256.Sum256([]byte(secret))
 	if subtle.ConstantTimeCompare([]byte("sha256:"+hex.EncodeToString(sum[:])), []byte(stored)) != 1 {
 		if mutate {
 			lockout.Fail(key, now)
 		}
-		return Device{}, false
+		return Device{}, codeUnauthenticated
 	}
 	if mutate {
 		lockout.Success(key)
-		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET last_seen_at=? WHERE id=?`, now.Format(time.RFC3339), d.ID)
 	}
-	return d, true
+	if native {
+		if code := nativeDeviceState(status, revoked, expires, hard, now); code != "" {
+			return Device{}, code
+		}
+	}
+	if mutate {
+		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET last_seen_at=? WHERE id=?`, now.Format(time.RFC3339), d.ID)
+		if native {
+			renewNativeDevice(db, d.ID, expires, hard, now)
+		}
+	}
+	return d, ""
+}
+
+// nativeDeviceState is the verified-secret verdict on a native device: "" live, CodeDeviceRevoked
+// within the tombstone window of its revocation (or for a disabled account), CodeSessionExpired past
+// its idle or hard limit, and codeUnauthenticated once the tombstone has lapsed.
+func nativeDeviceState(status, revoked, expires, hard string, now time.Time) string {
+	if revoked != "" {
+		at, err := time.Parse(time.RFC3339, revoked)
+		if err != nil || now.Sub(at) > NativeDeviceTombstone {
+			return codeUnauthenticated
+		}
+		return CodeDeviceRevoked
+	}
+	if status != "active" {
+		return CodeDeviceRevoked
+	}
+	for _, limit := range []string{expires, hard} {
+		if t, err := time.Parse(time.RFC3339, limit); err != nil || !now.Before(t) {
+			return CodeSessionExpired
+		}
+	}
+	return ""
+}
+
+// renewNativeDevice pushes the idle limit out, capped by the hard one, when it moves at least
+// NativeDeviceRenewEvery. A failed renewal only means the next use tries again.
+func renewNativeDevice(db *sql.DB, id, expires, hard string, now time.Time) {
+	e, err1 := time.Parse(time.RFC3339, expires)
+	h, err2 := time.Parse(time.RFC3339, hard)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	next := now.Add(NativeDeviceIdle)
+	if next.After(h) {
+		next = h
+	}
+	if next.Sub(e) >= NativeDeviceRenewEvery {
+		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET expires_at=? WHERE id=? AND revoked_at=''`, next.UTC().Format(time.RFC3339), id)
+	}
 }
 
 type clientIPKey struct{}

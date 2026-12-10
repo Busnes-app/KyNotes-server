@@ -45,6 +45,9 @@ var publicRoutes = map[string]bool{
 	"GET /api/v1/auth/oidc/callback": true, "GET /api/auth/oidc/callback": true, "GET /auth/oidc/callback": true,
 	"POST /api/v1/auth/oidc/backchannel-logout": true, "POST /api/v1/sync/readback": true, "GET /api/v1/share-links/{token}": true,
 	"POST /api/v1/devices/register": true,
+	// Native Android keyring sign-in (hosted only: 404 elsewhere); the exchange mints a device, never a session.
+	"POST /api/v1/auth/native/oidc/start": true, "POST /api/v1/auth/native/oidc/exchange": true,
+	"GET /auth/android/callback": true, "GET /.well-known/assetlinks.json": true,
 }
 
 // Device-credential routes: a session of either kind gets 401.
