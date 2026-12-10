@@ -16,3 +16,6 @@ export const names = {
 
 /** The About line. Self-hosted installs are built on Ky Technologies; see ky-ui README "Brand". */
 export const brandLine = brand.strings.technologyLine;
+
+/** Shown on every page that handles keys in a hosted build, where the server also serves this page's code (keyring spec, "Launch keeps CSP, SRI, Integrity-Policy and the notice"). */
+export const CODE_NOTICE = `Code not verified: you're trusting ${brand.suite}'s server for this page.`;

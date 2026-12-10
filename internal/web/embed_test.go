@@ -2,11 +2,14 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -115,5 +118,47 @@ func servedIcons(t *testing.T) {
 		if res.Code != http.StatusOK || res.Header().Get("Content-Type") != "image/png" || !bytes.HasPrefix(res.Body.Bytes(), []byte("\x89PNG")) {
 			t.Errorf("%s: status %d, type %q", icon.Src, res.Code, res.Header().Get("Content-Type"))
 		}
+	}
+}
+
+func serve(path string) *httptest.ResponseRecorder {
+	res := httptest.NewRecorder()
+	Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+	return res
+}
+
+// Integrity-Policy blocks any script without integrity metadata, so the page must carry exactly one,
+// and the hash must be that of the bytes the server then sends (keyring spec, key-page protections).
+func TestPageBlocksUnhashedScriptsAndPinsItsOwn(t *testing.T) {
+	for _, path := range []string{"/", "/index.html", "/share/abc"} {
+		if got := serve(path).Header().Get("Integrity-Policy"); got != "blocked-destinations=(script)" {
+			t.Errorf("%s: Integrity-Policy = %q", path, got)
+		}
+	}
+	if got := serve("/assets/").Header().Get("Integrity-Policy"); got != "" {
+		t.Errorf("a non-document sets Integrity-Policy %q", got)
+	}
+	page := serve("/").Body.String()
+	tags := regexp.MustCompile(`<(?:script\b|link\b[^>]*\brel="(?:stylesheet|modulepreload)")[^>]*>`).FindAllString(page, -1)
+	if len(tags) != 2 {
+		t.Fatalf("want one script and one stylesheet tag, got %d", len(tags))
+	}
+	scripts := 0
+	for _, tag := range tags {
+		src := regexp.MustCompile(`(?:src|href)="(/[^"]+)"`).FindStringSubmatch(tag)
+		sri := regexp.MustCompile(`integrity="sha384-([^"]+)"`).FindStringSubmatch(tag)
+		if src == nil || sri == nil {
+			t.Fatalf("tag without a hashed file: %s", tag)
+		}
+		if strings.HasPrefix(tag, "<script") {
+			scripts++
+		}
+		sum := sha512.Sum384(serve(src[1]).Body.Bytes())
+		if base64.StdEncoding.EncodeToString(sum[:]) != sri[1] {
+			t.Errorf("%s: integrity does not match the served bytes", src[1])
+		}
+	}
+	if scripts != 1 || strings.Contains(page, "<script>") {
+		t.Fatalf("want one external, hashed script and no inline script, got %d:\n%s", scripts, page)
 	}
 }

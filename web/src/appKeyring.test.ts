@@ -183,6 +183,29 @@ describe("the keyring/1 identity (tests 1, 2, 12)", () => {
     expect("identity" in first && "identity" in again && base64(first.identity.privateKey) === base64(again.identity.privateKey)).toBe(true);
     expect(recoverable(stored)).toBe(true);
   });
+  it("opens the stored copy from a cached subkey with the encryption module not loaded (a reload)", async () => {
+    const kek = await ready();
+    let stored: PublicIdentity | undefined;
+    const put = async (b: Omit<PublicIdentity, "deviceId" | "fingerprint" | "orgId">) => { stored = { ...b, deviceId: "dev_1", fingerprint: "f", orgId: "org_a" }; return { deviceId: "dev_1", orgId: "org_a" }; };
+    const made = await keyringIdentity(kek, SCOPE, { get: async () => stored, put });
+    // A reload: the subkey comes from the cache, no handoff ran, and nothing has loaded pq.wasm yet.
+    const bytes = (globalThis as unknown as { pqWasmBytes: Uint8Array }).pqWasmBytes;
+    const warm = globalThis.pqwasm;
+    try {
+      const { sri } = await import("./pq");
+      vi.stubGlobal("__PQ_ASSETS__", { wasm: await sri(bytes.slice().buffer), exec: "sha384-unused" });
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(bytes.slice())));
+      vi.stubGlobal("pqwasm", undefined);
+      vi.resetModules();
+      const cold = await import("./appKeyring");
+      expect(globalThis.pqwasm).toBeUndefined();
+      const got = await cold.keyringIdentity(kek, SCOPE, { get: async () => stored, put: async () => { throw new Error("must not write"); } });
+      expect("identity" in made && "identity" in got && base64(made.identity.privateKey) === base64(got.identity.privateKey)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+      globalThis.pqwasm = warm;
+    }
+  });
   it("never overwrites a key it cannot open, and a legacy key is a locked screen", async () => {
     const kek = await ready();
     const live = { deviceId: "dev_1", publicKey: base64(new Uint8Array(3249)), fingerprint: "f", wrapAlg: KEYRING_WRAP, wrappedPrivateKey: base64(new Uint8Array(3411).fill(1)) } as PublicIdentity;
