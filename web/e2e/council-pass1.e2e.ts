@@ -45,26 +45,8 @@ test("client fixes: comment drafts, read-only roles", async ({ browser }) => {
     if (await panel.getAttribute("open") === null) await panel.locator("summary").click();
     await expect(page.getByPlaceholder("Add a comment…")).toHaveValue("");
 
-    // A tab older than the server finds its page chunk gone: it reloads once and opens the page,
-    // and does so again on a later upgrade.
-    for (let round = 0; round < 3; round++) {
-      // The chunk is gone for the whole first document; the tab's own reload is the second.
-      let documents = 0;
-      let refused = 0;
-      const count = (request: { resourceType: () => string }) => { if (request.resourceType() === "document") documents += 1; };
-      page.on("request", count);
-      await page.route((url) => /\/assets\/CanvasPage-[^/]+\.js$/.test(url.pathname), (route) => {
-        if (documents > 1) return route.fallback();
-        refused += 1;
-        return route.fulfill({ status: 404, body: "404 page not found" });
-      });
-      await page.reload();
-      await expect(page.getByRole("toolbar", { name: "Page tools" })).toBeVisible({ timeout: 30_000 });
-      expect(refused).toBeGreaterThan(0);
-      expect(documents).toBe(2);
-      page.off("request", count);
-      await page.unrouteAll({ behavior: "ignoreErrors" });
-    }
+    // The page editor ships inside the one hashed script (vite.config.ts integrityTags), so a tab
+    // older than the server has no page chunk to lose; the lazy-chunk reload only guards dev builds.
 
     // A viewer reads a team page but gets no editable title or canvas.
     await createUser(admin, READER, TEMPORARY);
@@ -117,15 +99,6 @@ test("client fixes: comment drafts, read-only roles", async ({ browser }) => {
     await expect(reader.page.locator(".title-input")).toHaveValue("Child page");
     await expect(reader.page.getByText("This notebook is read-only until its keys reach this browser.")).toHaveCount(0);
     await expect(reader.page.locator(".title-input")).toHaveAttribute("readonly", "");
-    // Pass 2: offline, a missing page chunk neither reloads the tab nor blanks the app.
-    let documents = 0;
-    owner.page.on("request", (request) => { if (request.resourceType() === "document") documents += 1; });
-    await owner.page.addInitScript(() => Object.defineProperty(Navigator.prototype, "onLine", { configurable: true, get: () => false }));
-    await owner.page.route((url) => /\/assets\/CanvasPage-[^/]+\.js$/.test(url.pathname), (route) => route.abort("internetdisconnected"));
-    await owner.page.reload();
-    await expect(owner.page.getByRole("alert").filter({ hasText: "This page's editor could not be loaded while offline." })).toBeVisible({ timeout: 30_000 });
-    await expect(owner.page.locator(".workspace-title")).toHaveText("Council child");
-    expect(documents).toBe(1);
     for (const who of [admin, owner, reader]) expect(who.unexpected).toEqual([]);
   } finally {
     for (const who of [admin, owner, reader]) await who.page.context().close();
