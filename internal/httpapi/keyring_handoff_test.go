@@ -257,9 +257,15 @@ func TestKeyringFirstWriteNeedsDeliveredAndIsInsertOnly(t *testing.T) {
 	if put := f.putIdentity(cookies, keyringIdentityBody(badVersion, "")); put.Code != 400 {
 		t.Fatalf("bad envelope version: %d", put.Code)
 	}
-	put := f.putIdentity(cookies, keyringIdentityBody(keyringEnvelope(), ""))
-	if put.Code != 200 {
+	forged := withCookies(httptest.NewRequest(http.MethodPut, "/api/v1/me/identity", strings.NewReader(keyringIdentityBody(keyringEnvelope(), ""))), cookies)
+	forged.Header.Set("Content-Type", "application/json")
+	forged.Header.Set("X-Kynotes-Step-Up", "rea_forged,extra=1")
+	if put := f.send(forged); put.Code != 200 {
 		t.Fatalf("first write: %d %s", put.Code, put.Body)
+	}
+	var reason string
+	if err := f.db.QueryRow(`SELECT reason_code FROM audit_events WHERE event='identity.create' AND reason_code LIKE '%keyring%'`).Scan(&reason); err != nil || reason != "wrap=keyring/1,proof=keyring-allowance" {
+		t.Fatalf("audit reason %q (%v): a client header must never reach it", reason, err)
 	}
 	var live int
 	if err := f.db.QueryRow(`SELECT count(*) FROM sso_key_setup`).Scan(&live); err != nil || live != 0 {

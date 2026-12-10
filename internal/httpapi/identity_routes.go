@@ -316,7 +316,9 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 			}
 			// Which proof created it: the password, or the KySignOn grant (decision 4's trace). No key material.
 			proof := "proof=password"
-			if sso {
+			if setup {
+				proof = "proof=keyring-allowance" // the header was never checked on this path: server state only
+			} else if sso {
 				proof = "proof=sso:" + r.Header.Get("X-Kynotes-Step-Up")
 			}
 			if in.Replace {
