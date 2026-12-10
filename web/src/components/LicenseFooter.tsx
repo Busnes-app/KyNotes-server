@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { session } from "../api";
 import mitLicenseText from "../mit.txt?raw";
-import { names, brandLine } from "../brand";
+import { names, brandLine, profile } from "../brand";
 
 /** The About dialog's contents (ky-ui shell); the version pill shows only once the server has named it. */
 export function LicenseWindow({ version, onClose }: { version: string; onClose: () => void }) {
@@ -46,12 +46,13 @@ export function LicenseFooter({ signedIn, className = "app-footer", children }: 
 }
 
 /** The sidebar user block, one row: name over role, then the account's icon buttons. */
-export function UserBlock({ name, role, actions }: { name: string; role: string; actions: ReactNode }) {
+export function UserBlock({ name, role, actions }: { name: string; role?: string; actions: ReactNode }) {
+  const visibleRole = profile === "krotri" && role === "Everyday account" ? undefined : role;
   return (
     <div className="ky-user">
       <div className="ky-user-copy">
         <p className="ky-user-name">{name}</p>
-        <p className="ky-user-role">{role}</p>
+        {visibleRole ? <p className="ky-user-role">{visibleRole}</p> : null}
       </div>
       <div className="ky-user-actions">{actions}</div>
     </div>

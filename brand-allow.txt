@@ -2,3 +2,4 @@
 web/playwright\.config\.ts:^const hosted = process\.env\.KYNOTES_BROWSER_BRAND === "krotri";$  # exact test-only build profile selector, not display copy
 web/vite\.config\.ts:^const (profile|suffix) = .*"krotri"  # the build profile ID that KY_BRAND selects (ky-ui README "Brand"), not copy
 web/src/vite-env\.d\.ts:^declare const __KY_BRAND__: "ky" \| "krotri";$  # the build profile ID type, not copy
+web/src/components/LicenseFooter\.tsx:^  const visibleRole = profile === "krotri"  # the build profile ID, not copy
