@@ -839,3 +839,56 @@ func TestNativeStartCapNoGlobalLockout(t *testing.T) {
 		t.Fatalf("a row under 60 s was evicted: %d left", got)
 	}
 }
+
+// At the cap the eviction ranks by aggregate block, not by age: an older row in a lightly over-share
+// block survives while the heaviest block pays.
+func TestNativeEvictionTargetsTheHeaviestBlock(t *testing.T) {
+	f := nativeFixture(t)
+	storage.SetNativeFlowMaxRowsForTest(20)
+	t.Cleanup(func() { storage.SetNativeFlowMaxRowsForTest(0) })
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, "192.0.2.50", now.Add(-10*time.Minute)), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 17; i++ {
+		ip := fmt.Sprintf("203.0.113.%d", i/2+1)
+		if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, ip, now.Add(-5*time.Minute)), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if res := f.nativeBegin(t, "198.51.100.9:1").start; res.Code != 200 {
+		t.Fatalf("start at the cap: %d %s", res.Code, res.Body)
+	}
+	if got := countFlows(t, f, "v4:192.0.2.0/24"); got != 3 {
+		t.Fatalf("the lightly over-share block lost a row: %d left", got)
+	}
+	if got := countFlows(t, f, "v4:203.0.113.0/24"); got != 16 {
+		t.Fatalf("the heaviest block holds %d, want 16", got)
+	}
+}
+
+// The allowance is spent inside the write's transaction: with none left the write fails, even when
+// the pre-check passed a moment earlier.
+func TestConsumeKeyringSetupTx(t *testing.T) {
+	f := nativeFixture(t)
+	c := f.nativeLogin(t, "alice", delivered(true))
+	spend := func(setup bool) error {
+		tx, err := f.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		return consumeKeyringSetupTx(tx, c.ID, true, setup, time.Now())
+	}
+	if _, err := f.db.Exec(`DELETE FROM sso_device_key_setup`); err != nil {
+		t.Fatal(err)
+	}
+	if err := spend(true); err != errKeyringAllowance {
+		t.Fatalf("no allowance left: %v", err)
+	}
+	if err := spend(false); err != nil {
+		t.Fatalf("a write that needs no allowance: %v", err)
+	}
+}
