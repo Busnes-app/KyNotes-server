@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
@@ -135,6 +136,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	viaProxy := forwardedFromProxy(cfg)
 	isRequestSecure := func(r *http.Request) bool { return requestScheme(r, viaProxy(r)) == "https" }
 	registerSSOLogout(mux, db, ssoStore, cfg)
+	registerKeyringBinding(mux, db)
 	domains := &signInDomains{override: strings.TrimSpace(os.Getenv("KYNOTES_SSO_EMAIL_DOMAINS"))}
 	loopKey := ssoLoopKey(cfg.Secrets.PairingSecret)
 	mux.Handle("POST /api/v1/auth/sign-in-route", singleModeOnly(db, signInRoute(ssoStore, domains)))
@@ -166,16 +168,27 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		var returnTo, loginHint, loopMarker string
 		settings := ssoStore.Load()
 		query := r.URL.Query()
+		if query.Has(keyringhandoff.Param) { // POST only: a GET would put the key in an access log
+			WriteError(w, r, 400, "invalid_request", "keyring_pk is accepted only by POST")
+			return
+		}
+		var keyringPK string
+		var auto bool
 		if retry || (r.Method == http.MethodGet && query.Has("return_to")) {
 			browser := strings.Contains(r.Header.Get("Accept"), "text/html")
 			rawPath := query.Get("return_to")
 			if retry {
-				var in struct{ ReturnTo string }
+				var in struct {
+					ReturnTo  string
+					KeyringPK string `json:"keyring_pk"`
+					// Auto marks the page's own automatic launch, which keeps the loop guard a GET start has.
+					Auto bool `json:"auto"`
+				}
 				if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in) != nil {
 					WriteError(w, r, 400, "invalid_request", "invalid retry request")
 					return
 				}
-				rawPath = in.ReturnTo
+				rawPath, keyringPK, auto = in.ReturnTo, in.KeyringPK, in.Auto
 			}
 			var safe bool
 			returnTo, safe = ssoroute.SafeReturnPath(rawPath)
@@ -190,6 +203,14 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 				WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
 				return
 			}
+			if keyringPK != "" {
+				// returnTo must stay on this origin and carry no fragment, or #kh= could leave it.
+				var ok bool
+				if returnTo, ok = keyringReturnTo(rawPath); !retry || !ok || !hostedClient(tenancy) || keyringhandoff.ValidatePublicKey(keyringPK) != nil {
+					WriteError(w, r, 400, "invalid_request", "invalid keyring sign-in request")
+					return
+				}
+			}
 			if hostedClient(tenancy) {
 				now := time.Now()
 				marker := ""
@@ -199,7 +220,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 						marker = "invalid"
 					}
 				}
-				if !retry && !ssoroute.ShouldAutoRedirect(loopKey, marker, now, false) {
+				if (!retry || auto) && !ssoroute.ShouldAutoRedirect(loopKey, marker, now, false) {
 					WriteError(w, r, 409, "sso_retry_required", "automatic sign-in already attempted")
 					return
 				}
@@ -268,11 +289,15 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		if returnTo != "" {
 			state = browserSSOState + state
 		}
-		if err := transactions.add(state, ssoTransaction{ReturnTo: returnTo, Verifier: verifier, Nonce: nonce, RedirectURI: redirectURI, Settings: settings, ReauthSession: reauthSession, Challenge: challengeID, Started: started, Expires: time.Now().Add(auth.SSOLoginLifetime)}); err != nil {
+		lifetime := auth.SSOLoginLifetime
+		if keyringPK != "" {
+			lifetime = auth.SSOKeyringLoginLifetime // the user may unlock at KyIdentity first
+		}
+		if err := transactions.add(state, ssoTransaction{ReturnTo: returnTo, Verifier: verifier, Nonce: nonce, RedirectURI: redirectURI, Settings: settings, ReauthSession: reauthSession, Challenge: challengeID, Started: started, Expires: time.Now().Add(lifetime), KeyringPK: keyringPK}); err != nil {
 			WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: ssoCookieName, Value: state, Path: "/", HttpOnly: true, Secure: !cfg.Server.DevInsecureCookies && isRequestSecure(r), SameSite: http.SameSiteLaxMode, MaxAge: 300})
+		http.SetCookie(w, &http.Cookie{Name: ssoCookieName, Value: state, Path: "/", HttpOnly: true, Secure: !cfg.Server.DevInsecureCookies && isRequestSecure(r), SameSite: http.SameSiteLaxMode, MaxAge: int(lifetime / time.Second)})
 
 		authURL, err := url.Parse(endpoint)
 		if err != nil {
@@ -309,6 +334,14 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
 		}
 		if retry {
+			if keyringPK != "" {
+				keyed, err := keyringhandoff.WithKeyringPK(target, keyringPK)
+				if err != nil {
+					WriteError(w, r, http.StatusBadGateway, "invalid_endpoint", "invalid authorization endpoint")
+					return
+				}
+				target = keyed
+			}
 			writeJSON(w, map[string]string{"authorizeUrl": target})
 			return
 		}
@@ -452,6 +485,10 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		if tenancy.Multi() {
 			claims.AppAdmin = claims.AppAdmin && claims.OrgID == tenancy.StaffOrg // N6
 		}
+		if claims.Keyring != nil && claims.Keyring.OrgID != claims.OrgID {
+			WriteError(w, r, http.StatusBadGateway, "invalid_claims", "ID token verification failed")
+			return
+		}
 
 		if transaction.Challenge != "" {
 			now := time.Now().UTC()
@@ -570,7 +607,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		if claims.ValidUntil.Before(deadline) {
 			deadline = claims.ValidUntil
 		}
-		_, err = auth.MintSSOSession(r.Context(), db, w, userID, auth.SSOIdentity{FixedConfiguration: ssoStore.Fixed(), Issuer: settings.IssuerURL, ClientID: settings.ClientID, Subject: claims.Subject, SessionID: claims.SessionID, AppAdmin: claims.AppAdmin, IssuedAt: claims.IssuedAt, LoginExpires: deadline, ExportOnly: tenancy.Multi() && claims.ExportOnly}, cfg.Server.DevInsecureCookies, RequestID(r))
+		minted, err := auth.MintSSOSession(r.Context(), db, w, userID, auth.SSOIdentity{FixedConfiguration: ssoStore.Fixed(), Issuer: settings.IssuerURL, ClientID: settings.ClientID, Subject: claims.Subject, SessionID: claims.SessionID, AppAdmin: claims.AppAdmin, IssuedAt: claims.IssuedAt, LoginExpires: deadline, ExportOnly: tenancy.Multi() && claims.ExportOnly}, cfg.Server.DevInsecureCookies, RequestID(r))
 		if err != nil {
 			if errors.Is(err, auth.ErrSSOLoginRejected) {
 				WriteError(w, r, 403, "sso_login_rejected", "restart Single Sign-On login")
@@ -582,6 +619,16 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 
 		if hostedClient(tenancy) && strings.HasPrefix(state, browserSSOState) {
 			writeSSOLoopCookie(w, "", -1)
+		}
+		if transaction.KeyringPK != "" {
+			// handoff_expected is this server's reading of the signed token, never the browser's: only an
+			// everyday member's authorization carries the claim. delivered is KyIdentity's own verdict.
+			expected := claims.Keyring != nil && !claims.ExportOnly && !claims.AppAdmin && kind != auth.KindAdmin
+			binding := keyringhandoff.Binding{HandoffExpected: expected, Issuer: settings.IssuerURL, OrgID: claims.OrgID, UserID: claims.Subject, ClientID: settings.ClientID, RedirectURI: redirectURI, Code: code, Nonce: transaction.Nonce, KeyringPK: transaction.KeyringPK}
+			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered, time.Now().UTC()); err != nil {
+				writeInternal(w, r, "sso.keyring_binding", err)
+				return
+			}
 		}
 		returnTo, safe := ssoroute.SafeReturnPath(transaction.ReturnTo)
 		if !safe {
@@ -629,6 +676,7 @@ type ssoTransaction struct {
 	Settings                     sso.SSOSettings
 	Expires                      time.Time
 	SettingsHash                 string
+	KeyringPK                    string `json:",omitempty"` // hosted keyring_pk flow: the browser's X-Wing public key
 }
 type ssoTransactions struct {
 	db      *sql.DB

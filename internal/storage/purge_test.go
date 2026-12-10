@@ -43,6 +43,8 @@ func seedPurgeOrg(t *testing.T, s *Store, org, tag string) []string {
 			`INSERT INTO invitation_envelopes(invitation_id,container_id,device_id,key_generation,alg,envelope) VALUES('` + inv + `','` + c + `','` + d + `',1,'a',X'00')`,
 			`INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at) VALUES('` + ses + `','` + u + `','sh-` + tag + `','c','t','2099','2099')`,
 			`INSERT INTO sso_stepup(id,session_id,action,created_at,expires_at) VALUES('` + id("rea") + `','` + ses + `','user',1,2)`,
+			`INSERT INTO sso_keyring_bindings(session_id,binding,delivered,expires_at) VALUES('` + ses + `','{}',0,2)`,
+			`INSERT INTO sso_key_setup(session_id,expires_at) VALUES('` + ses + `',2)`,
 			`INSERT INTO link_requests(id,user_id,newcomer_session_id,commitment,created_at,expires_at) VALUES('` + id("lrq") + `','` + u + `','` + ses + `',X'00','t','2099')`,
 			`INSERT INTO reminders(id,user_id,at,created_at) VALUES('` + id("rmd") + `','` + u + `','2099','t')`,
 			`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at) VALUES('` + id("wps") + `','` + u + `','https://push.example/` + tag + `','t')`,

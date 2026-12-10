@@ -13,6 +13,10 @@ import (
 // SSOLoginLifetime bounds a callback even when token exchange outlives its admission.
 const SSOLoginLifetime = 5 * time.Minute
 
+// SSOKeyringLoginLifetime is the same bound for a keyring_pk flow: the user may unlock at KyIdentity
+// first, and KyIdentity's handoff lives ten minutes.
+const SSOKeyringLoginLifetime = 10 * time.Minute
+
 var ErrSSOLoginRejected = errors.New("expired or revoked SSO login")
 
 // SSOIdentity is constructed only from an issuer-verified ID token and login transaction.

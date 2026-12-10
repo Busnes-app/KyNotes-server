@@ -22,7 +22,7 @@ var (
 		"key_envelopes": "containers", "device_containers": "containers", "invitations": "containers",
 		"comments": "containers", "mentions": "comments", "activity": "containers",
 		"push_registrations": "devices", "attachment_refs": "attachments", "share_links": "objects",
-		"sso_stepup": "sessions", "user_identities": "users", "invitation_envelopes": "invitations",
+		"sso_stepup": "sessions", "sso_keyring_bindings": "sessions", "sso_key_setup": "sessions", "user_identities": "users", "invitation_envelopes": "invitations",
 		"link_requests": "users", "reminders": "users", "web_push_subscriptions": "users",
 		"cleanup_audit_slots": "comments",
 	}

@@ -57,12 +57,15 @@ import {
   type Session,
   type SetupAccount,
   identityAPI,
+  csrfToken,
   myIdentity,
+  putKeyringIdentity,
   putDeviceOnlyIdentity,
   serverReminders,
   putReminder,
   deleteReminder,
 } from "./api";
+import { sameBytes } from "./teamKeys";
 import { currentCopy, identityStatus, recoverable, rewrapIdentity, settlePasswordIdentity, settleSSOIdentity, unfinishedReset, type HeldIdentity, type IdentityRecord, type IdentityStatus, type IdentityStore, type PublicIdentity } from "./identity";
 import { LinkRequests, LinkStatus, LinkThisBrowser, type Status as LinkRefusal } from "./components/DeviceLink";
 import { linkRefusal } from "./linkFlow";
@@ -120,6 +123,7 @@ import { readChoice, saveChoice } from "./ky-ui/theme";
 import { watchForUpdate } from "./ky-ui/update";
 import { stepUpAsking } from "./stepup";
 import { clearSignInPath, currentSignInPath, lastSignInPath, rememberSignInPath, signInFailed, startSignIn } from "./signIn";
+import { beginKeyringSignIn, forgetKeyring, keyringIdentity, restartAfterRefusal, takeKeyringFragment, unlockKek, type LockReason, type StartDeps } from "./appKeyring";
 import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
   clearDeviceKey,
@@ -248,7 +252,45 @@ type AuthState = {
   sso?: boolean;
   /** The password was set by someone else: nothing but the change runs until it is replaced. */
   passwordChangeRequired?: boolean;
+  /** A hosted member whose app key from KyIdentity is missing: every encrypted surface stays locked (appKeyring.ts). */
+  keyringLocked?: LockReason;
+  /** A hosted member: the account's identity is a keyring/1 copy, so there is no recovery code or reset to offer. */
+  hosted?: boolean;
 };
+
+const hostedStart: StartDeps = { config: () => ssoConfig(), post: retryHostedSignIn, go: (url) => location.replace(url) };
+/** Sign in again with a fresh keyring_pk (the keyring flow starts by POST only). */
+const restartKeyringSignIn = () => beginKeyringSignIn(currentSignInPath(), hostedStart);
+
+const LOCKED_TEXT: Record<LockReason, string> = {
+  continued_without_key: "You continued without your encryption key, so your notebooks stay locked.",
+  downgrade_refused: "Sign-in did not deliver your key safely. Restart sign-in.",
+  binding_expired: "Sign-in took too long to finish unlocking. Finish unlocking to continue.",
+  seed_missing: "This browser lost track of your sign-in. Retry sign-in.",
+  decrypt_failed: "Your encryption key could not be opened here. Nothing was changed. Restart sign-in.",
+  rate_limited: "Too many attempts. Wait a moment, then retry sign-in.",
+  storage_unavailable: "Allow this site to store data, then retry sign-in.",
+  invalid_return_to: "Sign-in could not return here. Retry sign-in.",
+  invalid_authorize_url: "Sign-in could not start safely. Retry sign-in.",
+  legacy_key: "This account holds an older encryption key that hosted sign-in cannot open, so your notebooks stay locked.",
+  write_refused: "Your encryption key could not be saved yet. Retry sign-in.",
+  unavailable: "Your encryption key is not available right now. Retry sign-in.",
+};
+
+function KeyringLocked({ reason, onLogout }: { reason: LockReason; onLogout: () => void }) {
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const retry = () => { setBusy(true); setFailed(false); void restartKeyringSignIn().catch(() => { setFailed(true); setBusy(false); }); };
+  return (
+    <AuthScreen tagline={`Unlock with your ${names.account}.`}>
+      <div className="ky-auth-card">
+        <p role="alert">{failed ? "Sign-in could not start. Try again." : LOCKED_TEXT[reason]}</p>
+        {reason !== "legacy_key" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
+        <button type="button" className="ky-auth-link" onClick={onLogout}>Sign out</button>
+      </div>
+    </AuthScreen>
+  );
+}
 type PlainComment = {
   id: string;
   authorUserId: string;
@@ -294,6 +336,32 @@ const INVITE_WITHOUT_KEYS: Record<Exclude<InviteKeys, "sealed">, string> = {
   moved: "The invitation carries no keys: this team's key changed meanwhile. A team owner's browser shares the new one after the person joins.",
 };
 
+/**
+ * Unlocks a hosted member: the subkey (cached, or delivered by the handoff), then the account's keyring/1
+ * identity, made silently on a first open and kept in this browser's vault. Null: unlocked. "restarting":
+ * sign-in was restarted with a fresh keyring_pk. Else why every encrypted surface stays locked.
+ */
+let hostedOpening: Promise<LockReason | "restarting" | null> | undefined;
+/** One run per page load: the handoff's binding and fragment are single-use, so a repeated effect must not claim them again. */
+const openHostedKeyring = (username: string, userID: string, scope: string[]) => (hostedOpening ??= unlockHosted(username, userID, scope));
+async function unlockHosted(username: string, userID: string, scope: string[]): Promise<LockReason | "restarting" | null> {
+  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart: restartKeyringSignIn });
+  if ("restarting" in unlocked) return "restarting";
+  if ("locked" in unlocked) return unlocked.locked;
+  if ("none" in unlocked) return "continued_without_key"; // a member whose handoff was not expected stays locked
+  const opened = await keyringIdentity(unlocked.kek, scope, { get: myIdentity, put: putKeyringIdentity }).catch(() => ({ locked: "unavailable" as const }));
+  if ("locked" in opened) {
+    // A refused first write (no delivery proof, spent allowance): restart sign-in once, then a retry screen.
+    if (opened.locked === "write_refused" && (await restartAfterRefusal(restartKeyringSignIn).catch(() => false))) return "restarting";
+    return opened.locked;
+  }
+  const local = await loadIdentityRecord(username, userID).catch(() => undefined);
+  if (!local || !sameBytes(local.publicKey, opened.identity.publicKey) || local.deviceId !== opened.identity.deviceId) {
+    if (!(await storeIdentityKey(username, userID, opened.identity, local ?? null).catch(() => false))) return "storage_unavailable";
+  }
+  return null;
+}
+
 function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [sessionUser, setSessionUser] = useState<Session["user"] | null>(null);
@@ -312,6 +380,14 @@ function App() {
           return;
         }
         // A single sign-on session never asks for a password: nothing it unlocks comes from one (I1).
+        if (res.sso && res.keyringScope) {
+          // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
+          await openVault(res.user.username).catch(() => undefined);
+          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope);
+          if (keyringLocked === "restarting") return;
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, keyringLocked: keyringLocked ?? undefined });
+          return;
+        }
         if (res.sso) {
           await openVault(res.user.username).catch(() => undefined); // no IndexedDB: the identity cannot be kept
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true });
@@ -321,8 +397,10 @@ function App() {
         // The vault keeps no login secret: this session reopens, and a step-up asks for the password.
         if (await vaultReady(res.user.username)) setAuth({ username: res.user.username, authSecret: "", user: res.user });
       })
-      .catch(() => {
+      .catch((error) => {
         setSessionUser(null);
+        // Signed out here (back-channel logout, expiry): the cached app key goes with the session. A network error keeps it.
+        if (error instanceof APIRequestError && error.status === 401) void forgetKeyring();
       })
       .finally(() => setChecking(false));
   }, []);
@@ -339,7 +417,7 @@ function App() {
   if (checking) return <main className="center">Loading {names.notes}…</main>;
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
   // A browser's push subscription belongs to the signed-in account: it ends with the session.
-  const endSession = () => dropPushSubscription().catch(() => undefined).then(logout);
+  const endSession = () => dropPushSubscription().catch(() => undefined).then(logout).finally(() => forgetKeyring());
   const signOut = () => {
     void endSession().finally(() => {
       clearFloors();
@@ -352,6 +430,7 @@ function App() {
     return <ChoosePassword auth={auth} onChanged={(authSecret) => setAuth({ ...auth, authSecret: auth.user.accountKind === "admin" ? "" : authSecret, passwordChangeRequired: false })} onLogout={signOut} />;
   if (auth?.user.accountKind === "admin")
     return <AdminConsole deployment={auth.user.tenancy === "multi" ? "multi" : "single"} username={auth.username} sso={auth.sso === true} onLogout={signOut} password={<PasswordSettings username={auth.username} userID={auth.user.id} everyday={false} onAuthSecret={() => {}} onIdentityCreated={() => {}} />} />;
+  if (auth?.keyringLocked) return <KeyringLocked reason={auth.keyringLocked} onLogout={signOut} />;
   return auth ? (
     <Workspace
       auth={auth}
@@ -434,7 +513,8 @@ function SharedNote() {
 }
 
 function HostedSignIn({ signedOut }: { signedOut: boolean }) {
-  const stopped = signedOut || signInFailed();
+  const [autoFailed, setAutoFailed] = useState(false);
+  const stopped = signedOut || signInFailed() || autoFailed;
   const [busy, setBusy] = useState(false);
   const [retryFailed, setRetryFailed] = useState(false);
   const launched = useRef(false);
@@ -442,17 +522,15 @@ function HostedSignIn({ signedOut }: { signedOut: boolean }) {
   useEffect(() => {
     if (stopped || launched.current) return;
     launched.current = true;
-    startSignIn({ returnTo });
+    rememberSignInPath(returnTo);
+    void beginKeyringSignIn(returnTo, hostedStart, true).catch(() => { setRetryFailed(true); setAutoFailed(true); });
   }, [returnTo, stopped]);
   async function retry() {
     setBusy(true);
     setRetryFailed(false);
     try {
       rememberSignInPath(returnTo);
-      const { authorizeUrl } = await retryHostedSignIn(returnTo);
-      const target = new URL(authorizeUrl);
-      if (target.protocol !== "https:") throw new Error("Invalid sign-in provider");
-      location.replace(target.href);
+      await beginKeyringSignIn(returnTo, hostedStart);
     } catch {
       setRetryFailed(true);
       setBusy(false);
@@ -797,7 +875,7 @@ function Workspace({
   const [attachmentsForNote, setAttachmentsForNote] = useState<PlainAttachment[]>([]);
   // The page's comment and attachment panels open when they hold something and fold away when empty.
   const [commentsOpen, setCommentsOpen] = useState(false);
-  const [recoveryDismissed, setRecoveryDismissed] = useState(false);
+  const [recoveryDismissed, setRecoveryDismissed] = useState(auth.hosted === true); // a keyring/1 key needs no code
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);
   const hasComments = commentsForNote.length > 0;
   const hasAttachments = attachmentsForNote.length > 0;
@@ -3389,7 +3467,7 @@ function Workspace({
               {!queueMode && keyDeferred && <p className="workspace-kind" role="status">This notebook's keys are not set up or shared yet. <button className="quiet" onClick={() => void shareKeysNow()}>Set up keys (confirm with {auth.sso ? `${names.account}` : "your password"})</button></p>}
               {resetUnfinished && <div className="conflict-banner" role="status">{RESET_UNFINISHED} <button className="secondary" onClick={() => { if (confirm(FORGET_DEVICE)) onForgetDevice?.(); }}>Forget this device</button></div>}
               {identityState === "link" && !resetUnfinished && <div className="conflict-banner" role="status">This browser does not hold your encryption key, so your notebooks are read-only here. <button className="secondary" onClick={() => openSettings("devices")}>Link this browser</button></div>}
-              {auth.sso && identityState === "create" && <div className="conflict-banner" role="status">Set up your encryption key so you can write in your notebooks and team owners can share theirs with you. <button className="secondary" onClick={() => void setUpSSOIdentity(false)}>Set up encryption key</button></div>}
+              {auth.sso && !auth.hosted && identityState === "create" && <div className="conflict-banner" role="status">Set up your encryption key so you can write in your notebooks and team owners can share theirs with you. <button className="secondary" onClick={() => void setUpSSOIdentity(false)}>Set up encryption key</button></div>}
               {auth.sso && identityState === "orphaned" && <div className="conflict-banner" role="status">The server no longer lists the encryption key this browser holds (a reset from another browser replaced it). <button className="secondary" onClick={() => void setUpSSOIdentity(true)}>Replace encryption key</button></div>}
               {(!selectedNote || (phone && phoneList)) && recoveryNudge}
               {selected && teamSteward && selected.metaVersion === 0 && writeKeyFor(selected) && (
@@ -3839,6 +3917,7 @@ function SettingsView({
 }
 
 // An invitation link opens the app at #/invite/…: keep it in this tab for after sign-in, out of the address bar.
+takeKeyringFragment(); // #kh= is stripped before anything mounts
 takeInviteLink(location, history, sessionStore());
 watchForUpdate({ name: names.notes });
 createRoot(document.getElementById("root")!).render(

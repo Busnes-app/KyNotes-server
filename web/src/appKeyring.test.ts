@@ -1,0 +1,209 @@
+import "fake-indexeddb/auto";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beginKeyringSignIn, claimBinding, forgetKeyring, keyringIdentity, keyringStore, restartAfterRefusal, unlockKek } from "./appKeyring";
+import { base64, fromBase64 } from "./crypto";
+import { KEYRING_WRAP, recoverable, type PublicIdentity } from "./identity";
+import * as ky from "./ky-ui/keyring";
+import { pqReady, result } from "./pq";
+
+const ISSUER = "https://id.example";
+const SCOPE = [ISSUER, "org_a", "usr_one", "kynotes"];
+const KH_RV = "0b0ad7a4-3c41-4f0e-9a39-0d2a9d4d6f01";
+const SUBKEY = Uint8Array.from({ length: 32 }, (_, i) => i + 7);
+
+type Binding = ky.HandoffBinding & { handoff_expected: boolean };
+const binding = (pk: string, over: Partial<Binding> = {}): Binding => ({ handoff_expected: true, issuer: ISSUER, org_id: SCOPE[1], user_id: SCOPE[2], client_id: SCOPE[3], redirect_uri: "https://notes.example/api/v1/auth/oidc/callback", code: "code-1", nonce: "nonce-1", keyring_pk: pk, ...over });
+const json = (status: number, body?: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status });
+const claims = (b: Binding | null | number) => vi.fn(async () => (typeof b === "number" ? json(b) : b ? json(200, b) : json(404))) as unknown as typeof fetch;
+
+/** What KyIdentity's /keyring-handoff does: seal the subkey to the seed's public key under the transcript. */
+async function deliver(pk: string, b: Binding, over: { kh_pk?: string; kh_kv?: string; tamper?: boolean } = {}) {
+  const { info, aad } = ky.handoffTranscript(b, { kh_kv: 1, kh_rv: KH_RV });
+  const pub = Uint8Array.from(atob(pk.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+  const packet = result(pqReady().xwingSeal(pub, info, aad, SUBKEY));
+  if (over.tamper) packet[packet.length - 1] ^= 1;
+  return { kh: ky.encodeBytes(packet), kh_pk: over.kh_pk ?? "xwing:1", kh_kv: over.kh_kv ?? "1", kh_rv: KH_RV };
+}
+
+/** A sign-in start whose seed is stored, as beginKeyringSignIn leaves it. */
+async function started() {
+  let pk = "";
+  await beginKeyringSignIn("/", { config: async () => ({ issuerUrl: ISSUER }), post: async (_p, k) => { pk = k; return { authorizeUrl: `${ISSUER}/oauth/authorize?keyring_pk=${k}` }; }, go: () => undefined });
+  return pk;
+}
+const deps = (fetcher: typeof fetch, fragment: ky.RawFragment | null, restart = vi.fn(async () => undefined)) => ({ scope: SCOPE, csrf: () => "csrf", fetcher, fragment, origin: "https://notes.example", restart });
+
+beforeEach(async () => {
+  sessionStorage.clear();
+  await forgetKeyring();
+  await keyringStore.purgeSeeds(Number.MAX_SAFE_INTEGER);
+});
+
+describe("sign-in start (test 9)", () => {
+  const cfg = async () => ({ issuerUrl: ISSUER });
+  it("aborts when the authorize URL is on another origin or carries another keyring_pk", async () => {
+    const go = vi.fn();
+    await expect(beginKeyringSignIn("/", { config: cfg, post: async (_p, k) => ({ authorizeUrl: `https://evil.example/oauth/authorize?keyring_pk=${k}` }), go })).rejects.toMatchObject({ code: "invalid_authorize_url" });
+    await expect(beginKeyringSignIn("/", { config: cfg, post: async () => ({ authorizeUrl: `${ISSUER}/oauth/authorize?keyring_pk=${"A".repeat(1622)}` }), go })).rejects.toMatchObject({ code: "invalid_authorize_url" });
+    expect(go).not.toHaveBeenCalled();
+  });
+  it("refuses a return path that leaves the origin and keeps a #hash out of the request", async () => {
+    const post = vi.fn(async (_p: string, k: string) => ({ authorizeUrl: `${ISSUER}/oauth/authorize?keyring_pk=${k}` }));
+    for (const bad of ["https://evil.example/", "//evil.example/", "/\\evil.example"]) await expect(beginKeyringSignIn(bad, { config: cfg, post, go: () => undefined })).rejects.toMatchObject({ code: "invalid_return_to" });
+    await beginKeyringSignIn("/#/settings/devices", { config: cfg, post, go: () => undefined });
+    expect(post.mock.calls.at(-1)![0]).toBe("/");
+    expect(sessionStorage.getItem(ky.RETURN_HASH_KEY)).toBe("#/settings/devices");
+  });
+  it("marks only the page's own automatic launch", async () => {
+    const post = vi.fn(async (_p: string, k: string, _auto: boolean) => ({ authorizeUrl: `${ISSUER}/oauth/authorize?keyring_pk=${k}` }));
+    await beginKeyringSignIn("/", { config: cfg, post, go: () => undefined }, true);
+    await beginKeyringSignIn("/", { config: cfg, post, go: () => undefined });
+    expect(post.mock.calls.map((c) => c[2])).toEqual([true, false]);
+  });
+  it("stores the seed under 10 minutes and nothing else in web storage", async () => {
+    await started();
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/seed|keyring_pk/);
+  });
+});
+
+describe("unlocking from the handoff (tests 1-3, 6)", () => {
+  it("opens the subkey, caches it non-extractable and reloads with no further call", async () => {
+    const pk = await started();
+    const b = binding(pk);
+    const got = await unlockKek(deps(claims(b), await deliver(pk, b)));
+    expect(got).toMatchObject({ kek: { key_version: 1, keyring_version: KH_RV, scope: SCOPE } });
+    const cached = await keyringStore.getKek();
+    expect(cached!.kek.extractable).toBe(false);
+    expect(await keyringStore.getSeed(pk)).toBeUndefined(); // seed deleted in finally
+    const fetcher = vi.fn() as unknown as typeof fetch;
+    expect(await unlockKek(deps(fetcher, null))).toMatchObject({ kek: { key_version: 1 } });
+    expect(fetcher).not.toHaveBeenCalled(); // reload: zero calls
+  });
+  it.each([
+    ["a client the app is not", (b: Binding) => ({ ...b, client_id: "other" }), "decrypt_failed"],
+    ["a tampered nonce", (b: Binding) => ({ ...b, nonce: "nonce-2" }), "decrypt_failed"],
+    ["a tampered code", (b: Binding) => ({ ...b, code: "code-2" }), "decrypt_failed"],
+    ["another org", (b: Binding) => ({ ...b, org_id: "org_b" }), "decrypt_failed"],
+  ])("refuses %s and never unlocks", async (_name, alter, code) => {
+    const pk = await started();
+    const sealed = binding(pk);
+    const got = await unlockKek(deps(claims(alter(sealed) as Binding), await deliver(pk, sealed)));
+    expect(got).toEqual({ locked: code });
+    expect(await keyringStore.getKek()).toBeUndefined();
+    expect(await keyringStore.getSeed(pk)).toBeUndefined();
+  });
+  it("refuses a handoff sealed for another account even when its transcript is self-consistent", async () => {
+    const pk = await started();
+    const other = binding(pk, { org_id: "org_b", user_id: "usr_two" });
+    expect(await unlockKek(deps(claims(other), await deliver(pk, other)))).toEqual({ locked: "decrypt_failed" });
+    expect(await keyringStore.getKek()).toBeUndefined();
+    expect(await keyringStore.getSeed(pk)).toBeUndefined();
+  });
+  it("refuses a tampered packet, a downgrade and a replayed binding", async () => {
+    for (const [over, claim, code] of [
+      [{ tamper: true }, true, "decrypt_failed"], [{ kh_pk: "p256:1" }, true, "downgrade_refused"], [{}, false, "binding_expired"],
+    ] as const) {
+      const pk = await started();
+      const b = binding(pk);
+      expect(await unlockKek(deps(claims(claim ? b : null), await deliver(pk, b, over)))).toEqual({ locked: code });
+      expect(await keyringStore.getKek()).toBeUndefined();
+      expect(await keyringStore.getSeed(pk)).toBeUndefined();
+    }
+  });
+  it("locks on Continue without encryption key, even when the server says nothing is expected for a member", async () => {
+    const pk = await started();
+    expect(await unlockKek(deps(claims(binding(pk)), null))).toEqual({ locked: "continued_without_key" });
+    expect(await keyringStore.getKek()).toBeUndefined();
+  });
+  it("continues without encrypted surfaces only when the server says no handoff is expected", async () => {
+    const pk = await started();
+    expect(await unlockKek(deps(claims(binding(pk, { handoff_expected: false })), null))).toEqual({ none: true });
+  });
+  it("restarts sign-in once on a new browser, then stops on a retry screen", async () => {
+    const restart = vi.fn(async () => undefined);
+    expect(await unlockKek(deps(claims(null), null, restart))).toEqual({ restarting: true });
+    expect(await unlockKek(deps(claims(null), null, restart))).toEqual({ locked: "seed_missing" });
+    expect(restart).toHaveBeenCalledTimes(1);
+  });
+  it("honours rate limits three times, then reports them", async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn(async () => new Response(null, { status: 429, headers: { "Retry-After": "1" } })) as unknown as typeof fetch;
+    const done = claimBinding("csrf", fetcher).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await done).toMatchObject({ code: "rate_limited" });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+  });
+  it("fails closed when the cache is for another account and wipes it on logout", async () => {
+    const pk = await started();
+    const b = binding(pk);
+    await unlockKek(deps(claims(b), await deliver(pk, b)));
+    expect(await ky.loadCachedKek(keyringStore, ["https://id.example", "org_a", "usr_other", "kynotes"])).toBeNull();
+    expect(await keyringStore.getKek()).toBeUndefined();
+    await ready();
+    expect(await keyringStore.getKek()).toBeDefined();
+    await forgetKeyring(); // sign-out, or the 401 of a back-channel logout
+    expect(await keyringStore.getKek()).toBeUndefined();
+  });
+});
+
+async function ready() {
+  const pk = await started();
+  const b = binding(pk);
+  const got = await unlockKek(deps(claims(b), await deliver(pk, b)));
+  if (!("kek" in got)) throw new Error("not unlocked");
+  return got.kek;
+}
+
+describe("the keyring/1 identity (tests 1, 2, 12)", () => {
+  it("makes one silently on a first open, wraps it under the subkey and a spy never sees the subkey", async () => {
+    const kek = await ready();
+    const sent: string[] = [];
+    const got = await keyringIdentity(kek, SCOPE, { get: async () => undefined, put: async (body) => { sent.push(JSON.stringify(body)); return { deviceId: "dev_1", orgId: "org_a" }; } });
+    expect(got).toMatchObject({ identity: { deviceId: "dev_1" } });
+    const body = JSON.parse(sent[0]);
+    expect(body.wrapAlg).toBe(KEYRING_WRAP);
+    const envelope = fromBase64(body.wrappedPrivateKey);
+    expect(envelope.length).toBe(3411);
+    // No raw subkey, in any encoding, in anything sent; none in web storage.
+    const forms = [base64(SUBKEY), ky.encodeBytes(SUBKEY), [...SUBKEY].map((b) => b.toString(16).padStart(2, "0")).join("")];
+    for (const form of forms) { expect(sent.join()).not.toContain(form); expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(form); }
+    // Wrong key, org, user or key version: the envelope never opens.
+    const ctx = { app: "kynotes", orgId: "org_a", userId: "usr_one", purpose: "identity", keyVersion: 1 };
+    await expect(ky.openEnvelope(kek.kek, ctx, envelope)).resolves.toHaveLength(3378);
+    for (const bad of [{ orgId: "org_b" }, { userId: "usr_two" }, { keyVersion: 2 }, { purpose: "other" }]) await expect(ky.openEnvelope(kek.kek, { ...ctx, ...bad }, envelope)).rejects.toMatchObject({ code: "decrypt_failed" });
+    const other = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(9), "HKDF", false, ["deriveKey", "deriveBits"]);
+    await expect(ky.openEnvelope(other, ctx, envelope)).rejects.toMatchObject({ code: "decrypt_failed" });
+  });
+  it("opens the stored copy on another browser, and recovers across browsers with the same subkey", async () => {
+    const kek = await ready();
+    let stored: PublicIdentity | undefined;
+    const first = await keyringIdentity(kek, SCOPE, { get: async () => stored, put: async (b) => { stored = { ...b, deviceId: "dev_1", fingerprint: "f", orgId: "org_a" }; return { deviceId: "dev_1", orgId: "org_a" }; } });
+    const again = await keyringIdentity(kek, SCOPE, { get: async () => stored, put: async () => { throw new Error("must not write"); } });
+    expect("identity" in first && "identity" in again && base64(first.identity.privateKey) === base64(again.identity.privateKey)).toBe(true);
+    expect(recoverable(stored)).toBe(true);
+  });
+  it("never overwrites a key it cannot open, and a legacy key is a locked screen", async () => {
+    const kek = await ready();
+    const live = { deviceId: "dev_1", publicKey: base64(new Uint8Array(3249)), fingerprint: "f", wrapAlg: KEYRING_WRAP, wrappedPrivateKey: base64(new Uint8Array(3411).fill(1)) } as PublicIdentity;
+    const put = vi.fn();
+    expect(await keyringIdentity(kek, SCOPE, { get: async () => live, put })).toEqual({ locked: "decrypt_failed" });
+    expect(await keyringIdentity(kek, SCOPE, { get: async () => ({ ...live, wrapAlg: "none", wrappedPrivateKey: undefined }), put })).toEqual({ locked: "legacy_key" });
+    expect(put).not.toHaveBeenCalled();
+  });
+  it("refuses a copy whose private key is not the listed public key", async () => {
+    const kek = await ready();
+    let stored: PublicIdentity | undefined;
+    await keyringIdentity(kek, SCOPE, { get: async () => undefined, put: async (b) => { stored = { ...b, deviceId: "dev_1", fingerprint: "f" }; return { deviceId: "dev_1" }; } });
+    const swapped = { ...stored!, publicKey: base64(new Uint8Array(32).fill(5)) };
+    expect(await keyringIdentity(kek, SCOPE, { get: async () => swapped, put: async () => { throw new Error("must not write"); } })).toMatchObject({ locked: expect.stringMatching(/decrypt_failed|unavailable/) });
+  });
+  it("locks, then restarts sign-in once, when the first write is refused", async () => {
+    const kek = await ready();
+    expect(await keyringIdentity(kek, SCOPE, { get: async () => undefined, put: async () => "refused" })).toEqual({ locked: "write_refused" });
+    const restart = vi.fn(async () => undefined);
+    expect(await restartAfterRefusal(restart)).toBe(true);
+    expect(await restartAfterRefusal(restart)).toBe(false);
+    expect(restart).toHaveBeenCalledTimes(1);
+  });
+});

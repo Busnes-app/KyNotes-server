@@ -93,13 +93,14 @@ func TestReplicaOpenRefusesMismatchedTargetBeforePendingMigration(t *testing.T) 
 	if err := st.DB().QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
 		t.Fatal(err)
 	}
-	// Leave the existing target one migration behind.
+	// Leave the existing target behind: 0037 and 0038 pending.
 	if _, err := st.DB().Exec(`
 		DROP FUNCTION dirty_org_usage() CASCADE;
 		DROP FUNCTION dirty_org_report() CASCADE;
 		DROP FUNCTION dirty_org_status_report() CASCADE;
 		ALTER TABLE org_usage DROP COLUMN report_after;
-		DELETE FROM schema_migrations WHERE version = 37;
+		DROP TABLE sso_key_setup, sso_keyring_bindings;
+		DELETE FROM schema_migrations WHERE version IN (37, 38);
 	`); err != nil {
 		t.Fatal(err)
 	}
