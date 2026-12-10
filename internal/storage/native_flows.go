@@ -36,6 +36,10 @@ var nativeFlowMaxRows atomic.Int64
 // SetNativeFlowMaxRowsForTest overrides DefaultMaxNativeFlows; n <= 0 resets it.
 func SetNativeFlowMaxRowsForTest(n int) { nativeFlowMaxRows.Store(int64(n)) }
 
+// nativeFlowHeadroom is the reserve above the cap that keeps unrelated fair-share callers admissible
+// when every row is too young or too fair to evict: a tenth of the cap, at least one row.
+func nativeFlowHeadroom() int { return max(1, maxNativeFlows()/10) }
+
 func maxNativeFlows() int {
 	if v := nativeFlowMaxRows.Load(); v > 0 {
 		return int(v)
@@ -127,7 +131,9 @@ LIMIT 1`, now.UTC().Add(-NativeFlowMinEvictAge).Unix(), nativeLeafFair, nativeV6
 				return err
 			}
 		case errors.Is(err, sql.ErrNoRows):
-			if leaf >= nativeLeafFair || mid >= midFair || agg >= aggFair {
+			// No row may be evicted. Only a caller under its fair share is admitted, and only into the
+			// reserved headroom above the cap, so the table stays bounded however many fresh prefixes call.
+			if leaf >= nativeLeafFair || mid >= midFair || agg >= aggFair || total >= maxNativeFlows()+nativeFlowHeadroom() {
 				return ErrNativeFlowQuota
 			}
 		default:

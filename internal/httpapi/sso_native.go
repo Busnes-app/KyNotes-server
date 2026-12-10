@@ -88,13 +88,20 @@ func randomHex32() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// decodeNativeJSON reads one strict JSON object of at most 8 KiB (a keyring_pk is 1,622 characters).
-func decodeNativeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+// Body limits. A start carries a keyring_pk (1,622 characters); an exchange also carries a post-quantum
+// device identity and a label of up to 4,096 bytes (base64: about 4.4 KB and 5.5 KB), so it needs more.
+const (
+	nativeStartBodyLimit    = 8 << 10
+	nativeExchangeBodyLimit = 24 << 10
+)
+
+// decodeNativeJSON reads one strict JSON object of at most limit bytes.
+func decodeNativeJSON(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
 	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != "application/json" {
 		WriteError(w, r, http.StatusUnsupportedMediaType, "invalid_request", "Content-Type must be application/json")
 		return false
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if dec.Decode(v) != nil || dec.More() {
 		WriteError(w, r, http.StatusBadRequest, "invalid_request", "invalid sign-in request")
@@ -162,7 +169,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			CodeChallenge       string `json:"code_challenge"`
 			CodeChallengeMethod string `json:"code_challenge_method"`
 		}
-		if !decodeNativeJSON(w, r, &in) {
+		if !decodeNativeJSON(w, r, &in, nativeStartBodyLimit) {
 			return
 		}
 		if keyringhandoff.ValidatePublicKey(in.KeyringPK) != nil || in.CodeChallengeMethod != "S256" || !validPKCEChallenge(in.CodeChallenge) {
@@ -251,7 +258,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			DevicePublicKey string `json:"device_public_key"`
 			LabelCiphertext string `json:"label_ciphertext"`
 		}
-		if !decodeNativeJSON(w, r, &in) {
+		if !decodeNativeJSON(w, r, &in, nativeExchangeBodyLimit) {
 			return
 		}
 		pub, pubErr := base64.StdEncoding.DecodeString(in.DevicePublicKey)

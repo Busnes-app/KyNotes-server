@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/sso"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
+	"github.com/Busnes-app/kynotes-server/internal/teamkeys"
 )
 
 const (
@@ -890,5 +891,61 @@ func TestConsumeKeyringSetupTx(t *testing.T) {
 	}
 	if err := spend(false); err != nil {
 		t.Fatalf("a write that needs no allowance: %v", err)
+	}
+}
+
+// An exchange with a post-quantum device identity and the largest permitted label (4,096 bytes) fits
+// the body limit; a body past it is refused before any work.
+func TestNativeExchangeAcceptsAPostQuantumIdentityAndMaxLabel(t *testing.T) {
+	f := nativeFixture(t)
+	_, pq, err := teamkeys.GeneratePQIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl := f.nativeBegin(t, "")
+	if fl.start.Code != 200 {
+		t.Fatal(fl.start.Body)
+	}
+	res := f.nativeFinish(t, fl, "alice", delivered(true), func(_, b map[string]any) {
+		b["device_public_key"] = base64.StdEncoding.EncodeToString(pq)
+		b["label_ciphertext"] = base64.StdEncoding.EncodeToString(make([]byte, 4096))
+	})
+	if res.Code != 200 {
+		t.Fatalf("post-quantum identity with a maximum label: %d %s", res.Code, res.Body)
+	}
+	fl = f.nativeBegin(t, "")
+	res = f.nativeFinish(t, fl, "bob", delivered(true), func(_, b map[string]any) {
+		b["label_ciphertext"] = strings.Repeat("A", nativeExchangeBodyLimit)
+	})
+	if res.Code != 400 {
+		t.Fatalf("an oversized body: %d %s", res.Code, res.Body)
+	}
+}
+
+// The table never grows past the cap plus its reserved headroom, even when every caller is under its
+// fair share and nothing is evictable.
+func TestNativeStartCapIsHard(t *testing.T) {
+	f := nativeFixture(t)
+	storage.SetNativeFlowMaxRowsForTest(20)
+	t.Cleanup(func() { storage.SetNativeFlowMaxRowsForTest(0) })
+	now := time.Now()
+	// Fresh rows (under the 60 s floor) from distinct prefixes: none can be evicted, none is over share.
+	admitted := 0
+	for i := 0; i < 40; i++ {
+		ip := fmt.Sprintf("198.51.%d.1", i)
+		err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, ip, now), now)
+		if err == nil {
+			admitted++
+		} else if err != storage.ErrNativeFlowQuota {
+			t.Fatal(err)
+		}
+	}
+	var total int
+	_ = f.db.QueryRow(`SELECT count(*) FROM sso_native_flows`).Scan(&total)
+	if total != 22 || admitted != 22 {
+		t.Fatalf("table holds %d (admitted %d), want the cap of 20 plus 2 headroom", total, admitted)
+	}
+	if res := f.nativeBegin(t, "192.0.2.200:1").start; res.Code != 429 {
+		t.Fatalf("a start past the hard bound: %d %s", res.Code, res.Body)
 	}
 }
