@@ -140,6 +140,7 @@ export async function keyringIdentity(kek: ky.CachedKek, scope: string[], deps: 
     // A legacy key is unsupported on a hosted account: a locked screen, never a passphrase fallback or an overwrite.
     if (live.wrapAlg !== KEYRING_WRAP || !live.wrappedPrivateKey) return { locked: "legacy_key" };
     try {
+      await loadPQ(); // a cached subkey skips the handoff, which is what loads the module otherwise
       const privateKey = await ky.openEnvelope(kek.kek, ctx, fromBase64(live.wrappedPrivateKey));
       const publicKey = identityPublic(privateKey);
       if (!sameBytes(publicKey, fromBase64(live.publicKey))) return { locked: "decrypt_failed" };

@@ -82,7 +82,7 @@ import { keepShareLabel } from "./shareLabels";
 import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
-import { names } from "./brand";
+import { CODE_NOTICE, names } from "./brand";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -284,6 +284,7 @@ function KeyringLocked({ reason, onLogout }: { reason: LockReason; onLogout: () 
   return (
     <AuthScreen tagline={`Unlock with your ${names.account}.`}>
       <div className="ky-auth-card">
+        <p role="note">{CODE_NOTICE}</p>
         <p role="alert">{failed ? "Sign-in could not start. Try again." : LOCKED_TEXT[reason]}</p>
         {reason !== "legacy_key" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
         <button type="button" className="ky-auth-link" onClick={onLogout}>Sign out</button>
@@ -3302,6 +3303,7 @@ function Workspace({
         </nav>
       </div>}
     >
+        {auth.hosted && <p className="conflict-banner" role="note">{CODE_NOTICE}</p>}
         {/* The page list and the editor stay mounted behind Settings, so an open page keeps its pending edits. */}
         <div className="notes-panes" hidden={!inWorkspace} data-phone-view={!selected && !queueMode ? undefined : !selectedNote || phoneList ? "list" : "page"}>
           <section id="page-navigation" className={`note-list${!selected && !queueMode ? " no-notebook" : ""}`} aria-busy={loadingContainer} aria-labelledby="page-navigation-title">

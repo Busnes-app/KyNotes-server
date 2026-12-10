@@ -51,19 +51,36 @@ const kyverifyHashes = (): Plugin => ({
   },
 });
 
+/**
+ * SRI on every tag the built index.html loads (Integrity-Policy blocks a script without it), and one
+ * script only: a dynamic import() would fetch a chunk with no integrity metadata, so the build is
+ * a single bundle (inlineDynamicImports). Hashes the files as written, after every other plugin.
+ */
+const integrityTags = (): Plugin => ({
+  name: "ky-integrity-tags",
+  apply: "build",
+  closeBundle() {
+    const page = join(outDir, "index.html");
+    const hashed = (tag: string, attr: string) => tag.replace(new RegExp(`${attr}="/([^"]+)"`), (whole, file: string) => `${whole} integrity="${sri(readFileSync(join(outDir, file)))}"`);
+    writeFileSync(page, readFileSync(page, "utf8")
+      .replace(/<script\b[^>]*\bsrc="\/[^"]+"[^>]*>/g, (tag) => hashed(tag, "src"))
+      .replace(/<link\b[^>]*\brel="(?:stylesheet|modulepreload)"[^>]*>/g, (tag) => hashed(tag, "href")));
+  },
+});
+
 export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, ".", "VITE_");
   // A build without the runtime files fails here; the dev server pins them when they exist.
   const pq = (name: string) => { try { return sri(readFileSync(`public/assets/pq/${name}`)); } catch (error) { if (command === "build") throw error; return undefined; } };
   const wasm = pq("pq.wasm"), exec = pq("wasm_exec.js");
   return {
-    plugins: [react(), staticBrand(), kyverifyHashes()],
+    plugins: [react(), staticBrand(), integrityTags(), kyverifyHashes()],
     define: { __PQ_ASSETS__: JSON.stringify(wasm && exec ? { wasm, exec } : null), __KY_BRAND__: JSON.stringify(profile) },
     resolve: { alias: suffix ? [{ find: /^(.*\/ky-ui\/brand(?:-build)?)\.json$/, replacement: `$1${suffix}.json` }] : [] },
-    // BlockNote's upstream locales/editor already produce ~620 KiB chunks; this
+    // One bundle (integrityTags): BlockNote and the locales sit in it, ~4.9 MB; this
     // measured budget keeps the existing warning actionable above that baseline.
     // The Krotri build is the hosted binary's web app (internal/web/embed_hosted.go).
-    build: { chunkSizeWarningLimit: 650, outDir: suffix ? "hosted/dist" : "dist" },
+    build: { chunkSizeWarningLimit: 5000, outDir: suffix ? "hosted/dist" : "dist", rollupOptions: { output: { inlineDynamicImports: true } } },
     server: {
       proxy: { "/api": env.VITE_API_PROXY_TARGET || "http://127.0.0.1:8080" },
     },

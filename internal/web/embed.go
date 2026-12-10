@@ -24,6 +24,10 @@ func Handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		if strings.HasSuffix(requested, ".html") {
+			// With the integrity attributes build-time Vite wrote into the page, no script can load unhashed.
+			w.Header().Set("Integrity-Policy", "blocked-destinations=(script)")
+		}
 		body, err := fs.ReadFile(files, requested)
 		if err != nil {
 			http.NotFound(w, r)
