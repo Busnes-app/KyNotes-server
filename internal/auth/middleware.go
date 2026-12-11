@@ -398,19 +398,31 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	return d, ""
 }
 
-// effectiveNativeHard enforces NativeDeviceHard even on native devices minted under the prior 90 d limit.
-func effectiveNativeHard(hard string, issuedAt int64) (time.Time, error) {
-	h, err := time.Parse(time.RFC3339, hard)
-	if err != nil {
-		return time.Time{}, err
+const legacyNativeDeviceIdle = 30 * 24 * time.Hour
+
+// effectiveNativeLimits parses stored RFC3339 native device limits and enforces the hosted 14 d
+// idle / 30 d hard ceiling even on devices minted under the prior 30 d / 90 d limits.
+func effectiveNativeLimits(expiresRaw, hardRaw string, issuedAt int64) (expires, hard time.Time, ok bool) {
+	e, err1 := time.Parse(time.RFC3339, expiresRaw)
+	h, err2 := time.Parse(time.RFC3339, hardRaw)
+	if err1 != nil || err2 != nil {
+		return time.Time{}, time.Time{}, false
 	}
 	if issuedAt > 0 {
 		issued := time.Unix(issuedAt, 0).UTC()
 		if h.After(issued.Add(NativeDeviceHard + SSOMaxPendingLoginLifetime)) {
+			// Legacy 30 d / 90 d device: re-derive idle expiry from the implied last-activity time
+			// under the old 30 d idle window before authenticating.
+			if legacyIdle := e.Add(-legacyNativeDeviceIdle).Add(NativeDeviceIdle); legacyIdle.Before(e) {
+				e = legacyIdle
+			}
 			h = issued.Add(NativeDeviceHard)
 		}
 	}
-	return h, nil
+	if e.After(h) {
+		e = h
+	}
+	return e, h, true
 }
 
 // nativeDeviceState is the verified-secret verdict on a native device: "" live, CodeDeviceRevoked
@@ -427,9 +439,8 @@ func nativeDeviceState(status, revoked, expires, hard string, issuedAt int64, no
 	if status != "active" {
 		return CodeDeviceRevoked
 	}
-	e, err1 := time.Parse(time.RFC3339, expires)
-	h, err2 := effectiveNativeHard(hard, issuedAt)
-	if err1 != nil || err2 != nil || !now.Before(e) || !now.Before(h) {
+	e, h, ok := effectiveNativeLimits(expires, hard, issuedAt)
+	if !ok || !now.Before(e) || !now.Before(h) {
 		return CodeSessionExpired
 	}
 	return ""
@@ -438,10 +449,10 @@ func nativeDeviceState(status, revoked, expires, hard string, issuedAt int64, no
 // renewNativeDevice pushes the idle limit out, capped by the hard one, when it moves at least
 // NativeDeviceRenewEvery (or tightens pre-upgrade limits). A failed renewal only means the next use tries again.
 func renewNativeDevice(db *sql.DB, id, expires, hard string, issuedAt int64, now time.Time) {
-	e, err1 := time.Parse(time.RFC3339, expires)
+	storedE, err1 := time.Parse(time.RFC3339, expires)
 	storedH, err2 := time.Parse(time.RFC3339, hard)
-	h, err3 := effectiveNativeHard(hard, issuedAt)
-	if err1 != nil || err2 != nil || err3 != nil {
+	e, h, ok := effectiveNativeLimits(expires, hard, issuedAt)
+	if err1 != nil || err2 != nil || !ok {
 		return
 	}
 	next := now.Add(NativeDeviceIdle)
@@ -449,7 +460,7 @@ func renewNativeDevice(db *sql.DB, id, expires, hard string, issuedAt int64, now
 		next = h
 	}
 	tightenHard := storedH.After(h)
-	if tightenHard || e.After(next) || next.Sub(e) >= NativeDeviceRenewEvery {
+	if tightenHard || storedE.Sub(next) >= NativeDeviceRenewEvery || next.Sub(e) >= NativeDeviceRenewEvery {
 		if tightenHard {
 			_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET expires_at=?,hard_expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`, next.UTC().Format(time.RFC3339), h.UTC().Format(time.RFC3339), id, expires, hard)
 			return

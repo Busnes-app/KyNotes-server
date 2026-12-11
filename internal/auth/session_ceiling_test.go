@@ -278,6 +278,128 @@ func TestMultiModeCapsPreUpgradeSessions(t *testing.T) {
 	}
 }
 
+func TestPreUpgradeSessionRejectedAfterEightIdleHours(t *testing.T) {
+	db, closeDB := openCeilingFixture(t, true)
+	defer closeDB()
+	seedCeilingUser(t, db, "usr_leg_web", "legweb", KindEveryday, "org_cust", "https://id.test", "sub-leg-web")
+
+	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	w := httptest.NewRecorder()
+	s, err := MintSession(db, w, "usr_leg_web", true, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-upgrade multi-tenant session: 24 h idle / 7 d hard, unused since base.
+	if _, err := db.Exec(`UPDATE sessions SET created_at=?,expires_at=?,hard_expires_at=? WHERE id=?`,
+		base.Format(time.RFC3339), base.Add(24*time.Hour).Format(time.RFC3339), base.Add(7*24*time.Hour).Format(time.RFC3339), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	r := reqWithCookies(w.Result().Cookies())
+
+	// First use at 9 idle hours (and exact 8 h boundary) must be rejected without renewing.
+	if _, err := ResolveSession(db, r, base.Add(9*time.Hour)); err == nil {
+		t.Fatal("pre-upgrade session accepted after 9 idle hours")
+	}
+	if _, err := CheckSession(db, r, base.Add(8*time.Hour)); err == nil {
+		t.Fatal("pre-upgrade session accepted at exact 8h idle boundary")
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := RecheckSessionTx(tx, s, base.Add(9*time.Hour)); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("RecheckSessionTx at 9 idle hours=%v, want ErrSessionInvalid", err)
+	}
+	_ = tx.Rollback()
+
+	// Previously active at +4h under the old 24 h idle rule (expires_at = +28h): rejected at +13h (9h idle), admitted at +11h (7h idle).
+	if _, err := db.Exec(`UPDATE sessions SET expires_at=?,hard_expires_at=? WHERE id=?`,
+		base.Add(28*time.Hour).Format(time.RFC3339), base.Add(7*24*time.Hour).Format(time.RFC3339), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckSession(db, r, base.Add(13*time.Hour)); err == nil {
+		t.Fatal("pre-upgrade session active at +4h accepted after 9 idle hours (+13h)")
+	}
+	got, err := ResolveSession(db, r, base.Add(11*time.Hour))
+	if err != nil {
+		t.Fatalf("pre-upgrade session active at +4h refused after 7 idle hours (+11h): %v", err)
+	}
+	if !got.ExpiresAt.Equal(base.Add(19*time.Hour)) || !got.HardExpiresAt.Equal(base.Add(24*time.Hour)) {
+		t.Fatalf("tightened limits: exp=%v hard=%v, want +19h / +24h", got.ExpiresAt, got.HardExpiresAt)
+	}
+}
+
+func TestPreUpgradeNativeDeviceRejectedAfterFourteenIdleDays(t *testing.T) {
+	db, closeDB := openCeilingFixture(t, true)
+	defer closeDB()
+	seedCeilingUser(t, db, "usr_leg_nat", "legnat", KindEveryday, "org_cust", "https://id.test", "sub-leg-nat")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	identity := SSOIdentity{
+		Issuer:             "https://id.test",
+		ClientID:           "kynotes",
+		Subject:            "sub-leg-nat",
+		SessionID:          "sid-leg-nat",
+		IssuedAt:           now,
+		LoginExpires:       now.Add(5 * time.Minute),
+		FixedConfiguration: true,
+	}
+	devID, secret, err := MintNativeDevice(context.Background(), db, "usr_leg_nat", identity, NativeDevice{
+		PublicKey:   "pk-leg",
+		Fingerprint: "fp-leg-nat",
+		Platform:    "android",
+		Label:       []byte{},
+	}, "req-leg-nat", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-upgrade native device: 30 d idle / 90 d hard, unused since now.
+	if _, err := db.Exec(`UPDATE devices SET sso_issued_at=?,expires_at=?,hard_expires_at=? WHERE id=?`,
+		now.Unix(), now.Add(30*24*time.Hour).Format(time.RFC3339), now.Add(90*24*time.Hour).Format(time.RFC3339), devID); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Kynotes-Device-Id", devID)
+	req.Header.Set("X-Kynotes-Device-Secret", secret)
+
+	// First use at 15 idle days (and exact 14 d boundary) must return session_expired without renewing.
+	if _, code := lookupDevice(db, req, now.Add(15*24*time.Hour), true); code != CodeSessionExpired {
+		t.Fatalf("pre-upgrade native at 15 idle days: %q, want %q", code, CodeSessionExpired)
+	}
+	if _, code := lookupDevice(db, req, now.Add(14*24*time.Hour), false); code != CodeSessionExpired {
+		t.Fatalf("pre-upgrade native at exact 14d idle boundary: %q, want %q", code, CodeSessionExpired)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := RecheckNativeDeviceTx(tx, Device{ID: devID, UserID: "usr_leg_nat", Native: true}, now.Add(15*24*time.Hour)); !errors.Is(err, ErrDeviceExpired) {
+		t.Fatalf("RecheckNativeDeviceTx at 15 idle days=%v, want ErrDeviceExpired", err)
+	}
+	_ = tx.Rollback()
+
+	// Previously active at +10d under the old 30 d idle rule (expires_at = +40d): rejected at +25d (15d idle), admitted at +23d (13d idle).
+	if _, err := db.Exec(`UPDATE devices SET expires_at=?,hard_expires_at=? WHERE id=?`,
+		now.Add(40*24*time.Hour).Format(time.RFC3339), now.Add(90*24*time.Hour).Format(time.RFC3339), devID); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := lookupDevice(db, req, now.Add(25*24*time.Hour), false); code != CodeSessionExpired {
+		t.Fatalf("pre-upgrade native active at +10d at +25d: %q, want %q", code, CodeSessionExpired)
+	}
+	if _, code := lookupDevice(db, req, now.Add(23*24*time.Hour), true); code != "" {
+		t.Fatalf("pre-upgrade native active at +10d refused at +23d: %q", code)
+	}
+	var expRaw, hardRaw string
+	if err := db.QueryRow(`SELECT expires_at,hard_expires_at FROM devices WHERE id=?`, devID).Scan(&expRaw, &hardRaw); err != nil {
+		t.Fatal(err)
+	}
+	if expRaw != now.Add(30*24*time.Hour).Format(time.RFC3339) || hardRaw != now.Add(30*24*time.Hour).Format(time.RFC3339) {
+		t.Fatalf("pre-upgrade native not tightened to 30d hard: exp=%s hard=%s", expRaw, hardRaw)
+	}
+}
+
 func TestSingleTenantSessionLifetimesUnchanged(t *testing.T) {
 	db, closeDB := openCeilingFixture(t, false)
 	defer closeDB()
@@ -467,6 +589,17 @@ func TestMultiModeUnboundQRDeviceCannotBypassExpiry(t *testing.T) {
 	reqBound := httptest.NewRequest(http.MethodGet, "/", nil)
 	reqBound.Header.Set("X-Kynotes-Device-Id", "dev_bound")
 	reqBound.Header.Set("X-Kynotes-Device-Secret", secret)
+	// Untouched pre-upgrade parent (expires +24h, hard +7d) expires at +8h idle.
+	if _, ok := CheckDevice(db, reqBound, now.Add(7*time.Hour)); !ok {
+		t.Fatal("session-bound QR device refused within legacy 8h idle")
+	}
+	if _, ok := CheckDevice(db, reqBound, now.Add(9*time.Hour)); ok {
+		t.Fatal("session-bound QR device survived past legacy 8h idle")
+	}
+	// Active pre-upgrade parent (last active at +16h -> expires +40h, hard +7d) caps at +24h hard.
+	if _, err := db.Exec(`UPDATE sessions SET expires_at=? WHERE id=?`, now.Add(40*time.Hour).Format(time.RFC3339), s.ID); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := CheckDevice(db, reqBound, now.Add(23*time.Hour)); !ok {
 		t.Fatal("session-bound QR device refused within 24h")
 	}

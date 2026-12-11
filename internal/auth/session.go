@@ -72,7 +72,15 @@ func sessionBounds(createdRaw, expiresRaw, hardRaw string, exportOnly, multi boo
 		if err1 != nil {
 			return time.Time{}, time.Time{}, time.Time{}, false
 		}
-		_, maxHard := sessionLimits(true, exportOnly)
+		idle, maxHard := sessionLimits(true, exportOnly)
+		if !exportOnly && hard.After(created.Add(MultiSessionHard)) {
+			// Legacy (pre-upgrade) multi-tenant session: stored hard_expires_at exceeds 24 h
+			// (old 7 d hard) and stored expires_at reflects the old 24 h idle window. Re-derive
+			// idle expiry from that implied last-activity time before authenticating.
+			if legacyIdle := expires.Add(-SingleSessionIdle).Add(idle); legacyIdle.Before(expires) {
+				expires = legacyIdle
+			}
+		}
 		if capAt := created.Add(maxHard); capAt.Before(hard) {
 			hard = capAt
 		}
@@ -267,7 +275,7 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	}
 	if renew {
 		tightenHard := storedHard.After(effectiveHard)
-		if tightenHard || storedExpires.After(newExpiry) || newExpiry.Sub(s.ExpiresAt) >= sessionRenewGranularity {
+		if tightenHard || storedExpires.Sub(newExpiry) >= sessionRenewGranularity || newExpiry.Sub(s.ExpiresAt) >= sessionRenewGranularity {
 			var e error
 			if tightenHard {
 				_, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=?,hard_expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), effectiveHard.UTC().Format(time.RFC3339), s.ID)
