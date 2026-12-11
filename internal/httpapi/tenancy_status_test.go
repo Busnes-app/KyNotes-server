@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/orgsync"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 	"github.com/Busnes-app/kynotes-server/internal/webpush"
@@ -30,6 +31,10 @@ func TestStoppedOrgIsRefusedOnEveryCredential(t *testing.T) {
 	p.deviceID, p.deviceSecret, code = p.register(t, p.mintToken(t), bytes.Repeat([]byte{1}, 32))
 	if code != http.StatusOK {
 		t.Fatalf("register=%d", code)
+	}
+	if _, err := p.db.Exec(`UPDATE devices SET sso_issuer='https://idp',expires_at=?,hard_expires_at=? WHERE id=?`,
+		time.Now().UTC().Add(auth.NativeDeviceIdle).Format(time.RFC3339), time.Now().UTC().Add(auth.NativeDeviceHard).Format(time.RFC3339), p.deviceID); err != nil {
+		t.Fatal(err)
 	}
 	expires := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 	_, sealedBody := status(t, p.do(t, http.MethodPost, "/api/v1/share-links", []byte(`{"ciphertext":"`+base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))+`","expiresAt":"`+expires+`"}`), true, false))
@@ -116,14 +121,18 @@ func TestStoppedOrgsRemindersWait(t *testing.T) {
 }
 
 // Through the org poll: a suspension ends the org's sessions, so a device paired from an SSO
-// session (bound to it, as every SSO-derived device is) must be linked again after the resume,
-// while a device paired from a password session works again with no re-linking.
+// session (bound to it, as every QR SSO-derived device is) must be linked again after the resume,
+// while a native SSO device (its own 14 d / 30 d credential) works again with no re-linking.
 func TestSuspendAndResumeThroughThePoll(t *testing.T) {
 	p := newPairClient(t, strings.Repeat("p", 32))
 	var code int
 	p.deviceID, p.deviceSecret, code = p.register(t, p.mintToken(t), bytes.Repeat([]byte{1}, 32))
 	if code != http.StatusOK {
 		t.Fatalf("register=%d", code)
+	}
+	if _, err := p.db.Exec(`UPDATE devices SET sso_issuer='https://idp',expires_at=?,hard_expires_at=? WHERE id=?`,
+		time.Now().UTC().Add(auth.NativeDeviceIdle).Format(time.RFC3339), time.Now().UTC().Add(auth.NativeDeviceHard).Format(time.RFC3339), p.deviceID); err != nil {
+		t.Fatal(err)
 	}
 	ssoDevice := *p
 	ssoDevice.deviceID, ssoDevice.deviceSecret, code = p.register(t, p.mintToken(t), bytes.Repeat([]byte{2}, 32))

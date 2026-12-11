@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/ids"
@@ -17,6 +18,84 @@ import (
 
 const sessionCookie = "kynotes_session"
 const csrfCookie = "csrf_token"
+
+const (
+	// Single-tenant web session limits (unchanged for self-hosted installs).
+	SingleSessionIdle = 24 * time.Hour
+	SingleSessionHard = 7 * 24 * time.Hour
+
+	// Hosted multi-tenant web session ceiling: 8 h sliding idle / 24 h absolute; export-only 1 h absolute.
+	MultiSessionIdle      = 8 * time.Hour
+	MultiSessionHard      = 24 * time.Hour
+	ExportOnlySessionHard = time.Hour
+
+	sessionRenewGranularity = 5 * time.Minute
+)
+
+func isMultiMode(q interface {
+	QueryRow(string, ...any) *sql.Row
+}) (bool, error) {
+	t, err := storage.TenancyOf(q)
+	if err != nil {
+		return false, err
+	}
+	return t.Multi() || os.Getenv("KYNOTES_TENANCY") == "multi", nil
+}
+
+func sessionLimits(multi, exportOnly bool) (idle, hard time.Duration) {
+	if !multi {
+		return SingleSessionIdle, SingleSessionHard
+	}
+	if exportOnly {
+		return ExportOnlySessionHard, ExportOnlySessionHard
+	}
+	return MultiSessionIdle, MultiSessionHard
+}
+
+// SessionCookieMaxAge returns the cookie Max-Age in seconds for the tenancy mode and session kind.
+func SessionCookieMaxAge(multi, exportOnly bool) int {
+	_, hard := sessionLimits(multi, exportOnly)
+	return int(hard / time.Second)
+}
+
+// sessionBounds parses stored RFC3339 session limits and enforces the multi-tenant ceiling even for
+// sessions minted before this change.
+func sessionBounds(createdRaw, expiresRaw, hardRaw string, exportOnly, multi bool) (created, expires, hard time.Time, ok bool) {
+	var err1, err2, err3 error
+	created, err1 = time.Parse(time.RFC3339, createdRaw)
+	expires, err2 = time.Parse(time.RFC3339, expiresRaw)
+	hard, err3 = time.Parse(time.RFC3339, hardRaw)
+	if err2 != nil || err3 != nil {
+		return time.Time{}, time.Time{}, time.Time{}, false
+	}
+	if multi {
+		if err1 != nil {
+			return time.Time{}, time.Time{}, time.Time{}, false
+		}
+		idle, maxHard := sessionLimits(true, exportOnly)
+		if !exportOnly && hard.After(created.Add(MultiSessionHard)) {
+			// Legacy (pre-upgrade) multi-tenant session: stored hard_expires_at exceeds 24 h
+			// (old 7 d hard) and stored expires_at reflects the old 24 h idle window. Re-derive
+			// idle expiry from that implied last-activity time before authenticating.
+			if legacyIdle := expires.Add(-SingleSessionIdle).Add(idle); legacyIdle.Before(expires) {
+				expires = legacyIdle
+			}
+		}
+		if capAt := created.Add(maxHard); capAt.Before(hard) {
+			hard = capAt
+		}
+		if expires.After(hard) {
+			expires = hard
+		}
+	}
+	return created, expires, hard, true
+}
+
+// SessionLive reports whether stored session timestamps are valid and live at now under the tenancy mode.
+func SessionLive(createdRaw, expiresRaw, hardRaw string, exportOnly, multi bool, now time.Time) bool {
+	_, expires, hard, ok := sessionBounds(createdRaw, expiresRaw, hardRaw, exportOnly, multi)
+	return ok && now.Before(expires) && now.Before(hard)
+}
 
 type Session struct {
 	ID, UserID, OrgID, CSRF             string
@@ -39,9 +118,14 @@ type sessionCredentials struct {
 	token     string
 	tokenHash string
 	csrfHash  string
+	maxAge    int
 }
 
 func prepareSession(userID string, now time.Time) (sessionCredentials, error) {
+	return prepareSessionWithLimits(userID, now, false, false)
+}
+
+func prepareSessionWithLimits(userID string, now time.Time, multi, exportOnly bool) (sessionCredentials, error) {
 	id, err := ids.Mint("ses")
 	if err != nil {
 		return sessionCredentials{}, err
@@ -54,18 +138,36 @@ func prepareSession(userID string, now time.Time) (sessionCredentials, error) {
 	hash := sha256.Sum256(token)
 	csrf := CSRFToken(raw) // bound to this session; CheckCSRF recomputes it from the cookie
 	csrfHash := sha256.Sum256([]byte(csrf))
-	s := Session{ID: id, UserID: userID, CSRF: csrf, CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour), HardExpiresAt: now.Add(7 * 24 * time.Hour)}
-	return sessionCredentials{session: s, token: raw, tokenHash: hex.EncodeToString(hash[:]), csrfHash: hex.EncodeToString(csrfHash[:])}, nil
+	idle, hard := sessionLimits(multi, exportOnly)
+	s := Session{ID: id, UserID: userID, CSRF: csrf, CreatedAt: now, ExpiresAt: now.Add(idle), HardExpiresAt: now.Add(hard), ExportOnly: exportOnly}
+	return sessionCredentials{session: s, token: raw, tokenHash: hex.EncodeToString(hash[:]), csrfHash: hex.EncodeToString(csrfHash[:]), maxAge: int(hard / time.Second)}, nil
+}
+
+func (c *sessionCredentials) applyLimits(now time.Time, multi, exportOnly bool) {
+	idle, hard := sessionLimits(multi, exportOnly)
+	c.session.CreatedAt = now
+	c.session.ExpiresAt = now.Add(idle)
+	c.session.HardExpiresAt = now.Add(hard)
+	c.session.ExportOnly = exportOnly
+	c.maxAge = int(hard / time.Second)
 }
 
 func (c sessionCredentials) setCookies(w http.ResponseWriter, insecure bool) {
 	secure := !insecure
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: c.token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 60 * 60})
-	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: c.session.CSRF, Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 60 * 60})
+	maxAge := c.maxAge
+	if maxAge <= 0 {
+		maxAge = int(SingleSessionHard / time.Second)
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: c.token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
+	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: c.session.CSRF, Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
 }
 
 func MintSession(db *sql.DB, w http.ResponseWriter, userID string, insecure bool, now time.Time) (Session, error) {
-	c, err := prepareSession(userID, now)
+	multi, err := isMultiMode(db)
+	if err != nil {
+		return Session{}, err
+	}
+	c, err := prepareSessionWithLimits(userID, now, multi, false)
 	if err != nil {
 		return Session{}, err
 	}
@@ -93,6 +195,11 @@ func MintPasswordSession(db *sql.DB, w http.ResponseWriter, userID, passwordHash
 		return Session{}, err
 	}
 	defer tx.Rollback()
+	multi, err := isMultiMode(tx)
+	if err != nil {
+		return Session{}, err
+	}
+	c.applyLimits(now, multi, false)
 	s := c.session
 	result, err := tx.Exec(`INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM users WHERE id=? AND status='active' AND auth_secret_hash=?)`, s.ID, userID, c.tokenHash, c.csrfHash, s.CreatedAt.UTC().Format(time.RFC3339), s.ExpiresAt.UTC().Format(time.RFC3339), s.HardExpiresAt.UTC().Format(time.RFC3339), userID, passwordHash)
 	if err != nil {
@@ -139,31 +246,45 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	}
 	h := sha256.Sum256(raw)
 	var s Session
-	var created, expires, hard, revoked, status, stepup string
+	var created, expires, hard, revoked, status, stepup, mode string
 	var adminKnown, exportOnly int
-	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly, &s.OrgID)
+	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single') FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly, &s.OrgID, &mode)
 	if err != nil || revoked != "" || status != "active" {
 		return Session{}, errors.New("unauthenticated")
 	}
 	s.PasswordChangeRequired = adminKnown != 0 && s.SSOIssuer == ""
 	s.ExportOnly = exportOnly == 1
-	s.CreatedAt, _ = time.Parse(time.RFC3339, created)
-	s.ExpiresAt, _ = time.Parse(time.RFC3339, expires)
-	s.HardExpiresAt, _ = time.Parse(time.RFC3339, hard)
+	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
+	storedExpires, _ := time.Parse(time.RFC3339, expires)
+	storedHard, _ := time.Parse(time.RFC3339, hard)
+	createdAt, effectiveExpires, effectiveHard, ok := sessionBounds(created, expires, hard, s.ExportOnly, multi)
+	if !ok || !now.Before(effectiveExpires) || !now.Before(effectiveHard) {
+		return Session{}, errors.New("unauthenticated")
+	}
+	s.CreatedAt = createdAt
+	s.ExpiresAt = effectiveExpires
+	s.HardExpiresAt = effectiveHard
 	s.stepUpRaw = stepup
 	if stepup != "" {
 		s.StepUpAt, _ = time.Parse(time.RFC3339, stepup)
 	}
-	if now.After(s.ExpiresAt) || now.After(s.HardExpiresAt) {
-		return Session{}, errors.New("unauthenticated")
+	idle, _ := sessionLimits(multi, s.ExportOnly)
+	newExpiry := now.Add(idle)
+	if newExpiry.After(effectiveHard) {
+		newExpiry = effectiveHard
 	}
-	newExpiry := now.Add(24 * time.Hour)
-	if newExpiry.After(s.HardExpiresAt) {
-		newExpiry = s.HardExpiresAt
-	}
-	if renew && newExpiry.Sub(s.ExpiresAt) >= 5*time.Minute {
-		if _, e := db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), s.ID); e == nil {
-			s.ExpiresAt = newExpiry
+	if renew {
+		tightenHard := storedHard.After(effectiveHard)
+		if tightenHard || storedExpires.Sub(newExpiry) >= sessionRenewGranularity || newExpiry.Sub(s.ExpiresAt) >= sessionRenewGranularity {
+			var e error
+			if tightenHard {
+				_, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=?,hard_expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), effectiveHard.UTC().Format(time.RFC3339), s.ID)
+			} else {
+				_, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), s.ID)
+			}
+			if e == nil {
+				s.ExpiresAt = newExpiry
+			}
 		}
 	}
 	return s, nil

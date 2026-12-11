@@ -319,15 +319,24 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 				return errors.New("expired pairing token")
 			}
 			now = currentTime.Format(time.RFC3339)
+			tenancy, err := storage.TenancyOf(tx)
+			if err != nil {
+				return err
+			}
+			multi := hostedClient(tenancy)
 			var subject string
 			if err := tx.QueryRow(`SELECT sso_subject FROM users WHERE id=? AND status='active'`, userID).Scan(&subject); err != nil {
 				return err
 			}
 			originSession := ""
 			if claim.SessionID != "" {
-				var issuer string
-				if err := tx.QueryRow(`SELECT sso_issuer FROM sessions WHERE id=? AND user_id=? AND revoked_at='' AND expires_at>? AND hard_expires_at>?`, claim.SessionID, userID, now, now).Scan(&issuer); err != nil {
+				var issuer, sCreated, sExpires, sHard string
+				var sExportOnly int
+				if err := tx.QueryRow(`SELECT sso_issuer,created_at,expires_at,hard_expires_at,export_only FROM sessions WHERE id=? AND user_id=? AND revoked_at=''`, claim.SessionID, userID).Scan(&issuer, &sCreated, &sExpires, &sHard, &sExportOnly); err != nil {
 					return err
+				}
+				if !auth.SessionLive(sCreated, sExpires, sHard, sExportOnly == 1, multi, currentTime) {
+					return errors.New("expired authorizing session")
 				}
 				if issuer != "" {
 					originSession = claim.SessionID
@@ -336,13 +345,16 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 				// Pre-upgrade tokens cannot prove whether their authorizing SSO login ended.
 				return errors.New("unbound SSO pairing token")
 			}
+			if multi && originSession == "" {
+				return errors.New("unbound device pairing is refused in multi-tenant mode")
+			}
 			if _, e := tx.Exec(`INSERT INTO pairing_nonces(nonce,purpose,user_id,used_at,expires_at) VALUES(?,?,?,?,?)`, hex.EncodeToString(nonceHash[:]), claim.Purpose, userID, now, time.Unix(claim.Exp, 0).UTC().Format(time.RFC3339)); e != nil {
 				return e
 			}
 			var existing string
 			if scanErr := tx.QueryRow(`SELECT id FROM devices WHERE user_id=? AND fingerprint=? AND platform<>'identity'`, userID, hex.EncodeToString(fp[:])).Scan(&existing); scanErr == nil {
 				deviceID = existing
-				_, e = tx.Exec(`UPDATE devices SET public_key=?,secret_hash=?,label_ciphertext=?,platform=?,revoked_at='',sso_session_id=? WHERE id=?`, in.PublicKey, "sha256:"+hex.EncodeToString(sh[:]), label, in.Platform, originSession, existing)
+				_, e = tx.Exec(`UPDATE devices SET public_key=?,secret_hash=?,label_ciphertext=?,platform=?,revoked_at='',sso_session_id=?,sso_issuer='',sso_client_id='',sso_subject='',sso_sid='',sso_issued_at=0,expires_at='',hard_expires_at='' WHERE id=?`, in.PublicKey, "sha256:"+hex.EncodeToString(sh[:]), label, in.Platform, originSession, existing)
 				return e
 			}
 			_, e = tx.Exec(`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,label_ciphertext,platform,created_at,sso_session_id) VALUES(?,?,?,?,?,?,?,?,?)`, deviceID, userID, in.PublicKey, hex.EncodeToString(fp[:]), "sha256:"+hex.EncodeToString(sh[:]), label, in.Platform, now, originSession)

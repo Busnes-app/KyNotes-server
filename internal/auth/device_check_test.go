@@ -37,9 +37,15 @@ func TestCheckDeviceDoesNotReserveSharedLockout(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,'h','s',1,'now','now')`, userID, "checkdev"); err != nil {
 		t.Fatal(err)
 	}
+	now := time.Now().UTC()
 	sum := sha256.Sum256([]byte(secret))
 	hash := "sha256:" + hex.EncodeToString(sum[:])
-	if _, err := db.Exec(`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at) VALUES(?,?,'k','fp',?,'android','now')`,
+	if storage.OnPostgresTest() {
+		if _, err := db.Exec(`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at,sso_issuer,expires_at,hard_expires_at) VALUES(?,?,'k','fp',?,'android','now','https://idp',?,?)`,
+			deviceID, userID, hash, now.Add(NativeDeviceIdle).Format(time.RFC3339), now.Add(NativeDeviceHard).Format(time.RFC3339)); err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := db.Exec(`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at) VALUES(?,?,'k','fp',?,'android','now')`,
 		deviceID, userID, hash); err != nil {
 		t.Fatal(err)
 	}
@@ -51,8 +57,6 @@ func TestCheckDeviceDoesNotReserveSharedLockout(t *testing.T) {
 		r.RemoteAddr = "198.51.100.42:5555"
 		return r
 	}
-
-	now := time.Now().UTC()
 	// 12 intake-only CheckDevice calls (exceeding the 10-failure lockout limit) must leave zero strikes.
 	for i := range 12 {
 		d, ok := CheckDevice(db, reqWith(secret), now)

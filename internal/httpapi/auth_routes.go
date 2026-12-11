@@ -322,7 +322,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		if hostedClient(tenancy) {
 			user["tenancy"] = "multi"
 		}
-		auth.RefreshCSRFCookie(w, r, cfg.Server.DevInsecureCookies)
+		auth.RefreshCSRFCookieFor(w, r, cfg.Server.DevInsecureCookies, hostedClient(tenancy), s.ExportOnly)
 		// The About window's version badge: signed-in callers only.
 		out := map[string]any{"version": appversion.String(), "sso": s.SSOIssuer != "", "user": user, "passwordChangeRequired": s.PasswordChangeRequired, "expiresAt": s.ExpiresAt.UTC().Format(time.RFC3339), "hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339)}
 		// Hosted member: the coordinates a cached app key is scoped to. A wrong answer only drops the cache.

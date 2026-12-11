@@ -40,13 +40,13 @@ func TestRenewNativeDeviceLosesToAConcurrentReSignIn(t *testing.T) {
 	if _, err := db.Exec(`UPDATE devices SET expires_at=?,hard_expires_at=? WHERE id='dev_renew'`, freshIdle, freshHard); err != nil {
 		t.Fatal(err)
 	}
-	renewNativeDevice(db, "dev_renew", oldIdle, oldHard, now.Add(90*time.Minute))
+	renewNativeDevice(db, "dev_renew", oldIdle, oldHard, 0, now.Add(90*time.Minute))
 	var idle, hard string
 	if err := db.QueryRow(`SELECT expires_at,hard_expires_at FROM devices WHERE id='dev_renew'`).Scan(&idle, &hard); err != nil || idle != freshIdle || hard != freshHard {
 		t.Fatalf("stale renewal overwrote the re-sign-in: %q %q (%v)", idle, hard, err)
 	}
 	// With the limits it read, the renewal still lands.
-	renewNativeDevice(db, "dev_renew", freshIdle, freshHard, now.Add(NativeDeviceIdle))
+	renewNativeDevice(db, "dev_renew", freshIdle, freshHard, 0, now.Add(NativeDeviceIdle))
 	if err := db.QueryRow(`SELECT expires_at FROM devices WHERE id='dev_renew'`).Scan(&idle); err != nil || idle == freshIdle {
 		t.Fatalf("renewal with current limits did not apply: %q (%v)", idle, err)
 	}
