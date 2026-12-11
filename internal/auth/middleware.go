@@ -418,7 +418,7 @@ func renewNativeDevice(db *sql.DB, id, expires, hard string, now time.Time) {
 		next = h
 	}
 	if next.Sub(e) >= NativeDeviceRenewEvery {
-		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET expires_at=? WHERE id=? AND revoked_at=''`, next.UTC().Format(time.RFC3339), id)
+		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`, next.UTC().Format(time.RFC3339), id, expires, hard)
 	}
 }
 
