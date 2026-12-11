@@ -30,6 +30,7 @@ const (
 	ExportOnlySessionHard = time.Hour
 
 	sessionRenewGranularity = 5 * time.Minute
+	sessionRenewMaxRetries  = 3
 )
 
 func isMultiMode(q interface {
@@ -267,8 +268,6 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	s.PasswordChangeRequired = adminKnown != 0 && s.SSOIssuer == ""
 	s.ExportOnly = exportOnly == 1
 	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
-	storedExpires, _ := time.Parse(time.RFC3339, expires)
-	storedHard, _ := time.Parse(time.RFC3339, hard)
 	createdAt, effectiveExpires, effectiveHard, ok := sessionBounds(created, expires, hard, s.ExportOnly, multi)
 	if !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
 		return Session{}, errors.New("unauthenticated")
@@ -280,34 +279,83 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	if stepup != "" {
 		s.StepUpAt, _ = time.Parse(time.RFC3339, stepup)
 	}
-	idle, _ := sessionLimits(multi, s.ExportOnly)
-	newExpiry := now.Add(idle)
-	if newExpiry.After(effectiveHard) {
-		newExpiry = effectiveHard
-	}
 	if renew {
-		tightenHard := storedHard.After(effectiveHard)
-		if tightenHard || storedExpires.Sub(newExpiry) >= sessionRenewGranularity || newExpiry.Sub(s.ExpiresAt) >= sessionRenewGranularity {
-			if beforeSessionRenew != nil {
-				beforeSessionRenew()
-			}
-			var (
-				res sql.Result
-				e   error
-			)
-			if tightenHard {
-				res, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=?,hard_expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`, newExpiry.UTC().Format(time.RFC3339), effectiveHard.UTC().Format(time.RFC3339), s.ID, expires, hard)
-			} else {
-				res, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`, newExpiry.UTC().Format(time.RFC3339), s.ID, expires, hard)
-			}
-			if e == nil {
-				if n, err := res.RowsAffected(); err == nil && n == 1 {
-					s.ExpiresAt = newExpiry
-				}
-			}
-		}
+		return renewSession(db, s, created, expires, hard, multi, now)
 	}
 	return s, nil
+}
+
+func renewSession(db *sql.DB, s Session, createdRaw, expiresRaw, hardRaw string, multi bool, now time.Time) (Session, error) {
+	idle, _ := sessionLimits(multi, s.ExportOnly)
+	desiredBase := now.UTC().Truncate(time.Second).Add(idle)
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			var revoked, status string
+			err := db.QueryRow(
+				`SELECT s.expires_at,s.hard_expires_at,s.revoked_at,u.status FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`,
+				s.ID,
+			).Scan(&expiresRaw, &hardRaw, &revoked, &status)
+			if err != nil || revoked != "" || status != "active" {
+				return Session{}, errors.New("unauthenticated")
+			}
+		}
+		storedExpires, err1 := time.Parse(time.RFC3339, expiresRaw)
+		storedHard, err2 := time.Parse(time.RFC3339, hardRaw)
+		_, effectiveExpires, effectiveHard, ok := sessionBounds(createdRaw, expiresRaw, hardRaw, s.ExportOnly, multi)
+		if err1 != nil || err2 != nil || !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
+			return Session{}, errors.New("unauthenticated")
+		}
+		s.ExpiresAt = effectiveExpires
+		s.HardExpiresAt = effectiveHard
+
+		desired := desiredBase
+		if desired.After(effectiveHard) {
+			desired = effectiveHard
+		}
+		target := effectiveExpires
+		if desired.After(target) {
+			target = desired
+		}
+		tightenHard := storedHard.After(effectiveHard)
+		tightenExpires := storedExpires.After(target)
+		if !tightenHard && !tightenExpires && target.Sub(effectiveExpires) < sessionRenewGranularity {
+			return s, nil
+		}
+		if attempt > sessionRenewMaxRetries {
+			return s, nil
+		}
+		if beforeSessionRenew != nil {
+			beforeSessionRenew()
+		}
+		var (
+			res sql.Result
+			e   error
+		)
+		if tightenHard {
+			res, e = db.ExecContext(
+				storage.AtomicWrite(context.Background()),
+				`UPDATE sessions SET expires_at=?,hard_expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`,
+				target.UTC().Format(time.RFC3339), effectiveHard.UTC().Format(time.RFC3339), s.ID, expiresRaw, hardRaw,
+			)
+		} else {
+			res, e = db.ExecContext(
+				storage.AtomicWrite(context.Background()),
+				`UPDATE sessions SET expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`,
+				target.UTC().Format(time.RFC3339), s.ID, expiresRaw, hardRaw,
+			)
+		}
+		if e != nil {
+			return s, nil
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return s, nil
+		}
+		if n == 1 {
+			s.ExpiresAt = target
+			return s, nil
+		}
+	}
 }
 
 func RevokeSession(db *sql.DB, s Session) error {
