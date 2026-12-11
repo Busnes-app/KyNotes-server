@@ -127,7 +127,27 @@ func loadIdentity(db interface {
 
 func IdentityRoutes(mux RouteMux, db *sql.DB) {
 	pqUpgradeRoutes(mux, db)
-	mux.Handle("GET /api/v1/me/identity", auth.RequireEveryday(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// A native device reads only a keyring/1 identity: its key sits under a 256-bit subkey no one can
+	// guess offline. Any other copy (a password one) is never sent to a device credential.
+	deviceIdentity := requireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d, _ := auth.DeviceFromContext(r)
+		identity, err := loadIdentity(db, d.UserID, false)
+		if err != nil {
+			WriteError(w, r, 500, "internal", "internal server error")
+			return
+		}
+		if identity == nil {
+			WriteError(w, r, 404, "not_found", "not found")
+			return
+		}
+		if identity["wrapAlg"] != keyringWrapAlg {
+			WriteError(w, r, 403, "legacy_key", "this key is not under your Krotri account")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, identity)
+	}))
+	getIdentity := auth.RequireEveryday(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
 		identity, err := loadIdentity(db, s.UserID, false)
 		if err != nil {
@@ -140,13 +160,28 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, identity)
-	})))
-	putIdentity := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if auth.CheckCSRF(r) != nil {
-			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
+	}))
+	mux.HandleFunc("GET /api/v1/me/identity", func(w http.ResponseWriter, r *http.Request) {
+		if auth.HasDeviceHeaders(r) {
+			deviceIdentity.ServeHTTP(w, r)
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		getIdentity.ServeHTTP(w, r)
+	})
+	putIdentity := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A native device (keyringFirstWrite admitted it only on its live allowance) sends no CSRF token and
+		// acts as an SSO credential: it can make only the insert-only keyring/1 first write.
+		device, isDevice := auth.DeviceFromContext(r)
+		var s auth.Session
+		if isDevice {
+			s = auth.Session{UserID: device.UserID, OrgID: device.OrgID, SSOIssuer: "device"}
+		} else {
+			if auth.CheckCSRF(r) != nil {
+				WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
+				return
+			}
+			s, _ = auth.SessionFromContext(r)
+		}
 		setup := r.Context().Value(keyringSetupKey{}) != nil
 		var in struct {
 			PublicKey         string `json:"publicKey"`
@@ -236,14 +271,22 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		var orgID string
 		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			// Recovery or a password change may have committed since the middleware ran.
-			if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
+			if isDevice {
+				if err := auth.RecheckNativeDeviceTx(tx, device, time.Now().UTC()); err != nil {
+					return err
+				}
+			} else if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
 				return err
 			}
 			if err := tx.QueryRow(`SELECT org_id FROM users WHERE id=?`, s.UserID).Scan(&orgID); err != nil {
 				return err
 			}
 			if in.WrapAlg == keyringWrapAlg {
-				if err := consumeKeyringSetupTx(tx, s.ID, setup, time.Now().UTC()); err != nil {
+				credential := s.ID
+				if isDevice {
+					credential = device.ID
+				}
+				if err := consumeKeyringSetupTx(tx, credential, isDevice, setup, time.Now().UTC()); err != nil {
 					return err
 				}
 			}
@@ -327,7 +370,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 			return storage.RecordAuditOutcomeTx(tx, s.UserID, "identity.create", "", deviceID, "success", "wrap="+in.WrapAlg+","+proof, RequestID(r))
 		})
 		if errors.Is(err, auth.ErrSessionInvalid) {
-			auth.WriteAuthError(w, "unauthenticated", "authentication required")
+			writeIdentityError(w, r, err)
 			return
 		}
 		if errors.Is(err, auth.ErrStepUpInvalid) || errors.Is(err, errKeyringAllowance) {
@@ -481,6 +524,10 @@ func writeIdentityError(w http.ResponseWriter, r *http.Request, err error) bool 
 	switch {
 	case err == nil:
 		return false
+	case errors.Is(err, auth.ErrDeviceRevoked):
+		auth.WriteAuthError(w, auth.CodeDeviceRevoked, "this device was signed out")
+	case errors.Is(err, auth.ErrDeviceExpired):
+		auth.WriteAuthError(w, auth.CodeSessionExpired, "sign in again")
 	case errors.Is(err, auth.ErrSessionInvalid):
 		auth.WriteAuthError(w, "unauthenticated", "authentication required")
 	case errors.Is(err, auth.ErrStepUpInvalid):

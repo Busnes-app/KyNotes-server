@@ -137,6 +137,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	isRequestSecure := func(r *http.Request) bool { return requestScheme(r, viaProxy(r)) == "https" }
 	registerSSOLogout(mux, db, ssoStore, cfg)
 	registerKeyringBinding(mux, db)
+	registerNativeKeyring(mux, db, cfg, ssoStore, poller)
 	domains := &signInDomains{override: strings.TrimSpace(os.Getenv("KYNOTES_SSO_EMAIL_DOMAINS"))}
 	loopKey := ssoLoopKey(cfg.Secrets.PairingSecret)
 	mux.Handle("POST /api/v1/auth/sign-in-route", singleModeOnly(db, signInRoute(ssoStore, domains)))
@@ -515,87 +516,8 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			return
 		}
 
-		var userID, userStatus, kind, userOrg string
-		// 1. Try finding user by sso_subject
-		err = db.QueryRow(`SELECT id, status, account_kind, org_id FROM users WHERE sso_subject=? AND sso_issuer=?`, claims.Subject, settings.IssuerURL).Scan(&userID, &userStatus, &kind, &userOrg)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			WriteError(w, r, 500, "internal", "account lookup failed")
-			return
-		}
-		// A known subject keeps its org; a token naming another is refused and changes nothing.
-		if tenancy.Multi() && userID != "" && userOrg != claims.OrgID {
-			recordAuditOutcome(db, userID, "auth.sso_refused", "", claims.Subject, "denied", "reason=org_mismatch", RequestID(r))
-			WriteError(w, r, http.StatusForbidden, "org_mismatch", tenancyMessages["org_mismatch"])
-			return
-		}
-		if refused := ssoKindRefusal(kind, claims.AppAdmin); refused != "" {
-			recordAuditOutcome(db, userID, "auth.sso_admin_refused", "", claims.Subject, "denied", refused, RequestID(r))
-			WriteError(w, r, http.StatusForbidden, refused, ssoKindMessages[refused])
-			return
-		}
-
-		// 3. Auto-provision if user does not exist
-		if userID == "" {
-			var occupied int
-			if err := db.QueryRow(`SELECT count(*) FROM users WHERE username=?`, strings.ToLower(claims.Username)).Scan(&occupied); err != nil {
-				WriteError(w, r, 500, "internal", "account lookup failed")
-				return
-			}
-			if occupied != 0 {
-				WriteError(w, r, 403, "account_link_required", "account must be linked by the trusted directory")
-				return
-			}
-			if !settings.AutoProvision {
-				WriteError(w, r, http.StatusForbidden, "user_not_found", "Account does not exist and auto-provisioning is disabled")
-				return
-			}
-
-			userID, err = ids.Mint("usr")
-			if err != nil {
-				WriteError(w, r, http.StatusInternalServerError, "internal", "failed to mint user id")
-				return
-			}
-
-			role := "user"
-			userStatus = "active"
-
-			dummyBytes := make([]byte, 32)
-			_, _ = rand.Read(dummyBytes)
-			dummySecret := hex.EncodeToString(dummyBytes)
-			dummyHash, hashErr := auth.HashAuthSecret(dummySecret)
-			if hashErr != nil {
-				WriteError(w, r, 503, "auth_busy", "authentication temporarily unavailable")
-				return
-			}
-			loginSalt := auth.SyntheticLoginSalt(cfg.Secrets.ServerSaltKey, claims.Username)
-			now := time.Now().UTC().Format(time.RFC3339)
-
-			org := storage.DefaultOrgID
-			if tenancy.Multi() {
-				org = claims.OrgID
-			}
-			res, insertErr := db.ExecContext(storage.OrgWrite(context.Background(), org), `INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) SELECT ?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ? WHERE COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR NOT EXISTS(SELECT 1 FROM erased_subjects WHERE subject=?)`,
-				userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org, claims.Subject)
-			err = insertErr
-			if err != nil {
-				writeInternal(w, r, "user.auto_provision", err)
-				return
-			}
-			inserted, err := res.RowsAffected()
-			if err != nil {
-				writeInternal(w, r, "user.auto_provision", err)
-				return
-			}
-			if inserted != 1 {
-				recordAuditOutcome(db, "", "auth.sso_refused", "", claims.Subject, "denied", "reason=account_erased", RequestID(r))
-				WriteError(w, r, 403, "account_erased", tenancyMessages["account_erased"])
-				return
-			}
-			_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), org), db, userID, "user.auto_provision", "", "", "success", "", RequestID(r))
-		}
-
-		if userStatus != "active" {
-			WriteError(w, r, http.StatusForbidden, "account_disabled", "Account is disabled")
+		userID, kind, ok := provisionSSOUser(w, r, db, cfg, settings, tenancy, claims)
+		if !ok {
 			return
 		}
 
@@ -643,6 +565,97 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	mux.HandleFunc("GET /auth/oidc/callback", handleOIDCCallback)
 
 	registerDirectorySync(mux, db, cfg, ssoStore)
+}
+
+// provisionSSOUser finds the account for a verified SSO identity, auto-provisioning it when the
+// settings allow, and refuses (writing the response) a mismatched org, an administrator-kind mismatch,
+// a taken username or a disabled account. Shared by the browser callback and the native exchange.
+func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg config.Config, settings sso.SSOSettings, tenancy storage.Tenancy, claims *sso.Claims) (userID, kind string, ok bool) {
+	var userStatus, userOrg string
+	var err error
+	// 1. Try finding user by sso_subject
+	err = db.QueryRow(`SELECT id, status, account_kind, org_id FROM users WHERE sso_subject=? AND sso_issuer=?`, claims.Subject, settings.IssuerURL).Scan(&userID, &userStatus, &kind, &userOrg)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		WriteError(w, r, 500, "internal", "account lookup failed")
+		return
+	}
+	// A known subject keeps its org; a token naming another is refused and changes nothing.
+	if tenancy.Multi() && userID != "" && userOrg != claims.OrgID {
+		recordAuditOutcome(db, userID, "auth.sso_refused", "", claims.Subject, "denied", "reason=org_mismatch", RequestID(r))
+		WriteError(w, r, http.StatusForbidden, "org_mismatch", tenancyMessages["org_mismatch"])
+		return
+	}
+	if refused := ssoKindRefusal(kind, claims.AppAdmin); refused != "" {
+		recordAuditOutcome(db, userID, "auth.sso_admin_refused", "", claims.Subject, "denied", refused, RequestID(r))
+		WriteError(w, r, http.StatusForbidden, refused, ssoKindMessages[refused])
+		return
+	}
+
+	// 3. Auto-provision if user does not exist
+	if userID == "" {
+		var occupied int
+		if err := db.QueryRow(`SELECT count(*) FROM users WHERE username=?`, strings.ToLower(claims.Username)).Scan(&occupied); err != nil {
+			WriteError(w, r, 500, "internal", "account lookup failed")
+			return
+		}
+		if occupied != 0 {
+			WriteError(w, r, 403, "account_link_required", "account must be linked by the trusted directory")
+			return
+		}
+		if !settings.AutoProvision {
+			WriteError(w, r, http.StatusForbidden, "user_not_found", "Account does not exist and auto-provisioning is disabled")
+			return
+		}
+
+		userID, err = ids.Mint("usr")
+		if err != nil {
+			WriteError(w, r, http.StatusInternalServerError, "internal", "failed to mint user id")
+			return
+		}
+
+		role := "user"
+		userStatus = "active"
+
+		dummyBytes := make([]byte, 32)
+		_, _ = rand.Read(dummyBytes)
+		dummySecret := hex.EncodeToString(dummyBytes)
+		dummyHash, hashErr := auth.HashAuthSecret(dummySecret)
+		if hashErr != nil {
+			WriteError(w, r, 503, "auth_busy", "authentication temporarily unavailable")
+			return
+		}
+		loginSalt := auth.SyntheticLoginSalt(cfg.Secrets.ServerSaltKey, claims.Username)
+		now := time.Now().UTC().Format(time.RFC3339)
+
+		org := storage.DefaultOrgID
+		if tenancy.Multi() {
+			org = claims.OrgID
+		}
+		res, insertErr := db.ExecContext(storage.OrgWrite(context.Background(), org), `INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) SELECT ?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ? WHERE COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR NOT EXISTS(SELECT 1 FROM erased_subjects WHERE subject=?)`,
+			userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org, claims.Subject)
+		err = insertErr
+		if err != nil {
+			writeInternal(w, r, "user.auto_provision", err)
+			return
+		}
+		inserted, err := res.RowsAffected()
+		if err != nil {
+			writeInternal(w, r, "user.auto_provision", err)
+			return
+		}
+		if inserted != 1 {
+			recordAuditOutcome(db, "", "auth.sso_refused", "", claims.Subject, "denied", "reason=account_erased", RequestID(r))
+			WriteError(w, r, 403, "account_erased", tenancyMessages["account_erased"])
+			return
+		}
+		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), org), db, userID, "user.auto_provision", "", "", "success", "", RequestID(r))
+	}
+
+	if userStatus != "active" {
+		WriteError(w, r, http.StatusForbidden, "account_disabled", "Account is disabled")
+		return
+	}
+	return userID, kind, true
 }
 
 // Keep the product's error envelope at the library middleware boundary.

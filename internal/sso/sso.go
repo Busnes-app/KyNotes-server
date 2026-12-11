@@ -171,7 +171,7 @@ func (s *Store) Save(settings SSOSettings) error {
 	}
 
 	if settings.IssuerURL != s.cached.IssuerURL || settings.ClientID != s.cached.ClientID || !settings.Enabled {
-		if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE sso_issuer<>'' AND revoked_at=''`, now); err != nil {
+		if err := storage.RevokeSSOCredentialsTx(tx, now); err != nil {
 			return err
 		}
 		if err := storage.RecordAuditOutcomeTx(tx, "", "auth.sso_configuration", "", "", "success", "configuration_changed", ""); err != nil {
@@ -296,6 +296,9 @@ type TokenResponse struct {
 	ExpiresIn   int    `json:"expires_in"`
 }
 
+// ErrCodeExpired: the issuer answered invalid_grant, so the one-use code expired or was spent.
+var ErrCodeExpired = errors.New("authorization code expired or invalid")
+
 // ExchangeCode exchanges an authorization code for tokens.
 func ExchangeCode(ctx context.Context, tokenEndpoint, clientID, clientSecret, code, redirectURI, codeVerifier string) (*TokenResponse, error) {
 	if err := requireHTTPS(tokenEndpoint); err != nil {
@@ -330,6 +333,12 @@ func ExchangeCode(ctx context.Context, tokenEndpoint, clientID, clientSecret, co
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
+		var refusal struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(bodyBytes, &refusal) == nil && refusal.Error == "invalid_grant" {
+			return nil, fmt.Errorf("token exchange failed (%d): %w", resp.StatusCode, ErrCodeExpired)
+		}
 		return nil, fmt.Errorf("token exchange failed (%d)", resp.StatusCode)
 	}
 

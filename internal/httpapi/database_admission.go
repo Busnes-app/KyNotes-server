@@ -427,7 +427,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 				return
 			}
 			defer probe.release()
-		case strings.HasPrefix(path, "/api/") || path == "/auth/oidc/login" || path == "/auth/oidc/callback":
+		case strings.HasPrefix(path, "/api/") || path == "/auth/oidc/login" || path == "/auth/oidc/callback" || path == nativeCallbackPath:
 			ip := rateLimitClientIP(r, server.BehindProxy, proxies)
 			checkReq := r.WithContext(auth.WithClientIP(r.Context(), ip))
 			var userID string

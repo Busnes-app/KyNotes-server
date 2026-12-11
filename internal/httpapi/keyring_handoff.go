@@ -71,42 +71,37 @@ func recordKeyringBinding(ctx context.Context, db *sql.DB, org, sessionID string
 	})
 }
 
-// registerKeyringBinding adds POST .../keyring-binding: the browser claims its binding once.
+// claimKeyringBindingTx spends the one binding stored in table under id (a session or a native device)
+// and, when KyIdentity delivered the key and the account has none, opens the 60 s first-key allowance
+// in setup. raw is "" for a missing, replayed, raced or over-60 s binding; the delete still commits.
+func claimKeyringBindingTx(tx *sql.Tx, table, setup, column, id, userID string, now time.Time) (raw string, err error) {
+	var delivered int
+	var expires int64
+	if err := tx.QueryRow(`SELECT binding,delivered,expires_at FROM `+table+` WHERE `+column+`=?`, id).Scan(&raw, &delivered, &expires); err != nil {
+		return "", err
+	}
+	res, err := tx.Exec(`DELETE FROM `+table+` WHERE `+column+`=?`, id)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 || expires <= now.Unix() {
+		return "", nil
+	}
+	if delivered != 1 {
+		return raw, nil
+	}
+	// The allowance is for a first key only; an account that has one gets none.
+	var have int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM user_identities WHERE user_id=?`, userID).Scan(&have); err != nil || have != 0 {
+		return raw, err
+	}
+	_, err = tx.Exec(`INSERT INTO `+setup+`(`+column+`,expires_at) VALUES(?,?) ON CONFLICT(`+column+`) DO UPDATE SET expires_at=excluded.expires_at`, id, now.Add(keyringhandoff.BindingTTL).Unix())
+	return raw, err
+}
+
+// registerKeyringBinding adds POST .../keyring-binding: the browser, or a native device, claims its binding once.
 func registerKeyringBinding(mux RouteMux, db *sql.DB) {
-	claim := auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if auth.CheckCSRF(r) != nil {
-			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
-			return
-		}
-		s, _ := auth.SessionFromContext(r)
-		var raw string
-		var delivered int
-		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
-			now := time.Now().UTC()
-			var expires int64
-			if err := tx.QueryRow(`SELECT binding,delivered,expires_at FROM sso_keyring_bindings WHERE session_id=?`, s.ID).Scan(&raw, &delivered, &expires); err != nil {
-				return err
-			}
-			res, err := tx.Exec(`DELETE FROM sso_keyring_bindings WHERE session_id=?`, s.ID)
-			if err != nil {
-				return err
-			}
-			if n, _ := res.RowsAffected(); n != 1 || expires <= now.Unix() {
-				raw = "" // replayed, raced or over 60 s; the delete still commits
-				return nil
-			}
-			if delivered != 1 {
-				return nil
-			}
-			// The allowance is for a first key only; an account that has one gets none.
-			var have int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM user_identities WHERE user_id=?`, s.UserID).Scan(&have); err != nil || have != 0 {
-				return err
-			}
-			_, err = tx.Exec(`INSERT INTO sso_key_setup(session_id,expires_at) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET expires_at=excluded.expires_at`, s.ID, now.Add(keyringhandoff.BindingTTL).Unix())
-			return err
-		})
+	reply := func(w http.ResponseWriter, r *http.Request, raw string, err error) {
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && raw == "") {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
@@ -117,44 +112,124 @@ func registerKeyringBinding(mux RouteMux, db *sql.DB) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(raw))
+	}
+	claim := auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if auth.CheckCSRF(r) != nil {
+			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
+			return
+		}
+		s, _ := auth.SessionFromContext(r)
+		var raw string
+		err := requestOrgTx(db, r, func(tx *sql.Tx) (err error) {
+			raw, err = claimKeyringBindingTx(tx, "sso_keyring_bindings", "sso_key_setup", "session_id", s.ID, s.UserID, time.Now().UTC())
+			return err
+		})
+		reply(w, r, raw, err)
 	}))
-	mux.Handle("POST /api/v1/auth/sso/keyring-binding", claim)
-	mux.Handle("POST /api/auth/sso/keyring-binding", claim)
+	// A native app holds no cookie: its device credential is the proof, and sends no CSRF token.
+	claimDevice := requireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		d, _ := auth.DeviceFromContext(r)
+		var raw string
+		err := requestOrgTx(db, r, func(tx *sql.Tx) (err error) {
+			raw, err = claimKeyringBindingTx(tx, "sso_device_keyring_bindings", "sso_device_key_setup", "device_id", d.ID, d.UserID, time.Now().UTC())
+			return err
+		})
+		reply(w, r, raw, err)
+	}))
+	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth.HasDeviceHeaders(r) {
+			claimDevice.ServeHTTP(w, r)
+			return
+		}
+		claim.ServeHTTP(w, r)
+	})
+	mux.Handle("POST /api/v1/auth/sso/keyring-binding", dispatch)
+	mux.Handle("POST /api/auth/sso/keyring-binding", dispatch)
+}
+
+// requireNativeDevice admits only a device a native SSO sign-in minted; a paired device of a
+// single-mode install gets the generic 401 like any other caller.
+func requireNativeDevice(db *sql.DB, next http.Handler) http.Handler {
+	return auth.RequireDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if d, _ := auth.DeviceFromContext(r); !d.Native {
+			auth.WriteAuthError(w, "unauthenticated", "authentication required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
 }
 
 type keyringSetupKey struct{}
 
 // keyringFirstWrite lets the insert-only first keyring/1 identity write skip the step-up when the
-// session holds a live allowance; every other request, and every other write, keeps next's step-up.
+// session (or native device) holds a live allowance; every other request, and every other write,
+// keeps next's step-up. A native device has no step-up to fall back to: without the allowance it is refused.
 func keyringFirstWrite(db *sql.DB, stepUp, write http.Handler) http.Handler {
-	return auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	session := auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
 		if s.SSOIssuer != "" {
-			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
-			if err != nil {
-				WriteError(w, r, 413, "invalid_request", "request too large")
+			allowed, ok := keyringAllowed(w, r, db, `SELECT COUNT(*) FROM sso_key_setup WHERE session_id=? AND expires_at>?`, s.ID)
+			if !ok {
 				return
 			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			var peek struct {
-				WrapAlg string `json:"wrapAlg"`
-				Replace bool   `json:"replace"`
-			}
-			var live int
-			if json.Unmarshal(body, &peek) == nil && peek.WrapAlg == keyringWrapAlg && !peek.Replace &&
-				db.QueryRow(`SELECT COUNT(*) FROM sso_key_setup WHERE session_id=? AND expires_at>?`, s.ID, time.Now().Unix()).Scan(&live) == nil && live == 1 {
+			if allowed {
 				write.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), keyringSetupKey{}, true)))
 				return
 			}
 		}
 		stepUp.ServeHTTP(w, r)
 	}))
+	device := requireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d, _ := auth.DeviceFromContext(r)
+		allowed, ok := keyringAllowed(w, r, db, `SELECT COUNT(*) FROM sso_device_key_setup WHERE device_id=? AND expires_at>?`, d.ID)
+		if !ok {
+			return
+		}
+		if allowed {
+			write.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), keyringSetupKey{}, true)))
+			return
+		}
+		auth.WriteAuthError(w, "step_up_required", "sign in again to set up your key")
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth.HasDeviceHeaders(r) {
+			device.ServeHTTP(w, r)
+			return
+		}
+		session.ServeHTTP(w, r)
+	})
 }
 
-// consumeKeyringSetupTx spends the session's allowance inside the identity write's transaction.
-// setup: the request skipped the step-up on the allowance's strength, so it must still be live.
-func consumeKeyringSetupTx(tx *sql.Tx, sessionID string, setup bool, now time.Time) error {
-	res, err := tx.Exec(`DELETE FROM sso_key_setup WHERE session_id=? AND expires_at>?`, sessionID, now.Unix())
+// keyringAllowed reports whether the request is the insert-only first keyring/1 write and the
+// credential's allowance (count query, one id then now) is live. It leaves the body readable;
+// ok is false when the body was too large and the 413 is already written.
+func keyringAllowed(w http.ResponseWriter, r *http.Request, db *sql.DB, count, id string) (allowed, ok bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		WriteError(w, r, 413, "invalid_request", "request too large")
+		return false, false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var peek struct {
+		WrapAlg string `json:"wrapAlg"`
+		Replace bool   `json:"replace"`
+	}
+	var live int
+	return json.Unmarshal(body, &peek) == nil && peek.WrapAlg == keyringWrapAlg && !peek.Replace &&
+		db.QueryRow(count, id, time.Now().Unix()).Scan(&live) == nil && live == 1, true
+}
+
+// consumeKeyringSetupTx spends the session's (or, for a native device, the device's) allowance inside
+// the identity write's transaction. setup: the request skipped the step-up on the allowance's
+// strength, so it must still be live.
+func consumeKeyringSetupTx(tx *sql.Tx, credential string, device, setup bool, now time.Time) error {
+	table, column := "sso_key_setup", "session_id"
+	if device {
+		table, column = "sso_device_key_setup", "device_id"
+	}
+	res, err := tx.Exec(`DELETE FROM `+table+` WHERE `+column+`=? AND expires_at>?`, credential, now.Unix())
 	if err != nil {
 		return err
 	}

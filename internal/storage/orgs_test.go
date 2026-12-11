@@ -22,7 +22,7 @@ var (
 		"key_envelopes": "containers", "device_containers": "containers", "invitations": "containers",
 		"comments": "containers", "mentions": "comments", "activity": "containers",
 		"push_registrations": "devices", "attachment_refs": "attachments", "share_links": "objects",
-		"sso_stepup": "sessions", "sso_keyring_bindings": "sessions", "sso_key_setup": "sessions", "user_identities": "users", "invitation_envelopes": "invitations",
+		"sso_stepup": "sessions", "sso_keyring_bindings": "sessions", "sso_key_setup": "sessions", "sso_device_keyring_bindings": "devices", "sso_device_key_setup": "devices", "user_identities": "users", "invitation_envelopes": "invitations",
 		"link_requests": "users", "reminders": "users", "web_push_subscriptions": "users",
 		"cleanup_audit_slots": "comments",
 	}
@@ -30,7 +30,7 @@ var (
 		"schema_migrations": true, "pairing_nonces": true, "idempotency": true, "idempotency_keys": true,
 		"server_settings": true, "sso_sync_events": true, "sso_logout_events": true,
 		"sso_directory_state": true, "sso_login_cutoffs": true, "orgs": true, "erased_subjects": true,
-		"org_pool": true, "replica_logins": true, "replica_rates": true, "replica_lockouts": true,
+		"org_pool": true, "sso_native_flows": true, "replica_logins": true, "replica_rates": true, "replica_lockouts": true,
 	}
 	offInMulti = map[string]bool{"blob_replicas": true}
 	// Tables the PostgreSQL schema leaves out (tenancy spec, Replica work, item 6).
