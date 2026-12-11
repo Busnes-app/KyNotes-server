@@ -41,6 +41,8 @@ type Server struct {
 	ShutdownGrace      string   `yaml:"shutdown_grace"`
 	MaxRequestBytes    int64    `yaml:"max_request_bytes"`
 	DevInsecureCookies bool     `yaml:"dev_insecure_cookies"`
+	// AndroidAssetLinksJSON is /.well-known/assetlinks.json, from KY_ANDROID_ASSETLINKS_JSON only.
+	AndroidAssetLinksJSON string `yaml:"-"`
 }
 type Secrets struct {
 	PairingSecret string `yaml:"pairing_secret"`
@@ -228,6 +230,11 @@ func applyEnv(c *Config) error {
 
 func applyEnvValues(c *Config) error {
 	applyBlobEnv(&c.Backup.BlobTarget)
+	links, err := loadAndroidAssetLinks(os.Getenv("KY_ANDROID_ASSETLINKS_JSON"), HostedBuild || os.Getenv("KYNOTES_TENANCY") == "multi")
+	if err != nil {
+		return err
+	}
+	c.Server.AndroidAssetLinksJSON = links
 	if v := os.Getenv("KYNOTES_PORT"); v != "" {
 		c.Server.Bind = "0.0.0.0:" + v
 	} else if v := os.Getenv("PORT"); v != "" {
