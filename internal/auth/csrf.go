@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"sync/atomic"
+	"time"
 )
 
 // csrfKey signs CSRF tokens. Until SetCSRFKey runs it is a random per-process key, so a
@@ -66,14 +67,46 @@ func CheckCSRF(r *http.Request) error {
 // RefreshCSRFCookie rewrites the csrf_token cookie for the presented session: a session
 // minted before tokens were bound still holds a random value the server no longer accepts.
 func RefreshCSRFCookie(w http.ResponseWriter, r *http.Request, insecure bool) {
-	RefreshCSRFCookieFor(w, r, insecure, false, false)
-}
-
-// RefreshCSRFCookieFor rewrites csrf_token with the Max-Age ceiling for the tenancy mode and session kind.
-func RefreshCSRFCookieFor(w http.ResponseWriter, r *http.Request, insecure, multi, exportOnly bool) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: CSRFToken(c.Value), Path: "/", HttpOnly: false, Secure: !insecure, SameSite: http.SameSiteLaxMode, MaxAge: SessionCookieMaxAge(multi, exportOnly)})
+	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: CSRFToken(c.Value), Path: "/", HttpOnly: false, Secure: !insecure, SameSite: http.SameSiteLaxMode, MaxAge: SessionCookieMaxAge(false, false)})
+}
+
+// RefreshSessionCookies rewrites csrf_token and, in multi-tenant mode, also rewrites
+// kynotes_session with Max-Age capped to the session's remaining hard lifetime.
+func RefreshSessionCookies(w http.ResponseWriter, r *http.Request, s Session, insecure, multi bool, now time.Time) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return
+	}
+	if !multi {
+		http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: CSRFToken(c.Value), Path: "/", HttpOnly: false, Secure: !insecure, SameSite: http.SameSiteLaxMode, MaxAge: SessionCookieMaxAge(false, false)})
+		return
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(c.Value)
+	if err != nil || len(raw) != 32 {
+		return
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	maxAge := remainingCookieMaxAge(s.HardExpiresAt, s.ExportOnly, now)
+	secure := !insecure
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
+	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: CSRFToken(token), Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
+}
+
+func remainingCookieMaxAge(hardExpiresAt time.Time, exportOnly bool, now time.Time) int {
+	rem := hardExpiresAt.Sub(now)
+	if rem <= 0 {
+		return -1
+	}
+	secs := int(rem / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	if ceiling := SessionCookieMaxAge(true, exportOnly); secs > ceiling {
+		secs = ceiling
+	}
+	return secs
 }
