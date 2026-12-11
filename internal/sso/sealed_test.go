@@ -132,3 +132,11 @@ func TestPartialMigrationFinishes(t *testing.T) {
 		}
 	}
 }
+
+func TestPlaintextLookingSealedIsMigrated(t *testing.T) {
+	db := sealedDB(t)
+	put(t, db, "sso_client_secret", "sealed:v1:looks-like-ciphertext")
+	if got := NewStore(db, testSSOKey).Load().ClientSecret; got != "sealed:v1:looks-like-ciphertext" {
+		t.Fatalf("legacy secret lost: %q", got)
+	}
+}

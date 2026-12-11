@@ -61,7 +61,9 @@ func NewStore(db *sql.DB, key string) *Store {
 }
 
 // sealedPrefix marks a sealed server_settings value; a value without it is a pre-sealing row.
-const sealedPrefix = "sealed:v1:"
+// It starts with a control character, which the setup and admin paths refuse in a secret, so
+// no stored plaintext secret can be mistaken for a sealed one.
+const sealedPrefix = "\x1fsealed:v1:"
 
 // sealer binds a value to its server_settings row: the row key is part of the HKDF label,
 // so a blob copied to another row does not open.
