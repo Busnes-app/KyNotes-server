@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -947,5 +948,141 @@ func TestNativeStartCapIsHard(t *testing.T) {
 	}
 	if res := f.nativeBegin(t, "192.0.2.200:1").start; res.Code != 429 {
 		t.Fatalf("a start past the hard bound: %d %s", res.Code, res.Body)
+	}
+}
+
+// The fragment-clearing page is served even when the tenancy lookup fails: #kh= must never stay in
+// the browser URL or history because of an outage. Outside hosted mode the route still does not exist.
+func TestNativeCallbackClearsFragmentWhenTheTenancyLookupFails(t *testing.T) {
+	f := nativeFixture(t)
+	if _, err := f.db.Exec(`ALTER TABLE server_settings RENAME TO server_settings_gone`); err != nil {
+		t.Fatal(err)
+	}
+	res := f.send(httptest.NewRequest(http.MethodGet, nativeCallbackPath+"?code=SECRET&state=s", nil))
+	body := res.Body.String()
+	if res.Code != 200 || !strings.Contains(body, "<script>"+nativeFallbackScript+"</script>") || res.Header().Get("Content-Security-Policy") != nativeFallbackCSP || res.Header().Get("Cache-Control") != "no-store" || strings.Contains(body, "SECRET") {
+		t.Fatalf("callback during a lookup outage: %d %v\n%s", res.Code, res.Header(), body)
+	}
+	// The other native routes still fail closed with a 503.
+	req := httptest.NewRequest("POST", nativeStartPath, strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	if res := f.send(req); res.Code != 503 {
+		t.Fatalf("start during a lookup outage: %d", res.Code)
+	}
+}
+
+// RecheckNativeDeviceTx answers the middleware's verdicts, so a revocation or expiry that commits
+// between the middleware and the write still reaches the app as the right wipe tier.
+func TestRecheckNativeDeviceTxKeepsTheWipeTiers(t *testing.T) {
+	f := nativeFixture(t)
+	c := f.nativeLogin(t, "alice", delivered(true))
+	dev := auth.Device{ID: c.ID, UserID: c.UserID}
+	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	recheck := func() error {
+		tx, err := f.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		return auth.RecheckNativeDeviceTx(tx, dev, time.Now().UTC())
+	}
+	set := func(q string, args ...any) {
+		t.Helper()
+		if _, err := f.db.Exec(q, append(args, c.ID)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := func(err error) string {
+		w := httptest.NewRecorder()
+		writeIdentityError(w, httptest.NewRequest("PUT", "/", nil), err)
+		return authErrorCode(t, w)
+	}
+	if err := recheck(); err != nil {
+		t.Fatalf("live device: %v", err)
+	}
+	set(`UPDATE devices SET expires_at=? WHERE id=?`, past)
+	if err := recheck(); !errors.Is(err, auth.ErrDeviceExpired) || errors.Is(err, auth.ErrDeviceRevoked) || code(err) != "session_expired" {
+		t.Fatalf("idle expiry: %v (%s)", err, code(err))
+	}
+	set(`UPDATE devices SET expires_at=?,hard_expires_at=? WHERE id=?`, future, past)
+	if err := recheck(); !errors.Is(err, auth.ErrDeviceExpired) {
+		t.Fatalf("hard expiry: %v", err)
+	}
+	// Revoked and expired together: revocation wins, as in the middleware.
+	set(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339))
+	if err := recheck(); !errors.Is(err, auth.ErrDeviceRevoked) || errors.Is(err, auth.ErrDeviceExpired) || code(err) != "device_revoked" {
+		t.Fatalf("revoked: %v (%s)", err, code(err))
+	}
+	// Past the tombstone, or a device that is gone, the answer is the generic one.
+	set(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().Add(-101*24*time.Hour).UTC().Format(time.RFC3339))
+	if err := recheck(); !errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, auth.ErrDeviceRevoked) || code(err) != "unauthenticated" {
+		t.Fatalf("lapsed tombstone: %v", err)
+	}
+	set(`UPDATE devices SET revoked_at='',expires_at=?,hard_expires_at=? WHERE id=?`, future, future)
+	set(`UPDATE users SET status='disabled' WHERE id=(SELECT user_id FROM devices WHERE id=?)`)
+	if err := recheck(); !errors.Is(err, auth.ErrDeviceRevoked) {
+		t.Fatalf("disabled account: %v", err)
+	}
+	set(`DELETE FROM devices WHERE id=?`)
+	if err := recheck(); !errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, auth.ErrDeviceRevoked) {
+		t.Fatalf("missing device: %v", err)
+	}
+}
+
+// Rows spread over several IPv6 /48s, mixed young and old, with the table at its cap: the heaviest
+// /48 pays with its oldest row, ranked by /56 and /48, and the unrelated IPv4 flow survives.
+func TestNativeEvictionAcrossIPv6Blocks(t *testing.T) {
+	f := nativeFixture(t)
+	storage.SetNativeFlowMaxRowsForTest(52)
+	t.Cleanup(func() { storage.SetNativeFlowMaxRowsForTest(0) })
+	now := time.Now()
+	old, young := now.Add(-2*time.Minute), now
+	// An unrelated IPv4 caller mid sign-in, old enough to be evictable if ranking were wrong.
+	legit := f.nativeBegin(t, "203.0.113.5:1")
+	if legit.start.Code != 200 {
+		t.Fatal(legit.start.Body)
+	}
+	if _, err := f.db.Exec(`UPDATE sso_native_flows SET created_at=? WHERE state=?`, old.Unix(), legit.state); err != nil {
+		t.Fatal(err)
+	}
+	seed := func(block string, n int, at func(i int) time.Time) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			ip := fmt.Sprintf("2001:db8:%s:%x00::1", block, i)
+			if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, ip, at(i)), now); err != nil {
+				t.Fatalf("%s row %d: %v", block, i, err)
+			}
+		}
+	}
+	// Two over-share /48s (fair share 20), each row in its own /56 and /64: ca00 is the heavier, with old
+	// rows then young ones; ca01 is lighter and holds the oldest rows overall.
+	seed("ca00", 30, func(i int) time.Time {
+		if i < 15 {
+			return old.Add(time.Duration(i) * time.Second)
+		}
+		return young
+	})
+	seed("ca01", 21, func(int) time.Time { return old.Add(-4 * time.Minute) })
+	if total := countFlows(t, f, "v6:2001:db8:ca00::/48") + countFlows(t, f, "v6:2001:db8:ca01::/48"); total != 51 {
+		t.Fatalf("seeded %d rows, want 51", total)
+	}
+	// With the legit flow the table is at its cap of 52: one more start from an unrelated prefix evicts.
+	if res := f.nativeBegin(t, "[2001:db8:ffff:1::1]:1").start; res.Code != 200 {
+		t.Fatalf("start at the cap: %d %s", res.Code, res.Body)
+	}
+	if got := countFlows(t, f, "v6:2001:db8:ca00::/48"); got != 29 {
+		t.Fatalf("the heaviest /48 holds %d, want 29 after one eviction", got)
+	}
+	if got := countFlows(t, f, "v6:2001:db8:ca01::/48"); got != 21 {
+		t.Fatalf("the lighter /48 lost a row: %d", got)
+	}
+	// Young rows are never evicted: 15 young rows remain in the heavy /48.
+	var youngLeft int
+	if err := f.db.QueryRow(`SELECT count(*) FROM sso_native_flows WHERE prefix_agg='v6:2001:db8:ca00::/48' AND created_at>=?`, now.Add(-time.Minute).Unix()).Scan(&youngLeft); err != nil || youngLeft != 15 {
+		t.Fatalf("young rows left: %d (%v)", youngLeft, err)
+	}
+	if res := f.nativeFinish(t, legit, "alice", delivered(true), nil); res.Code != 200 {
+		t.Fatalf("the unrelated IPv4 flow was evicted: %d %s", res.Code, res.Body)
 	}
 }

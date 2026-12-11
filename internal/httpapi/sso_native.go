@@ -375,12 +375,15 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 	})
 
 	// The fail-closed page when Android did not take the App Link. It never reads the code, mints
-	// nothing and clears #kh= at once.
+	// nothing and clears #kh= at once. A failed tenancy lookup still serves the page: the fragment
+	// must be scrubbed from the URL and history even during an outage.
 	mux.HandleFunc("GET "+nativeCallbackPath, func(w http.ResponseWriter, r *http.Request) {
-		if !hosted(w, r) {
+		if tenancy, err := storage.TenancyOfContext(r.Context(), db); err == nil && !hostedClient(tenancy) {
+			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
 		h := w.Header()
+		h.Set("Cache-Control", "no-store")
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		h.Set("Pragma", "no-cache")
 		h.Set("Referrer-Policy", "no-referrer")

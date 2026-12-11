@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/ids"
@@ -89,21 +90,32 @@ func MintNativeDevice(ctx context.Context, db *sql.DB, userID string, identity S
 	return deviceID, secret, nil
 }
 
+// Typed verdicts of RecheckNativeDeviceTx. Both wrap ErrSessionInvalid, so a caller that does not
+// tell them apart still refuses; the HTTP layer maps them to CodeDeviceRevoked and CodeSessionExpired.
+var (
+	ErrDeviceRevoked = fmt.Errorf("native device revoked: %w", ErrSessionInvalid)
+	ErrDeviceExpired = fmt.Errorf("native device expired: %w", ErrSessionInvalid)
+)
+
 // RecheckNativeDeviceTx repeats, inside a write transaction, what RequireDevice admitted: a logout or
-// revocation can commit between the middleware and the write.
+// revocation can commit between the middleware and the write. It returns the same verdict the
+// middleware would (nativeDeviceState), so the app wipes the right tier.
 func RecheckNativeDeviceTx(tx *sql.Tx, d Device, now time.Time) error {
-	var expires, hard string
-	err := tx.QueryRow(`SELECT d.expires_at,d.hard_expires_at FROM devices d JOIN users u ON u.id=d.user_id WHERE d.id=? AND d.user_id=? AND d.sso_issuer<>'' AND d.revoked_at='' AND u.status='active'`, d.ID, d.UserID).Scan(&expires, &hard)
+	var status, revoked, expires, hard string
+	err := tx.QueryRow(`SELECT u.status,d.revoked_at,d.expires_at,d.hard_expires_at FROM devices d JOIN users u ON u.id=d.user_id WHERE d.id=? AND d.user_id=? AND d.sso_issuer<>''`, d.ID, d.UserID).Scan(&status, &revoked, &expires, &hard)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSessionInvalid
 	}
 	if err != nil {
 		return err
 	}
-	for _, limit := range []string{expires, hard} {
-		if t, e := time.Parse(time.RFC3339, limit); e != nil || !now.Before(t) {
-			return ErrSessionInvalid
-		}
+	switch nativeDeviceState(status, revoked, expires, hard, now) {
+	case "":
+		return nil
+	case CodeDeviceRevoked:
+		return ErrDeviceRevoked
+	case CodeSessionExpired:
+		return ErrDeviceExpired
 	}
-	return nil
+	return ErrSessionInvalid
 }
