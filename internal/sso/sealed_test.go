@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -384,5 +385,177 @@ func TestLegacyPlaintextPostgresVacuumRewritesTable(t *testing.T) {
 	}
 	if thirdNode != afterNode {
 		t.Fatalf("unexpected VACUUM FULL when no legacy secrets remained (%d -> %d)", afterNode, thirdNode)
+	}
+}
+
+func TestPostMigrationPlaintextRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rowKey    string
+		plaintext string
+	}{
+		{name: "client secret", rowKey: "sso_client_secret", plaintext: "injected-post-migration-client"},
+		{name: "directory secret", rowKey: "sso_hmac_secret", plaintext: "injected-post-migration-hmac-1234"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := sealedDB(t)
+			store, err := OpenStore(context.Background(), db, testSSOKey)
+			if err != nil {
+				t.Fatalf("initial OpenStore: %v", err)
+			}
+			if err := store.Save(SSOSettings{
+				Enabled:      true,
+				IssuerURL:    "https://issuer.example",
+				ClientID:     "kynotes",
+				ClientSecret: plainClient,
+				HMACSecret:   plainHMAC,
+			}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+
+			// Simulate plaintext written directly after migration has already completed.
+			put(t, db, tc.rowKey, tc.plaintext)
+
+			if _, err := OpenStore(context.Background(), db, testSSOKey); !errors.Is(err, ErrUnsealedSecret) {
+				t.Fatalf("expected OpenStore ErrUnsealedSecret for post-migration plaintext in %s, got %v", tc.rowKey, err)
+			}
+			if err := store.Reload(); !errors.Is(err, ErrUnsealedSecret) {
+				t.Fatalf("expected Reload ErrUnsealedSecret for post-migration plaintext in %s, got %v", tc.rowKey, err)
+			}
+			// Must never silently seal post-migration plaintext.
+			if got := raw(t, db, tc.rowKey); got != tc.plaintext {
+				t.Fatalf("post-migration plaintext in %s was modified to %q", tc.rowKey, got)
+			}
+			if tc.rowKey == "sso_hmac_secret" && store.HMACMatches(raw(t, db, tc.rowKey), tc.plaintext) {
+				t.Fatal("HMACMatches accepted post-migration plaintext")
+			}
+		})
+	}
+}
+
+func TestLegacyPlaintextWithSealedPrefixIsMigratedAndPurged(t *testing.T) {
+	const (
+		clientMarker = "LEGACY-PREFIX-CLIENT-0123456789abcdef"
+		hmacMarker   = "LEGACY-PREFIX-HMAC-fedcba9876543210"
+		legacyClient = sealedPrefix + clientMarker
+		legacyHMAC   = sealedPrefix + hmacMarker
+	)
+
+	path := filepath.Join(t.TempDir(), "prefix-legacy.sqlite")
+	st, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, st.DB(), "sso_enabled", "true")
+	put(t, st.DB(), "sso_issuer_url", "https://issuer.example")
+	put(t, st.DB(), "sso_client_id", "kynotes")
+	put(t, st.DB(), "sso_client_secret", legacyClient)
+	put(t, st.DB(), "sso_hmac_secret", legacyHMAC)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	store, err := OpenStore(context.Background(), reopened.DB(), testSSOKey)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	got := store.Load()
+	if got.ClientSecret != legacyClient || got.HMACSecret != legacyHMAC {
+		t.Fatalf("legacy secrets starting with sealedPrefix not preserved: got client=%q hmac=%q", got.ClientSecret, got.HMACSecret)
+	}
+	storedClient := raw(t, reopened.DB(), "sso_client_secret")
+	storedHMAC := raw(t, reopened.DB(), "sso_hmac_secret")
+	if storedClient == legacyClient || strings.Contains(storedClient, clientMarker) {
+		t.Fatalf("sso_client_secret was not sealed: %q", storedClient)
+	}
+	if storedHMAC == legacyHMAC || strings.Contains(storedHMAC, hmacMarker) {
+		t.Fatalf("sso_hmac_secret was not sealed: %q", storedHMAC)
+	}
+	if !store.HMACMatches(storedHMAC, legacyHMAC) {
+		t.Fatal("HMACMatches failed for migrated legacy secret with sealedPrefix")
+	}
+	if !storage.OnPostgresTest() {
+		assertMarkersAbsent(t, path, clientMarker, hmacMarker)
+	}
+	if ver := raw(t, reopened.DB(), sealingVersionKey); ver != "1" {
+		t.Fatalf("expected %s=1 after migration, got %q", sealingVersionKey, ver)
+	}
+
+	// Reopening after migration completes must keep the sealed rows unchanged and preserve the secrets.
+	reloaded, err := OpenStore(context.Background(), reopened.DB(), testSSOKey)
+	if err != nil {
+		t.Fatalf("second OpenStore: %v", err)
+	}
+	if raw(t, reopened.DB(), "sso_client_secret") != storedClient || raw(t, reopened.DB(), "sso_hmac_secret") != storedHMAC {
+		t.Fatal("migrated rows were resealed on reopen")
+	}
+	if got2 := reloaded.Load(); got2.ClientSecret != legacyClient || got2.HMACSecret != legacyHMAC {
+		t.Fatalf("reloaded legacy secrets mismatch: %+v", got2)
+	}
+
+	// Updating another setting while keeping the migrated legacy secret remains possible.
+	got.Enabled = false
+	if err := reloaded.Save(got); err != nil {
+		t.Fatalf("Save keeping migrated legacy secret: %v", err)
+	}
+}
+
+func TestSaveRejectsControlCharactersInSecrets(t *testing.T) {
+	db := sealedDB(t)
+	store, err := OpenStore(context.Background(), db, testSSOKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := SSOSettings{
+		Enabled:      true,
+		IssuerURL:    "https://issuer.example",
+		ClientID:     "kynotes",
+		ClientSecret: plainClient,
+		HMACSecret:   plainHMAC,
+	}
+	if err := store.Save(base); err != nil {
+		t.Fatal(err)
+	}
+
+	badSecrets := []string{
+		sealedPrefix + "forged-ciphertext",
+		"secret-with-unit-sep-\x1f-value",
+		"secret-with-newline\nvalue-123456",
+		"secret-with-nul\x00value-12345678",
+		"secret-with-del\x7fvalue-12345678",
+		"secret-with-c1\u0085value-12345678",
+	}
+	for _, bad := range badSecrets {
+		in := base
+		in.ClientSecret = bad
+		if err := store.Save(in); !errors.Is(err, ErrSecretControlChar) {
+			t.Fatalf("Save ClientSecret with control char %q: got %v, want ErrSecretControlChar", bad, err)
+		}
+		in = base
+		in.HMACSecret = bad
+		if err := store.Save(in); !errors.Is(err, ErrSecretControlChar) {
+			t.Fatalf("Save HMACSecret with control char %q: got %v, want ErrSecretControlChar", bad, err)
+		}
+	}
+	if got := NewStore(db, testSSOKey).Load(); got.ClientSecret != plainClient || got.HMACSecret != plainHMAC {
+		t.Fatalf("rejected saves modified stored secrets: %+v", got)
+	}
+}
+
+func TestInvalidOrUnsupportedSealingVersionFailsClosed(t *testing.T) {
+	for _, rawVer := range []string{"99", "-1", "bogus"} {
+		t.Run(rawVer, func(t *testing.T) {
+			db := sealedDB(t)
+			put(t, db, sealingVersionKey, rawVer)
+			if _, err := OpenStore(context.Background(), db, testSSOKey); err == nil {
+				t.Fatalf("expected OpenStore to reject %s=%q", sealingVersionKey, rawVer)
+			}
+		})
 	}
 }

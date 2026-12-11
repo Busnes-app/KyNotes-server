@@ -426,6 +426,9 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			if err := ssoStore.Save(in); errors.Is(err, sso.ErrShortDirectorySecret) {
 				WriteError(w, r, 400, "invalid_request", "directory secret must be at least 16 bytes")
 				return
+			} else if errors.Is(err, sso.ErrSecretControlChar) {
+				WriteError(w, r, 400, "invalid_request", "SSO secrets must not contain control characters")
+				return
 			} else if err != nil {
 				WriteError(w, r, 500, "internal", "failed to save SSO settings")
 				return
@@ -479,8 +482,15 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 				HMACSecret:    resp.HMACSecret,
 			}
 
+			if sso.HasControlChar(resp.HMACSecret) {
+				WriteError(w, r, 400, "pairing_failed", "KySignOn sent a directory secret containing control characters")
+				return
+			}
 			if err := ssoStore.Save(newSettings); errors.Is(err, sso.ErrShortDirectorySecret) {
 				WriteError(w, r, 400, "pairing_failed", "KySignOn sent a directory secret shorter than 16 bytes")
+				return
+			} else if errors.Is(err, sso.ErrSecretControlChar) {
+				WriteError(w, r, 400, "pairing_failed", "KySignOn sent a directory secret containing control characters")
 				return
 			} else if err != nil {
 				WriteError(w, r, 500, "internal", "failed to save paired SSO settings")
@@ -512,6 +522,12 @@ func ssoView(s sso.SSOSettings) map[string]any {
 // directory HMAC secret to the same issuer. Otherwise the admin sends a new one or clears it explicitly.
 // A non-empty problem is the 400 message.
 func mergeSSOSecrets(in, current sso.SSOSettings, clearClient, clearHMAC bool) (sso.SSOSettings, string) {
+	if sso.HasControlChar(in.ClientSecret) {
+		return in, "client secret must not contain control characters"
+	}
+	if sso.HasControlChar(in.HMACSecret) {
+		return in, "directory secret must not contain control characters"
+	}
 	sameIssuer := strings.TrimRight(in.IssuerURL, "/") == strings.TrimRight(current.IssuerURL, "/")
 	keep := func(secret *string, stored string, clear, sameTarget bool, name string) string {
 		switch {

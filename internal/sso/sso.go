@@ -15,9 +15,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Busnes-app/ky-primitives/oidcverify"
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
@@ -73,15 +75,29 @@ func OpenStore(ctx context.Context, db *sql.DB, key string) (*Store, error) {
 	return s, nil
 }
 
-// sealedPrefix marks a sealed server_settings value; a value without it is a pre-sealing row.
-// It starts with a control character, which the setup and admin paths refuse in a secret, so
-// no stored plaintext secret can be mistaken for a sealed one.
-const sealedPrefix = "\x1fsealed:v1:"
+// sealedPrefix marks a sealed server_settings value. New secrets containing control
+// characters are rejected at input, and sealingVersionKey records when one-time legacy
+// migration and plaintext purge have completed; before that marker is written, a row
+// starting with sealedPrefix that does not open under the deployment key is migrated as
+// legacy plaintext. After the marker is written, any unsealed value is rejected.
+const (
+	sealedPrefix      = "\x1fsealed:v1:"
+	purgePendingKey   = "sso_secrets_purge_pending"
+	sealingVersionKey = "sso_secrets_sealing_version"
+	sealingVersion    = 1
+)
 
-// purgePendingKey is set inside the sealing transaction and cleared only after the
-// database file and WAL (SQLite) or table (PostgreSQL) have been purged, so a crash
-// between commit and purge still completes the purge on the next startup.
-const purgePendingKey = "sso_secrets_purge_pending"
+var (
+	// ErrUnsealedSecret reports an unsealed SSO secret found after migration completed.
+	ErrUnsealedSecret = errors.New("sso: unsealed secret after migration")
+	// ErrSecretControlChar refuses a new SSO secret containing Unicode control characters.
+	ErrSecretControlChar = errors.New("sso: secret must not contain control characters")
+)
+
+// HasControlChar reports whether s contains any Unicode control character.
+func HasControlChar(s string) bool {
+	return strings.ContainsFunc(s, unicode.IsControl)
+}
 
 var secretKeys = []string{"sso_client_secret", "sso_hmac_secret"}
 
@@ -130,34 +146,50 @@ func (s *Store) HMACMatches(stored, secret string) bool {
 	return err == nil && !legacy && secret != "" && subtle.ConstantTimeCompare([]byte(plain), []byte(secret)) == 1
 }
 
-func (s *Store) needsLegacyMigration(ctx context.Context) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM server_settings WHERE key IN (?, ?, ?)`, secretKeys[0], secretKeys[1], purgePendingKey)
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func readSealingVersion(ctx context.Context, q rowQuerier) (int, error) {
+	var raw string
+	err := q.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, sealingVersionKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && raw == "") {
+		return 0, nil
+	}
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var k, v string
-		if err := rows.Scan(&k, &v); err != nil {
-			return false, err
-		}
-		if k == purgePendingKey && v != "" {
-			return true, nil
-		}
-		if k != purgePendingKey && v != "" && !strings.HasPrefix(v, sealedPrefix) {
-			return true, nil
-		}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("sso: invalid %s %q", sealingVersionKey, raw)
 	}
-	return false, rows.Err()
+	return v, nil
+}
+
+func markSealingVersionTx(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key, value, updated_at) VALUES(?, ?, '') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, sealingVersionKey, strconv.Itoa(sealingVersion))
+	return err
 }
 
 func (s *Store) sealLegacyTx(ctx context.Context, tx *sql.Tx) (migrated, pending bool, err error) {
+	ver, err := readSealingVersion(ctx, tx)
+	if err != nil {
+		return false, false, err
+	}
+	if ver > sealingVersion {
+		return false, false, fmt.Errorf("sso: unsupported %s %d", sealingVersionKey, ver)
+	}
+
 	var marker string
 	err = tx.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, purgePendingKey).Scan(&marker)
 	if err == nil && marker != "" {
 		pending = true
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, false, err
+	}
+
+	if ver == sealingVersion {
+		return false, pending, nil
 	}
 
 	for _, key := range secretKeys {
@@ -169,8 +201,20 @@ func (s *Store) sealLegacyTx(ctx context.Context, tx *sql.Tx) (migrated, pending
 		if err != nil {
 			return false, false, err
 		}
-		if stored == "" || strings.HasPrefix(stored, sealedPrefix) {
+		if stored == "" {
 			continue
+		}
+		// Before migration completes, decrypt-or-migrate: keep only values that genuinely open
+		// under this deployment's key and row binding; seal everything else, including legacy
+		// plaintext that happens to begin with sealedPrefix.
+		if enc, ok := strings.CutPrefix(stored, sealedPrefix); ok {
+			sl, err := s.sealer(key)
+			if err != nil {
+				return false, false, fmt.Errorf("sso: seal %s: %w", key, err)
+			}
+			if _, err := sl.Open(enc); err == nil {
+				continue
+			}
 		}
 		sealed, err := s.seal(key, stored)
 		if err != nil {
@@ -192,6 +236,10 @@ func (s *Store) sealLegacyTx(ctx context.Context, tx *sql.Tx) (migrated, pending
 
 	if migrated {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key, value, updated_at) VALUES(?, '1', '') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, purgePendingKey); err != nil {
+			return false, false, err
+		}
+	} else if !pending {
+		if err := markSealingVersionTx(ctx, tx); err != nil {
 			return false, false, err
 		}
 	}
@@ -254,7 +302,18 @@ func (s *Store) migrateLegacySQLite(ctx context.Context) error {
 	if err := checkpointWAL(ctx, conn); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
+	doneTx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer doneTx.Rollback()
+	if _, err := doneTx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
+		return err
+	}
+	if err := markSealingVersionTx(ctx, doneTx); err != nil {
+		return err
+	}
+	if err := doneTx.Commit(); err != nil {
 		return err
 	}
 	return checkpointWAL(ctx, conn)
@@ -287,19 +346,39 @@ func (s *Store) migrateLegacyPostgres(ctx context.Context) error {
 	if _, err := s.db.ExecContext(storage.AtomicWrite(ctx), `VACUUM FULL server_settings`); err != nil {
 		return fmt.Errorf("sso: vacuum server_settings: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
+	doneTx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	return nil
+	defer doneTx.Rollback()
+	if _, err := doneTx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
+		return err
+	}
+	if err := markSealingVersionTx(ctx, doneTx); err != nil {
+		return err
+	}
+	return doneTx.Commit()
 }
 
 func (s *Store) migrateLegacySecrets(ctx context.Context) error {
 	if s.db == nil || s.fixed {
 		return nil
 	}
-	need, err := s.needsLegacyMigration(ctx)
-	if err != nil || !need {
+	ver, err := readSealingVersion(ctx, s.db)
+	if err != nil {
 		return err
+	}
+	if ver > sealingVersion {
+		return fmt.Errorf("sso: unsupported %s %d", sealingVersionKey, ver)
+	}
+	if ver == sealingVersion {
+		pending, err := s.readSetting(ctx, purgePendingKey)
+		if err != nil {
+			return err
+		}
+		if pending == "" {
+			return nil
+		}
 	}
 	if storage.IsPostgres(s.db) {
 		return s.migrateLegacyPostgres(ctx)
@@ -329,7 +408,7 @@ func (s *Store) readSecret(ctx context.Context, rowKey string) (string, error) {
 		return "", nil
 	}
 	if legacy {
-		return "", fmt.Errorf("sso: %s remained unsealed after migration", rowKey)
+		return "", fmt.Errorf("%w: %s", ErrUnsealedSecret, rowKey)
 	}
 	return plain, nil
 }
@@ -423,6 +502,12 @@ func (s *Store) Save(settings SSOSettings) error {
 		return ErrFixedSettings
 	}
 
+	if settings.ClientSecret != "" && settings.ClientSecret != s.cached.ClientSecret && HasControlChar(settings.ClientSecret) {
+		return ErrSecretControlChar
+	}
+	if settings.HMACSecret != "" && settings.HMACSecret != s.cached.HMACSecret && HasControlChar(settings.HMACSecret) {
+		return ErrSecretControlChar
+	}
 	if settings.HMACSecret != "" && settings.HMACSecret != s.cached.HMACSecret && len(settings.HMACSecret) < syncauth.MinKeyBytes {
 		return ErrShortDirectorySecret
 	}

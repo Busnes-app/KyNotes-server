@@ -182,6 +182,8 @@ func TestAdminSSOAndPairing(t *testing.T) {
 			case "valid-pairing-token":
 			case "short-secret-token":
 				secret = strings.Repeat("s", 15)
+			case "control-secret-token":
+				secret = "\x1fsealed:v1:paired-control-secret"
 			default:
 				http.Error(w, `{"error":"invalid_token"}`, http.StatusBadRequest)
 				return
@@ -244,6 +246,7 @@ func TestAdminSSOAndPairing(t *testing.T) {
 		{dead.URL, "valid-pairing-token", "KySignOn pairing failed"},
 		{plain.URL, "valid-pairing-token", "KySignOn pairing failed"},
 		{mockKySignOn.URL, "short-secret-token", "KySignOn sent a directory secret shorter than 16 bytes"},
+		{mockKySignOn.URL, "control-secret-token", "KySignOn sent a directory secret containing control characters"},
 	} {
 		body, _ := json.Marshal(map[string]string{"issuerUrl": tc.issuer, "pairingToken": tc.token})
 		rec := send("/api/v1/admin/sso/pair", body)
@@ -311,6 +314,20 @@ func TestAdminSSOAndPairing(t *testing.T) {
 	}
 	if kept := sso.NewStore(db, testSSOKey).Load(); kept.HMACSecret != strings.Repeat("x", 32) {
 		t.Fatalf("a refused directory secret replaced the stored one: %+v", kept)
+	}
+	// Secrets containing control characters (including the internal sealed prefix) are refused.
+	for _, body := range []string{
+		`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","clientSecret":"\u001fsealed:v1:forged"}`,
+		`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","clientSecret":"bad\nsecret"}`,
+		`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","hmacSecret":"\u001fsealed:v1:0123456789abcdef"}`,
+		`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","hmacSecret":"directory-secret\u0000with-nul"}`,
+	} {
+		if rec := send("/api/v1/admin/sso", []byte(body)); rec.Code != http.StatusBadRequest {
+			t.Fatalf("control char secret %s: got %d %s, want 400", body, rec.Code, rec.Body.String())
+		}
+	}
+	if kept := sso.NewStore(db, testSSOKey).Load(); kept.ClientSecret != strings.Repeat("c", 32) || kept.HMACSecret != strings.Repeat("x", 32) {
+		t.Fatalf("a control-char secret replaced the stored one: %+v", kept)
 	}
 	// A kept secret never follows the settings to another provider or client; clearing is explicit.
 	for _, body := range []string{

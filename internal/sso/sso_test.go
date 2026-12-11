@@ -107,7 +107,11 @@ func TestShortDirectorySecretIsRefusedNotRewritten(t *testing.T) {
 	}
 
 	// A short secret stored before the floor is kept as is: other settings still save.
-	if _, err := st.DB().Exec(`UPDATE server_settings SET value=? WHERE key='sso_hmac_secret'`, "old-short"); err != nil {
+	sealedShort, err := store.seal("sso_hmac_secret", "old-short")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE server_settings SET value=? WHERE key='sso_hmac_secret'`, sealedShort); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Reload(); err != nil {
