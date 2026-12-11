@@ -1086,3 +1086,29 @@ func TestNativeEvictionAcrossIPv6Blocks(t *testing.T) {
 		t.Fatalf("the unrelated IPv4 flow was evicted: %d %s", res.Code, res.Body)
 	}
 }
+
+// Accepting a changed issuer, client or disabling SSO revokes the native devices minted under the old
+// configuration, with their pending bindings and allowances; an unchanged save leaves them alone.
+func TestNativeDevicesDieWithTheSSOConfiguration(t *testing.T) {
+	f := nativeFixture(t)
+	c := f.nativeLogin(t, "alice", delivered(true))
+	settings := f.settings.Load()
+	if err := f.settings.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.asDevice(c, "GET", "/device-protected", ""); res.Code != 204 {
+		t.Fatalf("an unchanged save revoked the device: %d %s", res.Code, res.Body)
+	}
+	other := settings
+	other.ClientID = "rotated"
+	if err := f.settings.Save(other); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.asDevice(c, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "device_revoked" {
+		t.Fatalf("device after a client rotation: %d %s", res.Code, res.Body)
+	}
+	var left int
+	if err := f.db.QueryRow(`SELECT (SELECT count(*) FROM sso_device_keyring_bindings WHERE device_id=?) + (SELECT count(*) FROM sso_device_key_setup WHERE device_id=?)`, c.ID, c.ID).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("binding/allowance survived the rotation: %d %v", left, err)
+	}
+}

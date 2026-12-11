@@ -174,6 +174,17 @@ func (s *Store) Save(settings SSOSettings) error {
 		if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE sso_issuer<>'' AND revoked_at=''`, now); err != nil {
 			return err
 		}
+		// Native Android devices carry their issuer, not a session: revoke them too, with the pending
+		// keyring bindings and first-key allowances they hold.
+		const native = `device_id IN (SELECT id FROM devices WHERE sso_issuer<>'' AND platform<>'identity' AND revoked_at='')`
+		for _, q := range []string{`DELETE FROM sso_device_keyring_bindings WHERE ` + native, `DELETE FROM sso_device_key_setup WHERE ` + native} {
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE sso_issuer<>'' AND platform<>'identity' AND revoked_at=''`, now); err != nil {
+			return err
+		}
 		if err := storage.RecordAuditOutcomeTx(tx, "", "auth.sso_configuration", "", "", "success", "configuration_changed", ""); err != nil {
 			return err
 		}
