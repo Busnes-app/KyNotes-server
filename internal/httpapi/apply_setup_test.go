@@ -22,7 +22,7 @@ import (
 
 func TestRouterUsesSuppliedSSOStore(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	h := NewRouter(logging.New(io.Discard, "info", "json"), 1<<20, func() bool { return true }, db, cfg, store)
 	if err := store.Save(sso.SSOSettings{Enabled: true, IssuerURL: "https://id.example", ClientID: "kynotes"}); err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func setupSSO(issuer string) applysetup.SSO {
 
 func TestApplySSOCreatesThenPresentThenConflict(t *testing.T) {
 	db, _ := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	want := setupSSO(setupIssuer(t, false))
 	ctx := context.Background()
 	if r := applySSO(ctx, db, store, want); r.Status != applysetup.Created {
@@ -109,7 +109,7 @@ func TestApplySSOCreatesThenPresentThenConflict(t *testing.T) {
 
 func TestApplySSOProbeFailureStoresNothing(t *testing.T) {
 	db, _ := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	r := applySSO(context.Background(), db, store, setupSSO(setupIssuer(t, true)))
 	if r.Status != applysetup.Invalid || !strings.Contains(r.Detail, "issuer metadata probe failed") {
 		t.Fatalf("%+v", r)
@@ -134,7 +134,7 @@ func TestApplySSOProbeOutageIsFailedNotInvalid(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db, _ := setupTestDB(t)
-			store := sso.NewStore(db)
+			store := sso.NewStore(db, testSSOKey)
 			r := applySSO(context.Background(), db, store, setupSSO(routeIssuer(t, c.h)))
 			if r.Status != applysetup.Failed || !strings.Contains(r.Detail, "issuer metadata probe failed") {
 				t.Fatalf("%+v", r)
@@ -250,7 +250,7 @@ func TestSetupHandlerAppliesAndNeverEchoesSecrets(t *testing.T) {
 	db, cfg := setupTestDB(t)
 	issuer := setupIssuer(t, false)
 	var logs bytes.Buffer
-	h := SetupHandler(SetupDeps{DB: db, Config: cfg, SSO: sso.NewStore(db), Version: "test", Log: logging.New(&logs, "debug", "json")})
+	h := SetupHandler(SetupDeps{DB: db, Config: cfg, SSO: sso.NewStore(db, testSSOKey), Version: "test", Log: logging.New(&logs, "debug", "json")})
 	s := setupSSO(issuer)
 	body, _ := json.Marshal(applysetup.Request{Version: 1, SSO: &s, Admins: []applysetup.Admin{{Issuer: issuer, Subject: "sub-owner", Username: "owner-admin"}}})
 	rec := httptest.NewRecorder()
@@ -280,7 +280,7 @@ func TestSetupHandlerAppliesAndNeverEchoesSecrets(t *testing.T) {
 
 func TestSetupHandlerRejectsInvalidRequests(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	h := SetupHandler(SetupDeps{DB: db, Config: cfg, SSO: sso.NewStore(db), Log: logging.New(io.Discard, "info", "json")})
+	h := SetupHandler(SetupDeps{DB: db, Config: cfg, SSO: sso.NewStore(db, testSSOKey), Log: logging.New(io.Discard, "info", "json")})
 	for _, body := range []string{
 		`{"version":2}`,
 		`{"version":1,"extra":1}`,
@@ -319,7 +319,7 @@ func TestSetupDrainWaitsForInFlightApply(t *testing.T) {
 	issuer := setupIssuer(t, false)
 	rt := blockingRT{inner: http.DefaultTransport, started: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
 	http.DefaultTransport = rt
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	h := SetupHandler(SetupDeps{DB: db, Config: cfg, SSO: store, Version: "test", Log: logging.New(io.Discard, "info", "json")})
 	s := setupSSO(issuer)
 	body, _ := json.Marshal(applysetup.Request{Version: 1, SSO: &s})
@@ -364,7 +364,7 @@ func TestSetupDrainWaitsForInFlightApply(t *testing.T) {
 
 func TestNetworkRouterNeverServesApplySetup(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	r := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, db, cfg, sso.NewStore(db))
+	r := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, db, cfg, sso.NewStore(db, testSSOKey))
 	for _, p := range []string{"/v1/apply-setup", "/api/v1/apply-setup", "/api/v1/admin/apply-setup"} {
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, httptest.NewRequest("POST", p, strings.NewReader(`{"version":1}`)))

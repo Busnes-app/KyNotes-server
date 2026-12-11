@@ -24,7 +24,7 @@ func TestSSOForwardedHeadersNeedTrustedProxy(t *testing.T) {
 	original := http.DefaultTransport
 	http.DefaultTransport = issuer.Client().Transport
 	defer func() { http.DefaultTransport = original }()
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	if err := store.Save(sso.SSOSettings{Enabled: true, IssuerURL: issuer.URL, ClientID: "fixture"}); err != nil {
 		t.Fatal(err)
 	}

@@ -63,7 +63,7 @@ func createAdminUser(t *testing.T, db *sql.DB) (string, string) {
 
 func TestSSOConfigEndpoint(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	ssoStore := sso.NewStore(db)
+	ssoStore := sso.NewStore(db, testSSOKey)
 
 	mux := http.NewServeMux()
 	SSORoutes(mux, db, cfg, ssoStore)
@@ -100,7 +100,7 @@ func TestSSOConfigEndpoint(t *testing.T) {
 
 func TestDirectorySyncWebhook(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	ssoStore := sso.NewStore(db)
+	ssoStore := sso.NewStore(db, testSSOKey)
 	secret := "shared-hmac-secret-123"
 
 	_ = ssoStore.Save(sso.SSOSettings{
@@ -182,6 +182,8 @@ func TestAdminSSOAndPairing(t *testing.T) {
 			case "valid-pairing-token":
 			case "short-secret-token":
 				secret = strings.Repeat("s", 15)
+			case "control-secret-token":
+				secret = "\x1fsealed:v1:paired-control-secret"
 			default:
 				http.Error(w, `{"error":"invalid_token"}`, http.StatusBadRequest)
 				return
@@ -228,7 +230,7 @@ func TestAdminSSOAndPairing(t *testing.T) {
 		}
 	}
 	var audits int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event IN ('admin.sso_update','admin.sso_pair')`).Scan(&audits); err != nil || audits != 0 || sso.NewStore(db).Load().Enabled {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event IN ('admin.sso_update','admin.sso_pair')`).Scan(&audits); err != nil || audits != 0 || sso.NewStore(db, testSSOKey).Load().Enabled {
 		t.Fatal("SSO settings changed without step-up", audits, err)
 	}
 	if rec := send("/api/v1/auth/step-up", []byte(`{"authSecret":"`+strings.Repeat("a", 64)+`"}`)); rec.Code != http.StatusNoContent {
@@ -244,6 +246,7 @@ func TestAdminSSOAndPairing(t *testing.T) {
 		{dead.URL, "valid-pairing-token", "KySignOn pairing failed"},
 		{plain.URL, "valid-pairing-token", "KySignOn pairing failed"},
 		{mockKySignOn.URL, "short-secret-token", "KySignOn sent a directory secret shorter than 16 bytes"},
+		{mockKySignOn.URL, "control-secret-token", "KySignOn sent a directory secret containing control characters"},
 	} {
 		body, _ := json.Marshal(map[string]string{"issuerUrl": tc.issuer, "pairingToken": tc.token})
 		rec := send("/api/v1/admin/sso/pair", body)
@@ -252,7 +255,7 @@ func TestAdminSSOAndPairing(t *testing.T) {
 			t.Fatalf("pairing with %s: %d %s", tc.token, rec.Code, rec.Body.String())
 		}
 	}
-	if plainRequests.Load() != 0 || sso.NewStore(db).Load().Enabled {
+	if plainRequests.Load() != 0 || sso.NewStore(db, testSSOKey).Load().Enabled {
 		t.Fatal("pairing contacted plain HTTP or stored a refused secret")
 	}
 
@@ -302,15 +305,29 @@ func TestAdminSSOAndPairing(t *testing.T) {
 	if rec := send("/api/admin/sso", []byte(`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes"}`)); rec.Code != http.StatusOK {
 		t.Fatalf("save without secrets: %d %s", rec.Code, rec.Body.String())
 	}
-	if kept := sso.NewStore(db).Load(); kept.ClientSecret != strings.Repeat("c", 32) || kept.HMACSecret != strings.Repeat("x", 32) {
+	if kept := sso.NewStore(db, testSSOKey).Load(); kept.ClientSecret != strings.Repeat("c", 32) || kept.HMACSecret != strings.Repeat("x", 32) {
 		t.Fatalf("an empty field replaced a secret: %+v", kept)
 	}
 	// A new directory secret below syncauth's floor is refused and the stored one stays.
 	if rec := send("/api/v1/admin/sso", []byte(`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","hmacSecret":"`+strings.Repeat("s", 15)+`"}`)); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "at least 16 bytes") {
 		t.Fatalf("short directory secret: %d %s", rec.Code, rec.Body.String())
 	}
-	if kept := sso.NewStore(db).Load(); kept.HMACSecret != strings.Repeat("x", 32) {
+	if kept := sso.NewStore(db, testSSOKey).Load(); kept.HMACSecret != strings.Repeat("x", 32) {
 		t.Fatalf("a refused directory secret replaced the stored one: %+v", kept)
+	}
+	// Secrets containing control characters (including the internal sealed prefix) are refused.
+	for _, body := range []string{
+		`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","clientSecret":"\u001fsealed:v1:forged"}`,
+		`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","clientSecret":"bad\nsecret"}`,
+		`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","hmacSecret":"\u001fsealed:v1:0123456789abcdef"}`,
+		`{"enabled":true,"issuerUrl":"https://issuer.example","clientId":"kynotes","hmacSecret":"directory-secret\u0000with-nul"}`,
+	} {
+		if rec := send("/api/v1/admin/sso", []byte(body)); rec.Code != http.StatusBadRequest {
+			t.Fatalf("control char secret %s: got %d %s, want 400", body, rec.Code, rec.Body.String())
+		}
+	}
+	if kept := sso.NewStore(db, testSSOKey).Load(); kept.ClientSecret != strings.Repeat("c", 32) || kept.HMACSecret != strings.Repeat("x", 32) {
+		t.Fatalf("a control-char secret replaced the stored one: %+v", kept)
 	}
 	// A kept secret never follows the settings to another provider or client; clearing is explicit.
 	for _, body := range []string{
@@ -322,7 +339,7 @@ func TestAdminSSOAndPairing(t *testing.T) {
 			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
 		}
 	}
-	if kept := sso.NewStore(db).Load(); kept.IssuerURL != "https://issuer.example" || kept.ClientSecret != strings.Repeat("c", 32) {
+	if kept := sso.NewStore(db, testSSOKey).Load(); kept.IssuerURL != "https://issuer.example" || kept.ClientSecret != strings.Repeat("c", 32) {
 		t.Fatalf("a refused save changed the settings: %+v", kept)
 	}
 	if rec := send("/api/v1/admin/sso", []byte(`{"enabled":true,"issuerUrl":"https://other.example","clientId":"kynotes","clearClientSecret":true,"clearHmacSecret":true}`)); rec.Code != http.StatusOK {
@@ -358,7 +375,7 @@ func postSyncEvent(t *testing.T, router http.Handler, path, secret string, paylo
 // The webhook has no session authentication, so the signature is the only control on it.
 func TestDirectorySyncRejectsUnsignedEvents(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	ssoStore := sso.NewStore(db)
+	ssoStore := sso.NewStore(db, testSSOKey)
 	const secret = "shared-hmac-secret-123"
 	_ = ssoStore.Save(sso.SSOSettings{Enabled: true, HMACSecret: secret, IssuerURL: "https://issuer.example"})
 	router := NewRouter(logging.New(io.Discard, "error", "json"), 1048576, func() bool { return true }, db, cfg)
@@ -394,7 +411,7 @@ func TestDirectorySyncRejectsUnsignedEvents(t *testing.T) {
 // With no secret configured the endpoint must fail closed, not accept everything.
 func TestDirectorySyncFailsClosedWithoutSecret(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	ssoStore := sso.NewStore(db)
+	ssoStore := sso.NewStore(db, testSSOKey)
 	_ = ssoStore.Save(sso.SSOSettings{Enabled: true, HMACSecret: ""})
 	router := NewRouter(logging.New(io.Discard, "error", "json"), 1048576, func() bool { return true }, db, cfg)
 
@@ -418,7 +435,7 @@ func TestDirectorySyncFailsClosedWithoutSecret(t *testing.T) {
 func TestDirectorySyncCannotRebindAdminSSOSubject(t *testing.T) {
 	db, cfg := setupTestDB(t)
 	createAdminUser(t, db)
-	ssoStore := sso.NewStore(db)
+	ssoStore := sso.NewStore(db, testSSOKey)
 	_ = ssoStore.Save(sso.SSOSettings{Enabled: true, HMACSecret: "shared-hmac-secret-123"})
 	router := NewRouter(logging.New(io.Discard, "error", "json"), 1048576, func() bool { return true }, db, cfg)
 

@@ -27,7 +27,7 @@ func TestOIDCVerifiedLogin(t *testing.T) {
 	for _, mode := range []string{"valid", "forged", "unsigned", "issuer", "audience", "expired", "nonce", "missing_nonce", "kid", "collision", "disabled", "provision_off", "discovery_issuer", "changed_settings", "token_error", "callback_discovery"} {
 		t.Run(mode, func(t *testing.T) {
 			db, cfg := setupTestDB(t)
-			settings := sso.NewStore(db)
+			settings := sso.NewStore(db, testSSOKey)
 			var server *httptest.Server
 			nonce := ""
 			failDiscovery := false
@@ -222,7 +222,7 @@ func TestSSOTransactionExpiryAndCapacity(t *testing.T) {
 
 func TestSSOLoginSurvivesPendingFlood(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	var issuer *httptest.Server
 	issuer = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(sso.DiscoveryDoc{Issuer: issuer.URL, AuthorizationEndpoint: issuer.URL + "/authorize", TokenEndpoint: issuer.URL + "/token", JWKSURI: issuer.URL + "/keys"})

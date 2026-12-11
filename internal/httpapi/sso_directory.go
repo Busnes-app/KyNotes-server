@@ -77,14 +77,15 @@ func registerDirectorySync(mux RouteMux, db *sql.DB, cfg config.Config, settings
 			verified.ServeHTTP(&syncAuthWriter{ResponseWriter: w, request: r}, r)
 		})
 	}
-	apply := wrap(func(w http.ResponseWriter, r *http.Request) { directoryRequest(w, r, db, cfg, false, settings.Fixed()) })
+	apply := wrap(func(w http.ResponseWriter, r *http.Request) { directoryRequest(w, r, db, cfg, settings, false) })
 	for _, path := range []string{"/api/v1/sync/events", "/api/sync/events", "/sync/events"} {
 		mux.Handle("POST "+path, apply)
 	}
-	mux.Handle("POST /api/v1/sync/readback", wrap(func(w http.ResponseWriter, r *http.Request) { directoryRequest(w, r, db, cfg, true, settings.Fixed()) }))
+	mux.Handle("POST /api/v1/sync/readback", wrap(func(w http.ResponseWriter, r *http.Request) { directoryRequest(w, r, db, cfg, settings, true) }))
 }
 
-func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg config.Config, readback, fixedSettings bool) {
+func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg config.Config, store *sso.Store, readback bool) {
+	fixedSettings := store.Fixed()
 	settings := r.Context().Value(syncSettingsKey{}).(sso.SSOSettings)
 	event, ok := syncauth.EventFromContext(r)
 	if !ok {
@@ -139,9 +140,14 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	}
 	defer tx.Rollback()
 	var current int
-	if err = tx.QueryRow(`SELECT CASE WHEN COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND ?=1 THEN 1 ELSE (SELECT count(*) FROM server_settings WHERE key='sso_hmac_secret' AND value=? AND EXISTS(SELECT 1 FROM server_settings WHERE key='sso_issuer_url' AND value=?)) END`, fixedSettings, settings.HMACSecret, settings.IssuerURL).Scan(&current); err != nil {
+	var storedHMAC string
+	var shared int
+	if err = tx.QueryRow(`SELECT CASE WHEN COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND ?=1 THEN 1 ELSE (SELECT count(*) FROM server_settings WHERE key='sso_issuer_url' AND value=?) END, COALESCE((SELECT value FROM server_settings WHERE key='sso_hmac_secret'),''), CASE WHEN COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND ?=1 THEN 1 ELSE 0 END`, fixedSettings, settings.IssuerURL, fixedSettings).Scan(&current, &storedHMAC, &shared); err != nil {
 		WriteError(w, r, 500, "sync_failed", "configuration lookup failed")
 		return
+	}
+	if current == 1 && shared == 0 && !store.HMACMatches(storedHMAC, settings.HMACSecret) {
+		current = 0
 	}
 	if current != 1 {
 		WriteError(w, r, 422, "sync_configuration_changed", "directory configuration changed")

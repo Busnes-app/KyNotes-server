@@ -821,7 +821,29 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   cookie cannot mint local credentials. The SSO client and directory HMAC secrets are write-only:
   admin responses carry only `clientSecretSet`/`hmacSecretSet` (`ssoView`); an empty field on save keeps
   the stored secret only for the same issuer (and client, for the client secret), otherwise a new one or
-  `clearClientSecret`/`clearHmacSecret` is required (`mergeSSOSecrets`). Database, transport and remote
+  `clearClientSecret`/`clearHmacSecret` is required (`mergeSSOSecrets`). In single mode, `server_settings.sso_client_secret`
+  and `sso_hmac_secret` are sealed at rest with AES-256-GCM (`recoveryclient.NewAESGCMSealer`, prefix `\x1fsealed:v1:`)
+  under `secrets.server_salt_key` (`secrets/serversalt.key`), with per-row HKDF-SHA256 label
+  `kynotes-server:server_settings.value:<row key>` so blobs cannot swap rows or open under another key (multi-tenant
+  replicas keep SSO secrets in env-fixed `sso.NewFixedStore` and never write them to `server_settings`). New secrets
+  containing Unicode control characters are refused by `sso.Store.Save`, `POST /admin/sso`, `POST /admin/sso/pair`
+  and `apply-setup` (`sso.ErrSecretControlChar`). `app.Serve` calls `sso.OpenStore` immediately after `storage.Open`
+  (before backups, admin socket, GC, push or HTTP) and aborts startup on any migration, purge or version error.
+  `sso_secrets_sealing_version=1` marks completion: before it, each non-empty secret is decrypt-or-migrated (only
+  values that validly authenticate under this key and row are kept; anything else, including legacy plaintext beginning
+  with `\x1fsealed:v1:`, is sealed in one CAS transaction with `sso_secrets_purge_pending=1`). SQLite purges legacy
+  bytes via `PRAGMA secure_delete = ON`, `PRAGMA wal_checkpoint(TRUNCATE)` (requiring `busy=0` and full checkpoint),
+  `VACUUM`, `PRAGMA wal_checkpoint(TRUNCATE)`, atomic clear of `sso_secrets_purge_pending` + write of
+  `sso_secrets_sealing_version=1`, and a final `PRAGMA wal_checkpoint(TRUNCATE)`; a crash or blocked checkpoint retries
+  on the next start. PostgreSQL seals transactionally and runs `VACUUM FULL server_settings` (`storage.AtomicWrite`)
+  before clearing the marker and recording version `1` (residual: unlinked OS blocks, PG WAL segments/archives and
+  pre-migration backups until overwritten, rotated or expired). Once version `1` is recorded, any unsealed value fails
+  `OpenStore`/`Reload` (`sso.ErrUnsealedSecret`) and `HMACMatches`, while a ciphertext failing AEAD verification loads
+  as unset with `RecoveryPending() == true`, and saving replacement/cleared secrets securely deletes the invalid
+  ciphertext, checkpoints/truncates the WAL, and runs `VACUUM` on SQLite (or `VACUUM FULL server_settings` on
+  PostgreSQL) with `sso_secrets_purge_pending` before reporting success. Verify `internal/sso/sealed_test.go`
+  (including `TestReplacementPurgesOldKeyCiphertext`), `TestServeAbortsWhenSSOMigrationFails`
+  and `TestServePurgesLegacySSOSecretsBeforeServing`. Database, transport and remote
   errors reach clients only as fixed messages; `writeLogged` logs the detail (OIDC login/callback,
   KySignOn pairing: status code only). Verify `TestDatabaseErrorsNeverReachTheClient`,
   `TestProviderErrorsNeverReachTheClient`, `TestMergeSSOSecretsKeepsOnlyForTheSameTarget`. Local sessions re-prove their

@@ -32,6 +32,59 @@ bucket, including bursts from an issuer sharing a proxy address with bad traffic
 Trusted-proxy settings still select the failure bucket.
 Responses are `no-store`.
 
+### Secret storage at rest
+
+In single-tenant installs, the OIDC client secret (`sso_client_secret`) and directory
+HMAC secret (`sso_hmac_secret`) stored in `server_settings` are sealed at rest with
+AES-256-GCM under `secrets.server_salt_key` (`secrets/serversalt.key`, stored outside
+the database). Each row uses a distinct HKDF-SHA256 subkey bound to its row name
+(`kynotes-server:server_settings.value:<row key>`), so a sealed value copied between
+rows or to another installation cannot open. Multi-tenant replicas supply SSO secrets
+only through environment variables (`sso.NewFixedStore`) and do not store them in
+`server_settings`.
+
+New client and directory secrets containing Unicode control characters are rejected by
+the admin API (`POST /api/v1/admin/sso`), KySignOn pairing (`POST /api/v1/admin/sso/pair`),
+and `apply-setup`.
+
+On startup, `app.Serve` opens the SSO store (`sso.OpenStore`) immediately after opening
+the database—before backups, the admin socket, garbage collection, push workers, or
+HTTP serving. One-time upgrade migration tracks completion in `server_settings` under
+`sso_secrets_sealing_version` (currently `1`):
+
+- **Before version `1` is recorded (decrypt-or-migrate):** any non-empty secret row that
+  does not authenticate as valid ciphertext under `secrets.server_salt_key` and its row
+  key—including a pre-upgrade plaintext secret that happens to begin with the internal
+  prefix `\x1fsealed:v1:`—is sealed in one compare-and-set transaction alongside a
+  crash-recovery marker (`sso_secrets_purge_pending`).
+- **SQLite purge guarantee:** migration runs on a pinned connection with
+  `PRAGMA secure_delete = ON`, seals both rows transactionally, checkpoints and truncates
+  the WAL (`PRAGMA wal_checkpoint(TRUNCATE)`, verifying `busy=0` and a full checkpoint),
+  runs `VACUUM` to rebuild the database without freelist or slack bytes, truncates the
+  WAL again, atomically clears `sso_secrets_purge_pending` while writing
+  `sso_secrets_sealing_version=1`, and performs a final WAL truncate. If a crash or
+  blocked checkpoint interrupts the purge, the marker remains and the next startup retries
+  the purge before serving.
+- **PostgreSQL purge and residuals:** migration seals both rows transactionally and runs
+  `VACUUM FULL server_settings` outside the transaction to rewrite the live table
+  relation without dead MVCC plaintext tuples before clearing the marker and recording
+  version `1`. Residual risk on PostgreSQL: unlinked OS filesystem blocks, PostgreSQL WAL
+  segments/archives, and pre-migration backups (likewise pre-migration SQLite backups,
+  filesystem snapshots, or storage-layer wear-leveling blocks) can still retain
+  pre-migration plaintext bytes until overwritten, rotated, or expired. Rotate the client
+  and directory secrets at the identity provider if pre-migration copies may have been
+  exposed.
+- **Failure behaviour:** any migration, sealing, checkpoint, `VACUUM`, or invalid/newer
+  `sso_secrets_sealing_version` error aborts startup rather than serving with unpurged
+  plaintext. Once version `1` is recorded, any unsealed plaintext row is rejected on
+  reload (`OpenStore`/`Reload` fail and directory sync refuses it) rather than silently
+  accepted or resealed. If `secrets.server_salt_key` is changed or lost, sealed rows fail
+  AEAD authentication and load as unset with recovery pending (`RecoveryPending`); saving
+  replacement or cleared settings securely deletes the invalid ciphertexts, checkpoints
+  and truncates the WAL, and runs `VACUUM` on SQLite (or `VACUUM FULL server_settings` on
+  PostgreSQL) before reporting success, using `sso_secrets_purge_pending` so an
+  interrupted purge finishes on retry or next startup.
+
 ## Web sign-in
 
 Hosted KyNotes sends signed-out browsers straight to Krotri Account. The

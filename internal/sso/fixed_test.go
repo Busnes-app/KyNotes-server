@@ -33,7 +33,7 @@ func TestFixedSettingsKeepDeploymentSnapshotAcrossReloadAndSave(t *testing.T) {
 		t.Fatal("refusal disclosed a secret")
 	}
 	// The existing in-memory single-mode store remains writable.
-	ordinary := NewStore(nil)
+	ordinary := NewStore(nil, testSSOKey)
 	if err := ordinary.Save(settings); err != nil {
 		t.Fatal("single-mode memory store changed", err)
 	}

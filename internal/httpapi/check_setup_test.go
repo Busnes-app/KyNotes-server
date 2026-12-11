@@ -14,7 +14,7 @@ import (
 
 func TestSetupInspectionDoesNotCreateOrPromoteAccounts(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	settings := sso.NewStore(db)
+	settings := sso.NewStore(db, testSSOKey)
 	want := applysetup.SSO{IssuerURL: "https://identity.example.test", ClientID: "notes", ClientSecret: "private-secret", RedirectURI: "https://notes.example.test/api/v1/auth/oidc/callback"}
 	if err := settings.Save(applysetup.WantSSO(want)); err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestSetupHandoverReportsBlobTarget(t *testing.T) {
 	for _, url := range []string{"", "file:///mnt/backup/kynotes"} {
 		db, cfg := setupTestDB(t)
 		cfg.Backup.BlobTarget.URL = url
-		h := SetupHandler(SetupDeps{DB: db, Config: cfg, SSO: sso.NewStore(db), Log: logging.New(io.Discard, "info", "json")})
+		h := SetupHandler(SetupDeps{DB: db, Config: cfg, SSO: sso.NewStore(db, testSSOKey), Log: logging.New(io.Discard, "info", "json")})
 		for _, path := range []string{"/v1/check-setup", "/v1/apply-setup"} {
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest("POST", path, bytes.NewReader([]byte(`{"version":1}`))))

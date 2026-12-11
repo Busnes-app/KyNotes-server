@@ -80,7 +80,7 @@ func TestVerifyClaimsAndLogoutAcceptMLDSA65(t *testing.T) {
 	http.DefaultTransport = srv.Client().Transport
 	t.Cleanup(func() { http.DefaultTransport = origTransport })
 
-	store := NewStore(nil)
+	store := NewStore(nil, testSSOKey)
 	settings := SSOSettings{IssuerURL: issuer, ClientID: "kynotes"}
 	doc := &DiscoveryDoc{
 		Issuer:                            issuer,

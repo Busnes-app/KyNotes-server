@@ -267,7 +267,7 @@ func TestDirectoryRetainsLastActiveAdminGrant(t *testing.T) {
 
 func TestDirectoryAppRoleShapes(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	secret := strings.Repeat("s", 32)
 	if err := store.Save(sso.SSOSettings{HMACSecret: secret, IssuerURL: "https://issuer.example"}); err != nil {
 		t.Fatal(err)

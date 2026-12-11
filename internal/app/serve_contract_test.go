@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"io"
@@ -92,5 +93,91 @@ func TestComposeGraceCoversShutdown(t *testing.T) {
 	}
 	if grace := parse(string(m[1])); grace <= budget {
 		t.Errorf("stop_grace_period %s does not cover the worst-case shutdown (%s)", m[1], budget)
+	}
+}
+
+func TestServeAbortsWhenSSOMigrationFails(t *testing.T) {
+	c := config.Defaults()
+	c.DataDir = t.TempDir()
+	c.Server.Bind = "127.0.0.1:0"
+	c.Server.DevInsecureCookies = true
+
+	st, err := storage.Open(filepath.Join(c.DataDir, "kynotes.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('sso_client_secret','legacy-plain','x'),('sso_hmac_secret','legacy-hmac','x')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty server_salt_key makes sealing fail; Serve must abort before listening.
+	err = Serve(context.Background(), c, logging.New(io.Discard, "info", "json"), "test")
+	if err == nil || !strings.Contains(err.Error(), "sso settings") {
+		t.Fatalf("expected sso settings startup error, got %v", err)
+	}
+}
+
+func TestServePurgesLegacySSOSecretsBeforeServing(t *testing.T) {
+	storage.SkipOnPostgres(t, "Serve single-tenant uses SQLite on disk")
+
+	const (
+		clientMarker = "SERVE-LEGACY-CLIENT-MARKER-778899aabbcc"
+		hmacMarker   = "SERVE-LEGACY-HMAC-MARKER-ddeeff001122"
+	)
+
+	c := config.Defaults()
+	c.DataDir = t.TempDir()
+	c.Server.Bind = "127.0.0.1:0"
+	c.Server.DevInsecureCookies = true
+	c.Secrets.ServerSaltKey = strings.Repeat("s", 32)
+	c.GC.Interval = "1ms"
+
+	dbPath := filepath.Join(c.DataDir, "kynotes.sqlite")
+	st, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('sso_client_secret',?,'x'),('sso_hmac_secret',?,'x')`, clientMarker, hmacMarker); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	checked := make(chan struct{})
+	var once sync.Once
+	gcPass = func(_ *sql.DB, _ blobstore.Backend, _ time.Time, _ time.Duration, _ bool) (storage.GCStats, error) {
+		once.Do(func() {
+			defer close(checked)
+			for _, p := range []string{dbPath, dbPath + "-wal"} {
+				data, err := os.ReadFile(p)
+				if os.IsNotExist(err) {
+					continue
+				}
+				if err != nil {
+					t.Errorf("read %s: %v", p, err)
+					return
+				}
+				for _, m := range []string{clientMarker, hmacMarker} {
+					if bytes.Contains(data, []byte(m)) {
+						t.Errorf("marker %q still present in %s while Serve is running", m, filepath.Base(p))
+					}
+				}
+			}
+		})
+		return storage.GCStats{}, nil
+	}
+	t.Cleanup(func() { gcPass = storage.RunGC })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, c, logging.New(io.Discard, "info", "json"), "test") }()
+	<-checked
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
