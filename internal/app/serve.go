@@ -46,6 +46,10 @@ func Serve(ctx context.Context, c config.Config, log *logging.Logger, version st
 		return err
 	}
 	defer store.Close()
+	ssoStore, err := sso.OpenStore(context.Background(), store.DB(), c.Secrets.ServerSaltKey)
+	if err != nil {
+		return fmt.Errorf("sso settings: %w", err)
+	}
 	if err := EnsureBootstrapAdmin(store.DB(), c); err != nil {
 		return fmt.Errorf("bootstrap admin failed: %w", err)
 	}
@@ -68,7 +72,6 @@ func Serve(ctx context.Context, c config.Config, log *logging.Logger, version st
 	workerDone := make(chan struct{})
 	go func() { defer close(workerDone); runBackupLoop(workerCtx, backups, log) }()
 	defer func() { stopWorker(); <-workerDone }()
-	ssoStore := sso.NewStore(store.DB(), c.Secrets.ServerSaltKey)
 	adminLn, err := listenAdminSocket(c.DataDir)
 	if err != nil {
 		return err

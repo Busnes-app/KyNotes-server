@@ -1,7 +1,10 @@
 package sso
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -112,31 +115,274 @@ func TestLegacyPlaintextUpgradedIdempotently(t *testing.T) {
 
 func TestPartialMigrationFinishes(t *testing.T) {
 	db := sealedDB(t)
-	put(t, db, "sso_client_secret", plainClient)
-	put(t, db, "sso_hmac_secret", plainHMAC)
-	// Crash after the first row: only the client secret was upgraded.
 	s := &Store{db: db, key: []byte(testSSOKey)}
-	if s.readSecret("sso_client_secret") != plainClient {
-		t.Fatal("first row")
+	sealedClient, err := s.seal("sso_client_secret", plainClient)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if strings.HasPrefix(raw(t, db, "sso_hmac_secret"), sealedPrefix) {
-		t.Fatal("second row should still be legacy")
+	put(t, db, "sso_client_secret", sealedClient)
+	put(t, db, "sso_hmac_secret", plainHMAC)
+
+	store, err := OpenStore(context.Background(), db, testSSOKey)
+	if err != nil {
+		t.Fatal(err)
 	}
-	got := NewStore(db, testSSOKey).Load()
+	got := store.Load()
 	if got.ClientSecret != plainClient || got.HMACSecret != plainHMAC {
 		t.Fatalf("after restart: %+v", got)
 	}
-	for _, k := range []string{"sso_client_secret", "sso_hmac_secret"} {
-		if !strings.HasPrefix(raw(t, db, k), sealedPrefix) {
-			t.Fatalf("%s not sealed", k)
-		}
+	if raw(t, db, "sso_client_secret") != sealedClient {
+		t.Fatal("already sealed client secret was resealed")
+	}
+	if !strings.HasPrefix(raw(t, db, "sso_hmac_secret"), sealedPrefix) {
+		t.Fatal("sso_hmac_secret not sealed")
 	}
 }
 
 func TestPlaintextLookingSealedIsMigrated(t *testing.T) {
 	db := sealedDB(t)
 	put(t, db, "sso_client_secret", "sealed:v1:looks-like-ciphertext")
-	if got := NewStore(db, testSSOKey).Load().ClientSecret; got != "sealed:v1:looks-like-ciphertext" {
+	store, err := OpenStore(context.Background(), db, testSSOKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Load().ClientSecret; got != "sealed:v1:looks-like-ciphertext" {
 		t.Fatalf("legacy secret lost: %q", got)
+	}
+}
+
+func assertMarkersAbsent(t *testing.T, dbPath string, markers ...string) {
+	t.Helper()
+	for _, p := range []string{dbPath, dbPath + "-wal"} {
+		data, err := os.ReadFile(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		for _, m := range markers {
+			if bytes.Contains(data, []byte(m)) {
+				t.Fatalf("plaintext marker %q still present in %s (%d bytes)", m, filepath.Base(p), len(data))
+			}
+		}
+	}
+}
+
+func TestLegacyPlaintextPurgedFromSQLiteFileAndWAL(t *testing.T) {
+	storage.SkipOnPostgres(t, "inspects SQLite database and WAL files on disk")
+
+	const (
+		clientMarker = "LEGACY-CLIENT-SECRET-MARKER-9f8e7d6c5b4a3210"
+		hmacMarker   = "LEGACY-HMAC-SECRET-MARKER-0123456789abcdef"
+	)
+
+	t.Run("closed legacy database", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "legacy.sqlite")
+		st, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(t, st.DB(), "sso_enabled", "true")
+		put(t, st.DB(), "sso_issuer_url", "https://issuer.example")
+		put(t, st.DB(), "sso_client_id", "kynotes")
+		put(t, st.DB(), "sso_client_secret", clientMarker)
+		put(t, st.DB(), "sso_hmac_secret", hmacMarker)
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Confirm the legacy plaintext is physically present in the closed DB before migration.
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(before, []byte(clientMarker)) || !bytes.Contains(before, []byte(hmacMarker)) {
+			t.Fatal("expected legacy plaintext markers in closed DB before migration")
+		}
+
+		// Reopen, migrate, and verify while the store remains open and running.
+		reopened, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+
+		store, err := OpenStore(context.Background(), reopened.DB(), testSSOKey)
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+
+		assertMarkersAbsent(t, path, clientMarker, hmacMarker)
+
+		got := store.Load()
+		if got.ClientSecret != clientMarker || got.HMACSecret != hmacMarker || !got.Enabled {
+			t.Fatalf("reopened settings mismatch: %+v", got)
+		}
+		if !store.HMACMatches(raw(t, reopened.DB(), "sso_hmac_secret"), hmacMarker) {
+			t.Fatal("HMACMatches failed after migration")
+		}
+		var pending int
+		if err := reopened.DB().QueryRow(`SELECT count(*) FROM server_settings WHERE key=?`, purgePendingKey).Scan(&pending); err != nil || pending != 0 {
+			t.Fatalf("purge pending marker left behind: count=%d err=%v", pending, err)
+		}
+		// Reopened store remains writable and readable.
+		got.ClientID = "kynotes-updated"
+		if err := store.Save(got); err != nil {
+			t.Fatalf("Save on reopened store: %v", err)
+		}
+		assertMarkersAbsent(t, path, clientMarker, hmacMarker)
+	})
+
+	t.Run("uncheckpointed WAL plaintext is purged", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wal-legacy.sqlite")
+		st, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		put(t, st.DB(), "sso_client_secret", clientMarker)
+		put(t, st.DB(), "sso_hmac_secret", hmacMarker)
+
+		walBefore, err := os.ReadFile(path + "-wal")
+		if err != nil {
+			t.Fatalf("read WAL before migration: %v", err)
+		}
+		if !bytes.Contains(walBefore, []byte(clientMarker)) || !bytes.Contains(walBefore, []byte(hmacMarker)) {
+			t.Fatal("expected legacy plaintext markers in WAL before migration")
+		}
+
+		store, err := OpenStore(context.Background(), st.DB(), testSSOKey)
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		assertMarkersAbsent(t, path, clientMarker, hmacMarker)
+		if got := store.Load(); got.ClientSecret != clientMarker || got.HMACSecret != hmacMarker {
+			t.Fatalf("settings after WAL migration: %+v", got)
+		}
+	})
+
+	t.Run("blocked checkpoint fails and retry completes purge", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "blocked.sqlite")
+		st, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(t, st.DB(), "sso_client_secret", clientMarker)
+		put(t, st.DB(), "sso_hmac_secret", hmacMarker)
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+
+		// Hold an active read transaction on a second handle to block WAL truncation.
+		reader, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(100)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		rtx, err := reader.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dummy string
+		if err := rtx.QueryRow(`SELECT value FROM server_settings WHERE key='sso_client_secret'`).Scan(&dummy); err != nil {
+			t.Fatal(err)
+		}
+
+		// Migration must fail instead of silently leaving plaintext in the DB/WAL.
+		if _, err := OpenStore(context.Background(), reopened.DB(), testSSOKey); err == nil {
+			t.Fatal("expected OpenStore to fail while WAL checkpoint is blocked")
+		}
+		// Purge-pending marker must remain so the next startup finishes the purge.
+		if got := raw(t, reopened.DB(), purgePendingKey); got != "1" {
+			t.Fatalf("expected purgePendingKey='1', got %q", got)
+		}
+
+		// Release reader; retry must complete the purge and remove every marker byte.
+		_ = rtx.Rollback()
+		_ = reader.Close()
+
+		store, err := OpenStore(context.Background(), reopened.DB(), testSSOKey)
+		if err != nil {
+			t.Fatalf("retry OpenStore: %v", err)
+		}
+		assertMarkersAbsent(t, path, clientMarker, hmacMarker)
+		if got := store.Load(); got.ClientSecret != clientMarker || got.HMACSecret != hmacMarker {
+			t.Fatalf("settings after retry: %+v", got)
+		}
+	})
+}
+
+func TestOpenStorePropagatesMigrationFailure(t *testing.T) {
+	t.Run("invalid key aborts and rolls back both rows", func(t *testing.T) {
+		db := sealedDB(t)
+		put(t, db, "sso_client_secret", plainClient)
+		put(t, db, "sso_hmac_secret", plainHMAC)
+
+		if _, err := OpenStore(context.Background(), db, "too-short"); err == nil {
+			t.Fatal("expected OpenStore to fail with short key")
+		}
+		// Both rows remain untouched because sealing runs in a single transaction.
+		if raw(t, db, "sso_client_secret") != plainClient || raw(t, db, "sso_hmac_secret") != plainHMAC {
+			t.Fatal("failed migration partially modified rows")
+		}
+	})
+
+	t.Run("database error propagates", func(t *testing.T) {
+		db := sealedDB(t)
+		if _, err := db.Exec(`DROP TABLE server_settings`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenStore(context.Background(), db, testSSOKey); err == nil {
+			t.Fatal("expected OpenStore to fail when server_settings is missing")
+		}
+	})
+}
+
+func TestLegacyPlaintextPostgresVacuumRewritesTable(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("PostgreSQL only: verifies VACUUM FULL rewrites server_settings relfilenode")
+	}
+	db := sealedDB(t)
+	put(t, db, "sso_client_secret", plainClient)
+	put(t, db, "sso_hmac_secret", plainHMAC)
+
+	var beforeNode int64
+	if err := db.QueryRow(`SELECT relfilenode FROM pg_class WHERE oid = 'server_settings'::regclass`).Scan(&beforeNode); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenStore(context.Background(), db, testSSOKey)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	if got := store.Load(); got.ClientSecret != plainClient || got.HMACSecret != plainHMAC {
+		t.Fatalf("settings mismatch: %+v", got)
+	}
+
+	var afterNode int64
+	if err := db.QueryRow(`SELECT relfilenode FROM pg_class WHERE oid = 'server_settings'::regclass`).Scan(&afterNode); err != nil {
+		t.Fatal(err)
+	}
+	if afterNode == beforeNode {
+		t.Fatalf("expected VACUUM FULL server_settings to allocate a new relfilenode (stayed %d)", afterNode)
+	}
+
+	// Second OpenStore with already-sealed rows must not run VACUUM FULL again.
+	if _, err := OpenStore(context.Background(), db, testSSOKey); err != nil {
+		t.Fatalf("second OpenStore: %v", err)
+	}
+	var thirdNode int64
+	if err := db.QueryRow(`SELECT relfilenode FROM pg_class WHERE oid = 'server_settings'::regclass`).Scan(&thirdNode); err != nil {
+		t.Fatal(err)
+	}
+	if thirdNode != afterNode {
+		t.Fatalf("unexpected VACUUM FULL when no legacy secrets remained (%d -> %d)", afterNode, thirdNode)
 	}
 }

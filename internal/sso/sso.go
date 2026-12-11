@@ -54,16 +54,36 @@ type Store struct {
 
 // NewStore initializes the mutable settings store backed by the database. key is the
 // deployment's server salt key; the client and directory secrets are sealed under it.
+// Production startup should use OpenStore so migration failures abort startup.
 func NewStore(db *sql.DB, key string) *Store {
 	s := &Store{db: db, key: []byte(key)}
 	_ = s.Reload()
 	return s
 }
 
+// OpenStore migrates any legacy plaintext SSO secrets (purging their previous bytes from
+// SQLite via secure_delete, WAL checkpoint TRUNCATE, and VACUUM, or running VACUUM FULL
+// on server_settings in PostgreSQL) and loads the current settings. Callers must abort
+// startup if OpenStore returns an error.
+func OpenStore(ctx context.Context, db *sql.DB, key string) (*Store, error) {
+	s := &Store{db: db, key: []byte(key)}
+	if err := s.reload(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
 // sealedPrefix marks a sealed server_settings value; a value without it is a pre-sealing row.
 // It starts with a control character, which the setup and admin paths refuse in a secret, so
 // no stored plaintext secret can be mistaken for a sealed one.
 const sealedPrefix = "\x1fsealed:v1:"
+
+// purgePendingKey is set inside the sealing transaction and cleared only after the
+// database file and WAL (SQLite) or table (PostgreSQL) have been purged, so a crash
+// between commit and purge still completes the purge on the next startup.
+const purgePendingKey = "sso_secrets_purge_pending"
+
+var secretKeys = []string{"sso_client_secret", "sso_hmac_secret"}
 
 // sealer binds a value to its server_settings row: the row key is part of the HKDF label,
 // so a blob copied to another row does not open.
@@ -106,26 +126,212 @@ func (s *Store) open(rowKey, stored string) (plain string, legacy bool, err erro
 // HMACMatches reports whether a stored sso_hmac_secret value holds secret. The sealed form is
 // randomised, so the commit-time check compares in Go rather than in SQL.
 func (s *Store) HMACMatches(stored, secret string) bool {
-	plain, _, err := s.open("sso_hmac_secret", stored)
-	return err == nil && secret != "" && subtle.ConstantTimeCompare([]byte(plain), []byte(secret)) == 1
+	plain, legacy, err := s.open("sso_hmac_secret", stored)
+	return err == nil && !legacy && secret != "" && subtle.ConstantTimeCompare([]byte(plain), []byte(secret)) == 1
 }
 
-// readSecret loads one sealed row. An unsealed row is used as is and upgraded in place; the
-// upgrade only replaces the exact value it read, so a rerun or a concurrent save never double-seals.
-// A row that fails to open reads as unset: the admin sets it again.
-func (s *Store) readSecret(rowKey string) string {
-	var stored string
-	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key=?`, rowKey).Scan(&stored)
-	plain, legacy, err := s.open(rowKey, stored)
+func (s *Store) needsLegacyMigration(ctx context.Context) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM server_settings WHERE key IN (?, ?, ?)`, secretKeys[0], secretKeys[1], purgePendingKey)
 	if err != nil {
-		return ""
+		return false, err
 	}
-	if legacy {
-		if sealed, err := s.seal(rowKey, plain); err == nil {
-			_, _ = s.db.Exec(`UPDATE server_settings SET value=? WHERE key=? AND value=?`, sealed, rowKey, stored)
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return false, err
+		}
+		if k == purgePendingKey && v != "" {
+			return true, nil
+		}
+		if k != purgePendingKey && v != "" && !strings.HasPrefix(v, sealedPrefix) {
+			return true, nil
 		}
 	}
-	return plain
+	return false, rows.Err()
+}
+
+func (s *Store) sealLegacyTx(ctx context.Context, tx *sql.Tx) (migrated, pending bool, err error) {
+	var marker string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, purgePendingKey).Scan(&marker)
+	if err == nil && marker != "" {
+		pending = true
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, false, err
+	}
+
+	for _, key := range secretKeys {
+		var stored string
+		err := tx.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, key).Scan(&stored)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return false, false, err
+		}
+		if stored == "" || strings.HasPrefix(stored, sealedPrefix) {
+			continue
+		}
+		sealed, err := s.seal(key, stored)
+		if err != nil {
+			return false, false, fmt.Errorf("sso: seal %s: %w", key, err)
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE server_settings SET value=? WHERE key=? AND value=?`, sealed, key, stored)
+		if err != nil {
+			return false, false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, false, err
+		}
+		if n != 1 {
+			return false, false, fmt.Errorf("sso: concurrent update while sealing %s", key)
+		}
+		migrated = true
+	}
+
+	if migrated {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key, value, updated_at) VALUES(?, '1', '') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, purgePendingKey); err != nil {
+			return false, false, err
+		}
+	}
+	return migrated, pending, nil
+}
+
+func checkpointWAL(ctx context.Context, conn *sql.Conn) error {
+	var busy, logFrames, checkpointed int
+	if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("sso: WAL checkpoint: %w", err)
+	}
+	if busy != 0 || (logFrames >= 0 && checkpointed < logFrames) {
+		return fmt.Errorf("sso: incomplete WAL checkpoint (busy=%d, log=%d, checkpointed=%d)", busy, logFrames, checkpointed)
+	}
+	return nil
+}
+
+func (s *Store) migrateLegacySQLite(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	var secureDelete int
+	if err := conn.QueryRowContext(ctx, `PRAGMA secure_delete = ON`).Scan(&secureDelete); err != nil {
+		return fmt.Errorf("sso: enable SQLite secure_delete: %w", err)
+	}
+	if secureDelete == 0 {
+		return errors.New("sso: SQLite secure_delete remained disabled")
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	migrated, pending, err := s.sealLegacyTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if !migrated && !pending {
+		return nil
+	}
+
+	// Checkpoint the secure-deleted pages and truncate pre-migration WAL frames,
+	// VACUUM to rebuild the database without any freelist or slack remnants, then
+	// checkpoint and truncate the WAL again so the rebuilt pages land in the main
+	// file and the WAL is empty.
+	if err := checkpointWAL(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
+		return err
+	}
+	if err := checkpointWAL(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
+		return err
+	}
+	return checkpointWAL(ctx, conn)
+}
+
+// migrateLegacyPostgres seals legacy plaintext rows transactionally and runs VACUUM FULL
+// on server_settings to rewrite the table without dead plaintext tuples.
+// Residual on PostgreSQL: unlinked relation blocks on disk, WAL segments/archives, and
+// pre-migration backups can still hold pre-migration bytes until overwritten, rotated,
+// or expired. Multi-tenant PostgreSQL replicas use env-fixed SSO settings via
+// NewFixedStore and do not persist SSO secrets in server_settings.
+func (s *Store) migrateLegacyPostgres(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	migrated, pending, err := s.sealLegacyTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if !migrated && !pending {
+		return nil
+	}
+
+	if _, err := s.db.ExecContext(storage.AtomicWrite(ctx), `VACUUM FULL server_settings`); err != nil {
+		return fmt.Errorf("sso: vacuum server_settings: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) migrateLegacySecrets(ctx context.Context) error {
+	if s.db == nil || s.fixed {
+		return nil
+	}
+	need, err := s.needsLegacyMigration(ctx)
+	if err != nil || !need {
+		return err
+	}
+	if storage.IsPostgres(s.db) {
+		return s.migrateLegacyPostgres(ctx)
+	}
+	return s.migrateLegacySQLite(ctx)
+}
+
+func (s *Store) readSetting(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return v, err
+}
+
+// readSecret loads one sealed row after migrateLegacySecrets has already sealed and
+// purged any legacy plaintext rows. A ciphertext that fails to open reads as unset so
+// the admin can re-enter it.
+func (s *Store) readSecret(ctx context.Context, rowKey string) (string, error) {
+	stored, err := s.readSetting(ctx, rowKey)
+	if err != nil {
+		return "", err
+	}
+	plain, legacy, err := s.open(rowKey, stored)
+	if err != nil {
+		return "", nil
+	}
+	if legacy {
+		return "", fmt.Errorf("sso: %s remained unsealed after migration", rowKey)
+	}
+	return plain, nil
 }
 
 // NewFixedStore holds validated environment settings without a database handle. Shared login
@@ -142,21 +348,48 @@ var ErrFixedSettings = errors.New("sso: deployment settings are fixed")
 
 // Reload re-reads persisted settings; fixed and legacy in-memory snapshots stay unchanged.
 func (s *Store) Reload() error {
+	return s.reload(context.Background())
+}
+
+func (s *Store) reload(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.db == nil {
+	if s.db == nil || s.fixed {
 		return nil
 	}
+	if err := s.migrateLegacySecrets(ctx); err != nil {
+		return err
+	}
 
-	var enabledStr, issuerURL, clientID, clientSecret, redirectURI, autoProvStr, hmacSecret string
-	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_enabled'`).Scan(&enabledStr)
-	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_issuer_url'`).Scan(&issuerURL)
-	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_client_id'`).Scan(&clientID)
-	clientSecret = s.readSecret("sso_client_secret")
-	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_redirect_uri'`).Scan(&redirectURI)
-	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_auto_provision'`).Scan(&autoProvStr)
-	hmacSecret = s.readSecret("sso_hmac_secret")
+	enabledStr, err := s.readSetting(ctx, "sso_enabled")
+	if err != nil {
+		return err
+	}
+	issuerURL, err := s.readSetting(ctx, "sso_issuer_url")
+	if err != nil {
+		return err
+	}
+	clientID, err := s.readSetting(ctx, "sso_client_id")
+	if err != nil {
+		return err
+	}
+	clientSecret, err := s.readSecret(ctx, "sso_client_secret")
+	if err != nil {
+		return err
+	}
+	redirectURI, err := s.readSetting(ctx, "sso_redirect_uri")
+	if err != nil {
+		return err
+	}
+	autoProvStr, err := s.readSetting(ctx, "sso_auto_provision")
+	if err != nil {
+		return err
+	}
+	hmacSecret, err := s.readSecret(ctx, "sso_hmac_secret")
+	if err != nil {
+		return err
+	}
 
 	s.cached = SSOSettings{
 		Enabled:       enabledStr == "true" || enabledStr == "1",
