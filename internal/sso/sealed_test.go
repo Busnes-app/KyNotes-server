@@ -559,3 +559,208 @@ func TestInvalidOrUnsupportedSealingVersionFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacementPurgesOldKeyCiphertext(t *testing.T) {
+	keyA := strings.Repeat("a", 32)
+	keyB := strings.Repeat("b", 32)
+
+	t.Run("sqlite purges old-key ciphertext from DB and WAL", func(t *testing.T) {
+		storage.SkipOnPostgres(t, "inspects SQLite database and WAL files on disk")
+
+		path := filepath.Join(t.TempDir(), "rotate.sqlite")
+		st, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		storeA, err := OpenStore(context.Background(), st.DB(), keyA)
+		if err != nil {
+			t.Fatalf("OpenStore keyA: %v", err)
+		}
+		in := SSOSettings{
+			Enabled:      true,
+			IssuerURL:    "https://issuer.example",
+			ClientID:     "kynotes",
+			ClientSecret: plainClient,
+			HMACSecret:   plainHMAC,
+		}
+		if err := storeA.Save(in); err != nil {
+			t.Fatalf("Save under keyA: %v", err)
+		}
+		oldClientCT := raw(t, st.DB(), "sso_client_secret")
+		oldHMACCT := raw(t, st.DB(), "sso_hmac_secret")
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Confirm old key-A ciphertexts are physically present on disk before rotation replacement.
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(before, []byte(oldClientCT)) || !bytes.Contains(before, []byte(oldHMACCT)) {
+			t.Fatal("expected key-A ciphertexts on disk before replacement")
+		}
+
+		// Reopen under rotated key B: old ciphertexts fail AEAD and load as unset.
+		reopened, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+
+		storeB, err := OpenStore(context.Background(), reopened.DB(), keyB)
+		if err != nil {
+			t.Fatalf("OpenStore keyB: %v", err)
+		}
+		if !storeB.RecoveryPending() {
+			t.Fatal("expected RecoveryPending=true after opening key-A ciphertexts under keyB")
+		}
+		if got := storeB.Load(); got.ClientSecret != "" || got.HMACSecret != "" {
+			t.Fatalf("expected unset secrets under rotated key, got %+v", got)
+		}
+
+		// Re-entering the same active SSO secrets under key B must purge key-A ciphertexts from DB and WAL.
+		if err := storeB.Save(in); err != nil {
+			t.Fatalf("Save replacement under keyB: %v", err)
+		}
+		if storeB.RecoveryPending() {
+			t.Fatal("expected RecoveryPending=false after replacement purge completed")
+		}
+		assertMarkersAbsent(t, path, oldClientCT, oldHMACCT)
+
+		got := storeB.Load()
+		if got.ClientSecret != plainClient || got.HMACSecret != plainHMAC {
+			t.Fatalf("replacement secrets mismatch: %+v", got)
+		}
+		if !storeB.HMACMatches(raw(t, reopened.DB(), "sso_hmac_secret"), plainHMAC) {
+			t.Fatal("HMACMatches failed for replacement secret under keyB")
+		}
+		var pending int
+		if err := reopened.DB().QueryRow(`SELECT count(*) FROM server_settings WHERE key=?`, purgePendingKey).Scan(&pending); err != nil || pending != 0 {
+			t.Fatalf("purge pending marker left behind: count=%d err=%v", pending, err)
+		}
+	})
+
+	t.Run("sqlite blocked checkpoint fails replacement and retry completes purge", func(t *testing.T) {
+		storage.SkipOnPostgres(t, "inspects SQLite database and WAL files on disk")
+
+		path := filepath.Join(t.TempDir(), "rotate-blocked.sqlite")
+		st, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		storeA, err := OpenStore(context.Background(), st.DB(), keyA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := SSOSettings{
+			Enabled:      true,
+			IssuerURL:    "https://issuer.example",
+			ClientID:     "kynotes",
+			ClientSecret: plainClient,
+			HMACSecret:   plainHMAC,
+		}
+		if err := storeA.Save(in); err != nil {
+			t.Fatal(err)
+		}
+		oldClientCT := raw(t, st.DB(), "sso_client_secret")
+		oldHMACCT := raw(t, st.DB(), "sso_hmac_secret")
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := storage.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+
+		storeB, err := OpenStore(context.Background(), reopened.DB(), keyB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !storeB.RecoveryPending() {
+			t.Fatal("expected RecoveryPending=true")
+		}
+
+		// Hold a read transaction to block WAL truncation during replacement save.
+		reader, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(100)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		rtx, err := reader.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dummy string
+		if err := rtx.QueryRow(`SELECT value FROM server_settings WHERE key='sso_client_secret'`).Scan(&dummy); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := storeB.Save(in); err == nil {
+			t.Fatal("expected Save replacement to fail while WAL checkpoint is blocked")
+		}
+		if !storeB.RecoveryPending() {
+			t.Fatal("RecoveryPending cleared despite failed purge")
+		}
+		if got := raw(t, reopened.DB(), purgePendingKey); got != "1" {
+			t.Fatalf("expected purgePendingKey='1', got %q", got)
+		}
+
+		// Release reader; reopening or retrying must finish purging old key-A ciphertexts.
+		_ = rtx.Rollback()
+		_ = reader.Close()
+
+		recovered, err := OpenStore(context.Background(), reopened.DB(), keyB)
+		if err != nil {
+			t.Fatalf("OpenStore retry after blocked replacement purge: %v", err)
+		}
+		if recovered.RecoveryPending() {
+			t.Fatal("expected RecoveryPending=false after recovery open")
+		}
+		assertMarkersAbsent(t, path, oldClientCT, oldHMACCT)
+		if got := recovered.Load(); got.ClientSecret != plainClient || got.HMACSecret != plainHMAC {
+			t.Fatalf("recovered secrets mismatch: %+v", got)
+		}
+	})
+
+	t.Run("postgres VACUUM FULL rewrites table on replacement", func(t *testing.T) {
+		if !storage.OnPostgresTest() {
+			t.Skip("PostgreSQL only: verifies VACUUM FULL rewrites server_settings relfilenode on replacement")
+		}
+		db := sealedDB(t)
+		storeA, err := OpenStore(context.Background(), db, keyA)
+		if err != nil {
+			t.Fatalf("OpenStore keyA: %v", err)
+		}
+		in := SSOSettings{
+			Enabled:      true,
+			IssuerURL:    "https://issuer.example",
+			ClientID:     "kynotes",
+			ClientSecret: plainClient,
+			HMACSecret:   plainHMAC,
+		}
+		if err := storeA.Save(in); err != nil {
+			t.Fatalf("Save under keyA: %v", err)
+		}
+		var beforeNode int64
+		if err := db.QueryRow(`SELECT relfilenode FROM pg_class WHERE oid = 'server_settings'::regclass`).Scan(&beforeNode); err != nil {
+			t.Fatal(err)
+		}
+		storeB, err := OpenStore(context.Background(), db, keyB)
+		if err != nil {
+			t.Fatalf("OpenStore keyB: %v", err)
+		}
+		if err := storeB.Save(in); err != nil {
+			t.Fatalf("Save replacement under keyB: %v", err)
+		}
+		var afterNode int64
+		if err := db.QueryRow(`SELECT relfilenode FROM pg_class WHERE oid = 'server_settings'::regclass`).Scan(&afterNode); err != nil {
+			t.Fatal(err)
+		}
+		if afterNode == beforeNode {
+			t.Fatalf("expected VACUUM FULL server_settings to allocate a new relfilenode on replacement (stayed %d)", afterNode)
+		}
+	})
+}

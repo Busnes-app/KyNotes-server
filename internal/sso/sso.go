@@ -50,6 +50,7 @@ type Store struct {
 	db                 *sql.DB
 	key                []byte
 	cached             SSOSettings
+	recoveryPending    bool
 	fixed              bool
 	verifier           *oidcverify.Verifier
 }
@@ -257,6 +258,69 @@ func checkpointWAL(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+func enableSecureDelete(ctx context.Context, conn *sql.Conn) error {
+	var secureDelete int
+	if err := conn.QueryRowContext(ctx, `PRAGMA secure_delete = ON`).Scan(&secureDelete); err != nil {
+		return fmt.Errorf("sso: enable SQLite secure_delete: %w", err)
+	}
+	if secureDelete == 0 {
+		return errors.New("sso: SQLite secure_delete remained disabled")
+	}
+	return nil
+}
+
+// finishPurgeSQLite checkpoints secure-deleted pages, truncates WAL frames, VACUUMs
+// the database to remove freelist/slack remnants, truncates the WAL again, atomically
+// clears purgePendingKey (and optionally marks sealingVersion), and truncates once more.
+func finishPurgeSQLite(ctx context.Context, conn *sql.Conn, setVersion bool) error {
+	if err := checkpointWAL(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
+		return err
+	}
+	if err := checkpointWAL(ctx, conn); err != nil {
+		return err
+	}
+	doneTx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer doneTx.Rollback()
+	if _, err := doneTx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
+		return err
+	}
+	if setVersion {
+		if err := markSealingVersionTx(ctx, doneTx); err != nil {
+			return err
+		}
+	}
+	if err := doneTx.Commit(); err != nil {
+		return err
+	}
+	return checkpointWAL(ctx, conn)
+}
+
+func (s *Store) finishPurgePostgres(ctx context.Context, setVersion bool) error {
+	if _, err := s.db.ExecContext(storage.AtomicWrite(ctx), `VACUUM FULL server_settings`); err != nil {
+		return fmt.Errorf("sso: vacuum server_settings: %w", err)
+	}
+	doneTx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer doneTx.Rollback()
+	if _, err := doneTx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
+		return err
+	}
+	if setVersion {
+		if err := markSealingVersionTx(ctx, doneTx); err != nil {
+			return err
+		}
+	}
+	return doneTx.Commit()
+}
+
 func (s *Store) migrateLegacySQLite(ctx context.Context) error {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -264,12 +328,8 @@ func (s *Store) migrateLegacySQLite(ctx context.Context) error {
 	}
 	defer conn.Close()
 
-	var secureDelete int
-	if err := conn.QueryRowContext(ctx, `PRAGMA secure_delete = ON`).Scan(&secureDelete); err != nil {
-		return fmt.Errorf("sso: enable SQLite secure_delete: %w", err)
-	}
-	if secureDelete == 0 {
-		return errors.New("sso: SQLite secure_delete remained disabled")
+	if err := enableSecureDelete(ctx, conn); err != nil {
+		return err
 	}
 
 	tx, err := conn.BeginTx(ctx, nil)
@@ -288,35 +348,7 @@ func (s *Store) migrateLegacySQLite(ctx context.Context) error {
 	if !migrated && !pending {
 		return nil
 	}
-
-	// Checkpoint the secure-deleted pages and truncate pre-migration WAL frames,
-	// VACUUM to rebuild the database without any freelist or slack remnants, then
-	// checkpoint and truncate the WAL again so the rebuilt pages land in the main
-	// file and the WAL is empty.
-	if err := checkpointWAL(ctx, conn); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
-		return err
-	}
-	if err := checkpointWAL(ctx, conn); err != nil {
-		return err
-	}
-	doneTx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer doneTx.Rollback()
-	if _, err := doneTx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
-		return err
-	}
-	if err := markSealingVersionTx(ctx, doneTx); err != nil {
-		return err
-	}
-	if err := doneTx.Commit(); err != nil {
-		return err
-	}
-	return checkpointWAL(ctx, conn)
+	return finishPurgeSQLite(ctx, conn, true)
 }
 
 // migrateLegacyPostgres seals legacy plaintext rows transactionally and runs VACUUM FULL
@@ -342,22 +374,7 @@ func (s *Store) migrateLegacyPostgres(ctx context.Context) error {
 	if !migrated && !pending {
 		return nil
 	}
-
-	if _, err := s.db.ExecContext(storage.AtomicWrite(ctx), `VACUUM FULL server_settings`); err != nil {
-		return fmt.Errorf("sso: vacuum server_settings: %w", err)
-	}
-	doneTx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer doneTx.Rollback()
-	if _, err := doneTx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, purgePendingKey); err != nil {
-		return err
-	}
-	if err := markSealingVersionTx(ctx, doneTx); err != nil {
-		return err
-	}
-	return doneTx.Commit()
+	return s.finishPurgePostgres(ctx, true)
 }
 
 func (s *Store) migrateLegacySecrets(ctx context.Context) error {
@@ -396,21 +413,55 @@ func (s *Store) readSetting(ctx context.Context, key string) (string, error) {
 }
 
 // readSecret loads one sealed row after migrateLegacySecrets has already sealed and
-// purged any legacy plaintext rows. A ciphertext that fails to open reads as unset so
-// the admin can re-enter it.
-func (s *Store) readSecret(ctx context.Context, rowKey string) (string, error) {
+// purged any legacy plaintext rows. A ciphertext that fails AEAD authentication loads
+// as unset with unreadable=true so replacement purges the stale ciphertext from storage.
+func (s *Store) readSecret(ctx context.Context, rowKey string) (plain string, unreadable bool, err error) {
 	stored, err := s.readSetting(ctx, rowKey)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	plain, legacy, err := s.open(rowKey, stored)
 	if err != nil {
-		return "", nil
+		return "", true, nil
 	}
 	if legacy {
-		return "", fmt.Errorf("%w: %s", ErrUnsealedSecret, rowKey)
+		return "", false, fmt.Errorf("%w: %s", ErrUnsealedSecret, rowKey)
 	}
-	return plain, nil
+	return plain, false, nil
+}
+
+// RecoveryPending reports whether a stored sealed secret failed authentication (for
+// example after server_salt_key rotation) and awaits a purging replacement save.
+func (s *Store) RecoveryPending() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.recoveryPending
+}
+
+func (s *Store) needsReplacementPurge(ctx context.Context) (bool, error) {
+	if s.recoveryPending {
+		return true, nil
+	}
+	pending, err := s.readSetting(ctx, purgePendingKey)
+	if err != nil {
+		return false, err
+	}
+	if pending != "" {
+		return true, nil
+	}
+	for _, key := range secretKeys {
+		stored, err := s.readSetting(ctx, key)
+		if err != nil {
+			return false, err
+		}
+		if stored == "" {
+			continue
+		}
+		if _, legacy, err := s.open(key, stored); err != nil || legacy {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // NewFixedStore holds validated environment settings without a database handle. Shared login
@@ -453,7 +504,7 @@ func (s *Store) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	clientSecret, err := s.readSecret(ctx, "sso_client_secret")
+	clientSecret, clientUnreadable, err := s.readSecret(ctx, "sso_client_secret")
 	if err != nil {
 		return err
 	}
@@ -465,7 +516,7 @@ func (s *Store) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	hmacSecret, err := s.readSecret(ctx, "sso_hmac_secret")
+	hmacSecret, hmacUnreadable, err := s.readSecret(ctx, "sso_hmac_secret")
 	if err != nil {
 		return err
 	}
@@ -479,6 +530,7 @@ func (s *Store) reload(ctx context.Context) error {
 		AutoProvision: autoProvStr == "" || autoProvStr == "true" || autoProvStr == "1",
 		HMACSecret:    hmacSecret,
 	}
+	s.recoveryPending = clientUnreadable || hmacUnreadable
 	return nil
 }
 
@@ -526,27 +578,6 @@ func (s *Store) Save(settings SSOSettings) error {
 		autoProvVal = "true"
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339)
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	upsert := func(key, value string) error {
-		_, err := tx.Exec(`INSERT INTO server_settings(key, value, updated_at) VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`, key, value, now)
-		return err
-	}
-
-	if err := upsert("sso_enabled", enabledVal); err != nil {
-		return err
-	}
-	if err := upsert("sso_issuer_url", settings.IssuerURL); err != nil {
-		return err
-	}
-	if err := upsert("sso_client_id", settings.ClientID); err != nil {
-		return err
-	}
 	sealedClient, err := s.seal("sso_client_secret", settings.ClientSecret)
 	if err != nil {
 		return err
@@ -555,32 +586,95 @@ func (s *Store) Save(settings SSOSettings) error {
 	if err != nil {
 		return err
 	}
-	if err := upsert("sso_client_secret", sealedClient); err != nil {
+
+	ctx := context.Background()
+	purge, err := s.needsReplacementPurge(ctx)
+	if err != nil {
 		return err
 	}
-	if err := upsert("sso_redirect_uri", settings.RedirectURI); err != nil {
-		return err
-	}
-	if err := upsert("sso_auto_provision", autoProvVal); err != nil {
-		return err
-	}
-	if err := upsert("sso_hmac_secret", sealedHMAC); err != nil {
-		return err
+	isPG := storage.IsPostgres(s.db)
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	writeTx := func(tx *sql.Tx) error {
+		upsert := func(key, value string) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key, value, updated_at) VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`, key, value, now)
+			return err
+		}
+		if err := upsert("sso_enabled", enabledVal); err != nil {
+			return err
+		}
+		if err := upsert("sso_issuer_url", settings.IssuerURL); err != nil {
+			return err
+		}
+		if err := upsert("sso_client_id", settings.ClientID); err != nil {
+			return err
+		}
+		if err := upsert("sso_client_secret", sealedClient); err != nil {
+			return err
+		}
+		if err := upsert("sso_redirect_uri", settings.RedirectURI); err != nil {
+			return err
+		}
+		if err := upsert("sso_auto_provision", autoProvVal); err != nil {
+			return err
+		}
+		if err := upsert("sso_hmac_secret", sealedHMAC); err != nil {
+			return err
+		}
+		if purge {
+			if err := upsert(purgePendingKey, "1"); err != nil {
+				return err
+			}
+		}
+		if settings.IssuerURL != s.cached.IssuerURL || settings.ClientID != s.cached.ClientID || !settings.Enabled {
+			if _, err := tx.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE sso_issuer<>'' AND revoked_at=''`, now); err != nil {
+				return err
+			}
+			if err := storage.RecordAuditOutcomeTx(tx, "", "auth.sso_configuration", "", "", "success", "configuration_changed", ""); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
 	}
 
-	if settings.IssuerURL != s.cached.IssuerURL || settings.ClientID != s.cached.ClientID || !settings.Enabled {
-		if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE sso_issuer<>'' AND revoked_at=''`, now); err != nil {
+	if purge && !isPG {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
 			return err
 		}
-		if err := storage.RecordAuditOutcomeTx(tx, "", "auth.sso_configuration", "", "", "success", "configuration_changed", ""); err != nil {
+		defer conn.Close()
+		if err := enableSecureDelete(ctx, conn); err != nil {
 			return err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := writeTx(tx); err != nil {
+			return err
+		}
+		if err := finishPurgeSQLite(ctx, conn, false); err != nil {
+			return err
+		}
+	} else {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := writeTx(tx); err != nil {
+			return err
+		}
+		if purge {
+			if err := s.finishPurgePostgres(ctx, false); err != nil {
+				return err
+			}
+		}
 	}
 
 	s.cached = settings
+	s.recoveryPending = false
 	return nil
 }
 

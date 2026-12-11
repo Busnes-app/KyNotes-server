@@ -79,7 +79,11 @@ HTTP serving. One-time upgrade migration tracks completion in `server_settings` 
   plaintext. Once version `1` is recorded, any unsealed plaintext row is rejected on
   reload (`OpenStore`/`Reload` fail and directory sync refuses it) rather than silently
   accepted or resealed. If `secrets.server_salt_key` is changed or lost, sealed rows fail
-  AEAD authentication and load as unset so an administrator can re-enter them.
+  AEAD authentication and load as unset with recovery pending (`RecoveryPending`); saving
+  replacement or cleared settings securely deletes the invalid ciphertexts, checkpoints
+  and truncates the WAL, and runs `VACUUM` on SQLite (or `VACUUM FULL server_settings` on
+  PostgreSQL) before reporting success, using `sso_secrets_purge_pending` so an
+  interrupted purge finishes on retry or next startup.
 
 ## Web sign-in
 

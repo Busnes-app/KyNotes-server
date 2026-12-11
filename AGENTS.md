@@ -837,7 +837,10 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   before clearing the marker and recording version `1` (residual: unlinked OS blocks, PG WAL segments/archives and
   pre-migration backups until overwritten, rotated or expired). Once version `1` is recorded, any unsealed value fails
   `OpenStore`/`Reload` (`sso.ErrUnsealedSecret`) and `HMACMatches`, while a ciphertext failing AEAD verification loads
-  as unset so an admin can re-enter it. Verify `internal/sso/sealed_test.go`, `TestServeAbortsWhenSSOMigrationFails`
+  as unset with `RecoveryPending() == true`, and saving replacement/cleared secrets securely deletes the invalid
+  ciphertext, checkpoints/truncates the WAL, and runs `VACUUM` on SQLite (or `VACUUM FULL server_settings` on
+  PostgreSQL) with `sso_secrets_purge_pending` before reporting success. Verify `internal/sso/sealed_test.go`
+  (including `TestReplacementPurgesOldKeyCiphertext`), `TestServeAbortsWhenSSOMigrationFails`
   and `TestServePurgesLegacySSOSecretsBeforeServing`. Database, transport and remote
   errors reach clients only as fixed messages; `writeLogged` logs the detail (OIDC login/callback,
   KySignOn pairing: status code only). Verify `TestDatabaseErrorsNeverReachTheClient`,
