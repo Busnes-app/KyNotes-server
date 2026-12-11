@@ -704,6 +704,10 @@ func TestReplacementPurgesOldKeyCiphertext(t *testing.T) {
 		if !storeB.RecoveryPending() {
 			t.Fatal("RecoveryPending cleared despite failed purge")
 		}
+		// Even though the purge failed, the transaction committed; in-memory settings must not lag the DB.
+		if got := storeB.Load(); got.ClientSecret != plainClient || got.HMACSecret != plainHMAC || got.IssuerURL != in.IssuerURL {
+			t.Fatalf("in-memory cache diverged from committed replacement settings: %+v", got)
+		}
 		if got := raw(t, reopened.DB(), purgePendingKey); got != "1" {
 			t.Fatalf("expected purgePendingKey='1', got %q", got)
 		}

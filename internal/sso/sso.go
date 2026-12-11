@@ -654,6 +654,9 @@ func (s *Store) Save(settings SSOSettings) error {
 		if err := writeTx(tx); err != nil {
 			return err
 		}
+		// Settings and session revocations have already committed; keep the in-memory
+		// cache in sync with the database while leaving recoveryPending true until purge succeeds.
+		s.cached = settings
 		if err := finishPurgeSQLite(ctx, conn, false); err != nil {
 			return err
 		}
@@ -666,6 +669,7 @@ func (s *Store) Save(settings SSOSettings) error {
 		if err := writeTx(tx); err != nil {
 			return err
 		}
+		s.cached = settings
 		if purge {
 			if err := s.finishPurgePostgres(ctx, false); err != nil {
 				return err
@@ -673,7 +677,6 @@ func (s *Store) Save(settings SSOSettings) error {
 		}
 	}
 
-	s.cached = settings
 	s.recoveryPending = false
 	return nil
 }
