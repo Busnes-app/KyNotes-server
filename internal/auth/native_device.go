@@ -24,7 +24,7 @@ type NativeDevice struct {
 }
 
 // MintNativeDevice registers (or, for the same key, renews) a paired device bound directly to the
-// SSO login: no cookie session, so no 24 h expiry, but its own 30 d idle / 90 d hard limits and the
+// SSO login: no cookie session, so no web expiry, but its own 14 d idle / 30 d hard limits and the
 // logout scope of identity. It rechecks the issuer, revocation and logout fences under the writer
 // lock like MintSSOSession, then runs within in the same transaction (the keyring binding).
 func MintNativeDevice(ctx context.Context, db *sql.DB, userID string, identity SSOIdentity, dev NativeDevice, requestID string, within func(tx *sql.Tx, deviceID string) error) (deviceID, secret string, err error) {
@@ -102,14 +102,15 @@ var (
 // middleware would (nativeDeviceState), so the app wipes the right tier.
 func RecheckNativeDeviceTx(tx *sql.Tx, d Device, now time.Time) error {
 	var status, revoked, expires, hard string
-	err := tx.QueryRow(`SELECT u.status,d.revoked_at,d.expires_at,d.hard_expires_at FROM devices d JOIN users u ON u.id=d.user_id WHERE d.id=? AND d.user_id=? AND d.sso_issuer<>''`, d.ID, d.UserID).Scan(&status, &revoked, &expires, &hard)
+	var issuedAt int64
+	err := tx.QueryRow(`SELECT u.status,d.revoked_at,d.expires_at,d.hard_expires_at,d.sso_issued_at FROM devices d JOIN users u ON u.id=d.user_id WHERE d.id=? AND d.user_id=? AND d.sso_issuer<>''`, d.ID, d.UserID).Scan(&status, &revoked, &expires, &hard, &issuedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSessionInvalid
 	}
 	if err != nil {
 		return err
 	}
-	switch nativeDeviceState(status, revoked, expires, hard, now) {
+	switch nativeDeviceState(status, revoked, expires, hard, issuedAt, now) {
 	case "":
 		return nil
 	case CodeDeviceRevoked:

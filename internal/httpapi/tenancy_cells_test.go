@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
@@ -27,6 +28,10 @@ func TestAnOrgOfAnotherCellIsRefusedEverywhere(t *testing.T) {
 		p.deviceID, p.deviceSecret, code = p.register(t, p.mintToken(t), bytes.Repeat([]byte{1}, 32))
 		if code != http.StatusOK {
 			t.Fatalf("register=%d", code)
+		}
+		if _, err := p.db.Exec(`UPDATE devices SET sso_issuer='https://idp',expires_at=?,hard_expires_at=? WHERE id=?`,
+			time.Now().UTC().Add(auth.NativeDeviceIdle).Format(time.RFC3339), time.Now().UTC().Add(auth.NativeDeviceHard).Format(time.RFC3339), p.deviceID); err != nil {
+			t.Fatal(err)
 		}
 		expires := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 		_, sealedBody := status(t, p.do(t, http.MethodPost, "/api/v1/share-links", []byte(`{"ciphertext":"`+base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))+`","expiresAt":"`+expires+`"}`), true, false))

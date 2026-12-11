@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -159,12 +160,17 @@ func CancelSSOStepUp(ctx context.Context, db *sql.DB, s Session, id, requestID s
 // liveStepUpSession requires the original still-live session, never a replacement login. Admin
 // challenges also need the session's verified administrator ceiling and the local admin role.
 func liveStepUpSession(tx *sql.Tx, s Session, now time.Time, scope string) error {
-	var count int
-	err := tx.QueryRow(`SELECT count(*) FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>? AND s.sso_issuer=? AND s.sso_client_id=? AND s.sso_subject=? AND u.status='active' AND (?<>'admin' OR (s.sso_app_admin=1 AND u.role='admin'))`, s.ID, s.UserID, now.Format(time.RFC3339), now.Format(time.RFC3339), s.SSOIssuer, s.SSOClientID, s.SSOSubject, scope).Scan(&count)
+	var created, expires, hard, mode string
+	var exportOnly int
+	err := tx.QueryRow(`SELECT s.created_at,s.expires_at,s.hard_expires_at,s.export_only,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single') FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.revoked_at='' AND s.sso_issuer=? AND s.sso_client_id=? AND s.sso_subject=? AND u.status='active' AND (?<>'admin' OR (s.sso_app_admin=1 AND u.role='admin'))`, s.ID, s.UserID, s.SSOIssuer, s.SSOClientID, s.SSOSubject, scope).Scan(&created, &expires, &hard, &exportOnly, &mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSSOLoginRejected
+	}
 	if err != nil {
 		return err
 	}
-	if count != 1 {
+	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
+	if !SessionLive(created, expires, hard, exportOnly == 1, multi, now) {
 		return ErrSSOLoginRejected
 	}
 	return nil

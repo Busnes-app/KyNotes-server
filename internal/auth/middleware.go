@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -321,8 +322,8 @@ func resolveDevice(db *sql.DB, r *http.Request) (Device, string) {
 
 const (
 	// NativeDeviceIdle renews on use, at most every NativeDeviceRenewEvery, and never past NativeDeviceHard.
-	NativeDeviceIdle       = 30 * 24 * time.Hour
-	NativeDeviceHard       = 90 * 24 * time.Hour
+	NativeDeviceIdle       = 14 * 24 * time.Hour
+	NativeDeviceHard       = 30 * 24 * time.Hour
 	NativeDeviceRenewEvery = 5 * time.Minute
 	// NativeDeviceTombstone outlives NativeDeviceHard: a revoked native device keeps answering
 	// device_revoked this long after its revocation.
@@ -337,8 +338,11 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 		return Device{}, codeUnauthenticated
 	}
 	var d Device
-	var stored, status, revoked, issuer, expires, hard string
-	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.expires_at,d.hard_expires_at FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' WHERE d.id=? AND d.platform<>'identity' AND (d.sso_session_id='' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>?)) AND `+storage.OrgServes("u.org_id"), id, now.Format(time.RFC3339), now.Format(time.RFC3339)).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &expires, &hard)
+	var stored, status, revoked, issuer, expires, hard, ssoSessionID, mode string
+	var sID, sCreated, sExpires, sHard string
+	var ssoIssuedAt int64
+	var sExportOnly int
+	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.sso_issued_at,d.expires_at,d.hard_expires_at,d.sso_session_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),COALESCE(s.id,''),COALESCE(s.created_at,''),COALESCE(s.expires_at,''),COALESCE(s.hard_expires_at,''),COALESCE(s.export_only,0) FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' LEFT JOIN sessions s ON s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' WHERE d.id=? AND d.platform<>'identity' AND `+storage.OrgServes("u.org_id"), id).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &ssoIssuedAt, &expires, &hard, &ssoSessionID, &mode, &sID, &sCreated, &sExpires, &sHard, &sExportOnly)
 	if errors.Is(e, sql.ErrNoRows) {
 		return Device{}, codeUnauthenticated
 	}
@@ -347,9 +351,20 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	}
 	native := issuer != ""
 	d.Native = native
+	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
 	// A native device's refusal waits for its secret, so only its holder learns it was revoked.
-	if !native && (status != "active" || revoked != "") {
-		return Device{}, codeUnauthenticated
+	if !native {
+		if status != "active" || revoked != "" {
+			return Device{}, codeUnauthenticated
+		}
+		if ssoSessionID != "" {
+			if sID == "" || !SessionLive(sCreated, sExpires, sHard, sExportOnly == 1, multi, now) {
+				return Device{}, codeUnauthenticated
+			}
+		} else if multi {
+			// In multi-tenant mode every device must be a native SSO device or bound to a live SSO session.
+			return Device{}, codeUnauthenticated
+		}
 	}
 	key := id + "\x00" + ClientIP(r)
 	if mutate {
@@ -370,23 +385,38 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 		lockout.Success(key)
 	}
 	if native {
-		if code := nativeDeviceState(status, revoked, expires, hard, now); code != "" {
+		if code := nativeDeviceState(status, revoked, expires, hard, ssoIssuedAt, now); code != "" {
 			return Device{}, code
 		}
 	}
 	if mutate {
 		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET last_seen_at=? WHERE id=?`, now.Format(time.RFC3339), d.ID)
 		if native {
-			renewNativeDevice(db, d.ID, expires, hard, now)
+			renewNativeDevice(db, d.ID, expires, hard, ssoIssuedAt, now)
 		}
 	}
 	return d, ""
 }
 
+// effectiveNativeHard enforces NativeDeviceHard even on native devices minted under the prior 90 d limit.
+func effectiveNativeHard(hard string, issuedAt int64) (time.Time, error) {
+	h, err := time.Parse(time.RFC3339, hard)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if issuedAt > 0 {
+		issued := time.Unix(issuedAt, 0).UTC()
+		if h.After(issued.Add(NativeDeviceHard + SSOMaxPendingLoginLifetime)) {
+			h = issued.Add(NativeDeviceHard)
+		}
+	}
+	return h, nil
+}
+
 // nativeDeviceState is the verified-secret verdict on a native device: "" live, CodeDeviceRevoked
 // within the tombstone window of its revocation (or for a disabled account), CodeSessionExpired past
 // its idle or hard limit, and codeUnauthenticated once the tombstone has lapsed.
-func nativeDeviceState(status, revoked, expires, hard string, now time.Time) string {
+func nativeDeviceState(status, revoked, expires, hard string, issuedAt int64, now time.Time) string {
 	if revoked != "" {
 		at, err := time.Parse(time.RFC3339, revoked)
 		if err != nil || now.Sub(at) > NativeDeviceTombstone {
@@ -397,27 +427,33 @@ func nativeDeviceState(status, revoked, expires, hard string, now time.Time) str
 	if status != "active" {
 		return CodeDeviceRevoked
 	}
-	for _, limit := range []string{expires, hard} {
-		if t, err := time.Parse(time.RFC3339, limit); err != nil || !now.Before(t) {
-			return CodeSessionExpired
-		}
+	e, err1 := time.Parse(time.RFC3339, expires)
+	h, err2 := effectiveNativeHard(hard, issuedAt)
+	if err1 != nil || err2 != nil || !now.Before(e) || !now.Before(h) {
+		return CodeSessionExpired
 	}
 	return ""
 }
 
 // renewNativeDevice pushes the idle limit out, capped by the hard one, when it moves at least
-// NativeDeviceRenewEvery. A failed renewal only means the next use tries again.
-func renewNativeDevice(db *sql.DB, id, expires, hard string, now time.Time) {
+// NativeDeviceRenewEvery (or tightens pre-upgrade limits). A failed renewal only means the next use tries again.
+func renewNativeDevice(db *sql.DB, id, expires, hard string, issuedAt int64, now time.Time) {
 	e, err1 := time.Parse(time.RFC3339, expires)
-	h, err2 := time.Parse(time.RFC3339, hard)
-	if err1 != nil || err2 != nil {
+	storedH, err2 := time.Parse(time.RFC3339, hard)
+	h, err3 := effectiveNativeHard(hard, issuedAt)
+	if err1 != nil || err2 != nil || err3 != nil {
 		return
 	}
 	next := now.Add(NativeDeviceIdle)
 	if next.After(h) {
 		next = h
 	}
-	if next.Sub(e) >= NativeDeviceRenewEvery {
+	tightenHard := storedH.After(h)
+	if tightenHard || e.After(next) || next.Sub(e) >= NativeDeviceRenewEvery {
+		if tightenHard {
+			_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET expires_at=?,hard_expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`, next.UTC().Format(time.RFC3339), h.UTC().Format(time.RFC3339), id, expires, hard)
+			return
+		}
 		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`, next.UTC().Format(time.RFC3339), id, expires, hard)
 	}
 }
@@ -507,17 +543,17 @@ func RecheckUserStepUpTx(tx *sql.Tx, s Session, now time.Time) error {
 }
 
 func liveSessionTx(tx *sql.Tx, s Session, now time.Time) (stepUp, passwordHash string, err error) {
-	var expires, hard string
-	err = tx.QueryRow(`SELECT s.stepup_at,s.expires_at,s.hard_expires_at,u.auth_secret_hash FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.revoked_at='' AND u.status='active'`, s.ID, s.UserID).Scan(&stepUp, &expires, &hard, &passwordHash)
+	var created, expires, hard, mode string
+	var exportOnly int
+	err = tx.QueryRow(`SELECT s.stepup_at,s.created_at,s.expires_at,s.hard_expires_at,s.export_only,u.auth_secret_hash,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single') FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.revoked_at='' AND u.status='active'`, s.ID, s.UserID).Scan(&stepUp, &created, &expires, &hard, &exportOnly, &passwordHash, &mode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", ErrSessionInvalid
 	}
 	if err != nil {
 		return "", "", err
 	}
-	e, err1 := time.Parse(time.RFC3339, expires)
-	h, err2 := time.Parse(time.RFC3339, hard)
-	if err1 != nil || err2 != nil || now.After(e) || now.After(h) {
+	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
+	if !SessionLive(created, expires, hard, exportOnly == 1, multi, now) {
 		return "", "", ErrSessionInvalid
 	}
 	return stepUp, passwordHash, nil

@@ -197,7 +197,7 @@ func TestNativeStartAndExchange(t *testing.T) {
 	}
 	e, _ := time.Parse(time.RFC3339, expires)
 	h, _ := time.Parse(time.RFC3339, hard)
-	if issuer != f.issuer.URL || sid != "sid-alice" || subject != "alice" || session != "" || time.Until(e) < 29*24*time.Hour || time.Until(h) < 89*24*time.Hour || !e.Before(h) {
+	if issuer != f.issuer.URL || sid != "sid-alice" || subject != "alice" || session != "" || time.Until(e) < 13*24*time.Hour || time.Until(e) > 14*24*time.Hour+time.Minute || time.Until(h) < 29*24*time.Hour || time.Until(h) > 30*24*time.Hour+time.Minute || !e.Before(h) {
 		t.Fatalf("device columns: %q %q %q %q %q %q", issuer, sid, subject, expires, hard, session)
 	}
 	var sessions int
@@ -552,8 +552,8 @@ func TestNativeExchangeHonoursALogoutFencePastBrowserLifetime(t *testing.T) {
 	}
 }
 
-// Test 13: a native device outlives the 24 h cookie session, up to 30 d idle / 90 d hard; devices from
-// before never expire; renewal is bounded by the hard limit.
+// Test 13: a native device outlives the 24 h cookie session, up to 14 d idle / 30 d hard; devices from
+// before never expire in single mode; renewal is bounded by the hard limit.
 func TestNativeDeviceLifetime(t *testing.T) {
 	f := nativeFixture(t)
 	c := f.nativeLogin(t, "alice", delivered(true))
@@ -561,13 +561,13 @@ func TestNativeDeviceLifetime(t *testing.T) {
 		req := c.sign(httptest.NewRequest("GET", "/", nil))
 		return auth.CheckDevice(f.db, req, at)
 	}
-	for _, d := range []time.Duration{25 * time.Hour, 7 * 24 * time.Hour, 29 * 24 * time.Hour} {
+	for _, d := range []time.Duration{25 * time.Hour, 7 * 24 * time.Hour, 13 * 24 * time.Hour} {
 		if _, ok := check(time.Now().Add(d)); !ok {
 			t.Fatalf("native device refused after %v", d)
 		}
 	}
-	if _, ok := check(time.Now().Add(31 * 24 * time.Hour)); ok {
-		t.Fatal("native device admitted past its 30 d idle limit")
+	if _, ok := check(time.Now().Add(15 * 24 * time.Hour)); ok {
+		t.Fatal("native device admitted past its 14 d idle limit")
 	}
 	expired := func(set string, want string) {
 		t.Helper()
@@ -636,7 +636,7 @@ func TestNativeDeviceRevocation(t *testing.T) {
 			t.Fatalf("%s: %d %s", name, res.Code, res.Body)
 		}
 	}
-	// The tombstone outlives the 90 d hard cap by ten days, then the answer is generic.
+	// The 100 d tombstone comfortably outlives the 30 d hard cap, then the answer is generic.
 	revokedAt := func(ago time.Duration) {
 		if _, err := f.db.Exec(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().Add(-ago).UTC().Format(time.RFC3339), a.ID); err != nil {
 			t.Fatal(err)

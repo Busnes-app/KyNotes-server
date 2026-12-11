@@ -66,9 +66,14 @@ func CheckCSRF(r *http.Request) error {
 // RefreshCSRFCookie rewrites the csrf_token cookie for the presented session: a session
 // minted before tokens were bound still holds a random value the server no longer accepts.
 func RefreshCSRFCookie(w http.ResponseWriter, r *http.Request, insecure bool) {
+	RefreshCSRFCookieFor(w, r, insecure, false, false)
+}
+
+// RefreshCSRFCookieFor rewrites csrf_token with the Max-Age ceiling for the tenancy mode and session kind.
+func RefreshCSRFCookieFor(w http.ResponseWriter, r *http.Request, insecure, multi, exportOnly bool) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: CSRFToken(c.Value), Path: "/", HttpOnly: false, Secure: !insecure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 60 * 60})
+	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: CSRFToken(c.Value), Path: "/", HttpOnly: false, Secure: !insecure, SameSite: http.SameSiteLaxMode, MaxAge: SessionCookieMaxAge(multi, exportOnly)})
 }
