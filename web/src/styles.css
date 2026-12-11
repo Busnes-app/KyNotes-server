@@ -440,11 +440,3 @@ h2.pane-title { margin: 0; min-width: 0; overflow: hidden; color: var(--ink-stro
   .toast { left: 16px; right: 16px; }
   .data-table th, .data-table td { padding: 0 8px; }
 }
-
-/* Legal footer: last child of the main column, at its bottom when content is short (ky-ui 0.19.3 shell.css; drop on the next sync). */
-.ky-content:has(> .ky-legal-footer) { display: flex; flex-direction: column; padding-bottom: 0; }
-.ky-content > .ky-legal-footer { margin-block-start: auto; }
-@media (max-width: 720px) {
-  .ky-app:has(> .ky-content > .ky-legal-footer) { display: flex; flex-direction: column; min-height: 100dvh; }
-  .ky-app > .ky-content:has(> .ky-legal-footer) { flex: 1; }
-}
