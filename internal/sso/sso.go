@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/oidcverify"
+	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
@@ -44,16 +46,84 @@ type Store struct {
 	startAuthorizeURL  string
 	startDiscoveryTill time.Time
 	db                 *sql.DB
+	key                []byte
 	cached             SSOSettings
 	fixed              bool
 	verifier           *oidcverify.Verifier
 }
 
-// NewStore initializes the mutable settings store backed by the database.
-func NewStore(db *sql.DB) *Store {
-	s := &Store{db: db}
+// NewStore initializes the mutable settings store backed by the database. key is the
+// deployment's server salt key; the client and directory secrets are sealed under it.
+func NewStore(db *sql.DB, key string) *Store {
+	s := &Store{db: db, key: []byte(key)}
 	_ = s.Reload()
 	return s
+}
+
+// sealedPrefix marks a sealed server_settings value; a value without it is a pre-sealing row.
+const sealedPrefix = "sealed:v1:"
+
+// sealer binds a value to its server_settings row: the row key is part of the HKDF label,
+// so a blob copied to another row does not open.
+func (s *Store) sealer(rowKey string) (recoveryclient.Sealer, error) {
+	return recoveryclient.NewAESGCMSealer(s.key, "kynotes-server:server_settings.value:"+rowKey)
+}
+
+func (s *Store) seal(rowKey, plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	sl, err := s.sealer(rowKey)
+	if err != nil {
+		return "", err
+	}
+	enc, err := sl.Seal([]byte(plain))
+	if err != nil {
+		return "", err
+	}
+	return sealedPrefix + enc, nil
+}
+
+// open returns the secret in a stored value. legacy reports an unsealed row to upgrade.
+func (s *Store) open(rowKey, stored string) (plain string, legacy bool, err error) {
+	if stored == "" {
+		return "", false, nil
+	}
+	enc, ok := strings.CutPrefix(stored, sealedPrefix)
+	if !ok {
+		return stored, true, nil
+	}
+	sl, err := s.sealer(rowKey)
+	if err != nil {
+		return "", false, err
+	}
+	b, err := sl.Open(enc)
+	return string(b), false, err
+}
+
+// HMACMatches reports whether a stored sso_hmac_secret value holds secret. The sealed form is
+// randomised, so the commit-time check compares in Go rather than in SQL.
+func (s *Store) HMACMatches(stored, secret string) bool {
+	plain, _, err := s.open("sso_hmac_secret", stored)
+	return err == nil && secret != "" && subtle.ConstantTimeCompare([]byte(plain), []byte(secret)) == 1
+}
+
+// readSecret loads one sealed row. An unsealed row is used as is and upgraded in place; the
+// upgrade only replaces the exact value it read, so a rerun or a concurrent save never double-seals.
+// A row that fails to open reads as unset: the admin sets it again.
+func (s *Store) readSecret(rowKey string) string {
+	var stored string
+	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key=?`, rowKey).Scan(&stored)
+	plain, legacy, err := s.open(rowKey, stored)
+	if err != nil {
+		return ""
+	}
+	if legacy {
+		if sealed, err := s.seal(rowKey, plain); err == nil {
+			_, _ = s.db.Exec(`UPDATE server_settings SET value=? WHERE key=? AND value=?`, sealed, rowKey, stored)
+		}
+	}
+	return plain
 }
 
 // NewFixedStore holds validated environment settings without a database handle. Shared login
@@ -81,10 +151,10 @@ func (s *Store) Reload() error {
 	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_enabled'`).Scan(&enabledStr)
 	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_issuer_url'`).Scan(&issuerURL)
 	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_client_id'`).Scan(&clientID)
-	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_client_secret'`).Scan(&clientSecret)
+	clientSecret = s.readSecret("sso_client_secret")
 	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_redirect_uri'`).Scan(&redirectURI)
 	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_auto_provision'`).Scan(&autoProvStr)
-	_ = s.db.QueryRow(`SELECT value FROM server_settings WHERE key='sso_hmac_secret'`).Scan(&hmacSecret)
+	hmacSecret = s.readSecret("sso_hmac_secret")
 
 	s.cached = SSOSettings{
 		Enabled:       enabledStr == "true" || enabledStr == "1",
@@ -157,7 +227,15 @@ func (s *Store) Save(settings SSOSettings) error {
 	if err := upsert("sso_client_id", settings.ClientID); err != nil {
 		return err
 	}
-	if err := upsert("sso_client_secret", settings.ClientSecret); err != nil {
+	sealedClient, err := s.seal("sso_client_secret", settings.ClientSecret)
+	if err != nil {
+		return err
+	}
+	sealedHMAC, err := s.seal("sso_hmac_secret", settings.HMACSecret)
+	if err != nil {
+		return err
+	}
+	if err := upsert("sso_client_secret", sealedClient); err != nil {
 		return err
 	}
 	if err := upsert("sso_redirect_uri", settings.RedirectURI); err != nil {
@@ -166,7 +244,7 @@ func (s *Store) Save(settings SSOSettings) error {
 	if err := upsert("sso_auto_provision", autoProvVal); err != nil {
 		return err
 	}
-	if err := upsert("sso_hmac_secret", settings.HMACSecret); err != nil {
+	if err := upsert("sso_hmac_secret", sealedHMAC); err != nil {
 		return err
 	}
 

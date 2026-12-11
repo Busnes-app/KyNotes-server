@@ -60,7 +60,7 @@ func newLogoutFixtureWithSessionSupport(t *testing.T, sessionSupport bool) *logo
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &logoutFixture{t: t, db: db, cfg: cfg, key: key, settings: sso.NewStore(db), proofs: make(map[string]map[string]any), sessionSupport: sessionSupport, jwksPath: "/keys", keyID: "one"}
+	f := &logoutFixture{t: t, db: db, cfg: cfg, key: key, settings: sso.NewStore(db, testSSOKey), proofs: make(map[string]map[string]any), sessionSupport: sessionSupport, jwksPath: "/keys", keyID: "one"}
 	f.issuer = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
@@ -121,7 +121,7 @@ func newLogoutFixtureWithSessionSupport(t *testing.T, sessionSupport bool) *logo
 	f.restartRouter()
 	return f
 }
-func (f *logoutFixture) restartRouter() { f.mount(sso.NewStore(f.db)) }
+func (f *logoutFixture) restartRouter() { f.mount(sso.NewStore(f.db, testSSOKey)) }
 
 // mount serves the fixture's routes with store, as a replica does with its fixed snapshot.
 func (f *logoutFixture) mount(store *sso.Store) {

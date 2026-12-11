@@ -60,7 +60,7 @@ func TestMultiModeRefusesSetupAndSSOConfiguration(t *testing.T) {
 		}
 	}
 	cfg := config.Defaults()
-	h := SetupHandler(SetupDeps{DB: p.db, Config: cfg, SSO: sso.NewStore(p.db), Log: logging.New(io.Discard, "info", "json")})
+	h := SetupHandler(SetupDeps{DB: p.db, Config: cfg, SSO: sso.NewStore(p.db, testSSOKey), Log: logging.New(io.Discard, "info", "json")})
 	res := httptest.NewRecorder()
 	h.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/apply-setup", strings.NewReader(`{}`)))
 	if res.Code != http.StatusNotFound {

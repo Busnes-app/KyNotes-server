@@ -36,7 +36,7 @@ func sendDirectory(t *testing.T, router http.Handler, path, secret, id, kind str
 
 func TestDirectoryVersionsReadbackAndRestart(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	secret := strings.Repeat("s", 32)
 	if err := store.Save(sso.SSOSettings{HMACSecret: secret, IssuerURL: "https://issuer.example"}); err != nil {
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func TestDirectoryVersionsReadbackAndRestart(t *testing.T) {
 	}
 	defer reopened.Close()
 	router = http.NewServeMux()
-	SSORoutes(router, reopened.DB(), cfg, sso.NewStore(reopened.DB()))
+	SSORoutes(router, reopened.DB(), cfg, sso.NewStore(reopened.DB(), testSSOKey))
 	if _, err := db.Exec(`DELETE FROM sso_sync_events`); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestDirectoryDisablePreservesDataAndRevokesSessionDeviceCredentials(t *test
 
 func TestDirectoryRejectsMalformedAndChangedConfiguration(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	secret := strings.Repeat("s", 32)
 	if err := store.Save(sso.SSOSettings{HMACSecret: secret, IssuerURL: "https://issuer.example"}); err != nil {
 		t.Fatal(err)
@@ -290,7 +290,7 @@ func TestDirectoryRejectsMalformedAndChangedConfiguration(t *testing.T) {
 
 func TestDirectoryReadbackAuthenticationAndAudit(t *testing.T) {
 	db, cfg := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	secret := strings.Repeat("s", 32)
 	if err := store.Save(sso.SSOSettings{IssuerURL: "https://issuer.example", HMACSecret: secret}); err != nil {
 		t.Fatal(err)

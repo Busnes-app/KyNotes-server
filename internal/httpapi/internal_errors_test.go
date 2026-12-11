@@ -53,7 +53,7 @@ func TestProviderErrorsNeverReachTheClient(t *testing.T) {
 	dead := httptest.NewTLSServer(http.NotFoundHandler())
 	dead.Close()
 	db, cfg := setupTestDB(t)
-	store := sso.NewStore(db)
+	store := sso.NewStore(db, testSSOKey)
 	if err := store.Save(sso.SSOSettings{Enabled: true, IssuerURL: dead.URL, ClientID: "kynotes"}); err != nil {
 		t.Fatal(err)
 	}

@@ -35,7 +35,7 @@ func TestGenerateState(t *testing.T) {
 }
 
 func TestVerifyClaimsRefusesUnsignedIdentity(t *testing.T) {
-	store := NewStore(nil)
+	store := NewStore(nil, testSSOKey)
 	_, err := store.VerifyClaims(context.Background(), SSOSettings{IssuerURL: "https://issuer.example", ClientID: "kynotes"}, &DiscoveryDoc{JWKSURI: "https://issuer.example/keys"}, "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.", "nonce")
 	if err == nil {
 		t.Fatal("unsigned identity accepted")
@@ -50,7 +50,7 @@ func TestStorePersistence(t *testing.T) {
 	defer st.Close()
 	db := st.DB()
 
-	store := NewStore(db)
+	store := NewStore(db, testSSOKey)
 	initial := store.Load()
 	if initial.Enabled {
 		t.Fatalf("expected initial SSO enabled to be false")
@@ -76,7 +76,7 @@ func TestStorePersistence(t *testing.T) {
 	}
 
 	// Verify reload from DB
-	store2 := NewStore(db)
+	store2 := NewStore(db, testSSOKey)
 	loaded2 := store2.Load()
 	if !loaded2.Enabled || loaded2.IssuerURL != "https://auth.example.com" || loaded2.HMACSecret != "hmac-key-abcdefgh" {
 		t.Fatalf("reloaded settings mismatch: %+v", loaded2)
@@ -89,7 +89,7 @@ func TestShortDirectorySecretIsRefusedNotRewritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	store := NewStore(st.DB())
+	store := NewStore(st.DB(), testSSOKey)
 	base := SSOSettings{Enabled: true, IssuerURL: "https://auth.example.com", ClientID: "kynotes"}
 
 	short := base
@@ -97,7 +97,7 @@ func TestShortDirectorySecretIsRefusedNotRewritten(t *testing.T) {
 	if err := store.Save(short); !errors.Is(err, ErrShortDirectorySecret) {
 		t.Fatalf("15-byte secret: %v", err)
 	}
-	if NewStore(st.DB()).Load().Enabled {
+	if NewStore(st.DB(), testSSOKey).Load().Enabled {
 		t.Fatal("a refused secret saved the settings")
 	}
 	ok := base
@@ -118,7 +118,7 @@ func TestShortDirectorySecretIsRefusedNotRewritten(t *testing.T) {
 	if err := store.Save(disabled); err != nil {
 		t.Fatalf("saving with the stored secret: %v", err)
 	}
-	if got := NewStore(st.DB()).Load(); got.HMACSecret != "old-short" || got.Enabled {
+	if got := NewStore(st.DB(), testSSOKey).Load(); got.HMACSecret != "old-short" || got.Enabled {
 		t.Fatalf("stored secret rewritten: %+v", got)
 	}
 }

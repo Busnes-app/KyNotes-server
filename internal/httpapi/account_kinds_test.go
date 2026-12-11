@@ -68,7 +68,7 @@ func servedRoutes(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux, _, _ := buildRoutes(func() bool { return true }, st.DB(), blobs, cfg, backup.New(cfg, st, "test"), sso.NewStore(st.DB()))
+	mux, _, _ := buildRoutes(func() bool { return true }, st.DB(), blobs, cfg, backup.New(cfg, st, "test"), sso.NewStore(st.DB(), testSSOKey))
 	return mux.patterns
 }
 

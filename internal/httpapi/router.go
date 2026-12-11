@@ -102,7 +102,7 @@ func buildRoutes(ready func() bool, extras ...any) (*recordingMux, config.Config
 			blobs = &replicaBlobs{db: db, stores: objects}
 		}
 		if ssoStore == nil {
-			ssoStore = sso.NewStore(db)
+			ssoStore = sso.NewStore(db, cfg.Secrets.ServerSaltKey)
 		}
 		AuthRoutes(mux, db, cfg)
 		SSORoutes(mux, db, cfg, ssoStore, orgPoll)

@@ -68,7 +68,7 @@ func Serve(ctx context.Context, c config.Config, log *logging.Logger, version st
 	workerDone := make(chan struct{})
 	go func() { defer close(workerDone); runBackupLoop(workerCtx, backups, log) }()
 	defer func() { stopWorker(); <-workerDone }()
-	ssoStore := sso.NewStore(store.DB())
+	ssoStore := sso.NewStore(store.DB(), c.Secrets.ServerSaltKey)
 	adminLn, err := listenAdminSocket(c.DataDir)
 	if err != nil {
 		return err

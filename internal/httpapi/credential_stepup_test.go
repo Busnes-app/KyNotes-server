@@ -20,7 +20,7 @@ func TestCredentialRoutesRequireStepUp(t *testing.T) {
 	db, cfg := setupTestDB(t)
 	mux := http.NewServeMux()
 	AuthRoutes(mux, db, cfg)
-	AdminRoutes(mux, db, sso.NewStore(db), cfg)
+	AdminRoutes(mux, db, sso.NewStore(db, testSSOKey), cfg)
 
 	adminID, _ := createAdminUser(t, db) // secret is 64 x "a"
 	rec := httptest.NewRecorder()
@@ -93,7 +93,7 @@ func TestAdminDisabledMidRequestCannotReenableThemselves(t *testing.T) {
 	db, cfg := setupTestDB(t)
 	mux := http.NewServeMux()
 	AuthRoutes(mux, db, cfg)
-	AdminRoutes(mux, db, sso.NewStore(db), cfg)
+	AdminRoutes(mux, db, sso.NewStore(db, testSSOKey), cfg)
 	adminID, _ := createAdminUser(t, db)
 	rec := httptest.NewRecorder()
 	s, err := auth.MintSession(db, rec, adminID, true, time.Now().UTC())
