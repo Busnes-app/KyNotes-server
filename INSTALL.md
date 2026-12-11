@@ -53,8 +53,9 @@ docker compose ps
 docker compose exec kynotes-server /kynotes-server healthcheck
 ```
 
-Read the one-time setup token from the log (`docker compose logs kynotes-server | grep setup_token`;
-it is also `secrets/setup.token` in the data volume). Setup asks for it, so whoever finds a fresh
+Read the one-time setup token from `secrets/setup.token` in the data volume
+(`docker compose exec kynotes-server cat /data/secrets/setup.token`; startup logs a `setup_token`
+notice without printing the secret). Setup asks for it, so whoever finds a fresh
 install first cannot claim it.
 
 Open the HTTPS proxy origin and complete first-run setup: enter the token, create a separate administrator

@@ -82,9 +82,9 @@ func EnsureBootstrapAdmin(db *sql.DB, c config.Config) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	fmt.Printf("Initial administrator account created for '%s' from BOOTSTRAP_ADMIN_PASS.\n", admin)
+	fmt.Println("Initial administrator account created from BOOTSTRAP_ADMIN_PASS.")
 	if everyday != "" {
-		fmt.Printf("Initial everyday account created for '%s' from BOOTSTRAP_EVERYDAY_PASS.\n", everyday)
+		fmt.Println("Initial everyday account created from BOOTSTRAP_EVERYDAY_PASS.")
 	}
 	return nil
 }

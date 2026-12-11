@@ -113,7 +113,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		if writeTeamKeyError(w, r, e) {
 			return
 		}
-		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), s.OrgID), db, s.UserID, "container.create", id, "", "success", "", r.Header.Get("X-Request-Id"))
+		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), s.OrgID), db, s.UserID, "container.create", id, "", "success", "", RequestID(r))
 		writeJSON(w, map[string]any{"id": id, "kind": in.Kind, "teamId": in.TeamID, "metaCiphertext": "", "metaVersion": 0, "changeSeq": 1, "keyGeneration": 1, "sharedGeneration": 0})
 	})))
 	mux.Handle("PATCH /api/v1/containers/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
