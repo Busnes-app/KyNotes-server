@@ -90,7 +90,7 @@ key-transparency log (owner decision D7) will replace the comparison as the outs
 6. **KyNotes → its data directory.** Passwords, sessions and device secrets are stored only as
    hashes; content is ciphertext. Single-tenant SSO client and directory HMAC secrets in
    `server_settings` are sealed at rest with AES-256-GCM under `secrets.server_salt_key`
-   (`secrets/server_salt.key`, HKDF-SHA256 per row key, `internal/sso/sso.go`), separating
+   (`secrets/serversalt.key`, HKDF-SHA256 per row key, `internal/sso/sso.go`), separating
    database access from key ownership. Startup migration (`sso.OpenStore`, before backups,
    admin socket, workers, or HTTP) tracks completion with `sso_secrets_sealing_version=1`,
    purges legacy plaintext from SQLite (`secure_delete`, verified `wal_checkpoint(TRUNCATE)`,

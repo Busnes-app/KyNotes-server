@@ -823,7 +823,7 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   the stored secret only for the same issuer (and client, for the client secret), otherwise a new one or
   `clearClientSecret`/`clearHmacSecret` is required (`mergeSSOSecrets`). In single mode, `server_settings.sso_client_secret`
   and `sso_hmac_secret` are sealed at rest with AES-256-GCM (`recoveryclient.NewAESGCMSealer`, prefix `\x1fsealed:v1:`)
-  under `secrets.server_salt_key` (`secrets/server_salt.key`), with per-row HKDF-SHA256 label
+  under `secrets.server_salt_key` (`secrets/serversalt.key`), with per-row HKDF-SHA256 label
   `kynotes-server:server_settings.value:<row key>` so blobs cannot swap rows or open under another key (multi-tenant
   replicas keep SSO secrets in env-fixed `sso.NewFixedStore` and never write them to `server_settings`). New secrets
   containing Unicode control characters are refused by `sso.Store.Save`, `POST /admin/sso`, `POST /admin/sso/pair`

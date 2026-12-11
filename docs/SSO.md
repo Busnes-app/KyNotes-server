@@ -36,7 +36,7 @@ Responses are `no-store`.
 
 In single-tenant installs, the OIDC client secret (`sso_client_secret`) and directory
 HMAC secret (`sso_hmac_secret`) stored in `server_settings` are sealed at rest with
-AES-256-GCM under `secrets.server_salt_key` (`secrets/server_salt.key`, stored outside
+AES-256-GCM under `secrets.server_salt_key` (`secrets/serversalt.key`, stored outside
 the database). Each row uses a distinct HKDF-SHA256 subkey bound to its row name
 (`kynotes-server:server_settings.value:<row key>`), so a sealed value copied between
 rows or to another installation cannot open. Multi-tenant replicas supply SSO secrets
