@@ -17,6 +17,13 @@ const SSOLoginLifetime = 5 * time.Minute
 // first, and KyIdentity's handoff lives ten minutes.
 const SSOKeyringLoginLifetime = 10 * time.Minute
 
+// SSOLogoutFenceSkew covers clock skew between logout receipt and a pending login committing.
+const SSOLogoutFenceSkew = 2 * time.Minute
+
+// SSOMaxPendingLoginLifetime is the longest any pending SSO login (browser, keyring or native)
+// can stay admissible, plus clock-skew margin; logout fences live at least this long.
+const SSOMaxPendingLoginLifetime = max(SSOLoginLifetime, SSOKeyringLoginLifetime, storage.NativeFlowTTL) + SSOLogoutFenceSkew
+
 var ErrSSOLoginRejected = errors.New("expired or revoked SSO login")
 
 // SSOIdentity is constructed only from an issuer-verified ID token and login transaction.

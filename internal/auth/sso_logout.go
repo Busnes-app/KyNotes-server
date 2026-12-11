@@ -32,9 +32,9 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
 	if configured != 1 {
 		return ErrSSOLogoutRejected
 	}
-	// A nonce-bound callback cannot commit beyond SSOKeyringLoginLifetime (the longest). Retain fences
-	// for that entire window even when the logout token itself expires sooner.
-	retain := now.Add(SSOKeyringLoginLifetime)
+	// A pending login cannot commit beyond SSOMaxPendingLoginLifetime (including clock-skew margin).
+	// Retain fences for that entire window even when the logout token itself expires sooner.
+	retain := now.Add(SSOMaxPendingLoginLifetime)
 	if c.ReplayUntil.After(retain) {
 		retain = c.ReplayUntil
 	}

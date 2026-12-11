@@ -523,6 +523,35 @@ func TestNativeExchangeHonoursALogoutFence(t *testing.T) {
 	}
 }
 
+// A logout fence outlives the full native flow lifetime (past the 10-minute browser keyring lifetime),
+// including surviving cleanup from unrelated logouts while the pending native flow is still valid.
+func TestNativeExchangeHonoursALogoutFencePastBrowserLifetime(t *testing.T) {
+	f := nativeFixture(t)
+	fl := f.nativeBegin(t, "")
+	if res := f.logout(f.sign("logout+jwt", f.logoutClaims("jti-fence-aged", "", "sid-frank"))); res.Code != 200 {
+		t.Fatalf("logout: %d %s", res.Code, res.Body)
+	}
+	age := int64((storage.NativeFlowTTL - time.Minute).Seconds()) // 17 m: past 10 m browser TTL, within 18 m NativeFlowTTL
+	if _, err := f.db.Exec(`UPDATE sso_native_flows SET created_at=created_at-?,expires_at=expires_at-? WHERE state=?`, age, age, fl.state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE sso_logout_events SET retain_until=retain_until-? WHERE jti=?`, age, "jti-fence-aged"); err != nil {
+		t.Fatal(err)
+	}
+	// An unrelated logout runs the retain_until sweep; our aged fence must still be retained.
+	if res := f.logout(f.sign("logout+jwt", f.logoutClaims("jti-fence-sweep", "", "sid-other"))); res.Code != 200 {
+		t.Fatalf("sweep logout: %d %s", res.Code, res.Body)
+	}
+	res := f.nativeFinish(t, fl, "frank", delivered(true), nil)
+	if res.Code != 403 || authErrorCode(t, res) != "sso_login_rejected" {
+		t.Fatalf("exchange after aged logout fence: %d %s", res.Code, res.Body)
+	}
+	var devices int
+	if err := f.db.QueryRow(`SELECT count(*) FROM devices`).Scan(&devices); err != nil || devices != 0 {
+		t.Fatalf("minted %d devices after an aged logout fence (%v)", devices, err)
+	}
+}
+
 // Test 13: a native device outlives the 24 h cookie session, up to 30 d idle / 90 d hard; devices from
 // before never expire; renewal is bounded by the hard limit.
 func TestNativeDeviceLifetime(t *testing.T) {
