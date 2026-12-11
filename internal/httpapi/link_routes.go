@@ -33,11 +33,13 @@ var (
 	errLinkBusy = errors.New("too many pending link requests")
 )
 
-// Session liveness of the row's other side, at ?1 (now).
-const (
-	liveNewcomer = ` AND EXISTS(SELECT 1 FROM sessions x WHERE x.id=link_requests.newcomer_session_id AND x.revoked_at='' AND x.expires_at>?1 AND x.hard_expires_at>?1)`
-	liveApprover = ` AND EXISTS(SELECT 1 FROM sessions x WHERE x.id=link_requests.approver_session_id AND x.revoked_at='' AND x.expires_at>?1 AND x.hard_expires_at>?1)`
-)
+func linkMultiMode(q interface{ QueryRow(string, ...any) *sql.Row }) (bool, error) {
+	t, err := storage.TenancyOf(q)
+	if err != nil {
+		return false, err
+	}
+	return hostedClient(t), nil
+}
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
@@ -234,8 +236,16 @@ func createLink(db *sql.DB) http.Handler {
 // unclaimed or claimed by the caller, with the newcomer key once revealed.
 func listLinks(db *sql.DB) http.Handler {
 	return linkHandler(func(w http.ResponseWriter, r *http.Request, s auth.Session, _ string) {
-		rows, err := db.Query(`SELECT id,commitment,created_at,expires_at,approver_session_id IS NOT NULL,COALESCE(newcomer_key,X'') FROM link_requests
- WHERE user_id=?2 AND expires_at>?1 AND newcomer_session_id<>?3 AND bundle IS NULL AND (approver_session_id IS NULL OR approver_session_id=?3)`+liveNewcomer+` ORDER BY created_at,id`, time.Now().UTC().Format(time.RFC3339), s.UserID, s.ID)
+		tenancy, err := storage.TenancyOfContext(r.Context(), db)
+		if err != nil {
+			WriteError(w, r, 500, "internal", "internal server error")
+			return
+		}
+		multi := hostedClient(tenancy)
+		now := time.Now().UTC()
+		rows, err := db.Query(`SELECT l.id,l.commitment,l.created_at,l.expires_at,l.approver_session_id IS NOT NULL,COALESCE(l.newcomer_key,X''),x.created_at,x.expires_at,x.hard_expires_at,x.export_only
+ FROM link_requests l JOIN sessions x ON x.id=l.newcomer_session_id AND x.user_id=l.user_id AND x.revoked_at=''
+ WHERE l.user_id=?2 AND l.expires_at>?1 AND l.newcomer_session_id<>?3 AND l.bundle IS NULL AND (l.approver_session_id IS NULL OR l.approver_session_id=?3) ORDER BY l.created_at,l.id`, now.Format(time.RFC3339), s.UserID, s.ID)
 		if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
@@ -243,12 +253,16 @@ func listLinks(db *sql.DB) http.Handler {
 		defer rows.Close()
 		out := []map[string]any{}
 		for rows.Next() {
-			var id, created, expires string
+			var id, created, expires, sCreated, sExpires, sHard string
 			var commitment, newcomer []byte
 			var claimed bool
-			if err := rows.Scan(&id, &commitment, &created, &expires, &claimed, &newcomer); err != nil {
+			var sExportOnly int
+			if err := rows.Scan(&id, &commitment, &created, &expires, &claimed, &newcomer, &sCreated, &sExpires, &sHard, &sExportOnly); err != nil {
 				WriteError(w, r, 500, "internal", "internal server error")
 				return
+			}
+			if !auth.SessionLive(sCreated, sExpires, sHard, sExportOnly == 1, multi, now) {
+				continue
 			}
 			row := map[string]any{"id": id, "commitment": b64(commitment), "createdAt": created, "expiresAt": expires, "claimed": claimed, "newcomerKey": ""}
 			if len(newcomer) > 0 {
@@ -272,7 +286,25 @@ func claimLink(db *sql.DB) http.Handler {
 			return
 		}
 		if !linkTx(w, r, db, s, partyLive, func(tx *sql.Tx, now time.Time) error {
-			res, err := tx.Exec(`UPDATE link_requests SET approver_session_id=?4,approver_key=?5 WHERE id=?2 AND user_id=?3 AND expires_at>?1 AND newcomer_session_id<>?4 AND approver_session_id IS NULL`+liveNewcomer, now.Format(time.RFC3339), id, s.UserID, s.ID, key)
+			multi, err := linkMultiMode(tx)
+			if err != nil {
+				return err
+			}
+			var sCreated, sExpires, sHard string
+			var sExportOnly int
+			err = tx.QueryRow(`SELECT x.created_at,x.expires_at,x.hard_expires_at,x.export_only
+ FROM link_requests l JOIN sessions x ON x.id=l.newcomer_session_id AND x.user_id=l.user_id AND x.revoked_at=''
+ WHERE l.id=?2 AND l.user_id=?3 AND l.expires_at>?1 AND l.newcomer_session_id<>?4 AND l.approver_session_id IS NULL`, now.Format(time.RFC3339), id, s.UserID, s.ID).Scan(&sCreated, &sExpires, &sHard, &sExportOnly)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errLinkGone
+			}
+			if err != nil {
+				return err
+			}
+			if !auth.SessionLive(sCreated, sExpires, sHard, sExportOnly == 1, multi, now) {
+				return errLinkGone
+			}
+			res, err := tx.Exec(`UPDATE link_requests SET approver_session_id=?4,approver_key=?5 WHERE id=?2 AND user_id=?3 AND expires_at>?1 AND newcomer_session_id<>?4 AND approver_session_id IS NULL`, now.Format(time.RFC3339), id, s.UserID, s.ID, key)
 			if err != nil {
 				return err
 			}
@@ -297,13 +329,24 @@ func revealLink(db *sql.DB) http.Handler {
 		}
 		refused := false
 		if !linkTx(w, r, db, s, partyLive, func(tx *sql.Tx, now time.Time) error {
+			multi, err := linkMultiMode(tx)
+			if err != nil {
+				return err
+			}
 			var commitment []byte
-			err := tx.QueryRow(`SELECT commitment FROM link_requests WHERE id=?2 AND user_id=?3 AND newcomer_session_id=?4 AND expires_at>?1 AND approver_key IS NOT NULL AND newcomer_key IS NULL`+liveApprover, now.Format(time.RFC3339), id, s.UserID, s.ID).Scan(&commitment)
+			var sCreated, sExpires, sHard string
+			var sExportOnly int
+			err = tx.QueryRow(`SELECT l.commitment,x.created_at,x.expires_at,x.hard_expires_at,x.export_only
+ FROM link_requests l JOIN sessions x ON x.id=l.approver_session_id AND x.user_id=l.user_id AND x.revoked_at=''
+ WHERE l.id=?2 AND l.user_id=?3 AND l.newcomer_session_id=?4 AND l.expires_at>?1 AND l.approver_key IS NOT NULL AND l.newcomer_key IS NULL`, now.Format(time.RFC3339), id, s.UserID, s.ID).Scan(&commitment, &sCreated, &sExpires, &sHard, &sExportOnly)
 			if errors.Is(err, sql.ErrNoRows) {
 				return errLinkGone
 			}
 			if err != nil {
 				return err
+			}
+			if !auth.SessionLive(sCreated, sExpires, sHard, sExportOnly == 1, multi, now) {
+				return errLinkGone
 			}
 			want := sha256.Sum256(append([]byte(linkCommitLabel), key...))
 			if !bytes.Equal(want[:], commitment) {
@@ -364,7 +407,25 @@ func approveLink(db *sql.DB) http.Handler {
 			return
 		}
 		if !linkTx(w, r, db, s, auth.RecheckUserActionTx, func(tx *sql.Tx, now time.Time) error {
-			res, err := tx.Exec(`UPDATE link_requests SET bundle=?5 WHERE id=?2 AND user_id=?3 AND approver_session_id=?4 AND expires_at>?1 AND newcomer_key IS NOT NULL AND bundle IS NULL`+liveNewcomer, now.Format(time.RFC3339), id, s.UserID, s.ID, bundle)
+			multi, err := linkMultiMode(tx)
+			if err != nil {
+				return err
+			}
+			var sCreated, sExpires, sHard string
+			var sExportOnly int
+			err = tx.QueryRow(`SELECT x.created_at,x.expires_at,x.hard_expires_at,x.export_only
+ FROM link_requests l JOIN sessions x ON x.id=l.newcomer_session_id AND x.user_id=l.user_id AND x.revoked_at=''
+ WHERE l.id=?2 AND l.user_id=?3 AND l.approver_session_id=?4 AND l.expires_at>?1 AND l.newcomer_key IS NOT NULL AND l.bundle IS NULL`, now.Format(time.RFC3339), id, s.UserID, s.ID).Scan(&sCreated, &sExpires, &sHard, &sExportOnly)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errLinkGone
+			}
+			if err != nil {
+				return err
+			}
+			if !auth.SessionLive(sCreated, sExpires, sHard, sExportOnly == 1, multi, now) {
+				return errLinkGone
+			}
+			res, err := tx.Exec(`UPDATE link_requests SET bundle=?5 WHERE id=?2 AND user_id=?3 AND approver_session_id=?4 AND expires_at>?1 AND newcomer_key IS NOT NULL AND bundle IS NULL`, now.Format(time.RFC3339), id, s.UserID, s.ID, bundle)
 			if err != nil {
 				return err
 			}

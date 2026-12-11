@@ -97,6 +97,15 @@ func SessionLive(createdRaw, expiresRaw, hardRaw string, exportOnly, multi bool,
 	return ok && now.Before(expires) && now.Before(hard)
 }
 
+// sessionExpired reports whether now is past the idle or hard limit. Multi-tenant uses a strict
+// ceiling; single-tenant keeps the original non-strict comparison (now == expires_at stays live).
+func sessionExpired(now, expires, hard time.Time, multi bool) bool {
+	if multi {
+		return !now.Before(expires) || !now.Before(hard)
+	}
+	return now.After(expires) || now.After(hard)
+}
+
 type Session struct {
 	ID, UserID, OrgID, CSRF             string
 	SSOIssuer, SSOClientID, SSOSubject  string
@@ -235,6 +244,9 @@ func CheckSession(db *sql.DB, r *http.Request, now time.Time) (Session, error) {
 	return resolveSession(db, r, now, false)
 }
 
+// beforeSessionRenew is a test hook invoked in resolveSession right before the renewal UPDATE.
+var beforeSessionRenew func()
+
 func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Session, error) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
@@ -258,7 +270,7 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	storedExpires, _ := time.Parse(time.RFC3339, expires)
 	storedHard, _ := time.Parse(time.RFC3339, hard)
 	createdAt, effectiveExpires, effectiveHard, ok := sessionBounds(created, expires, hard, s.ExportOnly, multi)
-	if !ok || !now.Before(effectiveExpires) || !now.Before(effectiveHard) {
+	if !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
 		return Session{}, errors.New("unauthenticated")
 	}
 	s.CreatedAt = createdAt
@@ -276,14 +288,22 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	if renew {
 		tightenHard := storedHard.After(effectiveHard)
 		if tightenHard || storedExpires.Sub(newExpiry) >= sessionRenewGranularity || newExpiry.Sub(s.ExpiresAt) >= sessionRenewGranularity {
-			var e error
+			if beforeSessionRenew != nil {
+				beforeSessionRenew()
+			}
+			var (
+				res sql.Result
+				e   error
+			)
 			if tightenHard {
-				_, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=?,hard_expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), effectiveHard.UTC().Format(time.RFC3339), s.ID)
+				res, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=?,hard_expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`, newExpiry.UTC().Format(time.RFC3339), effectiveHard.UTC().Format(time.RFC3339), s.ID, expires, hard)
 			} else {
-				_, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=? WHERE id=?`, newExpiry.UTC().Format(time.RFC3339), s.ID)
+				res, e = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE sessions SET expires_at=? WHERE id=? AND revoked_at='' AND expires_at=? AND hard_expires_at=?`, newExpiry.UTC().Format(time.RFC3339), s.ID, expires, hard)
 			}
 			if e == nil {
-				s.ExpiresAt = newExpiry
+				if n, err := res.RowsAffected(); err == nil && n == 1 {
+					s.ExpiresAt = newExpiry
+				}
 			}
 		}
 	}

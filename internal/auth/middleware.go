@@ -564,7 +564,8 @@ func liveSessionTx(tx *sql.Tx, s Session, now time.Time) (stepUp, passwordHash s
 		return "", "", err
 	}
 	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
-	if !SessionLive(created, expires, hard, exportOnly == 1, multi, now) {
+	_, effectiveExpires, effectiveHard, ok := sessionBounds(created, expires, hard, exportOnly == 1, multi)
+	if !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
 		return "", "", ErrSessionInvalid
 	}
 	return stepUp, passwordHash, nil

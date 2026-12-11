@@ -441,6 +441,229 @@ func TestSingleTenantSessionLifetimesUnchanged(t *testing.T) {
 	}
 }
 
+func TestSingleTenantAcceptsAndRenewsAtExactExpiryBoundary(t *testing.T) {
+	db, closeDB := openCeilingFixture(t, false)
+	defer closeDB()
+	seedCeilingUser(t, db, "usr_eq", "eqsingle", KindEveryday, storage.DefaultOrgID, "", "")
+
+	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	w := httptest.NewRecorder()
+	s, err := MintSession(db, w, "usr_eq", false, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := reqWithCookies(w.Result().Cookies())
+	exactIdle := base.Add(SingleSessionIdle)
+
+	// Single-tenant keeps the non-strict comparison at now == expires_at.
+	if _, err := CheckSession(db, r, exactIdle); err != nil {
+		t.Fatalf("single CheckSession refused at exact expires_at: %v", err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecheckSessionTx(tx, s, exactIdle); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("single RecheckSessionTx refused at exact expires_at: %v", err)
+	}
+	_ = tx.Rollback()
+
+	renewed, err := ResolveSession(db, r, exactIdle)
+	if err != nil {
+		t.Fatalf("single ResolveSession refused at exact expires_at: %v", err)
+	}
+	wantRenewed := exactIdle.Add(SingleSessionIdle)
+	if !renewed.ExpiresAt.Equal(wantRenewed) {
+		t.Fatalf("single renewed expires_at=%v, want %v", renewed.ExpiresAt, wantRenewed)
+	}
+	var dbExp string
+	if err := db.QueryRow(`SELECT expires_at FROM sessions WHERE id=?`, s.ID).Scan(&dbExp); err != nil {
+		t.Fatal(err)
+	}
+	if dbExp != wantRenewed.Format(time.RFC3339) {
+		t.Fatalf("single DB expires_at=%s, want %s", dbExp, wantRenewed.Format(time.RFC3339))
+	}
+
+	// Past expires_at is rejected.
+	if _, err := ResolveSession(db, r, wantRenewed.Add(time.Second)); err == nil {
+		t.Fatal("single ResolveSession accepted past expires_at")
+	}
+
+	// At exact hard_expires_at (when expires_at == hard_expires_at): accepted without extending past hard; +1s rejected.
+	exactHard := base.Add(SingleSessionHard)
+	if _, err := db.Exec(`UPDATE sessions SET expires_at=? WHERE id=?`, exactHard.Format(time.RFC3339), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	atHard, err := ResolveSession(db, r, exactHard)
+	if err != nil {
+		t.Fatalf("single ResolveSession refused at exact hard_expires_at: %v", err)
+	}
+	if !atHard.ExpiresAt.Equal(exactHard) {
+		t.Fatalf("single at hard extended expires_at=%v, want %v", atHard.ExpiresAt, exactHard)
+	}
+	if _, err := ResolveSession(db, r, exactHard.Add(time.Second)); err == nil {
+		t.Fatal("single ResolveSession accepted past hard_expires_at")
+	}
+}
+
+func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
+	t.Cleanup(func() { beforeSessionRenew = nil })
+	db, closeDB := openCeilingFixture(t, true)
+	defer closeDB()
+	seedCeilingUser(t, db, "usr_cas", "casuser", KindEveryday, "org_cust", "https://id.test", "sub-cas")
+
+	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	// 1. Sliding renewal race: a delayed request must not overwrite a newer expiry or claim the stale expiry.
+	w := httptest.NewRecorder()
+	s, err := MintSession(db, w, "usr_cas", true, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := reqWithCookies(w.Result().Cookies())
+	newerTime := base.Add(3 * time.Hour)
+	newerExp := newerTime.Add(MultiSessionIdle)
+	beforeSessionRenew = func() {
+		beforeSessionRenew = nil
+		if _, err := ResolveSession(db, r, newerTime); err != nil {
+			t.Errorf("concurrent newer renewal failed: %v", err)
+		}
+	}
+	delayed, err := ResolveSession(db, r, base.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("delayed ResolveSession: %v", err)
+	}
+	var dbExp, dbHard string
+	if err := db.QueryRow(`SELECT expires_at,hard_expires_at FROM sessions WHERE id=?`, s.ID).Scan(&dbExp, &dbHard); err != nil {
+		t.Fatal(err)
+	}
+	if dbExp != newerExp.Format(time.RFC3339) {
+		t.Fatalf("delayed renewal overwrote newer DB expires_at: got %s, want %s", dbExp, newerExp.Format(time.RFC3339))
+	}
+	if !delayed.ExpiresAt.Equal(base.Add(MultiSessionIdle)) {
+		t.Fatalf("delayed renewal updated returned ExpiresAt despite CAS miss: got %v, want %v", delayed.ExpiresAt, base.Add(MultiSessionIdle))
+	}
+
+	// 2. Pre-upgrade hard-expiry tightening race: a delayed tighten must not clobber a newer renewal's expiry.
+	w2 := httptest.NewRecorder()
+	s2, err := MintSession(db, w2, "usr_cas", true, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE sessions SET created_at=?,expires_at=?,hard_expires_at=? WHERE id=?`,
+		base.Format(time.RFC3339), base.Add(24*time.Hour).Format(time.RFC3339), base.Add(7*24*time.Hour).Format(time.RFC3339), s2.ID); err != nil {
+		t.Fatal(err)
+	}
+	r2 := reqWithCookies(w2.Result().Cookies())
+	beforeSessionRenew = func() {
+		beforeSessionRenew = nil
+		if _, err := ResolveSession(db, r2, newerTime); err != nil {
+			t.Errorf("concurrent newer tighten failed: %v", err)
+		}
+	}
+	delayed2, err := ResolveSession(db, r2, base.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("delayed pre-upgrade ResolveSession: %v", err)
+	}
+	if err := db.QueryRow(`SELECT expires_at,hard_expires_at FROM sessions WHERE id=?`, s2.ID).Scan(&dbExp, &dbHard); err != nil {
+		t.Fatal(err)
+	}
+	if dbExp != newerExp.Format(time.RFC3339) || dbHard != base.Add(MultiSessionHard).Format(time.RFC3339) {
+		t.Fatalf("delayed pre-upgrade tighten overwrote newer limits: exp=%s hard=%s, want %s / %s", dbExp, dbHard, newerExp.Format(time.RFC3339), base.Add(MultiSessionHard).Format(time.RFC3339))
+	}
+	if !delayed2.ExpiresAt.Equal(base.Add(MultiSessionIdle)) {
+		t.Fatalf("delayed pre-upgrade updated returned ExpiresAt despite CAS miss: got %v, want %v", delayed2.ExpiresAt, base.Add(MultiSessionIdle))
+	}
+
+	// 3. Concurrent revocation race: a delayed renewal must not update a concurrently revoked session.
+	w3 := httptest.NewRecorder()
+	s3, err := MintSession(db, w3, "usr_cas", true, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3 := reqWithCookies(w3.Result().Cookies())
+	beforeSessionRenew = func() {
+		beforeSessionRenew = nil
+		if err := RevokeSession(db, s3); err != nil {
+			t.Errorf("concurrent RevokeSession failed: %v", err)
+		}
+	}
+	delayed3, err := ResolveSession(db, r3, base.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("delayed revoke-race ResolveSession: %v", err)
+	}
+	if err := db.QueryRow(`SELECT expires_at FROM sessions WHERE id=?`, s3.ID).Scan(&dbExp); err != nil {
+		t.Fatal(err)
+	}
+	if dbExp != base.Add(MultiSessionIdle).Format(time.RFC3339) {
+		t.Fatalf("delayed renewal updated revoked session expires_at: got %s, want %s", dbExp, base.Add(MultiSessionIdle).Format(time.RFC3339))
+	}
+	if !delayed3.ExpiresAt.Equal(base.Add(MultiSessionIdle)) {
+		t.Fatalf("delayed revoke-race updated returned ExpiresAt despite CAS miss: got %v, want %v", delayed3.ExpiresAt, base.Add(MultiSessionIdle))
+	}
+}
+
+func TestRefreshSessionCookiesCapsToRemainingHardLifetime(t *testing.T) {
+	db, closeDB := openCeilingFixture(t, true)
+	defer closeDB()
+	seedCeilingUser(t, db, "usr_cook", "cook", KindEveryday, "org_cust", "https://id.test", "sub-cook")
+
+	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	wMint := httptest.NewRecorder()
+	s, err := MintSession(db, wMint, "usr_cook", false, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSess := cookieByName(wMint, sessionCookie)
+	req := reqWithCookies(wMint.Result().Cookies())
+
+	// Single-tenant: rewrites only csrf_token at 7 d, never kynotes_session.
+	wSingle := httptest.NewRecorder()
+	RefreshSessionCookies(wSingle, req, s, false, false, base.Add(10*time.Hour))
+	if c := cookieByName(wSingle, sessionCookie); c != nil {
+		t.Fatalf("single-tenant rewrote kynotes_session: %#v", c)
+	}
+	if c := cookieByName(wSingle, csrfCookie); c == nil || c.MaxAge != 7*24*60*60 {
+		t.Fatalf("single-tenant csrf_token=%#v, want MaxAge=%d", c, 7*24*60*60)
+	}
+
+	// Multi-tenant mid-life: rewrites both cookies to remaining hard lifetime (14 h).
+	wMulti := httptest.NewRecorder()
+	RefreshSessionCookies(wMulti, req, s, false, true, base.Add(10*time.Hour))
+	wantRem := int((14 * time.Hour) / time.Second)
+	for _, name := range []string{sessionCookie, csrfCookie} {
+		c := cookieByName(wMulti, name)
+		if c == nil || c.MaxAge != wantRem || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
+			t.Fatalf("multi %s=%#v, want MaxAge=%d", name, c, wantRem)
+		}
+	}
+	if c := cookieByName(wMulti, sessionCookie); c.Value != origSess.Value || !c.HttpOnly {
+		t.Fatalf("multi kynotes_session value/HttpOnly mismatch: %#v", c)
+	}
+
+	// Sub-second remaining clamps to 1 (never 0, which would omit Max-Age); expired clamps to -1.
+	wSub := httptest.NewRecorder()
+	RefreshSessionCookies(wSub, req, s, true, true, s.HardExpiresAt.Add(-200*time.Millisecond))
+	if c := cookieByName(wSub, sessionCookie); c == nil || c.MaxAge != 1 {
+		t.Fatalf("sub-second remaining kynotes_session=%#v, want MaxAge=1", c)
+	}
+	wExp := httptest.NewRecorder()
+	RefreshSessionCookies(wExp, req, s, true, true, s.HardExpiresAt)
+	if c := cookieByName(wExp, sessionCookie); c == nil || c.MaxAge != -1 {
+		t.Fatalf("at-hard remaining kynotes_session=%#v, want MaxAge=-1", c)
+	}
+
+	// Export-only caps at 1 h even if HardExpiresAt is further out.
+	sExp := s
+	sExp.ExportOnly = true
+	wExport := httptest.NewRecorder()
+	RefreshSessionCookies(wExport, req, sExp, true, true, base)
+	if c := cookieByName(wExport, sessionCookie); c == nil || c.MaxAge != 60*60 {
+		t.Fatalf("export_only kynotes_session=%#v, want MaxAge=%d", c, 60*60)
+	}
+}
+
 func TestMultiModeNativeDeviceCeilingAndBoundaries(t *testing.T) {
 	if NativeDeviceIdle != 14*24*time.Hour || NativeDeviceHard != 30*24*time.Hour {
 		t.Fatalf("NativeDeviceIdle=%v NativeDeviceHard=%v, want 14d / 30d", NativeDeviceIdle, NativeDeviceHard)
