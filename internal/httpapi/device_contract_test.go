@@ -325,3 +325,125 @@ func TestDeviceCannotWriteEnvelopes(t *testing.T) {
 	}
 	res.Body.Close()
 }
+
+func TestDeviceContainerSelectionIsEnforced(t *testing.T) {
+	tm := newTeam(t)
+	oid, code, conflictBody := staleConflict(t, tm)
+	var conflictOut struct{ ConflictID string }
+	if code != http.StatusConflict || json.Unmarshal([]byte(conflictBody), &conflictOut) != nil || conflictOut.ConflictID == "" {
+		t.Fatalf("stale conflict=%d %s", code, conflictBody)
+	}
+	p := tm.owner
+	p.markSteppedUp(t)
+	otherID := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	if c, b := status(t, p.do(t, http.MethodPost, "/api/v1/containers/"+otherID+"/key-rotations",
+		[]byte(`{"expectedGeneration":1,"envelopes":[`+envJSON(tm.ownerID, 2, 11)+`]}`), true, false)); c != http.StatusOK {
+		t.Fatalf("rotate other=%d %s", c, b)
+	}
+	devID, secret, regCode := p.register(t, p.mintToken(t), bytes.Repeat([]byte{8}, 32))
+	if regCode != http.StatusOK {
+		t.Fatalf("register=%d", regCode)
+	}
+	p.deviceID, p.deviceSecret = devID, secret
+	for _, item := range []struct {
+		cid  string
+		seed byte
+	}{{tm.id, 9}, {otherID, 10}} {
+		if c, b := status(t, p.do(t, http.MethodPut, "/api/v1/containers/"+item.cid+"/envelopes",
+			envelopesBody(envJSON(devID, 2, item.seed)), true, false)); c != http.StatusNoContent {
+			t.Fatalf("put envelope %s=%d %s", item.cid, c, b)
+		}
+	}
+
+	// Before selection: device cannot read object, changes, envelopes, or conflicts, and cannot
+	// select containers for itself.
+	for _, path := range []string{
+		"/api/v1/objects/" + oid,
+		"/api/v1/containers/" + tm.id + "/changes",
+		"/api/v1/containers/" + tm.id + "/envelopes",
+		"/api/v1/objects/" + oid + "/conflicts",
+		"/api/v1/conflicts/" + conflictOut.ConflictID,
+	} {
+		if c, b := status(t, p.doDeviceOnly(t, http.MethodGet, path, nil)); c != http.StatusNotFound {
+			t.Fatalf("unselected device GET %s=%d %s, want 404", path, c, b)
+		}
+	}
+	if c, b := status(t, p.doDeviceOnly(t, http.MethodPut, "/api/v1/devices/"+devID+"/containers", []byte(`[`+quote(tm.id)+`]`))); c != http.StatusUnauthorized {
+		t.Fatalf("device self-select PUT=%d %s, want 401", c, b)
+	}
+
+	// User session selects both containers: device reads objects, envelopes, and conflicts.
+	if c, b := status(t, p.do(t, http.MethodPut, "/api/v1/devices/"+devID+"/containers",
+		[]byte(`[`+quote(tm.id)+`,`+quote(otherID)+`]`), true, false)); c != http.StatusNoContent {
+		t.Fatalf("select both=%d %s", c, b)
+	}
+	for _, path := range []string{
+		"/api/v1/objects/" + oid,
+		"/api/v1/containers/" + tm.id + "/envelopes",
+		"/api/v1/objects/" + oid + "/conflicts",
+		"/api/v1/conflicts/" + conflictOut.ConflictID,
+	} {
+		if c, b := status(t, p.doDeviceOnly(t, http.MethodGet, path, nil)); c != http.StatusOK {
+			t.Fatalf("selected device GET %s=%d %s, want 200", path, c, b)
+		}
+	}
+
+	// User session deselects tm.id (keeping otherID): tm.id is hidden again, its envelope for
+	// devID is deleted while otherID's envelope and the user's identity envelope remain intact,
+	// and the device cannot widen its selection back.
+	if c, b := status(t, p.do(t, http.MethodPut, "/api/v1/devices/"+devID+"/containers",
+		[]byte(`[`+quote(otherID)+`]`), true, false)); c != http.StatusNoContent {
+		t.Fatalf("deselect team=%d %s", c, b)
+	}
+	for _, path := range []string{
+		"/api/v1/objects/" + oid,
+		"/api/v1/containers/" + tm.id + "/changes",
+		"/api/v1/containers/" + tm.id + "/envelopes",
+		"/api/v1/objects/" + oid + "/conflicts",
+		"/api/v1/conflicts/" + conflictOut.ConflictID,
+	} {
+		if c, b := status(t, p.doDeviceOnly(t, http.MethodGet, path, nil)); c != http.StatusNotFound {
+			t.Fatalf("deselected device GET %s=%d %s, want 404", path, c, b)
+		}
+	}
+	if c, b := status(t, p.doDeviceOnly(t, http.MethodPut, "/api/v1/devices/"+devID+"/containers",
+		[]byte(`[`+quote(tm.id)+`,`+quote(otherID)+`]`))); c != http.StatusUnauthorized {
+		t.Fatalf("device self-widen PUT=%d %s, want 401", c, b)
+	}
+	var teamEnvCount, otherEnvCount, idEnvCount int
+	if err := p.db.QueryRow(`SELECT COUNT(*) FROM key_envelopes WHERE device_id=? AND container_id=?`, devID, tm.id).Scan(&teamEnvCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.db.QueryRow(`SELECT COUNT(*) FROM key_envelopes WHERE device_id=? AND container_id=?`, devID, otherID).Scan(&otherEnvCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.db.QueryRow(`SELECT COUNT(*) FROM key_envelopes WHERE device_id=? AND container_id=?`, tm.ownerID, tm.id).Scan(&idEnvCount); err != nil {
+		t.Fatal(err)
+	}
+	if teamEnvCount != 0 || otherEnvCount != 1 || idEnvCount != 1 {
+		t.Fatalf("envelope counts after partial deselect: team=%d other=%d identity=%d, want 0/1/1", teamEnvCount, otherEnvCount, idEnvCount)
+	}
+	if c, b := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/containers/"+otherID+"/envelopes", nil)); c != http.StatusOK || !strings.Contains(b, devID) {
+		t.Fatalf("still-selected container envelopes=%d %s", c, b)
+	}
+
+	// Re-selecting tm.id via user session does not restore the deleted envelope.
+	if c, b := status(t, p.do(t, http.MethodPut, "/api/v1/devices/"+devID+"/containers",
+		[]byte(`[`+quote(tm.id)+`,`+quote(otherID)+`]`), true, false)); c != http.StatusNoContent {
+		t.Fatalf("re-select=%d %s", c, b)
+	}
+	if c, b := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/containers/"+tm.id+"/envelopes", nil)); c != http.StatusOK || strings.TrimSpace(b) != "[]" {
+		t.Fatalf("re-selected envelopes=%d %s, want 200 []", c, b)
+	}
+
+	// User session still reads conflicts and envelopes normally.
+	for _, path := range []string{
+		"/api/v1/objects/" + oid + "/conflicts",
+		"/api/v1/conflicts/" + conflictOut.ConflictID,
+		"/api/v1/containers/" + tm.id + "/envelopes",
+	} {
+		if c, b := status(t, p.do(t, http.MethodGet, path, nil, false, false)); c != http.StatusOK {
+			t.Fatalf("session GET %s=%d %s, want 200", path, c, b)
+		}
+	}
+}

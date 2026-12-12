@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Busnes-app/kynotes-server/internal/config"
@@ -53,11 +55,33 @@ func TestMultiModeRefusesSetupAndSSOConfiguration(t *testing.T) {
 	for _, c := range []struct{ method, path, body string }{
 		{http.MethodGet, "/api/v1/setup", ""}, {http.MethodGet, "/api/setup", ""},
 		{http.MethodPost, "/api/v1/setup", `{}`}, {http.MethodPost, "/api/setup", `{}`},
-		{http.MethodPost, "/api/v1/admin/sso", `{}`}, {http.MethodPost, "/api/v1/admin/sso/pair", `{}`},
+		{http.MethodPost, "/api/v1/admin/sso", `{}`}, {http.MethodPost, "/api/admin/sso", `{}`},
+		{http.MethodPost, "/api/v1/admin/sso/pair", `{}`}, {http.MethodPost, "/api/admin/sso/pair", `{}`},
 	} {
 		if code, body := status(t, staff.do(t, c.method, c.path, []byte(c.body), true, false)); code != http.StatusNotFound || errorCode(t, body) != "not_found" {
 			t.Errorf("%s %s: %d %s, want 404", c.method, c.path, code, body)
 		}
+	}
+	// Even a stepped-up staff session must get 404 on both v1 and legacy pairing paths without
+	// initiating an outbound request to the supplied issuer URL.
+	staff.markSteppedUp(t)
+	var conns atomic.Int32
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	target.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	target.StartTLS()
+	defer target.Close()
+	pairBody := []byte(`{"issuerUrl":` + quote(target.URL+"/pair") + `,"pairingToken":"token"}`)
+	for _, path := range []string{"/api/v1/admin/sso/pair", "/api/admin/sso/pair"} {
+		if code, body := status(t, staff.do(t, http.MethodPost, path, pairBody, true, false)); code != http.StatusNotFound || errorCode(t, body) != "not_found" {
+			t.Errorf("stepped-up POST %s: %d %s, want 404", path, code, body)
+		}
+	}
+	if n := conns.Load(); n != 0 {
+		t.Fatalf("multi mode admin SSO pair contacted target %d times, want 0", n)
 	}
 	cfg := config.Defaults()
 	h := SetupHandler(SetupDeps{DB: p.db, Config: cfg, SSO: sso.NewStore(p.db, testSSOKey), Log: logging.New(io.Discard, "info", "json")})
