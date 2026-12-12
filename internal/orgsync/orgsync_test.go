@@ -283,3 +283,72 @@ func TestPollRefusesToMoveAnOrgBetweenServedCells(t *testing.T) {
 		t.Fatalf("after the move was undone: %s", got)
 	}
 }
+
+// A listing that marks the staff org deleted or deletion_scheduled is refused and audited
+// without stopping staff sessions or blocking customer org updates in the same poll.
+func TestPollRefusesStaffOrgDeletion(t *testing.T) {
+	s := open(t)
+	for _, q := range []string{
+		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('region','eu','t'),('cell:eu','','t'),('staff_org_id','org_staff','t')`,
+		`INSERT INTO orgs(id,status,revision,enabled,home_region) VALUES('org_staff','active',1,1,'eu'),('org_a','active',1,1,'eu')`,
+		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,created_at,updated_at,org_id) VALUES('usr_staff','staff','x','x',1,'admin','admin','t','t','org_staff')`,
+		`INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at) VALUES('ses_staff','usr_staff','hs','c','t','2099-01-01T00:00:00Z','2099-01-01T00:00:00Z')`,
+	} {
+		if _, err := s.DB().Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	dir := &fakeDirectory{orgs: []suitedir.Org{
+		{ID: "org_staff", Status: "deleted", Revision: 2, HomeRegion: "eu", Enabled: false},
+		{ID: "org_a", Status: "deleted", Revision: 2, HomeRegion: "eu", Enabled: false},
+	}}
+	p := New(s.DB(), dir.list)
+	if err := p.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	count := func(q string) int {
+		var n int
+		if err := s.DB().QueryRow(q).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if got := orgState(t, s, "org_staff"); got != "active/eu/on/1" {
+		t.Fatalf("staff org after deleted listing: %s, want active/eu/on/1", got)
+	}
+	if got := orgState(t, s, "org_a"); got != "deleted/eu/off/2" {
+		t.Fatalf("customer org after deleted listing: %s, want deleted/eu/off/2", got)
+	}
+	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_staff'`); n != 1 {
+		t.Fatalf("staff sessions=%d, want 1", n)
+	}
+	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.staff_delete_refused' AND object_id='org_staff' AND outcome='denied' AND org_id IS NULL`); n != 1 {
+		t.Fatalf("staff refusal audits=%d, want 1", n)
+	}
+	// deletion_scheduled for the staff org is refused too.
+	dir.orgs = []suitedir.Org{{ID: "org_staff", Status: "deletion_scheduled", Revision: 3, HomeRegion: "eu", Enabled: true}}
+	if err := p.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := orgState(t, s, "org_staff"); got != "active/eu/on/1" {
+		t.Fatalf("staff org after deletion_scheduled listing: %s, want active/eu/on/1", got)
+	}
+	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_staff'`); n != 1 {
+		t.Fatalf("staff sessions after deletion_scheduled=%d, want 1", n)
+	}
+	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.staff_delete_refused' AND object_id='org_staff' AND outcome='denied' AND org_id IS NULL`); n != 2 {
+		t.Fatalf("staff refusal audits after deletion_scheduled=%d, want 2", n)
+	}
+	// A stale revision does not emit another refusal audit.
+	if _, err := s.DB().Exec(`DELETE FROM server_settings WHERE key='org_poll_revision'`); err != nil {
+		t.Fatal(err)
+	}
+	dir.orgs = []suitedir.Org{{ID: "org_staff", Status: "deleted", Revision: 0, HomeRegion: "eu", Enabled: false}}
+	if err := p.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.staff_delete_refused' AND object_id='org_staff' AND outcome='denied' AND org_id IS NULL`); n != 2 {
+		t.Fatalf("stale staff refusal audits=%d, want 2", n)
+	}
+}
