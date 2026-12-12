@@ -135,7 +135,7 @@ func TestObjectPutReturnsDeterministicCommitReceipt(t *testing.T) {
 	}
 }
 
-func TestShareLinkStoresOnlyTokenHashAndServesCiphertext(t *testing.T) {
+func TestObjectShareLinksAreNotServed(t *testing.T) {
 	f := newShareFixture(t)
 	body := []byte("shared-ciphertext")
 	req, _ := http.NewRequest(http.MethodPut, f.server.URL+"/api/v1/objects/"+f.object, bytes.NewReader(body))
@@ -150,42 +150,26 @@ func TestShareLinkStoresOnlyTokenHashAndServesCiphertext(t *testing.T) {
 	}
 	shareBody := `{"version":1,"expiresAt":"` + time.Now().UTC().Add(time.Hour).Format(time.RFC3339) + `"}`
 	req, _ = http.NewRequest(http.MethodPost, f.server.URL+"/api/v1/objects/"+f.object+"/share-links", strings.NewReader(shareBody))
-	res, _ = f.client.Do(req)
-	res.Body.Close()
-	if res.StatusCode != http.StatusForbidden {
-		t.Fatalf("share creation without csrf status=%d", res.StatusCode)
-	}
-	req, _ = http.NewRequest(http.MethodPost, f.server.URL+"/api/v1/objects/"+f.object+"/share-links", strings.NewReader(shareBody))
 	f.csrf(req)
 	res, _ = f.client.Do(req)
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("create link status=%d", res.StatusCode)
-	}
-	var link struct {
-		Token string `json:"token"`
-	}
-	_ = json.NewDecoder(res.Body).Decode(&link)
 	res.Body.Close()
-	if len(link.Token) != 43 {
-		t.Fatalf("token length=%d", len(link.Token))
+	if res.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("object share-link POST status=%d, want 405", res.StatusCode)
 	}
-	var stored string
-	if f.db.QueryRow(`SELECT token_hash FROM share_links`).Scan(&stored) != nil || stored == link.Token {
-		t.Fatal("raw token was stored")
+	var links int
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM share_links`).Scan(&links); err != nil || links != 0 {
+		t.Fatalf("share_links=%d %v", links, err)
 	}
-	res, _ = f.client.Get(f.server.URL + "/api/v1/share-links/" + link.Token)
-	got, _ := io.ReadAll(res.Body)
-	res.Body.Close()
-	if res.StatusCode != http.StatusOK || !bytes.Equal(got, body) || res.Header.Get("X-Kynotes-Digest") == "" || res.Header.Get("X-Kynotes-Commit-Receipt") == "" {
-		t.Fatalf("fetch status=%d body=%q", res.StatusCode, got)
-	}
-	if _, err := f.db.Exec(`UPDATE share_links SET expires_at=?`, time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)); err != nil {
+	// A pre-existing row in share_links must not be served by the public share-link GET route.
+	token := strings.Repeat("a", 43)
+	sum := sha256.Sum256([]byte(token))
+	if _, err := f.db.Exec(`INSERT INTO share_links(id,token_hash,object_id,object_version,expires_at,created_at) VALUES('shl_legacy',?,?,1,'2099-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, hex.EncodeToString(sum[:]), f.object); err != nil {
 		t.Fatal(err)
 	}
-	res, _ = f.client.Get(f.server.URL + "/api/v1/share-links/" + link.Token)
+	res, _ = f.client.Get(f.server.URL + "/api/v1/share-links/" + token)
 	res.Body.Close()
 	if res.StatusCode != http.StatusNotFound {
-		t.Fatalf("expired status=%d", res.StatusCode)
+		t.Fatalf("legacy object share-link GET status=%d, want 404", res.StatusCode)
 	}
 }
 
@@ -213,5 +197,13 @@ func TestSealedShareLinkStoresCiphertextOnly(t *testing.T) {
 	var raw string
 	if f.db.QueryRow(`SELECT token_hash FROM sealed_share_links`).Scan(&raw) != nil || raw == link.Token {
 		t.Fatal("raw share token was stored")
+	}
+	if _, err := f.db.Exec(`UPDATE sealed_share_links SET expires_at=?`, time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	res, _ = f.client.Get(f.server.URL + "/api/v1/share-links/" + link.Token)
+	res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired sealed link status=%d", res.StatusCode)
 	}
 }

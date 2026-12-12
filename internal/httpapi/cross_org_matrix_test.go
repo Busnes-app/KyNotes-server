@@ -35,7 +35,6 @@ var matrixBodies = map[string]string{
 	"POST /api/v1/me/link-requests/{id}/claim":   `{"approverKey":"` + base64.StdEncoding.EncodeToString(make([]byte, teamkeys.PQPublicBytes)) + `"}`,
 	"POST /api/v1/me/link-requests/{id}/reveal":  `{"newcomerKey":"` + base64.StdEncoding.EncodeToString(make([]byte, teamkeys.PQPublicBytes)) + `"}`,
 	"POST /api/v1/me/link-requests/{id}/approve": `{"bundle":"` + base64.StdEncoding.EncodeToString(make([]byte, linkBundleBytes)) + `"}`,
-	"POST /api/v1/objects/{id}/share-links":      `{"version":1,"expiresAt":"2099-01-01T00:00:00Z"}`,
 	"POST /api/v1/objects/{id}/attachments":      `{"attachmentId":"att_00000000000000000000000000","objectVersion":1}`,
 	"POST /api/v1/containers/{id}/key-rotations": string(rotationBody(1, envJSON("dev_00000000000000000000000000", 2, 1))),
 }

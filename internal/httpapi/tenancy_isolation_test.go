@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 	"net/http"
@@ -28,31 +30,99 @@ func (p *pairClient) addUserInOrg(t *testing.T, username, org string) member {
 	return member{q, id}
 }
 
-// N7: an invitation to another org's account is created as for an unknown ID, and its accept
-// answers exactly as a missing invitation's does, leaving no membership.
+// N7: an invitation to another org's account is refused identically to an unknown user ID,
+// leaving no invitation row; a pre-existing cross-org invitation still reveals no identity
+// and its accept answers identically to a missing invitation, leaving no membership.
 func TestCrossOrgInviteeIsRefusedAsMissing(t *testing.T) {
 	tm := newTeam(t)
 	other := tm.owner.addUserInOrg(t, "other-org-member", "org_b")
-	code, body := status(t, tm.owner.do(t, http.MethodPost, "/api/v1/containers/"+tm.id+"/invitations", []byte(`{"inviteeID":`+quote(other.id)+`,"role":"viewer"}`), true, false))
-	if code != http.StatusOK {
-		t.Fatalf("invite=%d %s", code, body)
-	}
-	var inv struct{ ID, Token string }
-	if err := json.Unmarshal([]byte(body), &inv); err != nil {
-		t.Fatal(err)
-	}
-	accept := func(id, token string) (int, string) {
-		code, body := status(t, other.do(t, http.MethodPost, "/api/v1/invitations/"+id+"/accept", []byte(`{"token":`+quote(token)+`}`), true, false))
+	otherDev := other.createIdentity(t)
+	invite := func(uid string) (int, string) {
+		code, body := status(t, tm.owner.do(t, http.MethodPost, "/api/v1/containers/"+tm.id+"/invitations", []byte(`{"inviteeID":`+quote(uid)+`,"role":"viewer"}`), true, false))
 		return code, errorCode(t, body)
 	}
-	gotCode, gotErr := accept(inv.ID, inv.Token)
-	wantCode, wantErr := accept(mint(t, "inv"), inv.Token)
+	gotCode, gotErr := invite(other.id)
+	wantCode, wantErr := invite(mint(t, "usr"))
+	if gotCode != wantCode || gotErr != wantErr || gotCode != http.StatusNotFound {
+		t.Fatalf("cross-org invite=%d %s, unknown invitee=%d %s", gotCode, gotErr, wantCode, wantErr)
+	}
+	var invCount int
+	if err := tm.owner.db.QueryRow(`SELECT count(*) FROM invitations WHERE container_id=?`, tm.id).Scan(&invCount); err != nil || invCount != 0 {
+		t.Fatalf("invitations=%d %v", invCount, err)
+	}
+	// Defense in depth: a pre-existing cross-org pending invitation reveals no identity and cannot be accepted.
+	invID := mint(t, "inv")
+	token := strings.Repeat("t", 43)
+	tokenSum := sha256.Sum256([]byte(token))
+	if _, err := tm.owner.db.Exec(`INSERT INTO invitations(id,container_id,inviter_id,invitee_id,token_hash,role,created_at,expires_at) VALUES(?,?,?,?,?,'viewer','2026-01-01T00:00:00Z','2099-01-01T00:00:00Z')`, invID, tm.id, pairUser, other.id, hex.EncodeToString(tokenSum[:])); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := status(t, tm.owner.do(t, http.MethodGet, "/api/v1/users/"+other.id+"/identity", nil, false, false)); code != http.StatusNotFound || strings.Contains(body, otherDev) {
+		t.Fatalf("cross-org identity via pre-existing invitation=%d %s", code, body)
+	}
+	accept := func(id, tok string) (int, string) {
+		code, body := status(t, other.do(t, http.MethodPost, "/api/v1/invitations/"+id+"/accept", []byte(`{"token":`+quote(tok)+`}`), true, false))
+		return code, errorCode(t, body)
+	}
+	gotCode, gotErr = accept(invID, token)
+	wantCode, wantErr = accept(mint(t, "inv"), token)
 	if gotCode != wantCode || gotErr != wantErr || gotCode != http.StatusNotFound {
 		t.Fatalf("cross-org accept=%d %s, missing invitation=%d %s", gotCode, gotErr, wantCode, wantErr)
 	}
 	var n int
 	if err := tm.owner.db.QueryRow(`SELECT count(*) FROM memberships WHERE user_id=?`, other.id).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("memberships=%d %v", n, err)
+	}
+}
+
+// In multi mode, a steward in org A cannot invite or read the identity of a user in org B,
+// while same-org invitations and identity lookups keep working.
+func TestCrossOrgInvitationNeverRevealsIdentityInMultiMode(t *testing.T) {
+	p := newPairClient(t, strings.Repeat("p", 32))
+	victim := p.addUserInOrg(t, "victim-b", "org_b")
+	victimDev := victim.createIdentity(t)
+	caller := p.addUserInOrg(t, "caller-a", "org_a")
+	colleague := p.addUserInOrg(t, "colleague-a", "org_a")
+	colleagueDev := colleague.createIdentity(t)
+	toMultiMode(t, p.db, "org_staff")
+
+	code, body := status(t, caller.do(t, http.MethodPost, "/api/v1/containers", []byte(`{"kind":"team"}`), true, false))
+	if code != http.StatusOK {
+		t.Fatalf("create team=%d %s", code, body)
+	}
+	var c struct{ ID string }
+	if err := json.Unmarshal([]byte(body), &c); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := status(t, caller.do(t, http.MethodPost, "/api/v1/containers/"+c.ID+"/invitations", []byte(`{"inviteeID":`+quote(victim.id)+`,"role":"viewer"}`), true, false)); code != http.StatusNotFound || errorCode(t, body) != "not_found" {
+		t.Fatalf("cross-org invite in multi mode=%d %s", code, body)
+	}
+	if code, body := status(t, caller.do(t, http.MethodGet, "/api/v1/users/"+victim.id+"/identity", nil, false, false)); code != http.StatusNotFound || strings.Contains(body, victimDev) {
+		t.Fatalf("cross-org identity in multi mode=%d %s", code, body)
+	}
+	// Pre-existing cross-org pending invitation row must still reveal nothing.
+	invID := mint(t, "inv")
+	tokenSum := sha256.Sum256([]byte(strings.Repeat("x", 43)))
+	if _, err := p.db.Exec(`INSERT INTO invitations(id,container_id,inviter_id,invitee_id,token_hash,role,created_at,expires_at) VALUES(?,?,?,?,?,'viewer','2026-01-01T00:00:00Z','2099-01-01T00:00:00Z')`, invID, c.ID, caller.id, victim.id, hex.EncodeToString(tokenSum[:])); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := status(t, caller.do(t, http.MethodGet, "/api/v1/users/"+victim.id+"/identity", nil, false, false)); code != http.StatusNotFound || strings.Contains(body, victimDev) {
+		t.Fatalf("cross-org identity with pre-existing invitation in multi mode=%d %s", code, body)
+	}
+	// Same-org invitation, identity lookup, and acceptance continue to work.
+	code, body = status(t, caller.do(t, http.MethodPost, "/api/v1/containers/"+c.ID+"/invitations", []byte(`{"inviteeID":`+quote(colleague.id)+`,"role":"viewer"}`), true, false))
+	if code != http.StatusOK {
+		t.Fatalf("same-org invite=%d %s", code, body)
+	}
+	var inv struct{ ID, Token string }
+	if err := json.Unmarshal([]byte(body), &inv); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := status(t, caller.do(t, http.MethodGet, "/api/v1/users/"+colleague.id+"/identity", nil, false, false)); code != http.StatusOK || !strings.Contains(body, colleagueDev) {
+		t.Fatalf("same-org invitee identity=%d %s", code, body)
+	}
+	if code, body := status(t, colleague.do(t, http.MethodPost, "/api/v1/invitations/"+inv.ID+"/accept", []byte(`{"token":`+quote(inv.Token)+`}`), true, false)); code != http.StatusNoContent {
+		t.Fatalf("same-org accept=%d %s", code, body)
 	}
 }
 

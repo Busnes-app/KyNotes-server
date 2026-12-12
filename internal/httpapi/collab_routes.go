@@ -194,6 +194,13 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 					return e
 				}
 			}
+			var invitee int
+			if e := tx.QueryRow(`SELECT COUNT(*) FROM users u JOIN containers c ON c.id=? AND c.org_id=u.org_id WHERE u.id=?`, cid, in.InviteeID).Scan(&invitee); e != nil {
+				return e
+			}
+			if invitee == 0 {
+				return sql.ErrNoRows
+			}
 			if _, e := tx.Exec(`INSERT INTO invitations(id,container_id,inviter_id,invitee_id,token_hash,role,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)`, id, cid, s.UserID, in.InviteeID, hex.EncodeToString(sum[:]), in.Role, now.Format(time.RFC3339), now.Add(24*time.Hour).Format(time.RFC3339)); e != nil {
 				return e
 			}

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	shareds3 "github.com/Busnes-app/ky-primitives/s3"
+	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
@@ -37,6 +40,9 @@ func TestObjectClaimNeverProbesTheNetworkInsideWriterTransaction(t *testing.T) {
 	defer releaseZ()
 	if a == z {
 		t.Fatal("request state shared")
+	}
+	if _, _, err := a.Open("digest"); !errors.Is(err, auth.ErrSessionInvalid) {
+		t.Fatalf("unauthenticated replica blob open=%v, want ErrSessionInvalid", err)
 	}
 }
 
@@ -292,7 +298,7 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 	if res.StatusCode != 200 || string(answer) != "page-ciphertext" {
 		t.Fatalf("page read: %d %s", res.StatusCode, answer)
 	}
-	res = u.do(t, "POST", "/api/v1/objects/"+object.ID+"/share-links", []byte(`{"expiresAt":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}`), true)
+	res = u.do(t, "POST", "/api/v1/share-links", []byte(`{"ciphertext":"`+base64.RawURLEncoding.EncodeToString([]byte("sealed-share-ciphertext"))+`","expiresAt":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}`), true)
 	var share struct {
 		Token string `json:"token"`
 	}
@@ -310,8 +316,8 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 	}
 	answer, _ = io.ReadAll(res.Body)
 	res.Body.Close()
-	if res.StatusCode != 200 || string(answer) != "page-ciphertext" {
-		t.Fatalf("public object binding: %d %s", res.StatusCode, answer)
+	if res.StatusCode != 200 || string(answer) != "sealed-share-ciphertext" {
+		t.Fatalf("public sealed link: %d %s", res.StatusCode, answer)
 	}
 	// A refused digest must update status on the already pinned upload connection.
 	bad := u.upload(t, 4, []byte("good"))

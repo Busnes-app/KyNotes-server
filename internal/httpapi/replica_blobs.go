@@ -70,22 +70,18 @@ func (b *requestObjects) resolve() error {
 	if b.objects != nil {
 		return nil
 	}
-	if uid, ok := auth.CredentialUserID(b.r); ok {
-		serves := storage.OrgServes("u.org_id")
-		// An export_only session reaches only the export reads (auth.ExportRoutes), and its
-		// deletion_scheduled org still serves them (spec N11).
-		if s, ok := auth.SessionFromContext(b.r); ok && s.ExportOnly {
-			serves = "(" + serves + " OR " + storage.OrgExports("u.org_id") + ")"
-		}
-		if err := b.db.QueryRowContext(b.r.Context(), `SELECT u.org_id FROM users u WHERE u.id=? AND `+serves, uid).Scan(&b.org); err != nil {
-			return err
-		}
-	} else {
-		// This path is reached only after the public share handler has validated its token.
-		sum := sha256.Sum256([]byte(b.r.PathValue("token")))
-		if err := b.db.QueryRowContext(b.r.Context(), `SELECT c.org_id FROM share_links l JOIN objects o ON o.id=l.object_id JOIN containers c ON c.id=o.container_id WHERE l.token_hash=? AND l.revoked_at='' AND `+storage.OrgServes("c.org_id"), hex.EncodeToString(sum[:])).Scan(&b.org); err != nil {
-			return err
-		}
+	uid, ok := auth.CredentialUserID(b.r)
+	if !ok {
+		return auth.ErrSessionInvalid
+	}
+	serves := storage.OrgServes("u.org_id")
+	// An export_only session reaches only the export reads (auth.ExportRoutes), and its
+	// deletion_scheduled org still serves them (spec N11).
+	if s, ok := auth.SessionFromContext(b.r); ok && s.ExportOnly {
+		serves = "(" + serves + " OR " + storage.OrgExports("u.org_id") + ")"
+	}
+	if err := b.db.QueryRowContext(b.r.Context(), `SELECT u.org_id FROM users u WHERE u.id=? AND `+serves, uid).Scan(&b.org); err != nil {
+		return err
 	}
 	var err error
 	b.objects, err = b.stores(b.r.Context(), b.org)
