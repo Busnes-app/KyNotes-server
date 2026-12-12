@@ -401,3 +401,63 @@ func TestPurgeRereadsTheStatusBeforeThePrefixAndTheMark(t *testing.T) {
 		t.Fatalf("purged_at=%q %v", purgedAt, err)
 	}
 }
+
+// PurgeOrg and PurgeDeletedOrgs refuse the staff org (and fail closed if staff_org_id is
+// missing in multi mode) without blocking customer org purges.
+func TestPurgeRefusesStaffOrgAndMissingStaffConfig(t *testing.T) {
+	s, bIDs, before := purgeFixture(t)
+	seedPurgeOrg(t, s, "org_staff", "stf")
+	if _, err := s.db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_staff'`); err != nil {
+		t.Fatal(err)
+	}
+	var objectsPurged []string
+	objects := func(_ context.Context, org string) error {
+		objectsPurged = append(objectsPurged, org)
+		return nil
+	}
+
+	if err := PurgeOrg(context.Background(), s.db, objects, "org_staff"); err == nil {
+		t.Fatal("PurgeOrg succeeded for staff org")
+	}
+	if len(objectsPurged) != 0 {
+		t.Fatalf("PurgeOrg touched objects for staff org: %v", objectsPurged)
+	}
+
+	if err := PurgeDeletedOrgs(context.Background(), s.db, objects); err == nil {
+		t.Fatal("PurgeDeletedOrgs did not report refusal for deleted staff org")
+	}
+	endPurgeWindow(t, s)
+	if err := PurgeDeletedOrgs(context.Background(), s.db, objects); err == nil {
+		t.Fatal("second PurgeDeletedOrgs did not report refusal for deleted staff org")
+	}
+	if slices.Contains(objectsPurged, "org_staff") {
+		t.Fatalf("PurgeDeletedOrgs purged staff org objects: %v", objectsPurged)
+	}
+	if !slices.Contains(objectsPurged, "org_b") {
+		t.Fatalf("PurgeDeletedOrgs failed to purge customer org_b: %v", objectsPurged)
+	}
+	var staffUsers, staffFences int
+	var staffPurgedAt string
+	if err := s.db.QueryRow(`SELECT (SELECT count(*) FROM users WHERE org_id='org_staff'),(SELECT count(*) FROM server_settings WHERE key='purge_fence:org_staff'),purged_at FROM orgs WHERE id='org_staff'`).Scan(&staffUsers, &staffFences, &staffPurgedAt); err != nil || staffUsers != 2 || staffFences != 0 || staffPurgedAt != "" {
+		t.Fatalf("staff org damaged: users=%d fences=%d purged_at=%q err=%v", staffUsers, staffFences, staffPurgedAt, err)
+	}
+	assertPurged(t, s, bIDs, before)
+
+	// Fail closed in multi mode if staff_org_id is missing.
+	if _, err := s.db.Exec(`DELETE FROM server_settings WHERE key='staff_org_id'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	objectsPurged = nil
+	if err := PurgeOrg(context.Background(), s.db, objects, "org_a"); err == nil {
+		t.Fatal("PurgeOrg succeeded with missing staff_org_id in multi mode")
+	}
+	if err := PurgeDeletedOrgs(context.Background(), s.db, objects); err == nil {
+		t.Fatal("PurgeDeletedOrgs succeeded with missing staff_org_id in multi mode")
+	}
+	if len(objectsPurged) != 0 {
+		t.Fatalf("objects purged with missing staff_org_id: %v", objectsPurged)
+	}
+}
