@@ -220,7 +220,7 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			if _, e := tx.Exec(`DELETE FROM device_containers WHERE device_id=?`, id); e != nil {
 				return e
 			}
-			_, e := tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,actor_device_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+storage.AuditOrgSQL+`)`, auditID, s.UserID, "device.revoke", "", "", time.Now().UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), "success", s.UserID, id, r.Header.Get("X-Request-Id"), "", s.UserID)
+			_, e := tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,actor_device_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+storage.AuditOrgSQL+`)`, auditID, s.UserID, "device.revoke", "", "", time.Now().UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), "success", s.UserID, id, RequestID(r), "", s.UserID)
 			return e
 		})
 		if e == sql.ErrNoRows {

@@ -82,6 +82,6 @@ func ensureStaffBootstrap(db *sql.DB, c config.Config, tenancy storage.Tenancy) 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	fmt.Printf("Initial staff administrator account created for '%s' from BOOTSTRAP_ADMIN_PASS.\n", username)
+	fmt.Println("Initial staff administrator account created from BOOTSTRAP_ADMIN_PASS.")
 	return nil
 }

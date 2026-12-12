@@ -195,7 +195,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			return
 		}
 		s, _ := auth.SessionFromContext(r)
-		recordAuditOutcome(db, s.UserID, "admin.user.create", "", id, "success", "kind="+in.AccountKind, r.Header.Get("X-Request-Id"))
+		recordAuditOutcome(db, s.UserID, "admin.user.create", "", id, "success", "kind="+in.AccountKind, RequestID(r))
 		writeJSON(w, map[string]string{"id": id})
 	}))))
 	mux.Handle("GET /api/v1/admin/settings", auth.RequireAdmin(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -321,7 +321,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		recordAudit(db, s.UserID, "admin.user.update", "", id, r.Header.Get("X-Request-Id"))
+		recordAudit(db, s.UserID, "admin.user.update", "", id, RequestID(r))
 		w.WriteHeader(http.StatusNoContent)
 	}))))
 	mux.Handle("POST /api/v1/admin/users/{id}/password", singleModeOnly(db, auth.RequireStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -434,7 +434,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 				return
 			}
 			s, _ := auth.SessionFromContext(r)
-			recordAudit(db, s.UserID, "admin.sso_update", "", "", r.Header.Get("X-Request-Id"))
+			recordAudit(db, s.UserID, "admin.sso_update", "", "", RequestID(r))
 			writeJSON(w, ssoView(in))
 		}))
 		mux.Handle("POST /api/v1/admin/sso", singleModeOnly(db, handlePostSSO))
@@ -498,7 +498,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			}
 
 			s, _ := auth.SessionFromContext(r)
-			recordAudit(db, s.UserID, "admin.sso_pair", "", resp.SystemID, r.Header.Get("X-Request-Id"))
+			recordAudit(db, s.UserID, "admin.sso_pair", "", resp.SystemID, RequestID(r))
 			writeJSON(w, map[string]any{
 				"success":  true,
 				"systemId": resp.SystemID,

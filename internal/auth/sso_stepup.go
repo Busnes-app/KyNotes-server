@@ -33,6 +33,14 @@ func WithChallengeLimit(ctx context.Context, allow func(*sql.Tx, string) bool) c
 	return context.WithValue(ctx, challengeLimitKey{}, allow)
 }
 
+// stepUpReason returns a bounded route pattern for audit rows instead of a raw request path.
+func stepUpReason(r *http.Request, scope string) string {
+	if r.Pattern != "" {
+		return r.Pattern
+	}
+	return "scope=" + scope
+}
+
 // The digest binds the exact attempted operation without storing its potentially secret body.
 func stepUpAction(w http.ResponseWriter, r *http.Request) (string, error) {
 	// PQ rotations are atomic: allow a bounded multi-member envelope set in one confirmation.
@@ -113,7 +121,7 @@ func requireSSOStepUp(db *sql.DB, s Session, scope string, next http.Handler, w 
 		_, err = tx.Exec(`INSERT INTO sso_stepup(id,session_id,action,scope,created_at,expires_at) VALUES(?,?,?,?,?,?)`, id, s.ID, action, scope, now.Unix(), now.Add(SSOLoginLifetime).Unix())
 	}
 	if err == nil {
-		err = storage.RecordAuditOutcomeTx(tx, s.UserID, "auth.sso_step_up.start", "", id, "success", r.Method+" "+r.URL.Path, reqid.FromContext(r.Context()))
+		err = storage.RecordAuditOutcomeTx(tx, s.UserID, "auth.sso_step_up.start", "", id, "success", stepUpReason(r, scope), reqid.FromContext(r.Context()))
 	}
 	if err == nil {
 		err = tx.Commit()

@@ -129,7 +129,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 				WriteError(w, r, http.StatusForbidden, "setup_completed", "setup has already been completed")
 				return
 			}
-			WriteError(w, r, http.StatusForbidden, "setup_token_invalid", "the setup token is missing or wrong; it is in secrets/setup.token in the data directory and in the server's startup log")
+			WriteError(w, r, http.StatusForbidden, "setup_token_invalid", "the setup token is missing or wrong; read it from secrets/setup.token in the data directory")
 			return
 		}
 		accountIDs := [2]string{}

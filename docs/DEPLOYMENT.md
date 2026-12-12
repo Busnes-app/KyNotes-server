@@ -58,7 +58,7 @@ mounts.
 An account is an administrator account (manages KyNotes, cannot open notes) or an
 everyday account (writes notes), never both. The web first-run setup creates one of
 each. While no account exists the server keeps a one-time setup token in
-`secrets/setup.token` (0600) and logs it at every start (`setup_token`); the setup screen asks
+`secrets/setup.token` (0600) and logs a `setup_token` notice pointing to that file at every start (without printing the token value); the setup screen asks
 for it and setup deletes it, so a stranger who reaches a fresh install first cannot claim it.
 Delete the file and restart to mint a new one. On an empty database, `BOOTSTRAP_ADMIN_USER`/`BOOTSTRAP_ADMIN_PASS` create the
 administrator account and the optional `BOOTSTRAP_EVERYDAY_USER`/`BOOTSTRAP_EVERYDAY_PASS`
