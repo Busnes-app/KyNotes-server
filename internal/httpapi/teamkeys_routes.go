@@ -284,8 +284,8 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 		writeJSON(w, map[string]any{"keyGeneration": next})
 	})))
 	// Visible to the user, to anyone sharing a live container with them, and to a
-	// team or project owner/admin holding a pending invitation for them. Everyone
-	// else gets the same 404, so the route is no liveness oracle for strangers.
+	// team or project owner/admin holding a pending invitation for them in the same org.
+	// Everyone else gets the same 404, so the route is no liveness oracle for strangers.
 	mux.Handle("GET /api/v1/users/{id}/identity", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
 		target := r.PathValue("id")
@@ -294,9 +294,9 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 			return
 		}
 		var deviceID, publicKey, fingerprint string
-		err := db.QueryRow(`SELECT d.id,d.public_key,d.fingerprint FROM devices d JOIN users u ON u.id=d.user_id AND u.status='active' WHERE d.user_id=?1 AND d.platform='identity' AND d.revoked_at='' AND (?1=?2
- OR EXISTS(SELECT 1 FROM memberships a JOIN memberships b ON b.container_id=a.container_id AND b.user_id=?1 AND b.revoked_at='' JOIN containers c ON c.id=a.container_id AND c.deleted_at='' WHERE a.user_id=?2 AND a.revoked_at='')
- OR EXISTS(SELECT 1 FROM invitations i JOIN containers c ON c.id=i.container_id AND c.deleted_at='' AND c.kind IN ('team','project') JOIN memberships a ON a.container_id=i.container_id AND a.user_id=?2 AND a.revoked_at='' AND a.role IN ('owner','admin') WHERE i.invitee_id=?1 AND i.inviter_id=?2 AND i.status='pending' AND i.expires_at>?3))`, target, s.UserID, time.Now().UTC().Format(time.RFC3339)).Scan(&deviceID, &publicKey, &fingerprint)
+		err := db.QueryRow(`SELECT d.id,d.public_key,d.fingerprint FROM devices d JOIN users u ON u.id=d.user_id AND u.status='active' JOIN users caller ON caller.id=?2 AND caller.org_id=u.org_id WHERE d.user_id=?1 AND d.platform='identity' AND d.revoked_at='' AND (?1=?2
+ OR EXISTS(SELECT 1 FROM memberships a JOIN memberships b ON b.container_id=a.container_id AND b.user_id=?1 AND b.revoked_at='' JOIN containers c ON c.id=a.container_id AND c.deleted_at='' AND c.org_id=u.org_id WHERE a.user_id=?2 AND a.revoked_at='')
+ OR EXISTS(SELECT 1 FROM invitations i JOIN containers c ON c.id=i.container_id AND c.deleted_at='' AND c.kind IN ('team','project') AND c.org_id=u.org_id JOIN memberships a ON a.container_id=i.container_id AND a.user_id=?2 AND a.revoked_at='' AND a.role IN ('owner','admin') WHERE i.invitee_id=?1 AND i.inviter_id=?2 AND i.status='pending' AND i.expires_at>?3))`, target, s.UserID, time.Now().UTC().Format(time.RFC3339)).Scan(&deviceID, &publicKey, &fingerprint)
 		if errors.Is(err, sql.ErrNoRows) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return

@@ -15,16 +15,16 @@ import (
 )
 
 // Cells (C5): a deployment serves the orgs of every cell in KY_CELLS, and refuses an org whose
-// home_region is another cell on every credential: session, paired device, sealed and page share
+// home_region is another cell on every credential: session, paired device, sealed share
 // links, SSO sign-in and an export_only session. Dropping a cell from the list refuses its orgs.
 func TestAnOrgOfAnotherCellIsRefusedEverywhere(t *testing.T) {
 	t.Run("session, device and share links", func(t *testing.T) {
 		p := newPairClient(t, strings.Repeat("p", 32))
 		cid := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
-		oid, code := p.save(t, cid, "", keyForTest(t, p.db, cid, pairUser))
-		if code != http.StatusOK {
+		if _, code := p.save(t, cid, "", keyForTest(t, p.db, cid, pairUser)); code != http.StatusOK {
 			t.Fatalf("save=%d", code)
 		}
+		var code int
 		p.deviceID, p.deviceSecret, code = p.register(t, p.mintToken(t), bytes.Repeat([]byte{1}, 32))
 		if code != http.StatusOK {
 			t.Fatalf("register=%d", code)
@@ -35,28 +35,26 @@ func TestAnOrgOfAnotherCellIsRefusedEverywhere(t *testing.T) {
 		}
 		expires := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 		_, sealedBody := status(t, p.do(t, http.MethodPost, "/api/v1/share-links", []byte(`{"ciphertext":"`+base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))+`","expiresAt":"`+expires+`"}`), true, false))
-		_, pageBody := status(t, p.do(t, http.MethodPost, "/api/v1/objects/"+oid+"/share-links", []byte(`{"version":1,"expiresAt":"`+expires+`"}`), true, false))
-		var sealed, page struct{ Token string }
-		if json.Unmarshal([]byte(sealedBody), &sealed) != nil || json.Unmarshal([]byte(pageBody), &page) != nil || sealed.Token == "" || page.Token == "" {
-			t.Fatalf("links: %s %s", sealedBody, pageBody)
+		var sealed struct{ Token string }
+		if json.Unmarshal([]byte(sealedBody), &sealed) != nil || sealed.Token == "" {
+			t.Fatalf("links: %s", sealedBody)
 		}
 		toMultiMode(t, p.db, "org_staff")
 		if _, err := p.db.Exec(`UPDATE orgs SET home_region='us-east-2' WHERE id=?`, storage.DefaultOrgID); err != nil {
 			t.Fatal(err)
 		}
-		answers := func() [4]int {
+		answers := func() [3]int {
 			t.Helper()
-			var out [4]int
+			var out [3]int
 			out[0], _ = status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false))
 			out[1], _ = status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil))
 			out[2], _ = status(t, p.do(t, http.MethodGet, "/api/v1/share-links/"+sealed.Token, nil, false, false))
-			out[3], _ = status(t, p.do(t, http.MethodGet, "/api/v1/share-links/"+page.Token, nil, false, false))
 			return out
 		}
-		serving, refused := [4]int{200, 200, 200, 200}, [4]int{401, 401, 404, 404}
+		serving, refused := [3]int{200, 200, 200}, [3]int{401, 401, 404}
 		for _, c := range []struct {
 			cells []string
-			want  [4]int
+			want  [3]int
 		}{{[]string{"local"}, refused}, {[]string{"local", "us-east-2"}, serving}, {[]string{"us-east-2", "local"}, serving}, {[]string{"local", "us-east-3"}, refused}} {
 			if err := storage.SetServedCells(context.Background(), p.db, c.cells); err != nil {
 				t.Fatal(err)

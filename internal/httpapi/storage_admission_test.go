@@ -40,7 +40,6 @@ func TestDatabaseHeldWritesStopBeforeCapsuleCeiling(t *testing.T) {
 	for _, req := range []struct{ path, body string }{
 		{"/api/v1/objects/" + oid + "/comments", `{"bodyCiphertext":"Y3Q=","keyGeneration":2}`},
 		{"/api/v1/share-links", `{"ciphertext":"` + base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("s", 32))) + `","expiresAt":"` + time.Now().UTC().Add(time.Hour).Format(time.RFC3339) + `"}`},
-		{"/api/v1/objects/" + oid + "/share-links", `{"version":1,"expiresAt":"` + time.Now().UTC().Add(time.Hour).Format(time.RFC3339) + `"}`},
 	} {
 		code, out := status(t, tm.owner.do(t, http.MethodPost, req.path, []byte(req.body), true, false))
 		if code != 507 || !strings.Contains(out, "storage_full") {

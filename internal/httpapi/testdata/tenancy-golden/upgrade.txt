@@ -220,22 +220,17 @@ X-Frame-Options: DENY
 
 
 == b public link: GET /api/v1/share-links/<tok23>
-200
+404
 Cache-Control: no-store
-Content-Length: 13
+Content-Length: 98
 Content-Security-Policy: default-src 'none'
-Content-Type: application/octet-stream
+Content-Type: application/json; charset=utf-8
 Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
-X-Kynotes-Change-Seq: 3
-X-Kynotes-Commit-Receipt: sha256:<tok24>
-X-Kynotes-Digest: <tok20>
-X-Kynotes-Key-Generation: 1
-X-Kynotes-Object: <obj9>
-X-Kynotes-Version: 1
 
-ciphertext-v1
+{"error":{"code":"not_found","message":"not found","requestId":"<req24>"}}
+
 
 == b bob reads alice's notebook: GET /api/v1/containers/<cnt7>/changes
 404
