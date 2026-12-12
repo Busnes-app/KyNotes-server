@@ -81,6 +81,9 @@ func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) err
 	if err != nil || !tenancy.Multi() {
 		return err
 	}
+	if tenancy.StaffOrg == "" {
+		return errors.New("purge: staff org is not configured")
+	}
 	rows, err := db.QueryContext(ctx, `SELECT id FROM orgs WHERE status='deleted' AND purged_at=''`)
 	if err != nil {
 		return err
@@ -95,12 +98,20 @@ func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) err
 		orgs = append(orgs, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var errs []error
 	for _, org := range orgs {
+		if org == DefaultOrgID || org == tenancy.StaffOrg {
+			errs = append(errs, fmt.Errorf("purge: refusing to purge protected org %s", org))
+			continue
+		}
 		if err := PurgeOrg(ctx, db, objects, org); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return rows.Err()
+	return errors.Join(errs...)
 }
 
 // PurgeOrg deletes every row of one deleted org in short batches behind a fail-closed audit row,
@@ -113,11 +124,21 @@ func PurgeOrg(ctx context.Context, db *sql.DB, objects PurgeObjects, org string)
 	if objects == nil {
 		return errors.New("purge: no object store") // multi mode has no blobs anywhere else
 	}
+	tenancy, err := TenancyOfContext(ctx, db)
+	if err != nil {
+		return err
+	}
+	if tenancy.Multi() && tenancy.StaffOrg == "" {
+		return errors.New("purge: staff org is not configured")
+	}
+	if org == DefaultOrgID || (tenancy.StaffOrg != "" && org == tenancy.StaffOrg) {
+		return fmt.Errorf("purge: refusing to purge protected org %s", org)
+	}
 	var status string
 	if err := db.QueryRowContext(ctx, `SELECT status FROM orgs WHERE id=?`, org).Scan(&status); err != nil {
 		return err
 	}
-	if status != "deleted" || org == DefaultOrgID {
+	if status != "deleted" {
 		return fmt.Errorf("purge: org is %s", status)
 	}
 	fenced, err := purgeFence(ctx, db, org)

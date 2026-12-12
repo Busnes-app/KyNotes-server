@@ -5,6 +5,7 @@ package orgsync
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strconv"
 	"time"
 
@@ -67,6 +68,13 @@ func (p *Poller) poll(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
+	tenancy, err := storage.TenancyOfContext(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if tenancy.Multi() && tenancy.StaffOrg == "" {
+		return errors.New("orgsync: staff org is not configured")
+	}
 	seen := p.now().UTC().Format(time.RFC3339)
 	serves := `SELECT count(*) FROM orgs o WHERE o.id=? AND o.status='active' AND o.enabled=1 AND ` + storage.InServedCell("o")
 	for _, o := range orgs {
@@ -82,6 +90,14 @@ func (p *Poller) poll(ctx context.Context) error {
 		var revision int64
 		if err = tx.QueryRowContext(ctx, `SELECT home_region,revision FROM orgs WHERE id=?`, o.ID).Scan(&cell, &revision); err != nil && err != sql.ErrNoRows {
 			return err
+		}
+		if tenancy.StaffOrg != "" && o.ID == tenancy.StaffOrg && (o.Status == "deleted" || o.Status == "deletion_scheduled") {
+			if o.Revision >= revision {
+				if err = storage.RecordAuditOutcomeTx(tx, "", "org.staff_delete_refused", "", o.ID, "denied", "status="+o.Status+",revision="+strconv.FormatInt(o.Revision, 10), "org-poll"); err != nil {
+					return err
+				}
+			}
+			continue
 		}
 		// A listing never moves an org back to an older revision; an equal one is the same state.
 		// Cells: orgs never move. home_region is kept from first sight, since object keys and
