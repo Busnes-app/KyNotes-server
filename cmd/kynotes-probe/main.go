@@ -67,7 +67,7 @@ func main() {
 	}
 	// A password change revokes every device, so the take-over runs before pairing (inside
 	// identity) and the restore after the device is revoked.
-	steps := []func() error{p.login, p.identity, p.keyContainer, p.pair, p.envelope, p.selectContainer, p.saveAndRead, p.conflict, p.upload, p.dedup, p.download, p.preview, p.catchUp, p.deleteAndGC}
+	steps := []func() error{p.login, p.identity, p.keyContainer, p.pair, p.selectContainer, p.envelope, p.saveAndRead, p.conflict, p.upload, p.dedup, p.download, p.preview, p.catchUp, p.deleteAndGC}
 	for i, step := range steps {
 		if err := step(); err != nil {
 			fmt.Fprintf(os.Stderr, "step %d failed: %v\n", i+1, err)

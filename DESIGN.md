@@ -441,10 +441,11 @@ share links and pending invitations. Blob payloads
 (note-version and attachment ciphertext) require separate mirroring and restoration.
 A database-only restore does not establish that content is recoverable.
 
-Comments and share-link creation share a server-wide database admission budget (owner Q12).
+Comments and sealed share-link creation share a server-wide database admission budget (owner Q12).
 After each complete write, under the SQLite immediate transaction, allocated non-free pages
 must fit within 90% of `capsule.MaxExpandedBytes`; otherwise the whole write rolls back with
-507 `storage_full`. Both sealed and object-backed share links use this gate. The reserve
+507 `storage_full`. Sealed share links use this gate (only sealed share links are created and
+served). The reserve
 leaves room for other records and capsule members; it does not replace the capsule's total
 expanded-byte check. Backups warns at 80% and explains the admission ceiling. Comment deletion
 releases its ciphertext immediately; revoked/expired share-link rows leave through GC.

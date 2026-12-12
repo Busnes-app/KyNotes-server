@@ -397,8 +397,8 @@ from `Date` and the request ID.
 | Notebooks | `GET/PATCH/DELETE /containers/{id}`, `/containers/{id}/objects`, `/changes`, `/members` (`container_routes.go:19-245`, `sync_routes.go:13`, `collab_routes.go:27`) | missing | Membership join on the caller; N7 |
 | Notes (pages, sections) | `GET/PUT/DELETE /objects/{id}`, conflicts (`object_routes.go:56-220`) | missing | The object's container's membership |
 | Shares inside the org | invitations, accept, approve, remove (`collab_routes.go:63-235`), admin team member add (`admin_routes.go:106`) | creation: as for an unknown ID. Accept: `404`. | N7 triggers |
-| Share links | `POST /objects/{id}/share-links`, `POST /share-links`, `GET/DELETE /share-links…` (`share_link_routes.go:30-161`) | missing | Owner and membership checks |
-| Public share link | `GET /share-links/{token}` (`share_link_routes.go:229`) | n/a: a token is the credential | It serves ciphertext only, and the key is in the URL fragment (`AGENTS.md:321-325`). In multi mode it also answers `404` while the owner's org does not serve. |
+| Share links | `POST /share-links`, `GET/DELETE /share-links…` (`share_link_routes.go:29-168`) | missing | Owner checks (sealed links only) |
+| Public share link | `GET /share-links/{token}` (`share_link_routes.go:170`) | n/a: a token is the credential | It serves sealed-link ciphertext only, and the key is in the URL fragment (`AGENTS.md:321-325`). In multi mode it also answers `404` while the owner's org does not serve. |
 | Attachments | uploads, chunks, finalize, by-digest `HEAD`, content, preview (`upload_routes.go:55-539`) | missing | Membership; N8 makes a digest exist only inside its org |
 | Comments, mentions | `collab_routes.go:270-420` | missing; a mention of B's member is `400` as for any non-member | `AGENTS.md:337-339` |
 | Search | none on the server | n/a | Search runs in the browser over decrypted payloads (`IMPLEMENTATION_PLAN.md:2027`). The MCP bridge's `search` runs locally (`AGENTS.md:956-965`). |
@@ -416,7 +416,7 @@ Tests:
 - **`TestCrossOrgMatrix`**, built on the existing route classification
   (`internal/httpapi/account_kinds_test.go`, which already drives every registered route). It
   builds orgs A and B, each with an owner, an editor, a viewer, an unapproved member, a team
-  notebook with pages, comments, an attachment and a preview, a share link, a sealed link, a
+  notebook with pages, comments, an attachment and a preview, a sealed link, a
   device, a reminder and a push subscription. It calls every route as each A persona with B's
   IDs and compares the answer with one for random IDs. B's rows must be unchanged.
 - `TestEveryRouteIsInTheCrossOrgMatrix`: a new route fails until it has a matrix row or a stated
