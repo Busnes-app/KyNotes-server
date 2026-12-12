@@ -58,11 +58,23 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 	max := limits.ObjectMaxBytes
 	mux.Handle("GET /api/v1/objects/{id}/conflicts", auth.RequireEither(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		uid, _ := auth.CredentialUserID(r)
-		if ids.Validate("obj", r.PathValue("id")) != nil {
+		oid := r.PathValue("id")
+		if ids.Validate("obj", oid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		rows, e := db.Query(`SELECT c.id,c.base_version,c.current_version,c.ciphertext_bytes,c.key_generation,c.created_at,c.resolved_at FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.object_id=? AND m.revoked_at='' ORDER BY c.created_at`, uid, r.PathValue("id"))
+		query := `SELECT c.id,c.base_version,c.current_version,c.ciphertext_bytes,c.key_generation,c.created_at,c.resolved_at FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.object_id=? AND m.revoked_at='' ORDER BY c.created_at`
+		args := []any{uid, oid}
+		if d, ok := auth.DeviceFromContext(r); ok {
+			var selected int
+			if db.QueryRow(`SELECT COUNT(*) FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? JOIN device_containers dc ON dc.container_id=o.container_id AND dc.device_id=? WHERE o.id=? AND m.revoked_at=''`, uid, d.ID, oid).Scan(&selected) != nil || selected == 0 {
+				WriteError(w, r, 404, "not_found", "not found")
+				return
+			}
+			query = `SELECT c.id,c.base_version,c.current_version,c.ciphertext_bytes,c.key_generation,c.created_at,c.resolved_at FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? JOIN device_containers dc ON dc.container_id=c.container_id AND dc.device_id=? WHERE c.object_id=? AND m.revoked_at='' ORDER BY c.created_at`
+			args = []any{uid, d.ID, oid}
+		}
+		rows, e := db.Query(query, args...)
 		if e != nil {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
@@ -92,9 +104,15 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
+		query := `SELECT c.blob_digest,c.ciphertext_bytes FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.id=? AND m.revoked_at=''`
+		args := []any{uid, r.PathValue("id")}
+		if d, ok := auth.DeviceFromContext(r); ok {
+			query = `SELECT c.blob_digest,c.ciphertext_bytes FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? JOIN device_containers dc ON dc.container_id=c.container_id AND dc.device_id=? WHERE c.id=? AND m.revoked_at=''`
+			args = []any{uid, d.ID, r.PathValue("id")}
+		}
 		var digest string
 		var size int64
-		if e := db.QueryRow(`SELECT c.blob_digest,c.ciphertext_bytes FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.id=? AND m.revoked_at=''`, uid, r.PathValue("id")).Scan(&digest, &size); e != nil {
+		if e := db.QueryRow(query, args...).Scan(&digest, &size); e != nil {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}

@@ -112,7 +112,7 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   refuses unknown arguments; `gc --now` opens with `OpenCurrent` (`cmd/kynotes-server/council_pass3_test.go`).
 
 
-- Q12 (owner approved): comment and both sealed/object-backed share-link creation check the
+- Q12 (owner approved): comment and sealed share-link creation check the
   allocated non-free SQLite pages after all writes in their immediate transaction, refusing
   507 `storage_full` past 90% of `capsule.MaxExpandedBytes`; refusal rolls back the write.
   The 10% reserve is for other database records and capsule members; sealing still enforces
@@ -299,7 +299,7 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   `passwordAccount` (`auth_routes.go`): in multi mode it finds only the staff org's administrator
   accounts, so any other account takes the unknown name's path (synthetic salt, dummy verification,
   "invalid credentials"). A route that sets up or configures a single-tenant install is wrapped in
-  `singleModeOnly` (404 in multi mode): `/setup`, `POST /admin/sso`, `/admin/sso/pair`, apply-setup.
+  `singleModeOnly` (404 in multi mode): `/setup`, `POST /admin/sso`, `/admin/sso/pair` (v1 and legacy `/api/...` aliases), apply-setup.
   A new password path or setup route needs the same. Verify `TestMultiModePasswordSignInIsStaffOnly`,
   `TestMultiModeRefusesSetupAndSSOConfiguration`.
 - Tenancy PR 4a, the org mirror: `internal/orgsync` (`Poller.Poll` applies `suitedir.Client.Orgs` from the
@@ -707,8 +707,14 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
   crypto module and keeps no vault record (`adminSeparation.test.ts`); the workspace has no admin view.
 - Team workspaces are child containers linked by `team_id`; their membership
   is copied from the parent team and membership changes propagate to children.
+- Device notebook selection (`PUT /api/v1/devices/{id}/containers`) requires a user session with CSRF
+  (device credentials get 401) and atomically removes `key_envelopes` for containers no longer selected
+  by that device. Device reads of containers, changes, objects, envelopes (`GET /api/v1/containers/{id}/envelopes`),
+  and conflicts (`GET /api/v1/objects/{id}/conflicts`, `GET /api/v1/conflicts/{id}`) enforce `device_containers`
+  and answer 404 outside the device's selection. Verify `TestDeviceContainerSelectionIsEnforced`.
 - `internal/storage/migrations/0011_sealed_share_links.sql` stores browser-sealed
-  ciphertext separately from object-backed share links. `0029_share_link_owner.sql` gives each an
+  share-link ciphertext (only sealed share links are created and served; `POST /api/v1/share-links`
+  and public `GET /api/v1/share-links/{token}`). `0029_share_link_owner.sql` gives each an
   owner: creation is audited, in its own hourly bucket (`share`, at `invitation_per_hour`), refused
   past 30 days (`MaxShareLinkLifetime`) or over the owner's quota (`userQuotaExceeded` counts live link
   bytes); `GET /api/v1/share-links` lists the caller's live links and `DELETE /api/v1/share-links/{id}`

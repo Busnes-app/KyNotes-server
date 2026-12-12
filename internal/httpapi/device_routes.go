@@ -51,23 +51,19 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		writeJSON(w, out)
 	})))
-	mux.Handle("PUT /api/v1/devices/{id}/containers", auth.RequireEither(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("PUT /api/v1/devices/{id}/containers", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		uid, _ := auth.CredentialUserID(r)
+		s, _ := auth.SessionFromContext(r)
 		id := r.PathValue("id")
 		if ids.Validate("dev", id) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		if d, ok := auth.DeviceFromContext(r); ok && d.ID != id {
-			WriteError(w, r, 404, "not_found", "not found")
-			return
-		}
 		var owner string
-		if db.QueryRow(`SELECT user_id FROM devices WHERE id=? AND platform<>'identity'`, id).Scan(&owner) != nil || owner != uid {
+		if db.QueryRow(`SELECT user_id FROM devices WHERE id=? AND platform<>'identity'`, id).Scan(&owner) != nil || owner != s.UserID {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
@@ -85,12 +81,15 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 					return errors.New("invalid container")
 				}
 				var member int
-				if e := tx.QueryRow(`SELECT COUNT(*) FROM memberships m JOIN devices d ON d.user_id=m.user_id WHERE m.container_id=? AND m.user_id=? AND m.revoked_at='' AND d.id=? AND d.revoked_at=''`, cid, uid, id).Scan(&member); e != nil || member == 0 {
+				if e := tx.QueryRow(`SELECT COUNT(*) FROM memberships m JOIN devices d ON d.user_id=m.user_id WHERE m.container_id=? AND m.user_id=? AND m.revoked_at='' AND d.id=? AND d.revoked_at=''`, cid, s.UserID, id).Scan(&member); e != nil || member == 0 {
 					return errors.New("not a member")
 				}
 				if _, e := tx.Exec(`INSERT INTO device_containers(device_id,container_id,selected_at) VALUES(?,?,?)`, id, cid, time.Now().UTC().Format(time.RFC3339)); e != nil {
 					return e
 				}
+			}
+			if _, e := tx.Exec(`DELETE FROM key_envelopes WHERE device_id=? AND NOT EXISTS (SELECT 1 FROM device_containers dc WHERE dc.device_id=key_envelopes.device_id AND dc.container_id=key_envelopes.container_id)`, id); e != nil {
+				return e
 			}
 			return nil
 		})
@@ -116,7 +115,12 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		query := `SELECT id,device_id,key_generation,alg,envelope,created_at FROM key_envelopes WHERE container_id=?`
 		args := []any{cid}
 		if isDevice {
-			query += ` AND device_id=?`
+			var selected int
+			if db.QueryRow(`SELECT COUNT(*) FROM device_containers WHERE device_id=? AND container_id=?`, device.ID, cid).Scan(&selected) != nil || selected == 0 {
+				WriteError(w, r, 404, "not_found", "not found")
+				return
+			}
+			query = `SELECT k.id,k.device_id,k.key_generation,k.alg,k.envelope,k.created_at FROM key_envelopes k JOIN device_containers dc ON dc.container_id=k.container_id AND dc.device_id=k.device_id WHERE k.container_id=? AND k.device_id=?`
 			args = append(args, device.ID)
 		}
 		rows, e := db.Query(query, args...)

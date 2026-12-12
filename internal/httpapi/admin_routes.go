@@ -438,7 +438,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			writeJSON(w, ssoView(in))
 		}))
 		mux.Handle("POST /api/v1/admin/sso", singleModeOnly(db, handlePostSSO))
-		mux.Handle("POST /api/admin/sso", handlePostSSO)
+		mux.Handle("POST /api/admin/sso", singleModeOnly(db, handlePostSSO))
 
 		handlePairSSO := auth.RequireStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if auth.CheckCSRF(r) != nil {
@@ -506,7 +506,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			})
 		}))
 		mux.Handle("POST /api/v1/admin/sso/pair", singleModeOnly(db, handlePairSSO))
-		mux.Handle("POST /api/admin/sso/pair", handlePairSSO)
+		mux.Handle("POST /api/admin/sso/pair", singleModeOnly(db, handlePairSSO))
 	}
 }
 
