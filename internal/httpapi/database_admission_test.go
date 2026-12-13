@@ -816,14 +816,18 @@ func TestDatabaseAdmissionYieldsSlotsAcrossExternalCall(t *testing.T) {
 		}
 	}))
 	var wg sync.WaitGroup
-	for range 12 { // far past slots and the waiter queue
+	defer func() {
+		close(idp)
+		wg.Wait()
+	}()
+	for range 12 { // far past slots and the waiter queue, all waiting outside admission
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v1/slow", nil))
 		}()
-	}
-	for range 12 {
+		// Wait for this request to yield before admitting another. Starting all twelve
+		// together can correctly shed a request before its handler gets to yield.
 		select {
 		case <-inIDP:
 		case <-time.After(10 * time.Second):
@@ -837,8 +841,6 @@ func TestDatabaseAdmissionYieldsSlotsAcrossExternalCall(t *testing.T) {
 			t.Fatalf("notebook list answered %d while sign-ins waited on the identity provider", rec.Code)
 		}
 	}
-	close(idp)
-	wg.Wait()
 }
 
 // Yielding must not turn into queueing without bound: retake sheds when the slots are taken.
