@@ -1,3 +1,4 @@
+import { LoginLoader } from "./LoginLoader";
 import { prepareDraft, prepareObjectDraft, localDraft } from "./drafts";
 import { AdminConsole } from "./components/AdminConsole";
 import { Appearance, ThemeSwitcher } from "./components/Appearance";
@@ -82,7 +83,7 @@ import { keepShareLabel } from "./shareLabels";
 import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
-import { CODE_NOTICE, names } from "./brand";
+import { CODE_NOTICE, names, profile } from "./brand";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -415,7 +416,7 @@ function App() {
     channel.postMessage(signedIn);
     return () => channel.close();
   }, [signedIn]);
-  if (checking) return <main className="center">Loading {names.notes}…</main>;
+  if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
   // A browser's push subscription belongs to the signed-in account: it ends with the session.
   const endSession = () => dropPushSubscription().catch(() => undefined).then(logout).finally(() => forgetKeyring());
@@ -537,7 +538,7 @@ function HostedSignIn({ signedOut }: { signedOut: boolean }) {
       setBusy(false);
     }
   }
-  if (!stopped) return <main className="center">Opening {names.account}…</main>;
+  if (!stopped) return profile !== "ky" ? <LoginLoader /> : <main className="center">Opening {names.account}…</main>;
   return (
     <AuthScreen tagline={`Sign in with your ${names.account}.`}>
       <div className="ky-auth-card">
@@ -663,7 +664,7 @@ function Login({
     }
   }
 
-  if (mode === "loading") return <main className="center">Loading {names.notes}…</main>;
+  if (mode === "loading") return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (mode === "hosted") return <HostedSignIn signedOut={signedOut} />;
   if (mode === "error") {
     return (
