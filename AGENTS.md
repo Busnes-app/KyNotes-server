@@ -45,6 +45,7 @@ Non-trivial logic must include one runnable check (unit test or minimal self-che
 
 ## Design
 
+- Hosted Krotri sign-in uses the 64px bird while the session or automatic SSO is pending. Keep the static image for reduced motion and show prompts, errors and ready views immediately.
 - `DESIGN.md` is the current product and server architecture design.
 - Keep implementation changes aligned with its encryption, sync, storage, and
   self-hosting contracts; update `DESIGN.md` when those contracts change.
