@@ -51,7 +51,7 @@ Set-Cookie: csrf_token=<tok2>; Path=/; Max-Age=604800; SameSite=Lax
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sso":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user","username":"alice"},"version":"0.6.1"}
+{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sso":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user","username":"alice"},"version":"0.6.3"}
 
 
 == b containers: GET /api/v1/containers
@@ -447,7 +447,7 @@ Set-Cookie: csrf_token=<tok2>; Path=/; Max-Age=604800; SameSite=Lax
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sso":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user","username":"alice"},"version":"0.6.1"}
+{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sso":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user","username":"alice"},"version":"0.6.3"}
 
 
 == d containers: GET /api/v1/containers
