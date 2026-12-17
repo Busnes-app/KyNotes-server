@@ -47,9 +47,12 @@ func TestDatabaseAdmissionQueuesAndBoundsWaiters(t *testing.T) {
 		}
 		go func() { waiting <- a.admit(t.Context()) }()
 		synctest.Wait()
+		// A 350ms micro-burst must succeed cleanly without returning 503 while still bounding
+		// worst-case queuing at databaseAdmissionWait (650ms).
+		time.Sleep(350 * time.Millisecond)
 		<-a.active
 		if !<-waiting {
-			t.Fatal("queued request did not take the released slot")
+			t.Fatal("queued request did not survive a 350ms micro-burst and take the released slot")
 		}
 		<-a.active
 	})

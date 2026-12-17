@@ -22,7 +22,7 @@ import (
 type DatabaseRequestSlots int
 
 const (
-	databaseAdmissionWait     = 250 * time.Millisecond
+	databaseAdmissionWait     = 650 * time.Millisecond
 	minDatabaseRequestSlots   = 2
 	anonymousBodyTimeout      = 5 * time.Second
 	verifiedBodyIdleTimeout   = 5 * time.Second
