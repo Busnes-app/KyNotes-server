@@ -236,26 +236,89 @@ func HasSessionCookie(r *http.Request) bool {
 	return err == nil
 }
 
+type cachedSessionKey struct{}
+
+type cachedSession struct {
+	db         *sql.DB
+	session    Session
+	createdRaw string
+	expiresRaw string
+	hardRaw    string
+	multi      bool
+	renewed    bool
+}
+
+// WithoutCachedSession strips any request-scoped cached session from ctx so downstream
+// middleware re-queries the database (for example, RequireAdmin after reading the body).
+func WithoutCachedSession(ctx context.Context) context.Context {
+	return context.WithValue(ctx, cachedSessionKey{}, (*cachedSession)(nil))
+}
+
+// CachedSessionUserID returns the user ID of a session already verified on this request for db.
+func CachedSessionUserID(r *http.Request, db *sql.DB) (string, bool) {
+	cs, ok := r.Context().Value(cachedSessionKey{}).(*cachedSession)
+	if !ok || cs == nil || cs.db != db {
+		return "", false
+	}
+	return cs.session.UserID, true
+}
+
 func ResolveSession(db *sql.DB, r *http.Request, now time.Time) (Session, error) {
-	return resolveSession(db, r, now, true)
+	s, _, err := resolveSession(db, r, now, true)
+	return s, err
 }
 
 // CheckSession validates intake priority without extending a session before the route runs.
 func CheckSession(db *sql.DB, r *http.Request, now time.Time) (Session, error) {
-	return resolveSession(db, r, now, false)
+	s, _, err := resolveSession(db, r, now, false)
+	return s, err
+}
+
+// CheckSessionWithContext validates a session without extending it and stores the verified
+// snapshot on the returned context so downstream middleware on the same request can skip
+// repeating the sessions JOIN users query.
+func CheckSessionWithContext(db *sql.DB, r *http.Request, now time.Time) (Session, context.Context, error) {
+	s, cs, err := resolveSession(db, r, now, false)
+	if err != nil {
+		return Session{}, r.Context(), err
+	}
+	return s, context.WithValue(r.Context(), cachedSessionKey{}, cs), nil
+}
+
+// ResolveSessionCached returns the request's verified session, reusing a snapshot already loaded
+// earlier on the same request for db when present (running sliding renewal once if not yet run).
+func ResolveSessionCached(db *sql.DB, r *http.Request, now time.Time) (Session, context.Context, error) {
+	if cs, ok := r.Context().Value(cachedSessionKey{}).(*cachedSession); ok && cs != nil && cs.db == db {
+		if cs.renewed {
+			return cs.session, r.Context(), nil
+		}
+		s, err := renewSession(db, cs.session, cs.createdRaw, cs.expiresRaw, cs.hardRaw, cs.multi, now)
+		if err != nil {
+			return Session{}, r.Context(), err
+		}
+		next := *cs
+		next.session = s
+		next.renewed = true
+		return s, context.WithValue(r.Context(), cachedSessionKey{}, &next), nil
+	}
+	s, cs, err := resolveSession(db, r, now, true)
+	if err != nil {
+		return Session{}, r.Context(), err
+	}
+	return s, context.WithValue(r.Context(), cachedSessionKey{}, cs), nil
 }
 
 // beforeSessionRenew is a test hook invoked in resolveSession right before the renewal UPDATE.
 var beforeSessionRenew func()
 
-func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Session, error) {
+func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Session, *cachedSession, error) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
-		return Session{}, errors.New("unauthenticated")
+		return Session{}, nil, errors.New("unauthenticated")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(c.Value)
 	if err != nil || len(raw) != 32 {
-		return Session{}, errors.New("unauthenticated")
+		return Session{}, nil, errors.New("unauthenticated")
 	}
 	h := sha256.Sum256(raw)
 	var s Session
@@ -263,14 +326,14 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	var adminKnown, exportOnly int
 	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single') FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly, &s.OrgID, &mode)
 	if err != nil || revoked != "" || status != "active" {
-		return Session{}, errors.New("unauthenticated")
+		return Session{}, nil, errors.New("unauthenticated")
 	}
 	s.PasswordChangeRequired = adminKnown != 0 && s.SSOIssuer == ""
 	s.ExportOnly = exportOnly == 1
 	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
 	createdAt, effectiveExpires, effectiveHard, ok := sessionBounds(created, expires, hard, s.ExportOnly, multi)
 	if !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
-		return Session{}, errors.New("unauthenticated")
+		return Session{}, nil, errors.New("unauthenticated")
 	}
 	s.CreatedAt = createdAt
 	s.ExpiresAt = effectiveExpires
@@ -280,9 +343,21 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 		s.StepUpAt, _ = time.Parse(time.RFC3339, stepup)
 	}
 	if renew {
-		return renewSession(db, s, created, expires, hard, multi, now)
+		s, err = renewSession(db, s, created, expires, hard, multi, now)
+		if err != nil {
+			return Session{}, nil, err
+		}
 	}
-	return s, nil
+	cs := &cachedSession{
+		db:         db,
+		session:    s,
+		createdRaw: created,
+		expiresRaw: expires,
+		hardRaw:    hard,
+		multi:      multi,
+		renewed:    renew,
+	}
+	return s, cs, nil
 }
 
 func renewSession(db *sql.DB, s Session, createdRaw, expiresRaw, hardRaw string, multi bool, now time.Time) (Session, error) {

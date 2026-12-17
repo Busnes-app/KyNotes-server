@@ -36,7 +36,11 @@ type databaseAdmission struct {
 }
 
 func newDatabaseAdmission(n int) databaseAdmission {
-	return databaseAdmission{make(chan struct{}, n), make(chan struct{}, n)}
+	return newDatabaseAdmissionWithWait(n, n)
+}
+
+func newDatabaseAdmissionWithWait(active, waiting int) databaseAdmission {
+	return databaseAdmission{make(chan struct{}, active), make(chan struct{}, max(1, waiting))}
 }
 
 func (a databaseAdmission) admit(ctx context.Context) bool {
@@ -375,27 +379,31 @@ func hasAdmissionCredential(r *http.Request) bool {
 	return auth.HasSessionCookie(r) || auth.HasDeviceHeaders(r)
 }
 
-func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool) {
+// maxBodyCacheReuseDelay bounds how long a pre-body session check stays reusable without a DB recheck.
+const maxBodyCacheReuseDelay = 100 * time.Millisecond
+
+func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool, nextCtx context.Context) {
 	if db == nil {
-		return "", false
+		return "", false, r.Context()
 	}
 	now := time.Now().UTC()
 	if auth.HasSessionCookie(r) {
-		session, err := auth.CheckSession(db, r, now)
+		session, ctx, err := auth.CheckSessionWithContext(db, r, now)
 		if err == nil {
 			if admin {
 				role, err := auth.SessionRole(db, session)
-				return session.UserID, err == nil && role == "admin"
+				// Never cache pre-body sessions for admin routes; RequireAdmin rechecks after body read.
+				return session.UserID, err == nil && role == "admin", r.Context()
 			}
-			return session.UserID, true
+			return session.UserID, true, ctx
 		}
 	}
 	if !admin && auth.HasDeviceHeaders(r) {
 		if d, ok := auth.CheckDevice(db, r, now); ok {
-			return d.UserID, true
+			return d.UserID, true, r.Context()
 		}
 	}
-	return "", false
+	return "", false, r.Context()
 }
 
 func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxControlBytes int64, server config.Server, db *sql.DB, next http.Handler) http.Handler {
@@ -406,12 +414,23 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 		}
 		n = minDatabaseRequestSlots
 	}
-	api, probe := newDatabaseAdmission(n), newDatabaseAdmission(1)
-	verifiedBodies := newDatabaseAdmission(n)
+	// Scale waiting queues and body intake above the minimum 2-slot budget so short bursts at
+	// higher KYNOTES_DB_MAX_OPEN_CONNS absorb cleanly instead of self-503ing, while keeping the
+	// minimum-slot and per-user anti-starvation contracts intact.
+	apiWait := n
+	bodySlots := n
+	userWait := n
+	if n > minDatabaseRequestSlots {
+		apiWait = min(n*4, 256)
+		bodySlots = min(n*2, 128)
+		userWait = min(n*2, 64)
+	}
+	api, probe := newDatabaseAdmissionWithWait(n, apiWait), newDatabaseAdmission(1)
+	verifiedBodies := newDatabaseAdmissionWithWait(bodySlots, apiWait)
 	publicBodies := newDatabaseAdmission(n)
 	perUser := perUserAdmissionCap(n)
-	userBodies := newUserAdmissionPool(perUser, n)
-	userAPI := newUserAdmissionPool(perUser, n)
+	userBodies := newUserAdmissionPool(perUser, userWait)
+	userAPI := newUserAdmissionPool(perUser, userWait)
 	var publicReaders sync.Map
 	proxies := parseTrustedProxies(server.TrustedProxies)
 	readTimeout, _ := time.ParseDuration(server.ReadTimeout)
@@ -432,8 +451,10 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 			checkReq := r.WithContext(auth.WithClientIP(r.Context(), ip))
 			var userID string
 			checkedCaller := false
+			reqCtx := r.Context()
 			if r.Body != nil && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !ciphertextRequest(r) {
 				var verified bool
+				var checkedAt time.Time
 				admin := strings.HasPrefix(canonicalAPIPath(path), "/api/v1/admin/")
 				if db != nil && hasAdmissionCredential(r) {
 					if !api.admit(r.Context()) {
@@ -443,7 +464,12 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					func() {
 						defer api.release()
 						checkedCaller = true
-						userID, verified = checkAdmissionCaller(db, checkReq, admin)
+						checkedAt = time.Now()
+						var sessionCtx context.Context
+						userID, verified, sessionCtx = checkAdmissionCaller(db, checkReq, admin)
+						if verified && !admin {
+							reqCtx = sessionCtx
+						}
 					}()
 				}
 				if admin && !verified {
@@ -488,6 +514,11 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					if !ok {
 						return
 					}
+					// If buffering a control body took noticeably long, drop the pre-body session cache
+					// so downstream auth re-verifies revocation/disablement as of the last byte.
+					if time.Since(checkedAt) >= maxBodyCacheReuseDelay {
+						reqCtx = auth.WithoutCachedSession(reqCtx)
+					}
 				}
 			}
 			var releaseUserAPI func()
@@ -509,8 +540,9 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					return
 				}
 				if !checkedCaller && db != nil && hasAdmissionCredential(r) {
-					if id, ok := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
+					if id, ok, sessionCtx := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
 						userID = id
+						reqCtx = sessionCtx
 						var admitted bool
 						releaseUserAPI, admitted = userAPI.tryAdmit(userID)
 						if !admitted {
@@ -541,7 +573,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 				held:        true,
 			}
 			defer permit.release()
-			r = r.WithContext(context.WithValue(r.Context(), requestAdmissionKey{}, &permit))
+			r = r.WithContext(context.WithValue(reqCtx, requestAdmissionKey{}, &permit))
 		}
 		next.ServeHTTP(w, r)
 	})
