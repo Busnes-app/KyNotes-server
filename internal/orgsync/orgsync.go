@@ -63,7 +63,19 @@ func (p *Poller) poll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tx, err := p.db.BeginTx(ctx, nil)
+	if len(orgs) == 0 {
+		if next == since {
+			return nil
+		}
+		seen := p.now().UTC().Format(time.RFC3339)
+		_, err = p.db.ExecContext(storage.AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, cursorKey, strconv.FormatInt(next, 10), seen)
+		return err
+	}
+	changedOrgs := make([]string, len(orgs))
+	for i, o := range orgs {
+		changedOrgs[i] = o.ID
+	}
+	tx, err := p.db.BeginTx(storage.OrgWrite(ctx, changedOrgs...), nil)
 	if err != nil {
 		return err
 	}

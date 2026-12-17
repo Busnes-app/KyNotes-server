@@ -410,19 +410,31 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 		}
 	}
 	// Same non-blob retention rules as the single-mode worker. No kept version is pruned.
-	tx, err := db.BeginTx(ctx, nil)
+	// Scope deleted-container attachment cleanup to affected orgs only, and run independent
+	// expiry deletes with AtomicWrite so maintenance never takes the global exclusive writer lock.
+	orgs, err := idList(ctx, db, `SELECT DISTINCT c.org_id FROM containers c WHERE c.deleted_at<>'' AND (EXISTS(SELECT 1 FROM attachments a WHERE a.container_id=c.id AND a.deleted_at='') OR EXISTS(SELECT 1 FROM attachment_refs ar JOIN attachments a ON a.id=ar.attachment_id WHERE a.container_id=c.id)) ORDER BY c.org_id`)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	for _, q := range []string{
-		`DELETE FROM attachment_refs WHERE attachment_id IN (SELECT id FROM attachments WHERE container_id IN (SELECT id FROM containers WHERE deleted_at<>''))`,
-		`UPDATE attachments SET deleted_at=(SELECT deleted_at FROM containers WHERE id=attachments.container_id) WHERE deleted_at='' AND container_id IN (SELECT id FROM containers WHERE deleted_at<>'')`,
-	} {
-		if _, err := tx.ExecContext(ctx, q); err != nil {
+	for _, org := range orgs {
+		tx, err := db.BeginTx(OrgWrite(ctx, org), nil)
+		if err != nil {
+			return err
+		}
+		for _, q := range []string{
+			`DELETE FROM attachment_refs WHERE attachment_id IN (SELECT id FROM attachments WHERE org_id=? AND container_id IN (SELECT id FROM containers WHERE org_id=? AND deleted_at<>''))`,
+			`UPDATE attachments SET deleted_at=(SELECT deleted_at FROM containers WHERE id=attachments.container_id) WHERE org_id=? AND deleted_at='' AND container_id IN (SELECT id FROM containers WHERE org_id=? AND deleted_at<>'')`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, org, org); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
+	atomicCtx := AtomicWrite(ctx)
 	at, cut := now.UTC().Format(time.RFC3339), now.Add(-24*time.Hour).UTC().Format(time.RFC3339)
 	for _, stmt := range []struct {
 		q    string
@@ -435,11 +447,11 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 		{`DELETE FROM link_requests WHERE expires_at<=?`, []any{at}},
 		{`DELETE FROM sealed_share_links WHERE expires_at<=? OR revoked_at<>''`, []any{at}},
 	} {
-		if _, err := tx.ExecContext(ctx, stmt.q, stmt.args...); err != nil {
+		if _, err := db.ExecContext(atomicCtx, stmt.q, stmt.args...); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 func expireObjectUpload(ctx context.Context, db *sql.DB, stores ObjectStores, org, id string, now time.Time) error {
 	// Resolve before locking: the lookup takes a pool connection and the lease pins one.

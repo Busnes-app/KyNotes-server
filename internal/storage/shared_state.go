@@ -17,6 +17,9 @@ func SharedMode(db *sql.DB) (bool, error) {
 	if db == nil || !IsPostgres(db) {
 		return false, nil
 	}
+	if t, ok := cachedTenancy(db); ok {
+		return t.Multi(), nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var mode string
@@ -132,15 +135,25 @@ func ReleaseLockout(ctx context.Context, db *sql.DB, namespace, key, generation 
 	return tx.Commit()
 }
 
+const sharedStateSweepBatch = 1000
+
 func SweepSharedState(ctx context.Context, db *sql.DB) error {
+	atomicCtx := AtomicWrite(ctx)
 	for _, q := range []string{
-		`DELETE FROM replica_logins WHERE expires_at<=extract(epoch FROM clock_timestamp())`,
-		`DELETE FROM replica_rates WHERE tat_us<=extract(epoch FROM clock_timestamp())*1000000`,
-		`DELETE FROM replica_presence WHERE expires_at<=extract(epoch FROM clock_timestamp())`,
-		`DELETE FROM replica_lockouts WHERE locked_until>0 AND locked_until<=extract(epoch FROM clock_timestamp())`,
+		`DELETE FROM replica_logins WHERE state_hash IN (SELECT state_hash FROM replica_logins WHERE expires_at<=extract(epoch FROM clock_timestamp()) LIMIT ?)`,
+		`DELETE FROM replica_rates WHERE key_hash IN (SELECT key_hash FROM replica_rates WHERE tat_us<=extract(epoch FROM clock_timestamp())*1000000 LIMIT ?)`,
+		`DELETE FROM replica_presence WHERE (user_id,container_id) IN (SELECT user_id,container_id FROM replica_presence WHERE expires_at<=extract(epoch FROM clock_timestamp()) LIMIT ?)`,
+		`DELETE FROM replica_lockouts WHERE (namespace,key_hash) IN (SELECT namespace,key_hash FROM replica_lockouts WHERE locked_until>0 AND locked_until<=extract(epoch FROM clock_timestamp()) LIMIT ?)`,
 	} {
-		if _, err := db.ExecContext(ctx, q); err != nil {
-			return err
+		for {
+			res, err := db.ExecContext(atomicCtx, q, sharedStateSweepBatch)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil || n < sharedStateSweepBatch {
+				break
+			}
 		}
 	}
 	return nil
