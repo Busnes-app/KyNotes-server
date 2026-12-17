@@ -111,7 +111,11 @@ func openSQLite(path string, migrate bool) (*Store, error) {
 	}
 	return s, nil
 }
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	clearBoundTenancy(s.db)
+	clearCachedSchema(s.db)
+	return s.db.Close()
+}
 func (s *Store) migrate() error {
 	migrateMu.Lock()
 	defer migrateMu.Unlock()

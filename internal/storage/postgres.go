@@ -129,7 +129,11 @@ func openPostgresBound(ctx context.Context, dsn, searchPath string, migrate bool
 			if tenancy == nil {
 				err = s.ensureOrgs()
 			} else {
-				err = s.ensureReplicaTenancy(ctx, *tenancy)
+				var bound Tenancy
+				bound, err = s.ensureReplicaTenancy(ctx, *tenancy)
+				if err == nil {
+					registerBoundTenancy(db, bound)
+				}
 			}
 		}
 	} else {

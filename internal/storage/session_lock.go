@@ -11,6 +11,66 @@ import (
 	"time"
 )
 
+// dbSchemaCache caches PostgreSQL's current_schema() per *sql.DB handle. Each pool fixes its
+// search_path at connect time and never executes SET search_path, so caching avoids an extra
+// SELECT current_schema() round-trip on every advisory lock and blob write probe.
+var dbSchemaCache sync.Map // *sql.DB -> string
+
+func clearCachedSchema(db *sql.DB) {
+	if db != nil {
+		dbSchemaCache.Delete(db)
+	}
+}
+
+func schemaForConn(ctx context.Context, db *sql.DB, conn *sql.Conn) (string, error) {
+	if db != nil {
+		if v, ok := dbSchemaCache.Load(db); ok {
+			return v.(string), nil
+		}
+	}
+	var schema string
+	if err := conn.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		return "", err
+	}
+	if db != nil && schema != "" {
+		dbSchemaCache.Store(db, schema)
+	}
+	return schema, nil
+}
+
+func schemaForDB(ctx context.Context, db *sql.DB) (string, error) {
+	if v, ok := dbSchemaCache.Load(db); ok {
+		return v.(string), nil
+	}
+	var schema string
+	if err := db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		return "", err
+	}
+	if schema != "" {
+		dbSchemaCache.Store(db, schema)
+	}
+	return schema, nil
+}
+
+// ProbeBlobWrite checks in one non-pinned query whether org serves, whether (org, digest) already
+// has a blobs row, and whether its blob session lock is currently uncontended (not held by a
+// concurrent GC or orphan deletion).
+func ProbeBlobWrite(ctx context.Context, db *sql.DB, org, digest string) (serves, existsInDB, lockFree bool, err error) {
+	schema, err := schemaForDB(ctx, db)
+	if err != nil {
+		return false, false, false, err
+	}
+	key := sessionKey(schema, BlobLockName(org, digest))
+	var servesCount int
+	err = db.QueryRowContext(ctx,
+		`SELECT (SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgServes("o.id")+`),
+		 EXISTS(SELECT 1 FROM blobs WHERE org_id=? AND digest=?),
+		 CASE WHEN pg_try_advisory_lock(?) THEN pg_advisory_unlock(?) ELSE false END`,
+		org, org, digest, key, key,
+	).Scan(&servesCount, &existsInDB, &lockFree)
+	return servesCount == 1, existsInDB, lockFree, err
+}
+
 // SessionLock pins a PostgreSQL connection for the lock's whole lifetime. It never holds N3's
 // write transaction while a worker or storage operation waits on the network. The owner context
 // follows the caller; the elected worker probes its otherwise idle connection.
@@ -20,8 +80,8 @@ func SessionLock(parent context.Context, db *sql.DB, name string, wait bool) (*S
 	if err != nil {
 		return nil, false, err
 	}
-	var schema string
-	if err := conn.QueryRowContext(parent, `SELECT current_schema()`).Scan(&schema); err != nil {
+	schema, err := schemaForConn(parent, db, conn)
+	if err != nil {
 		conn.Close()
 		return nil, false, err
 	}
@@ -56,7 +116,7 @@ func SessionLock(parent context.Context, db *sql.DB, name string, wait bool) (*S
 		release()
 		return nil, false, errors.New("session lock cancelled during admission")
 	}
-	return &SessionLease{Context: owned, conn: conn, Release: release}, true, nil
+	return &SessionLease{Context: owned, conn: conn, schema: schema, Release: release}, true, nil
 }
 
 // SessionLease keeps the request's reads and short write transaction on the lock's connection.
@@ -64,6 +124,7 @@ func SessionLock(parent context.Context, db *sql.DB, name string, wait bool) (*S
 type SessionLease struct {
 	Context context.Context
 	conn    *sql.Conn
+	schema  string
 	Release func()
 }
 
@@ -95,9 +156,12 @@ func sessionKey(schema, name string) int64 {
 // hold its part lock and digest claim lock even with a one-connection pool. Release the
 // additional lock before releasing this lease. Network I/O remains outside N3.
 func (l *SessionLease) Lock(name string) (func(), error) {
-	var schema string
-	if err := l.QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
-		return nil, err
+	schema := l.schema
+	if schema == "" {
+		if err := l.QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
+			return nil, err
+		}
+		l.schema = schema
 	}
 	key := sessionKey(schema, name)
 	if _, err := l.Exec(`SELECT pg_advisory_lock(?)`, key); err != nil {

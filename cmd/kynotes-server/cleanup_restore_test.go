@@ -46,7 +46,7 @@ func TestCapacityRefusedRestoreStillRevokesCredentialsAndStopsDeposits(t *testin
 		undo = append(undo, `DROP TRIGGER `+name)
 	}
 	rows.Close()
-	undo = append(undo, `DROP INDEX blobs_org_digest`)
+	undo = append(undo, `DROP INDEX blobs_org_digest`, `DROP INDEX IF EXISTS idx_containers_org`, `DROP INDEX IF EXISTS idx_object_versions_org_digest`)
 	for _, table := range []string{"containers", "blobs", "blob_containers", "object_versions", "conflicts", "attachments", "upload_sessions", "sealed_share_links"} {
 		undo = append(undo, `ALTER TABLE `+table+` DROP COLUMN org_id`)
 	}
