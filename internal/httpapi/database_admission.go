@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
@@ -43,20 +44,26 @@ func newDatabaseAdmissionWithWait(active, waiting int) databaseAdmission {
 	return databaseAdmission{make(chan struct{}, active), make(chan struct{}, max(1, waiting))}
 }
 
-func (a databaseAdmission) admit(ctx context.Context) bool {
+// onAdmissionWait is an optional test hook invoked when a request enters the admission wait queue.
+var onAdmissionWait atomic.Pointer[func()]
+
+func (a databaseAdmission) admitWithWait(ctx context.Context) (admitted, waited bool) {
 	if ctx.Err() != nil {
-		return false
+		return false, false
 	}
 	select {
 	case a.active <- struct{}{}:
-		return true
+		return true, false
 	default:
 	}
 	select {
 	case a.waiting <- struct{}{}:
 		defer func() { <-a.waiting }()
 	default:
-		return false
+		return false, true
+	}
+	if fn := onAdmissionWait.Load(); fn != nil && *fn != nil {
+		(*fn)()
 	}
 	wait, cancel := context.WithTimeout(ctx, databaseAdmissionWait)
 	defer cancel()
@@ -64,12 +71,17 @@ func (a databaseAdmission) admit(ctx context.Context) bool {
 	case a.active <- struct{}{}:
 		if wait.Err() != nil {
 			<-a.active
-			return false
+			return false, true
 		}
-		return true
+		return true, true
 	case <-wait.Done():
-		return false
+		return false, true
 	}
+}
+
+func (a databaseAdmission) admit(ctx context.Context) bool {
+	ok, _ := a.admitWithWait(ctx)
+	return ok
 }
 
 func (a databaseAdmission) release() { <-a.active }
@@ -119,19 +131,25 @@ func (p *userAdmissionPool) drop(userID string, s *userSlot) {
 	p.mu.Unlock()
 }
 
-func (p *userAdmissionPool) admit(ctx context.Context, userID string) (func(), bool) {
+func (p *userAdmissionPool) admitWithWait(ctx context.Context, userID string) (release func(), admitted, waited bool) {
 	if p == nil || userID == "" {
-		return func() {}, true
+		return func() {}, true, false
 	}
 	s := p.acquire(userID)
-	if !s.lane.admit(ctx) {
+	ok, w := s.lane.admitWithWait(ctx)
+	if !ok {
 		p.drop(userID, s)
-		return nil, false
+		return nil, false, w
 	}
 	return sync.OnceFunc(func() {
 		s.lane.release()
 		p.drop(userID, s)
-	}), true
+	}), true, w
+}
+
+func (p *userAdmissionPool) admit(ctx context.Context, userID string) (func(), bool) {
+	rel, ok, _ := p.admitWithWait(ctx, userID)
+	return rel, ok
 }
 
 func (p *userAdmissionPool) tryAdmit(userID string) (func(), bool) {
@@ -379,8 +397,16 @@ func hasAdmissionCredential(r *http.Request) bool {
 	return auth.HasSessionCookie(r) || auth.HasDeviceHeaders(r)
 }
 
-// maxBodyCacheReuseDelay bounds how long a pre-body session check stays reusable without a DB recheck.
-const maxBodyCacheReuseDelay = 100 * time.Millisecond
+// isSafeReadMethod reports whether method is a read-only HTTP method that may reuse a fresh
+// pre-admission session check when the request did not wait in admission.
+func isSafeReadMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
 
 func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool, nextCtx context.Context) {
 	if db == nil {
@@ -451,10 +477,10 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 			checkReq := r.WithContext(auth.WithClientIP(r.Context(), ip))
 			var userID string
 			checkedCaller := false
+			waitedAfterCheck := false
 			reqCtx := r.Context()
 			if r.Body != nil && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !ciphertextRequest(r) {
 				var verified bool
-				var checkedAt time.Time
 				admin := strings.HasPrefix(canonicalAPIPath(path), "/api/v1/admin/")
 				if db != nil && hasAdmissionCredential(r) {
 					if !api.admit(r.Context()) {
@@ -464,7 +490,6 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					func() {
 						defer api.release()
 						checkedCaller = true
-						checkedAt = time.Now()
 						var sessionCtx context.Context
 						userID, verified, sessionCtx = checkAdmissionCaller(db, checkReq, admin)
 						if verified && !admin {
@@ -497,42 +522,45 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					}
 				} else {
 					ok := func() bool {
-						releaseUser, ok := userBodies.admit(r.Context(), userID)
+						releaseUser, ok, waitedUserBody := userBodies.admitWithWait(r.Context(), userID)
 						if !ok {
 							writeAdmissionBusy(w, r)
 							return false
 						}
 						defer releaseUser()
-						if !verifiedBodies.admit(r.Context()) {
+						ok, waitedVerifiedBody := verifiedBodies.admitWithWait(r.Context())
+						if !ok {
 							writeAdmissionBusy(w, r)
 							return false
 						}
 						defer verifiedBodies.release()
+						if waitedUserBody || waitedVerifiedBody {
+							waitedAfterCheck = true
+						}
 						guard := startBodyDeadline(w, readTimeout, verifiedBodyIdleTimeout, verifiedBodyProgressBytes)
 						return bufferControlBody(w, r, maxControlBytes, guard)
 					}()
 					if !ok {
 						return
 					}
-					// If buffering a control body took noticeably long, drop the pre-body session cache
-					// so downstream auth re-verifies revocation/disablement as of the last byte.
-					if time.Since(checkedAt) >= maxBodyCacheReuseDelay {
-						reqCtx = auth.WithoutCachedSession(reqCtx)
-					}
 				}
 			}
 			var releaseUserAPI func()
 			if userID != "" {
-				var ok bool
-				releaseUserAPI, ok = userAPI.admit(r.Context(), userID)
+				var ok, waitedUser, waitedAPI bool
+				releaseUserAPI, ok, waitedUser = userAPI.admitWithWait(r.Context(), userID)
 				if !ok {
 					writeAdmissionBusy(w, r)
 					return
 				}
-				if !api.admit(r.Context()) {
+				ok, waitedAPI = api.admitWithWait(r.Context())
+				if !ok {
 					releaseUserAPI()
 					writeAdmissionBusy(w, r)
 					return
+				}
+				if waitedUser || waitedAPI {
+					waitedAfterCheck = true
 				}
 			} else {
 				if !api.admit(r.Context()) {
@@ -548,6 +576,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 						if !admitted {
 							// Release the global API slot before waiting on this user's own cap.
 							api.release()
+							waitedAfterCheck = true
 							releaseUserAPI, admitted = userAPI.admit(r.Context(), userID)
 							if !admitted {
 								writeAdmissionBusy(w, r)
@@ -561,6 +590,12 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 						}
 					}
 				}
+			}
+			// Never authorize a mutating request or any request that queued in admission
+			// against a pre-admission session snapshot; downstream auth must re-query live
+			// revocation and user status.
+			if waitedAfterCheck || !isSafeReadMethod(r.Method) {
+				reqCtx = auth.WithoutCachedSession(reqCtx)
 			}
 			permit := requestAdmission{
 				db:          api,

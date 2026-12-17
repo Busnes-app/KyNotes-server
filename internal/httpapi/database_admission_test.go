@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -881,4 +882,209 @@ func TestDatabaseAdmissionRetakeShedsUnderOverload(t *testing.T) {
 		}
 		close(hold)
 	})
+}
+
+// A request that passes intake (checkAdmissionCaller) and waits in admission must re-query
+// live session revocation and user status before authorization, on both buffered-body
+// mutation requests and no-body requests. Mutating requests must also re-query even when
+// they did not wait in admission.
+func TestDatabaseAdmissionRechecksRevokedAndDisabledSessions(t *testing.T) {
+	type revokeMode struct {
+		name string
+		run  func(t *testing.T, s *storage.Store, userID, sessionID string)
+	}
+	modes := []revokeMode{
+		{
+			name: "revoke_session",
+			run: func(t *testing.T, s *storage.Store, _, sessionID string) {
+				t.Helper()
+				if _, err := s.DB().Exec(`UPDATE sessions SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), sessionID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "disable_user",
+			run: func(t *testing.T, s *storage.Store, userID, _ string) {
+				t.Helper()
+				if _, err := s.DB().Exec(`UPDATE users SET status='disabled' WHERE id=?`, userID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	mintWithID := func(t *testing.T, s *storage.Store, userID string) (cookieHeader, csrf, sessionID string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		sess, err := auth.MintSession(s.DB(), rec, userID, true, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parts []string
+		for _, c := range rec.Result().Cookies() {
+			parts = append(parts, c.Name+"="+c.Value)
+		}
+		return strings.Join(parts, "; "), sess.CSRF, sess.ID
+	}
+
+	for _, mode := range modes {
+		for _, tc := range []struct {
+			name   string
+			method string
+			path   string
+			body   string
+		}{
+			{"buffered_body_mutation", http.MethodPost, "/api/v1/containers", `{"kind":"workbook","metaCiphertext":""}`},
+			{"no_body_read", http.MethodGet, "/api/v1/containers", ""},
+		} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				s, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { s.Close() })
+				const userID = "usr_adm_revoke"
+				if _, err := s.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,'h','s',1,'now','now')`, userID, "admrevoke"); err != nil {
+					t.Fatal(err)
+				}
+				holdCookie, _, _ := mintWithID(t, s, userID)
+				victimCookie, victimCSRF, victimSessID := mintWithID(t, s, userID)
+
+				var victimExecuted atomic.Bool
+				cfg := config.Defaults()
+				router := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, s.DB(), cfg, DatabaseRequestSlots(2))
+				// Also verify a direct admission -> RequireSession handler so no-body GET
+				// explicitly asserts the downstream handler body never runs.
+				gated := limitDatabaseRequests(logging.New(io.Discard, "info", "json"), DatabaseRequestSlots(2), cfg.Server.MaxRequestBytes, cfg.Server, s.DB(),
+					auth.RequireSession(s.DB(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("X-Test-Role") == "victim" {
+							victimExecuted.Store(true)
+						}
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte("ok"))
+					})),
+				)
+
+				runBlocked := func(h http.Handler, holdReq, victimReq *http.Request) *httptest.ResponseRecorder {
+					bw := &blockingAdmissionWriter{
+						ResponseRecorder: httptest.NewRecorder(),
+						started:          make(chan struct{}),
+						resume:           make(chan struct{}),
+					}
+					holdDone := make(chan struct{})
+					go func() {
+						defer close(holdDone)
+						h.ServeHTTP(bw, holdReq)
+					}()
+					<-bw.started
+
+					queued := make(chan struct{}, 1)
+					var once sync.Once
+					hook := func() {
+						once.Do(func() { close(queued) })
+					}
+					onAdmissionWait.Store(&hook)
+					t.Cleanup(func() { onAdmissionWait.Store(nil) })
+
+					victimRec := httptest.NewRecorder()
+					victimDone := make(chan struct{})
+					go func() {
+						defer close(victimDone)
+						h.ServeHTTP(victimRec, victimReq)
+					}()
+
+					select {
+					case <-queued:
+					case <-victimDone:
+						close(bw.resume)
+						<-holdDone
+						t.Fatalf("victim request did not queue in admission: code=%d body=%s", victimRec.Code, victimRec.Body)
+					case <-time.After(5 * time.Second):
+						close(bw.resume)
+						<-holdDone
+						t.Fatal("timed out waiting for victim request to queue in admission")
+					}
+					onAdmissionWait.Store(nil)
+
+					// Revoke session or disable user while victim is queued in admission.
+					mode.run(t, s, userID, victimSessID)
+
+					// Release the blocker so victim acquires admission well within maxSessionCacheAge.
+					close(bw.resume)
+					<-holdDone
+					<-victimDone
+					if bw.Code != http.StatusOK {
+						t.Fatalf("blocker request failed: %d", bw.Code)
+					}
+					return victimRec
+				}
+
+				holdReq := httptest.NewRequest(http.MethodGet, "/api/v1/containers", nil)
+				holdReq.Header.Set("Cookie", holdCookie)
+				var victimReq *http.Request
+				if tc.body != "" {
+					victimReq = newAuthedWriteRequest(tc.path, victimCookie, victimCSRF, tc.body)
+				} else {
+					victimReq = httptest.NewRequest(tc.method, tc.path, nil)
+					victimReq.Header.Set("Cookie", victimCookie)
+				}
+				victimReq.Header.Set("X-Test-Role", "victim")
+
+				if tc.body != "" {
+					rec := runBlocked(router, holdReq, victimReq)
+					if rec.Code != http.StatusUnauthorized {
+						t.Fatalf("blocked %s after %s returned %d (%s), want 401", tc.name, mode.name, rec.Code, rec.Body)
+					}
+					var count int
+					if err := s.DB().QueryRow(`SELECT count(*) FROM containers WHERE owner_user_id=?`, userID).Scan(&count); err != nil {
+						t.Fatal(err)
+					}
+					if count != 0 {
+						t.Fatalf("handler executed mutation despite %s: created %d containers", mode.name, count)
+					}
+				} else {
+					rec := runBlocked(gated, holdReq, victimReq)
+					if rec.Code != http.StatusUnauthorized {
+						t.Fatalf("blocked %s after %s returned %d (%s), want 401", tc.name, mode.name, rec.Code, rec.Body)
+					}
+					if victimExecuted.Load() {
+						t.Fatalf("handler executed no-body request despite %s while queued in admission", mode.name)
+					}
+				}
+			})
+		}
+
+		// Also verify unblocked buffered-body mutation: revoked during a fast (<100ms) body read
+		// with ZERO admission wait must still return 401 and never execute the mutation.
+		t.Run("unblocked_mutation/"+mode.name, func(t *testing.T) {
+			s, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { s.Close() })
+			const userID = "usr_mut_revoke"
+			if _, err := s.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,'h','s',1,'now','now')`, userID, "mutrevoke"); err != nil {
+				t.Fatal(err)
+			}
+			cookie, csrf, sessID := mintWithID(t, s, userID)
+			cfg := config.Defaults()
+			router := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, s.DB(), cfg, DatabaseRequestSlots(2))
+
+			req := newAuthedWriteRequest("/api/v1/containers", cookie, csrf, "")
+			finish := pauseRequestBody(t, router, req, `{"kind":"workbook","metaCiphertext":""}`)
+			mode.run(t, s, userID, sessID)
+			rec := finish()
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("unblocked mutation after %s returned %d (%s), want 401", mode.name, rec.Code, rec.Body)
+			}
+			var count int
+			if err := s.DB().QueryRow(`SELECT count(*) FROM containers WHERE owner_user_id=?`, userID).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 0 {
+				t.Fatalf("unblocked mutation executed despite %s: created %d containers", mode.name, count)
+			}
+		})
+	}
 }

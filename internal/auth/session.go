@@ -236,6 +236,10 @@ func HasSessionCookie(r *http.Request) bool {
 	return err == nil
 }
 
+// maxSessionCacheAge bounds how long a request-scoped cached session stays reusable without
+// re-querying live revocation and user status from the database.
+const maxSessionCacheAge = 100 * time.Millisecond
+
 type cachedSessionKey struct{}
 
 type cachedSession struct {
@@ -244,6 +248,7 @@ type cachedSession struct {
 	createdRaw string
 	expiresRaw string
 	hardRaw    string
+	checkedAt  time.Time
 	multi      bool
 	renewed    bool
 }
@@ -254,10 +259,10 @@ func WithoutCachedSession(ctx context.Context) context.Context {
 	return context.WithValue(ctx, cachedSessionKey{}, (*cachedSession)(nil))
 }
 
-// CachedSessionUserID returns the user ID of a session already verified on this request for db.
+// CachedSessionUserID returns the user ID of a fresh session already verified on this request for db.
 func CachedSessionUserID(r *http.Request, db *sql.DB) (string, bool) {
 	cs, ok := r.Context().Value(cachedSessionKey{}).(*cachedSession)
-	if !ok || cs == nil || cs.db != db {
+	if !ok || cs == nil || cs.db != db || time.Since(cs.checkedAt) >= maxSessionCacheAge {
 		return "", false
 	}
 	return cs.session.UserID, true
@@ -285,16 +290,17 @@ func CheckSessionWithContext(db *sql.DB, r *http.Request, now time.Time) (Sessio
 	return s, context.WithValue(r.Context(), cachedSessionKey{}, cs), nil
 }
 
-// ResolveSessionCached returns the request's verified session, reusing a snapshot already loaded
-// earlier on the same request for db when present (running sliding renewal once if not yet run).
+// ResolveSessionCached returns the request's verified session, reusing a fresh snapshot already
+// loaded earlier on the same request for db when within maxSessionCacheAge (running sliding
+// renewal once if not yet run).
 func ResolveSessionCached(db *sql.DB, r *http.Request, now time.Time) (Session, context.Context, error) {
-	if cs, ok := r.Context().Value(cachedSessionKey{}).(*cachedSession); ok && cs != nil && cs.db == db {
+	if cs, ok := r.Context().Value(cachedSessionKey{}).(*cachedSession); ok && cs != nil && cs.db == db && time.Since(cs.checkedAt) < maxSessionCacheAge {
 		if cs.renewed {
 			return cs.session, r.Context(), nil
 		}
 		s, err := renewSession(db, cs.session, cs.createdRaw, cs.expiresRaw, cs.hardRaw, cs.multi, now)
 		if err != nil {
-			return Session{}, r.Context(), err
+			return Session{}, WithoutCachedSession(r.Context()), err
 		}
 		next := *cs
 		next.session = s
@@ -303,7 +309,7 @@ func ResolveSessionCached(db *sql.DB, r *http.Request, now time.Time) (Session, 
 	}
 	s, cs, err := resolveSession(db, r, now, true)
 	if err != nil {
-		return Session{}, r.Context(), err
+		return Session{}, WithoutCachedSession(r.Context()), err
 	}
 	return s, context.WithValue(r.Context(), cachedSessionKey{}, cs), nil
 }
@@ -354,6 +360,7 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 		createdRaw: created,
 		expiresRaw: expires,
 		hardRaw:    hard,
+		checkedAt:  time.Now(),
 		multi:      multi,
 		renewed:    renew,
 	}

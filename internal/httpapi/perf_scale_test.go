@@ -184,30 +184,32 @@ func TestSingleSessionLookupPerHTTPRequest(t *testing.T) {
 		t.Fatalf("GET /api/v1/containers executed %d session lookups, want 1", got)
 	}
 
-	// 2) Control POST (/presence) through admission + RequireSession => exactly 1 session query.
+	// 2) Mutating control POST (/presence): pre-body intake + fresh post-admission RequireSession => 2 queries
+	//    (mutating routes never authorize from a pre-admission snapshot).
 	if rec := do(http.MethodPost, "/api/v1/presence", `{"containerId":"`+cid+`","state":"editing"}`, userCookies, userCSRF); rec.Code != http.StatusNoContent {
 		t.Fatalf("POST presence: %d %s", rec.Code, rec.Body)
 	}
-	if got := sessionQueryCount.Load(); got != 1 {
-		t.Fatalf("POST /api/v1/presence executed %d session lookups, want 1", got)
+	if got := sessionQueryCount.Load(); got != 2 {
+		t.Fatalf("POST /api/v1/presence executed %d session lookups, want 2", got)
 	}
 
-	// 3) Rate-limited control POST (/uploads) through admission + rateLimit + RequireSession => exactly 1 session query.
+	// 3) Rate-limited mutating POST (/uploads): pre-body intake + one shared post-admission lookup
+	//    across rateLimit and RequireSession => 2 queries (down from 3).
 	rec := do(http.MethodPost, "/api/v1/containers/"+cid+"/uploads", `{"declaredBytes":10,"kind":"attachment"}`, userCookies, userCSRF)
 	if rec.Code != 200 && rec.Code != 409 {
 		t.Fatalf("POST uploads: %d %s", rec.Code, rec.Body)
 	}
-	if got := sessionQueryCount.Load(); got != 1 {
-		t.Fatalf("POST /uploads executed %d session lookups, want 1", got)
+	if got := sessionQueryCount.Load(); got != 2 {
+		t.Fatalf("POST /uploads executed %d session lookups, want 2", got)
 	}
 
-	// 4) Rate-limited control POST (/comments) => exactly 1 session query.
+	// 4) Rate-limited mutating POST (/comments) => 2 queries (pre-body intake + shared post-admission lookup).
 	rec = do(http.MethodPost, "/api/v1/objects/"+oid+"/comments", `{"bodyCiphertext":"`+base64.StdEncoding.EncodeToString([]byte("hi"))+`","keyGeneration":1}`, userCookies, userCSRF)
 	if rec.Code != 200 && rec.Code != 409 {
 		t.Fatalf("POST comments unexpected status: %d %s", rec.Code, rec.Body)
 	}
-	if got := sessionQueryCount.Load(); got != 1 {
-		t.Fatalf("POST /comments executed %d session lookups, want 1", got)
+	if got := sessionQueryCount.Load(); got != 2 {
+		t.Fatalf("POST /comments executed %d session lookups, want 2", got)
 	}
 
 	// 5) Admin route must STILL re-check the DB after body read (security invariant: last-byte auth).
