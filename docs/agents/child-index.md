@@ -91,7 +91,9 @@
   SQLite migration needs `internal/storage/postgres/<same number>_*.sql`
   (`TestPostgresSchemaMatchesSQLite`). Mechanisms that exist only on SQLite branch on
   `storage.IsPostgres(db)`: `storage.CleanupFor(db)` for comment and sealed-link cleanup,
-  `checkDatabaseBudget`. With `KYNOTES_TEST_DATABASE_URL` set (a UTF8, C-locale PostgreSQL),
+  `checkDatabaseBudget`. Opening PostgreSQL retries a refused or unroutable first connection for up to
+  30 seconds (`pingUntilReachable`; a new pod's address can be refused until NetworkPolicy admits it) and
+  returns any other error at once. With `KYNOTES_TEST_DATABASE_URL` set (a UTF8, C-locale PostgreSQL),
   every `storage.Open(path)` in a test opens a schema named after the path; ci.yml `postgres` runs
   the store-using suites that way, without `internal/backup` and `cmd/kynotes-server` (capsules and
   offline commands work on the SQLite file) or `internal/mirror` (off in multi mode). A test about SQLite itself calls

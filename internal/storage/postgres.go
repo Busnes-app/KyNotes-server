@@ -114,7 +114,7 @@ func openPostgresBound(ctx context.Context, dsn, searchPath string, migrate bool
 	db.SetMaxIdleConns(pool.maxIdle)
 	db.SetConnMaxLifetime(pool.lifetime)
 	db.SetConnMaxIdleTime(pool.idleTime)
-	if err = db.PingContext(ctx); err != nil {
+	if err = pingUntilReachable(ctx, db.PingContext, postgresDialWait, 500*time.Millisecond); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("connecting to PostgreSQL at %s: %w", where, err)
 	}
