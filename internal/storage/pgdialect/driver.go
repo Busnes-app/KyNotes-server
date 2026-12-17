@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"io"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -203,22 +204,24 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		q, a := bind(query, args)
 		return c.inner.ExecContext(ctx, q, a)
 	}
-	if stmts, params := Split(query); len(args) > 0 && len(stmts) > 1 {
-		run = func() (driver.Result, error) {
-			var res driver.Result
-			for i, q := range stmts {
-				part := args[:params[i]]
-				args = args[params[i]:]
-				for j := range part {
-					part[j].Ordinal = j + 1
+	if len(args) > 0 && strings.ContainsRune(query, ';') {
+		if stmts, params := Split(query); len(stmts) > 1 {
+			run = func() (driver.Result, error) {
+				var res driver.Result
+				for i, q := range stmts {
+					part := args[:params[i]]
+					args = args[params[i]:]
+					for j := range part {
+						part[j].Ordinal = j + 1
+					}
+					var err error
+					tq, ta := bind(q, part)
+					if res, err = c.inner.ExecContext(ctx, tq, ta); err != nil {
+						return nil, err
+					}
 				}
-				var err error
-				tq, ta := bind(q, part)
-				if res, err = c.inner.ExecContext(ctx, tq, ta); err != nil {
-					return nil, err
-				}
+				return res, nil
 			}
-			return res, nil
 		}
 	}
 	if !c.autoWrap(ctx, query) {
@@ -331,24 +334,18 @@ func (c *conn) CheckNamedValue(nv *driver.NamedValue) error {
 
 // bind translates a statement and passes only the arguments it uses (TranslateArgs).
 func bind(query string, args []driver.NamedValue) (string, []driver.NamedValue) {
-	q, keep := TranslateArgs(query, len(args))
-	if len(keep) == len(args) {
-		identity := true
-		for i, k := range keep {
-			identity = identity && k == i
-		}
-		if identity {
-			return q, args
-		}
+	e := translateArgsCached(query, true)
+	if e.identity && len(e.keep) == len(args) {
+		return e.out, args
 	}
-	out := make([]driver.NamedValue, 0, len(keep))
-	for i, k := range keep {
+	out := make([]driver.NamedValue, 0, len(e.keep))
+	for i, k := range e.keep {
 		if k >= len(args) {
-			return q, args // a placeholder without an argument: pgx reports the mismatch
+			return e.out, args // a placeholder without an argument: pgx reports the mismatch
 		}
 		out = append(out, driver.NamedValue{Ordinal: i + 1, Value: args[k].Value})
 	}
-	return q, out
+	return e.out, out
 }
 
 type stmt struct {
