@@ -70,7 +70,7 @@ export function SettingsMenu({ id, items, current }: { id: string; items: Readon
  * buttons, the Settings menu then Sign out, move to the phone header on phones; the navigation
  * becomes a row of tabs and the licence line closes the page.
  */
-export function AppFrame({ label, nav, tree, user, settings, onSignOut, className = "", children }: { label: string; nav: ReactNode; tree?: ReactNode; user: { name: string; role: string }; settings: { items: ReadonlyArray<SettingsItem>; current: boolean }; onSignOut: () => void; className?: string; children: ReactNode }) {
+export function AppFrame({ label, nav, tree, user, settings, onSignOut, className = "", notice = false, children }: { label: string; nav: ReactNode; tree?: ReactNode; user: { name: string; role: string }; settings: { items: ReadonlyArray<SettingsItem>; current: boolean }; onSignOut: () => void; className?: string; notice?: boolean; children: ReactNode }) {
   const [apps, setApps] = useState<SuiteApp[]>([]);
   useEffect(() => {
     let live = true;
@@ -98,7 +98,7 @@ export function AppFrame({ label, nav, tree, user, settings, onSignOut, classNam
         <main className="ky-content">
           {children}
           <LicenseFooter signedIn className="ky-content-foot">{rail}</LicenseFooter>
-          <LegalFooter />
+          <LegalFooter notice={notice} />
         </main>
     </div>
   );

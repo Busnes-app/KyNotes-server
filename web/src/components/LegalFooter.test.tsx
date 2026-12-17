@@ -24,4 +24,14 @@ describe('legal footer', () => {
       }
     });
   }
+  it("boxes the code-not-verified notice under the operator line only when asked", async () => {
+    vi.resetModules();
+    vi.doMock('../ky-ui/brand-build.json', () => ({ default: krotri }));
+    const { LegalFooter } = await import('./LegalFooter');
+    const { CODE_NOTICE } = await import('../brand');
+    expect(renderToStaticMarkup(<LegalFooter />)).not.toContain('role="note"');
+    const html = renderToStaticMarkup(<LegalFooter notice />);
+    expect(html).toContain(`<p class="ky-code-notice" role="note">${CODE_NOTICE.replaceAll("'", '&#x27;')}</p>`);
+    expect(html.indexOf('ky-legal-line')).toBeLessThan(html.indexOf('ky-code-notice'));
+  });
 });
