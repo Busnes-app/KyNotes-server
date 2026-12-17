@@ -51,7 +51,13 @@ func Run(ctx context.Context, db *sql.DB, interval time.Duration, job func(conte
 			<-probed
 			lease.Release()
 		}
-		retry := time.NewTimer(interval)
+		wait := interval
+		if !ok {
+			// Standby replicas poll election less frequently than the leader's 1s schedule tick
+			// (capped at 5s) while keeping short test intervals responsive for takeover tests.
+			wait = min(max(interval*5, interval), 5*time.Second)
+		}
+		retry := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			retry.Stop()

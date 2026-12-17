@@ -41,6 +41,7 @@ type storageReport struct {
 	Seq       int64  `json:"seq"`
 	WantBytes int64  `json:"want_bytes"`
 	charged   int64  // UsedBytes less the flight reservation
+	attempted time.Time
 }
 
 type storageResult struct {
@@ -154,20 +155,9 @@ func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool
 	}
 	until, _ := time.Parse(time.RFC3339Nano, expires)
 	tried, _ := time.Parse(time.RFC3339Nano, attempted)
-	retryAt, renewAt := tried.Add(time.Minute), until.Add(-450*time.Second)
-	halfSpent := ceiling > reported && used > reported && used-reported >= (ceiling-reported+1)/2
 	var next int64
 	if !fresh {
-		switch {
-		case !serving && used == reported && ceiling == 0:
-			next = math.MaxInt64
-		// Only usable headroom earns the unchanged-usage shortcut.
-		case serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
-			next = max(retryAt.UnixMicro(), renewAt.UnixMicro())
-		// Retry failures and zero grants once per minute. A lower figure is reported immediately.
-		case used >= reported && now.Before(retryAt) && !halfSpent:
-			next = retryAt.UnixMicro()
-		}
+		next = nextReportAfter(serving, used, reported, ceiling, until, tried, now)
 	}
 	if next != 0 {
 		if !pg {
@@ -202,7 +192,7 @@ func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool
 	if serving && ceiling > used && now.Before(until) {
 		flight = min(ceiling-used, flightBytes)
 	}
-	rep.UsedBytes, rep.charged = used+flight, used
+	rep.UsedBytes, rep.charged, rep.attempted = used+flight, used, now
 	if serving {
 		rep.WantBytes = max(minWant, pool/10)
 	}
@@ -213,9 +203,26 @@ func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool
 	return rep, true, tx.Commit()
 }
 
+func nextReportAfter(serving bool, used, reported, ceiling int64, until, tried, now time.Time) int64 {
+	retryAt, renewAt := tried.Add(time.Minute), until.Add(-450*time.Second)
+	halfSpent := ceiling > reported && used > reported && used-reported >= (ceiling-reported+1)/2
+	switch {
+	case !serving && used == reported && ceiling == 0:
+		return math.MaxInt64
+	// Only usable headroom earns the unchanged-usage shortcut.
+	case serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
+		return max(retryAt.UnixMicro(), renewAt.UnixMicro())
+	// Retry failures and zero grants once per minute. A lower figure is reported immediately.
+	case used >= reported && now.Before(retryAt) && !halfSpent:
+		return retryAt.UnixMicro()
+	default:
+		return 0
+	}
+}
+
 // The org writer lock covers both the usage snapshot and the new hint. Expiry can
 // change the charge without a write, so wake for the next live reservation or link.
-func deferReport(ctx context.Context, tx *sql.Tx, org string, now time.Time, next int64) error {
+func updateReportAfter(ctx context.Context, tx *sql.Tx, org string, now time.Time, next int64) error {
 	cutoff := now.UTC().Format(time.RFC3339)
 	var expiry sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT LEAST(
@@ -226,7 +233,12 @@ func deferReport(ctx context.Context, tx *sql.Tx, org string, now time.Time, nex
 	if at, err := time.Parse(time.RFC3339Nano, expiry.String); err == nil {
 		next = min(next, at.UnixMicro())
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE org_usage SET report_after=?1 WHERE org_id=?2 AND report_after<>?1`, next, org); err != nil {
+	_, err := tx.ExecContext(ctx, `UPDATE org_usage SET report_after=?1 WHERE org_id=?2 AND report_after<>?1`, next, org)
+	return err
+}
+
+func deferReport(ctx context.Context, tx *sql.Tx, org string, now time.Time, next int64) error {
+	if err := updateReportAfter(ctx, tx, org, now, next); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -305,19 +317,44 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport) error {
 		return err
 	}
 	defer tx.Rollback()
+	pg := storage.IsPostgres(r.DB)
+	now := r.clock()
 	for i, res := range answer.Results {
 		// reported_bytes is the true charge, so the flight reservation alone never looks like a drop.
 		seq, used, ceiling, expiry, pool, orgUsed := reports[i].Seq, reports[i].charged, int64(0), "", int64(0), int64(0)
+		var until time.Time
 		if res.Result == "ok" {
-			ceiling, expiry = *res.CeilingBytes, sent.Add(time.Duration(*res.TTLSeconds)*time.Second).UTC().Format(time.RFC3339Nano)
+			until = sent.Add(time.Duration(*res.TTLSeconds) * time.Second)
+			ceiling, expiry = *res.CeilingBytes, until.UTC().Format(time.RFC3339Nano)
 			pool, orgUsed = *res.PoolBytes, *res.OrgUsedBytes
 		}
 		if res.Result == "stale" {
 			seq = *res.Seq
 			used = -1
 		} // resync, then send a fresh report; never extend an old grant
-		if _, err := tx.ExecContext(ctx, `UPDATE org_pool SET seq=?,reported_bytes=?,ceiling_bytes=?,expires_at=?,pool_bytes=?,org_used_bytes=?,over_since=? WHERE org_id=? AND seq=?`, seq, used, ceiling, expiry, pool, orgUsed, res.OverSince, res.OrgID, reports[i].Seq); err != nil {
+		execRes, err := tx.ExecContext(ctx, `UPDATE org_pool SET seq=?,reported_bytes=?,ceiling_bytes=?,expires_at=?,pool_bytes=?,org_used_bytes=?,over_since=? WHERE org_id=? AND seq=?`, seq, used, ceiling, expiry, pool, orgUsed, res.OverSince, res.OrgID, reports[i].Seq)
+		if err != nil {
 			return err
+		}
+		// UPDATE org_pool fires org_pool_report_dirty (resetting report_after=0). For an accepted
+		// grant, set the next report_after in the same transaction so the next 1s tick does not
+		// re-run prepare() + deferReport() under OrgWrite.
+		if pg && res.Result == "ok" {
+			if n, _ := execRes.RowsAffected(); n == 1 {
+				var serving bool
+				if err := tx.QueryRowContext(ctx, `SELECT status='active' AND enabled=1 FROM orgs WHERE id=?`, res.OrgID).Scan(&serving); err != nil {
+					return err
+				}
+				curUsed, err := storage.OrgChargedBytesAt(r.DB, tx, res.OrgID, "", now)
+				if err != nil {
+					return err
+				}
+				if next := nextReportAfter(serving, curUsed, used, ceiling, until, reports[i].attempted, now); next != 0 {
+					if err := updateReportAfter(ctx, tx, res.OrgID, now, next); err != nil {
+						return err
+					}
+				}
+			}
 		}
 	}
 	return tx.Commit()

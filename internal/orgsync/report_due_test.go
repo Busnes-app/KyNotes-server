@@ -137,3 +137,58 @@ func TestReportDueReconcilesWithoutBypassingCellOrGrantRules(t *testing.T) {
 	}
 	check(1020*time.Second, 5, false)
 }
+
+func TestReportSendSetsNextReportAfterWithoutLoop(t *testing.T) {
+	r, pool, now := timedPostgresPool(t)
+	start := *now
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(pool.requests) != 1 {
+		t.Fatalf("requests=%d, want 1", len(pool.requests))
+	}
+	// Immediately after Reporter.send commits an accepted grant, report_after must already be
+	// scheduled for renewAt (450s), not reset to 0 by org_pool_report_dirty.
+	var reportAfter int64
+	if err := r.DB.QueryRow(`SELECT report_after FROM org_usage WHERE org_id='org_a'`).Scan(&reportAfter); err != nil {
+		t.Fatal(err)
+	}
+	wantRenew := start.Add(450 * time.Second).UnixMicro()
+	if reportAfter != wantRenew {
+		t.Fatalf("after send: report_after=%d, want renewAt=%d (must not loop at 0)", reportAfter, wantRenew)
+	}
+
+	// A small upward edit well below half-spent headroom (5000/2 = 2500) must clamp report_after
+	// to attempted_at+60s rather than resetting it to 0 on every edit.
+	if _, err := r.DB.Exec(`UPDATE org_usage SET bytes=100 WHERE org_id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.DB.QueryRow(`SELECT report_after FROM org_usage WHERE org_id='org_a'`).Scan(&reportAfter); err != nil {
+		t.Fatal(err)
+	}
+	wantRetry := start.Add(60 * time.Second).UnixMicro()
+	if reportAfter != wantRetry {
+		t.Fatalf("after small upward edit: report_after=%d, want retryAt=%d", reportAfter, wantRetry)
+	}
+	// Another small upward edit keeps report_after at retryAt (still > now).
+	if _, err := r.DB.Exec(`UPDATE org_usage SET bytes=200 WHERE org_id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.DB.QueryRow(`SELECT report_after FROM org_usage WHERE org_id='org_a'`).Scan(&reportAfter); err != nil {
+		t.Fatal(err)
+	}
+	if reportAfter != wantRetry {
+		t.Fatalf("after second small edit: report_after=%d, want retryAt=%d", reportAfter, wantRetry)
+	}
+
+	// A downward edit immediately resets report_after to 0 so freed headroom reports right away.
+	if _, err := r.DB.Exec(`UPDATE org_usage SET bytes=150 WHERE org_id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.DB.QueryRow(`SELECT report_after FROM org_usage WHERE org_id='org_a'`).Scan(&reportAfter); err != nil {
+		t.Fatal(err)
+	}
+	if reportAfter != 0 {
+		t.Fatalf("after downward edit: report_after=%d, want 0", reportAfter)
+	}
+}
