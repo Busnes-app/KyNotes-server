@@ -83,7 +83,7 @@ import { keepShareLabel } from "./shareLabels";
 import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
-import { CODE_NOTICE, names, profile } from "./brand";
+import { names, profile } from "./brand";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -283,9 +283,8 @@ function KeyringLocked({ reason, onLogout }: { reason: LockReason; onLogout: () 
   const [busy, setBusy] = useState(false);
   const retry = () => { setBusy(true); setFailed(false); void restartKeyringSignIn().catch(() => { setFailed(true); setBusy(false); }); };
   return (
-    <AuthScreen tagline={`Unlock with your ${names.account}.`}>
+    <AuthScreen tagline={`Unlock with your ${names.account}.`} notice>
       <div className="ky-auth-card">
-        <p role="note">{CODE_NOTICE}</p>
         <p role="alert">{failed ? "Sign-in could not start. Try again." : LOCKED_TEXT[reason]}</p>
         {reason !== "legacy_key" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
         <button type="button" className="ky-auth-link" onClick={onLogout}>Sign out</button>
@@ -787,7 +786,7 @@ function Login({
 }
 
 /** The suite sign-in frame (ky-ui shell): theme picker, mark, name, one card and the help line. */
-function AuthScreen({ tagline, help, children }: { tagline: string; help?: string; children: React.ReactNode }) {
+function AuthScreen({ tagline, help, notice = false, children }: { tagline: string; help?: string; notice?: boolean; children: React.ReactNode }) {
   return (
     <main className="ky-auth">
       <div className="ky-auth-theme"><ThemeSwitcher /></div>
@@ -800,7 +799,7 @@ function AuthScreen({ tagline, help, children }: { tagline: string; help?: strin
         {children}
         {help && <p className="ky-auth-help">{help}</p>}
       </div>
-      <LegalFooter />
+      <LegalFooter notice={notice} />
     </main>
   );
 }
@@ -3255,6 +3254,7 @@ function Workspace({
   );
   return (
     <AppFrame
+      notice={auth.hosted}
       className={`workspace${queueMode ? " queue-mode" : ""}${inWorkspace ? " has-panes" : ""}`}
       label="Primary"
       onSignOut={onLogout}
@@ -3304,7 +3304,6 @@ function Workspace({
         </nav>
       </div>}
     >
-        {auth.hosted && <p className="conflict-banner" role="note">{CODE_NOTICE}</p>}
         {/* The page list and the editor stay mounted behind Settings, so an open page keeps its pending edits. */}
         <div className="notes-panes" hidden={!inWorkspace} data-phone-view={!selected && !queueMode ? undefined : !selectedNote || phoneList ? "list" : "page"}>
           <section id="page-navigation" className={`note-list${!selected && !queueMode ? " no-notebook" : ""}`} aria-busy={loadingContainer} aria-labelledby="page-navigation-title">
