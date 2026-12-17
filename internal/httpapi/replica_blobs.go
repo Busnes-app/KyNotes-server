@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"net/http"
 	"os"
@@ -24,6 +25,8 @@ type replicaBlobs struct {
 	stores storage.ObjectStores
 }
 
+var errAdmissionBusy = errors.New("database admission busy")
+
 type requestObjects struct {
 	unavailableBlobs
 	db               *sql.DB
@@ -33,9 +36,19 @@ type requestObjects struct {
 	org              string
 	upload, blob     *storage.SessionLease
 	inherited        bool
+	verified         bool
 	blobUnlock       func()
 	uploadID, digest string
 	size             int64
+}
+
+// prepareBlobOpen runs the database lookups needed to bind a replica blob reader before the
+// handler yields its database admission slot across S3 GET and WAN response streaming.
+func prepareBlobOpen(backend blobstore.Backend) error {
+	if b, ok := backend.(*requestObjects); ok {
+		return b.resolve()
+	}
+	return nil
 }
 
 func requestBlobs(r *http.Request, backend blobstore.Backend) (blobstore.Backend, func()) {
@@ -94,9 +107,9 @@ func (b *requestObjects) Open(digest string) (io.ReadSeekCloser, int64, error) {
 	return b.objects.Open(b.r.Context(), digest)
 }
 func (b *requestObjects) Stat(digest string) (int64, bool, error) {
-	// claimBlob may only ask about bytes this request successfully PUT under the digest lock.
+	// claimBlob may only ask about bytes this request successfully PUT.
 	// It runs inside N3: no network call is permitted here.
-	if b.blob == nil || digest != b.digest {
+	if (b.blob == nil && !b.verified) || digest != b.digest {
 		return 0, false, errors.New("object claim has no verified write")
 	}
 	return b.size, true, nil
@@ -113,7 +126,7 @@ func (b *requestObjects) NewTemp(id string) (blobstore.Temporary, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &objectTemp{b: b, file: f}, nil
+	return &objectTemp{b: b, file: f, hash: sha256.New()}, nil
 }
 func (b *requestObjects) Reopen(id string) (blobstore.Temporary, error) {
 	if err := b.resolve(); err != nil {
@@ -200,6 +213,7 @@ func blobTransaction(r *http.Request, db *sql.DB, backend blobstore.Backend, fn 
 type objectTemp struct {
 	b                     *requestObjects
 	file                  *os.File
+	hash                  hash.Hash
 	id                    string
 	size, chunk, declared int64
 	digest                string
@@ -210,6 +224,9 @@ func (t *objectTemp) Digest() string { return t.digest }
 func (t *objectTemp) Write(raw []byte) (int, error) {
 	if t.file != nil {
 		n, err := t.file.Write(raw)
+		if n > 0 && t.hash != nil {
+			_, _ = t.hash.Write(raw[:n])
+		}
 		t.size += int64(n)
 		return n, err
 	}
@@ -263,6 +280,7 @@ func (t *objectTemp) Truncate(size int64) error {
 		if err := t.file.Truncate(size); err != nil {
 			return err
 		}
+		t.hash = nil
 		t.size = size
 		_, err := t.file.Seek(size, io.SeekStart)
 		return err
@@ -279,14 +297,18 @@ func (t *objectTemp) Truncate(size int64) error {
 func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 	var body io.ReadSeekCloser
 	if t.file != nil {
-		if _, err := t.file.Seek(0, io.SeekStart); err != nil {
-			return "", 0, err
+		if t.hash != nil {
+			t.digest = hex.EncodeToString(t.hash.Sum(nil))
+		} else {
+			if _, err := t.file.Seek(0, io.SeekStart); err != nil {
+				return "", 0, err
+			}
+			h := sha256.New()
+			if _, err := io.Copy(h, t.file); err != nil {
+				return "", 0, err
+			}
+			t.digest = hex.EncodeToString(h.Sum(nil))
 		}
-		h := sha256.New()
-		if _, err := io.Copy(h, t.file); err != nil {
-			return "", 0, err
-		}
-		t.digest = hex.EncodeToString(h.Sum(nil))
 		if expected != "" && expected != t.digest {
 			return "", 0, blobstore.ErrDigestMismatch
 		}
@@ -317,6 +339,37 @@ func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 		}
 		defer body.Close()
 	}
+	// Fast path for brand-new immutable note ciphertext (no upload session lock): verify in one
+	// non-pinned query that the org serves, no blobs row exists, and no GC/orphan deletion holds
+	// the digest lock. Then yield the DB admission slot and publish via conditional PutIfAbsent so
+	// no PostgreSQL connection or admission slot is pinned across S3 network I/O. If the key
+	// already exists in S3 (or DB/lock is present), fall back to the locked verification path.
+	if t.b.upload == nil {
+		serves, existsInDB, lockFree, err := storage.ProbeBlobWrite(t.b.r.Context(), t.b.db, t.b.org, t.digest)
+		if err != nil {
+			return "", 0, err
+		}
+		if !serves {
+			return "", 0, errors.New("org no longer serves")
+		}
+		if !existsInDB && lockFree {
+			retake := yieldAdmission(t.b.r.Context())
+			existed, putErr := t.b.objects.PutVerified(t.b.r.Context(), t.digest, body, t.size, true)
+			if !retake() {
+				return "", 0, errAdmissionBusy
+			}
+			if putErr != nil {
+				return "", 0, putErr
+			}
+			if !existed {
+				t.b.digest, t.b.size, t.b.verified = t.digest, t.size, true
+				if t.file != nil {
+					_ = t.Close()
+				}
+				return t.digest, t.size, nil
+			}
+		}
+	}
 	var lease *storage.SessionLease
 	var err error
 	if t.b.upload != nil {
@@ -336,10 +389,10 @@ func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 	if serves != 1 {
 		return "", 0, errors.New("org no longer serves")
 	}
-	if err := t.b.objects.Put(lease.Context, t.digest, body, t.size); err != nil {
+	if _, err := t.b.objects.PutVerified(lease.Context, t.digest, body, t.size, false); err != nil {
 		return "", 0, err
 	}
-	t.b.digest, t.b.size = t.digest, t.size
+	t.b.digest, t.b.size, t.b.verified = t.digest, t.size, true
 	if t.file != nil {
 		_ = t.Close()
 	}

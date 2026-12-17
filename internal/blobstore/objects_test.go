@@ -34,6 +34,8 @@ type objectFixture struct {
 	mu               sync.Mutex
 	objects          map[string][]byte
 	puts             map[string]int
+	heads            map[string]int
+	ifNoneMatchPuts  map[string]int
 	failures         map[string]int
 	started, release chan struct{}
 	landed           chan struct{} // closed once the first blocked PUT is stored
@@ -47,7 +49,7 @@ type objectFixture struct {
 
 func newObjectFixture(t *testing.T) (*objectFixture, *shareds3.Client) {
 	t.Helper()
-	f := &objectFixture{objects: map[string][]byte{}, puts: map[string]int{}, failures: map[string]int{}, modified: map[string]time.Time{}}
+	f := &objectFixture{objects: map[string][]byte{}, puts: map[string]int{}, heads: map[string]int{}, ifNoneMatchPuts: map[string]int{}, failures: map[string]int{}, modified: map[string]time.Time{}}
 	server := httptest.NewTLSServer(http.HandlerFunc(f.serve))
 	t.Cleanup(server.Close)
 	client, err := shareds3.New(shareds3.Config{Endpoint: server.URL, Bucket: "bucket", Region: "eu", AccessKey: "object-fixture-access", SecretKey: "object-fixture-secret", HTTP: server.Client()})
@@ -64,6 +66,12 @@ func (f *objectFixture) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	if r.Method == http.MethodPut {
 		f.puts[key]++
+		if r.Header.Get("If-None-Match") == "*" {
+			f.ifNoneMatchPuts[key]++
+		}
+	}
+	if r.Method == http.MethodHead {
+		f.heads[key]++
 	}
 	failure := f.failures[r.Method]
 	f.mu.Unlock()
@@ -144,6 +152,15 @@ func (f *objectFixture) serve(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			w.WriteHeader(500)
 			return
+		}
+		if r.Header.Get("If-None-Match") == "*" {
+			f.mu.Lock()
+			_, exists := f.objects[key]
+			f.mu.Unlock()
+			if exists {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
 		}
 		first := false
 		if f.started != nil {
@@ -623,6 +640,39 @@ func TestObjectsKeepOpaqueGzipBytesAndMetadata(t *testing.T) {
 	fixture.mu.Unlock()
 	if accept != "identity" {
 		t.Fatalf("GET encoding=%q", accept)
+	}
+	noObjectFiles(t, dir)
+}
+
+func TestObjectsPutVerifiedUsesPutIfAbsentWithoutHead(t *testing.T) {
+	fixture, client := newObjectFixture(t)
+	dir := t.TempDir()
+	store := objectStore(t, client, "org_a", dir)
+	body := []byte("fresh note ciphertext")
+	digest := objectDigest(body)
+	key, _ := blobstore.BlobKey("kynotes", "eu", "org_a", digest)
+
+	existed, err := store.PutVerified(t.Context(), digest, bytes.NewReader(body), int64(len(body)), true)
+	if err != nil || existed {
+		t.Fatalf("PutVerified(assumeNew=true) first write = (%v, %v), want (false, nil)", existed, err)
+	}
+	fixture.mu.Lock()
+	heads, puts, inm := fixture.heads[key], fixture.puts[key], fixture.ifNoneMatchPuts[key]
+	fixture.mu.Unlock()
+	if heads != 0 || puts != 1 || inm != 1 {
+		t.Fatalf("first PutVerified made heads=%d puts=%d ifNoneMatch=%d, want 0/1/1", heads, puts, inm)
+	}
+	noObjectFiles(t, dir)
+
+	// A second assumeNew write reports existed=true without overwriting.
+	existed, err = store.PutVerified(t.Context(), digest, bytes.NewReader(body), int64(len(body)), true)
+	if err != nil || !existed {
+		t.Fatalf("PutVerified(assumeNew=true) duplicate = (%v, %v), want (true, nil)", existed, err)
+	}
+	// Fallback assumeNew=false verifies the existing key via HEAD+GET and does not issue another PUT.
+	existed, err = store.PutVerified(t.Context(), digest, bytes.NewReader(body), int64(len(body)), false)
+	if err != nil || !existed {
+		t.Fatalf("PutVerified(assumeNew=false) existing = (%v, %v), want (true, nil)", existed, err)
 	}
 	noObjectFiles(t, dir)
 }

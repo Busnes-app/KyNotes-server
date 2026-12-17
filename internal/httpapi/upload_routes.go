@@ -544,6 +544,11 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
+		if e := prepareBlobOpen(blobs); e != nil {
+			WriteError(w, r, 500, "internal", "internal server error")
+			return
+		}
+		yieldAdmission(r.Context())
 		f, _, e := blobs.Open(digest)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
@@ -566,6 +571,11 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
+		if e := prepareBlobOpen(blobs); e != nil {
+			WriteError(w, r, 500, "internal", "internal server error")
+			return
+		}
+		yieldAdmission(r.Context())
 		f, _, e := blobs.Open(digest)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
@@ -709,10 +719,39 @@ func quotaExceeded(db *sql.DB, q rowQuerier, limits config.Limits, cid, skip str
 	if kind == "team" {
 		team = cid
 	}
-	if exceeded, err := userQuotaExceeded(q, limits, owner, userQuota, skip, n); exceeded || err != nil {
-		return exceeded, err
+	effUserQuota := userQuota
+	if effUserQuota == 0 {
+		effUserQuota = limits.UserQuotaBytes
 	}
-	if team != "" && limits.TeamQuotaBytes > 0 {
+	needUser := effUserQuota > 0
+	needTeam := team != "" && limits.TeamQuotaBytes > 0
+	// On PostgreSQL, the org's trigger-maintained total is an exact upper bound for any
+	// member or team inside that org. Skip the 6-table per-user/team scans whenever the
+	// entire org fits within the quota, and reuse the figure for the pool check.
+	if storage.IsPostgres(db) && (needUser || needTeam) {
+		orgUsed, err := storage.OrgChargedBytes(db, q, org, skip)
+		if err != nil {
+			return false, err
+		}
+		if needUser && (n > effUserQuota || orgUsed > effUserQuota-n) {
+			if exceeded, err := userQuotaExceeded(q, limits, owner, userQuota, skip, n); exceeded || err != nil {
+				return exceeded, err
+			}
+		}
+		if needTeam && (n > limits.TeamQuotaBytes || orgUsed > limits.TeamQuotaBytes-n) {
+			used, err := usedBytes(q, `SELECT id FROM containers WHERE id=?1 OR team_id=?1`, team, skip)
+			if err != nil || n > limits.TeamQuotaBytes || used > limits.TeamQuotaBytes-n {
+				return err == nil, err
+			}
+		}
+		return storage.PoolRefusesWithUsage(db, q, org, skip, n, orgUsed)
+	}
+	if needUser {
+		if exceeded, err := userQuotaExceeded(q, limits, owner, userQuota, skip, n); exceeded || err != nil {
+			return exceeded, err
+		}
+	}
+	if needTeam {
 		used, err := usedBytes(q, `SELECT id FROM containers WHERE id=?1 OR team_id=?1`, team, skip)
 		if err != nil || used+n > limits.TeamQuotaBytes {
 			return err == nil, err

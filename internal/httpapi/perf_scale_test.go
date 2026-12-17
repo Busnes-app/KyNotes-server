@@ -1,0 +1,542 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	shareds3 "github.com/Busnes-app/ky-primitives/s3"
+	"github.com/Busnes-app/kynotes-server/internal/auth"
+	"github.com/Busnes-app/kynotes-server/internal/blobstore"
+	"github.com/Busnes-app/kynotes-server/internal/config"
+	"github.com/Busnes-app/kynotes-server/internal/ids"
+	"github.com/Busnes-app/kynotes-server/internal/logging"
+	"github.com/Busnes-app/kynotes-server/internal/storage"
+)
+
+// countingDriver wraps an existing database/sql/driver to count exact SQL queries matching a substring.
+type countingDriver struct {
+	base    driver.Driver
+	match   string
+	counter *atomic.Int64
+}
+
+func (d *countingDriver) Open(name string) (driver.Conn, error) {
+	c, err := d.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &countingConn{Conn: c, match: d.match, counter: d.counter}, nil
+}
+
+type countingConn struct {
+	driver.Conn
+	match   string
+	counter *atomic.Int64
+}
+
+func (c *countingConn) count(q string) {
+	if strings.Contains(q, c.match) {
+		c.counter.Add(1)
+	}
+}
+
+func (c *countingConn) Prepare(q string) (driver.Stmt, error) {
+	c.count(q)
+	return c.Conn.Prepare(q)
+}
+
+func (c *countingConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
+	c.count(q)
+	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
+		return pc.PrepareContext(ctx, q)
+	}
+	return c.Conn.Prepare(q)
+}
+
+func (c *countingConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	c.count(q)
+	if qc, ok := c.Conn.(driver.QueryerContext); ok {
+		return qc.QueryContext(ctx, q, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c *countingConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	if ec, ok := c.Conn.(driver.ExecerContext); ok {
+		return ec.ExecContext(ctx, q, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+var (
+	countingDriverOnce sync.Once
+	sessionQueryCount  atomic.Int64
+)
+
+func openCountingSQLiteDB(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	storage.SkipOnPostgres(t, "uses SQLite driver wrapper to count exact session queries")
+	path := filepath.Join(t.TempDir(), "counting.sqlite")
+	st, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseDriver := st.DB().Driver()
+	st.Close()
+
+	countingDriverOnce.Do(func() {
+		sql.Register("kynotes_counting_sqlite", &countingDriver{
+			base:    baseDriver,
+			match:   "FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=",
+			counter: &sessionQueryCount,
+		})
+	})
+	db, err := sql.Open("kynotes_counting_sqlite", fmt.Sprintf("file:%s?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db, path
+}
+
+func TestSingleSessionLookupPerHTTPRequest(t *testing.T) {
+	db, _ := openCountingSQLiteDB(t)
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,created_at,updated_at) VALUES('usr_one','one','h','s',1,'user','user',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,created_at,updated_at) VALUES('usr_adm','adm','h','s',1,'admin','admin',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	cid, _ := ids.Mint("cnt")
+	oid, _ := ids.Mint("obj")
+	if _, err := db.Exec(`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at) VALUES(?,'workbook','usr_one',?,?)`, cid, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES('mem_1',?,'usr_one','owner',?)`, cid, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO objects(id,container_id,kind,change_seq,created_at,updated_at) VALUES(?,?,'note',1,?,?)`, oid, cid, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	mintCookies := func(userID string) ([]*http.Cookie, string) {
+		rec := httptest.NewRecorder()
+		s, err := auth.MintSession(db, rec, userID, true, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec.Result().Cookies(), s.CSRF
+	}
+	userCookies, userCSRF := mintCookies("usr_one")
+	adminCookies, adminCSRF := mintCookies("usr_adm")
+
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	blobs, err := blobstore.New(filepath.Join(cfg.DataDir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, db, blobs, cfg, DatabaseRequestSlots(4))
+
+	do := func(method, path, body string, cookies []*http.Cookie, csrf string) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		sessionQueryCount.Store(0)
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1) Bodyless GET through admission + rateLimit + RequireSession => exactly 1 session query.
+	if rec := do(http.MethodGet, "/api/v1/containers", "", userCookies, ""); rec.Code != 200 {
+		t.Fatalf("GET containers: %d %s", rec.Code, rec.Body)
+	}
+	if got := sessionQueryCount.Load(); got != 1 {
+		t.Fatalf("GET /api/v1/containers executed %d session lookups, want 1", got)
+	}
+
+	// 2) Control POST (/presence) through admission + RequireSession => exactly 1 session query.
+	if rec := do(http.MethodPost, "/api/v1/presence", `{"containerId":"`+cid+`","state":"editing"}`, userCookies, userCSRF); rec.Code != http.StatusNoContent {
+		t.Fatalf("POST presence: %d %s", rec.Code, rec.Body)
+	}
+	if got := sessionQueryCount.Load(); got != 1 {
+		t.Fatalf("POST /api/v1/presence executed %d session lookups, want 1", got)
+	}
+
+	// 3) Rate-limited control POST (/uploads) through admission + rateLimit + RequireSession => exactly 1 session query.
+	rec := do(http.MethodPost, "/api/v1/containers/"+cid+"/uploads", `{"declaredBytes":10,"kind":"attachment"}`, userCookies, userCSRF)
+	if rec.Code != 200 && rec.Code != 409 {
+		t.Fatalf("POST uploads: %d %s", rec.Code, rec.Body)
+	}
+	if got := sessionQueryCount.Load(); got != 1 {
+		t.Fatalf("POST /uploads executed %d session lookups, want 1", got)
+	}
+
+	// 4) Rate-limited control POST (/comments) => exactly 1 session query.
+	rec = do(http.MethodPost, "/api/v1/objects/"+oid+"/comments", `{"bodyCiphertext":"`+base64.StdEncoding.EncodeToString([]byte("hi"))+`","keyGeneration":1}`, userCookies, userCSRF)
+	if rec.Code != 200 && rec.Code != 409 {
+		t.Fatalf("POST comments unexpected status: %d %s", rec.Code, rec.Body)
+	}
+	if got := sessionQueryCount.Load(); got != 1 {
+		t.Fatalf("POST /comments executed %d session lookups, want 1", got)
+	}
+
+	// 5) Admin route must STILL re-check the DB after body read (security invariant: last-byte auth).
+	if rec := do(http.MethodGet, "/api/v1/admin/users", "", adminCookies, adminCSRF); rec.Code != 200 {
+		t.Fatalf("GET admin/users: %d %s", rec.Code, rec.Body)
+	}
+	if got := sessionQueryCount.Load(); got < 2 {
+		t.Fatalf("RequireAdmin must re-query session after body read, got %d lookups", got)
+	}
+}
+
+type blockingOpenBackend struct {
+	blobstore.Backend
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingOpenBackend) Open(digest string) (io.ReadSeekCloser, int64, error) {
+	b.entered <- struct{}{}
+	<-b.release
+	return b.Backend.Open(digest)
+}
+
+func TestBlobReadYieldsDatabaseAdmission(t *testing.T) {
+	s, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	now := time.Now().UTC().Format(time.RFC3339)
+	cookie, _ := mintAdmissionUser(t, s, "usr_blob_yield", "blobyield")
+	otherCookie, _ := mintAdmissionUser(t, s, "usr_blob_other", "blobother")
+
+	dir := t.TempDir()
+	realBlobs, err := blobstore.New(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := realBlobs.NewTemp("seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("ciphertext-payload")
+	if _, err := tmp.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	digest, size, err := tmp.Finalize("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cid, _ := ids.Mint("cnt")
+	oid, _ := ids.Mint("obj")
+	cfl, _ := ids.Mint("cfl")
+	att, _ := ids.Mint("att")
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at) VALUES(?,'workbook','usr_blob_yield',?,?)`, []any{cid, now, now}},
+		{`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES('mem_y',?,'usr_blob_yield','owner',?)`, []any{cid, now}},
+		{`INSERT INTO blobs(digest,size_bytes,created_at) VALUES(?,?,?)`, []any{digest, size, now}},
+		{`INSERT INTO objects(id,container_id,kind,current_version,change_seq,created_at,updated_at) VALUES(?,?,'note',1,1,?,?)`, []any{oid, cid, now, now}},
+		{`INSERT INTO object_versions(object_id,version,blob_digest,ciphertext_bytes,key_generation,base_version,change_seq,created_at,author_user_id) VALUES(?,1,?,?,1,0,1,?,'usr_blob_yield')`, []any{oid, digest, size, now}},
+		{`INSERT INTO conflicts(id,object_id,container_id,base_version,current_version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at) VALUES(?,?,?,0,1,?,?,1,1,?)`, []any{cfl, oid, cid, digest, size, now}},
+		{`INSERT INTO attachments(id,container_id,blob_digest,preview_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at) VALUES(?,?,?,?,?,X'',1,1,?)`, []any{att, cid, digest, digest, size, now}},
+	} {
+		if _, err := s.DB().Exec(q.sql, q.args...); err != nil {
+			t.Fatalf("%s: %v", q.sql, err)
+		}
+	}
+
+	blocking := &blockingOpenBackend{
+		Backend: realBlobs,
+		entered: make(chan struct{}, 8),
+		release: make(chan struct{}),
+	}
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	h := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, s.DB(), blocking, cfg, DatabaseRequestSlots(2))
+
+	paths := []string{
+		"/api/v1/objects/" + oid,
+		"/api/v1/conflicts/" + cfl,
+		"/api/v1/attachments/" + att,
+		"/api/v1/attachments/" + att + "/preview",
+	}
+	var wg sync.WaitGroup
+	results := make(chan int, len(paths))
+	for _, p := range paths {
+		wg.Add(1)
+		go func(path string) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Cookie", cookie)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			results <- rec.Code
+		}(p)
+		select {
+		case <-blocking.entered:
+		case <-time.After(5 * time.Second):
+			close(blocking.release)
+			t.Fatalf("download %s did not reach blobs.Open (admission slot not yielded?)", p)
+		}
+	}
+
+	// All 4 downloads (2x total slots!) are blocked in blobs.Open, yet unrelated API requests pass!
+	for range 4 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/containers", nil)
+		req.Header.Set("Cookie", otherCookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			close(blocking.release)
+			t.Fatalf("GET /api/v1/containers answered %d while 4 blob reads yielded admission", rec.Code)
+		}
+	}
+	close(blocking.release)
+	wg.Wait()
+	close(results)
+	for code := range results {
+		if code != http.StatusOK {
+			t.Fatalf("blob download returned %d, want 200", code)
+		}
+	}
+}
+
+func TestReplicaPresenceUsesAtomicWrite(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
+	}
+	p, b, cid, _ := orgBWriter(t)
+	otherDB := replicaDB(t, p.db)
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	h := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, nil, otherDB, cfg)
+
+	// Hold org_b's exclusive OrgWrite lock on p.db (simulating a concurrent note save in org_b).
+	tx, err := p.db.BeginTx(storage.OrgWrite(t.Context(), "org_b"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, b.url+"/api/v1/presence", strings.NewReader(`{"containerId":"`+cid+`","state":"editing"}`)).WithContext(ctx)
+	for _, cookie := range b.hc.Jar.Cookies(req.URL) {
+		req.AddCookie(cookie)
+		if cookie.Name == "csrf_token" {
+			req.Header.Set("X-CSRF-Token", cookie.Value)
+		}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/presence blocked on OrgWrite or failed: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("set KYNOTES_TEST_DATABASE_URL")
+	}
+	u := newUploadClient(t)
+	u.db.SetMaxOpenConns(1)
+	toMultiMode(t, u.db, "org_staff")
+	if _, err := u.db.Exec(`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at,seq) VALUES(?,100000000,'2099-01-01T00:00:00Z',1)`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	objects := map[string][]byte{}
+	var headCount, putCount, inmCount atomic.Int32
+	var pausePut atomic.Bool
+	putEntered, resumePut := make(chan struct{}), make(chan struct{})
+	releasePut := sync.OnceFunc(func() { close(resumePut) })
+	defer releasePut()
+
+	s3server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+		switch r.Method {
+		case "HEAD":
+			headCount.Add(1)
+			mu.Lock()
+			raw, ok := objects[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprint(len(raw)))
+		case "GET":
+			mu.Lock()
+			raw, ok := objects[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprint(len(raw)))
+			_, _ = w.Write(raw)
+		case "PUT":
+			putCount.Add(1)
+			if r.Header.Get("If-None-Match") == "*" {
+				inmCount.Add(1)
+			}
+			if pausePut.CompareAndSwap(true, false) {
+				close(putEntered)
+				select {
+				case <-resumePut:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					mu.Unlock()
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			objects[key] = body
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag"`)
+		default:
+			w.WriteHeader(400)
+		}
+	}))
+	defer s3server.Close()
+
+	client, err := shareds3.New(shareds3.Config{Endpoint: s3server.URL, Bucket: "bucket", AccessKey: "test", SecretKey: "test", HTTP: s3server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	stores := storage.ObjectStores(func(_ context.Context, org string) (*blobstore.Objects, error) {
+		return blobstore.NewObjects(client, "kynotes", "local", org, scratch, 1024)
+	})
+	cfg := config.Defaults()
+	cfg.Server.DevInsecureCookies = true
+	cfg.DataDir = scratch
+	handler := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, u.db, cfg, stores, DatabaseRequestSlots(2))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	u.url = srv.URL
+
+	res := u.do(t, "POST", "/api/v1/containers/"+u.container+"/objects", []byte(`{"kind":"note"}`), true)
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&obj); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	// Pause inside S3 PutIfAbsent on the 1-connection DB pool.
+	pausePut.Store(true)
+	putDone := make(chan *http.Response, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, u.url+"/api/v1/objects/"+obj.ID, bytes.NewReader([]byte("fresh-note-body")))
+		req.Header.Set("X-Kynotes-Key-Generation", fmt.Sprint(u.generation))
+		req.Header.Set("X-Kynotes-Base-Version", "0")
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		for _, cookie := range u.hc.Jar.Cookies(req.URL) {
+			if cookie.Name == "csrf_token" {
+				req.Header.Set("X-CSRF-Token", cookie.Value)
+			}
+		}
+		resp, err := u.hc.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		putDone <- resp
+	}()
+	select {
+	case <-putEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("note save never reached S3 PUT")
+	}
+
+	// While S3 PUT is paused, the SINGLE PostgreSQL connection in u.db AND the admission slot
+	// must both be free for another HTTP request!
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	listReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.url+"/api/v1/containers", nil)
+	listResp, err := u.hc.Do(listReq)
+	if err != nil {
+		t.Fatalf("concurrent request deadlocked on 1-conn pool during S3 PUT: %v", err)
+	}
+	listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("concurrent GET /containers during S3 PUT = %d, want 200", listResp.StatusCode)
+	}
+
+	releasePut()
+	resp := <-putDone
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first note save failed: %d %s", resp.StatusCode, raw)
+	}
+	if headCount.Load() != 0 || putCount.Load() != 1 || inmCount.Load() != 1 {
+		t.Fatalf("new note save S3 calls: HEAD=%d PUT=%d If-None-Match=%d, want 0/1/1", headCount.Load(), putCount.Load(), inmCount.Load())
+	}
+
+	// Saving the exact same ciphertext again (existing digest) must succeed cleanly via fallback.
+	sum := sha256.Sum256([]byte("fresh-note-body"))
+	req2, _ := http.NewRequest(http.MethodPut, u.url+"/api/v1/objects/"+obj.ID, bytes.NewReader([]byte("fresh-note-body")))
+	req2.Header.Set("X-Kynotes-Key-Generation", fmt.Sprint(u.generation))
+	req2.Header.Set("X-Kynotes-Base-Version", "1")
+	req2.Header.Set(keySchemeHeader, keySchemeShared)
+	for _, cookie := range u.hc.Jar.Cookies(req2.URL) {
+		if cookie.Name == "csrf_token" {
+			req2.Header.Set("X-CSRF-Token", cookie.Value)
+		}
+	}
+	resp2, err := u.hc.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(raw2), hex.EncodeToString(sum[:])) {
+		t.Fatalf("duplicate ciphertext save failed: %d %s", resp2.StatusCode, raw2)
+	}
+}
