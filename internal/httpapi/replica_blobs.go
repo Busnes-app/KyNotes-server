@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync/atomic"
+	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
@@ -27,6 +29,24 @@ type replicaBlobs struct {
 
 var errAdmissionBusy = errors.New("database admission busy")
 
+// fastPathClaimWindow bounds how long an unlocked PutIfAbsent publish may wait before claimBlob
+// commits its blobs row. Staying well below storage.OrphanAge - blobstore.MaxProviderSkew (55m)
+// guarantees sweepOrgOrphans cannot consider the freshly published key an eligible orphan before
+// claimBlob either commits or refuses the stale write.
+const fastPathClaimWindow = 30 * time.Minute
+
+// Compile-time guard: fastPathClaimWindow must stay strictly below OrphanAge - MaxProviderSkew.
+const _ uint = uint(storage.OrphanAge - blobstore.MaxProviderSkew - fastPathClaimWindow - time.Minute)
+
+var replicaBlobNow atomic.Pointer[func() time.Time]
+
+func nowReplicaBlob() time.Time {
+	if fn := replicaBlobNow.Load(); fn != nil {
+		return (*fn)()
+	}
+	return time.Now()
+}
+
 type requestObjects struct {
 	unavailableBlobs
 	db               *sql.DB
@@ -37,6 +57,7 @@ type requestObjects struct {
 	upload, blob     *storage.SessionLease
 	inherited        bool
 	verified         bool
+	publishedAt      time.Time
 	blobUnlock       func()
 	uploadID, digest string
 	size             int64
@@ -111,6 +132,14 @@ func (b *requestObjects) Stat(digest string) (int64, bool, error) {
 	// It runs inside N3: no network call is permitted here.
 	if (b.blob == nil && !b.verified) || digest != b.digest {
 		return 0, false, errors.New("object claim has no verified write")
+	}
+	if b.blob == nil {
+		// Unlocked fast-path publishes rely on storage.OrphanAge (1h from provider LastModified)
+		// to survive concurrent orphan sweeps until claimBlob commits. Refuse to commit if the
+		// request stalled past fastPathClaimWindow (30m < 1h - MaxProviderSkew).
+		if b.publishedAt.IsZero() || nowReplicaBlob().Sub(b.publishedAt) > fastPathClaimWindow {
+			return 0, false, errors.New("object claim window expired")
+		}
 	}
 	return b.size, true, nil
 }
@@ -353,6 +382,7 @@ func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 			return "", 0, errors.New("org no longer serves")
 		}
 		if !existsInDB && lockFree {
+			publishedAt := nowReplicaBlob()
 			retake := yieldAdmission(t.b.r.Context())
 			existed, putErr := t.b.objects.PutVerified(t.b.r.Context(), t.digest, body, t.size, true)
 			if !retake() {
@@ -362,7 +392,7 @@ func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 				return "", 0, putErr
 			}
 			if !existed {
-				t.b.digest, t.b.size, t.b.verified = t.digest, t.size, true
+				t.b.digest, t.b.size, t.b.verified, t.b.publishedAt = t.digest, t.size, true, publishedAt
 				if t.file != nil {
 					_ = t.Close()
 				}

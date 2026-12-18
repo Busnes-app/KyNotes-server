@@ -43,8 +43,10 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
   lock through PUT/claim or reference-drop/DELETE, and the upload lock through part/counter
   updates; brand-new immutable ciphertext streams may publish via `PutVerified(..., assumeNew=true)`
   (`If-None-Match: *`) after probing that no `blobs` row or digest lock exists, falling back to the
-  digest session lock whenever the key already exists. Object I/O never holds N3; one pinned
-  connection serves each short claim transaction when locked.
+  digest session lock whenever the key already exists. Unlocked fast-path claims must commit within
+  `fastPathClaimWindow` (30m, strictly below `storage.OrphanAge - MaxProviderSkew` = 55m), so the
+  orphan sweep cannot delete a freshly published key before `claimBlob` commits or refuses. Object
+  I/O never holds N3; one pinned connection serves each short claim transaction when locked.
 - Treat object/part GET bytes as opaque even with provider Content-Encoding metadata. The
   shared client must request identity encoding so GET/HEAD lengths and ciphertext hashes agree.
 - Bound transfers by configured maximum and declared size. Hash permanent ciphertext before

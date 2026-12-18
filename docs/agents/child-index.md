@@ -360,6 +360,9 @@
   brand-new note saves (`PUT /objects/{id}`) probe serving/DB/lock state in one non-pinned query,
   yield admission, and publish via conditional `PutVerified(..., assumeNew=true)` without pinning a
   PostgreSQL connection across S3 I/O (falling back to the digest session lock on existing keys).
+  Unlocked fast-path writes are protected between `Finalize` and `claimBlob` by `storage.OrphanAge`
+  (1h provider `LastModified` floor) and refused at `claimBlob` if stalled past
+  `fastPathClaimWindow` (30m < 1h - `MaxProviderSkew`; `TestReplicaPublishToClaimSurvivesConcurrentOrphanGC`).
   Finalize replays committed results after waiting for ownership. Failure and preview SQL
   also reuse the pinned connection, so a one-connection pool cannot deadlock;
   `claimBlob` uses verified PUT evidence, and refused remote writes wait for the orphan sweep.

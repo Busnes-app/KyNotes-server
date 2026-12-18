@@ -9,11 +9,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -682,5 +685,452 @@ func TestReplicaSmallObjectOverQuotaWritesNoRemoteBlob(t *testing.T) {
 	mu.Unlock()
 	if putCount.Load() != 1 || storedCount != 1 {
 		t.Fatalf("within-quota small save S3 state: puts=%d stored=%d, want 1/1", putCount.Load(), storedCount)
+	}
+}
+
+func TestReplicaPublishToClaimSurvivesConcurrentOrphanGC(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("set KYNOTES_TEST_DATABASE_URL")
+	}
+	u := newUploadClient(t)
+	toMultiMode(t, u.db, "org_staff")
+	if _, err := u.db.Exec(`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at,seq) VALUES(?,100000000,'2099-01-01T00:00:00Z',1)`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	objects := map[string][]byte{}
+	modified := map[string]time.Time{}
+	var headCount, putCount, inmCount, deleteCount atomic.Int32
+	s3server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+		if r.URL.Path == "/bucket" {
+			key = ""
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if key == "" {
+				prefix := r.URL.Query().Get("prefix")
+				mu.Lock()
+				var keys []string
+				for k := range objects {
+					if strings.HasPrefix(k, prefix) {
+						keys = append(keys, k)
+					}
+				}
+				sort.Strings(keys)
+				type entry struct {
+					Key       string
+					Size      int64
+					VersionID string `xml:"VersionId,omitempty"`
+					Latest    bool   `xml:"IsLatest,omitempty"`
+					Modified  string `xml:"LastModified,omitempty"`
+				}
+				var entries []entry
+				for _, k := range keys {
+					mod := ""
+					if at, ok := modified[k]; ok && !at.IsZero() {
+						mod = at.UTC().Format(time.RFC3339)
+					}
+					if r.URL.Query().Has("versions") {
+						entries = append(entries, entry{Key: k, Size: int64(len(objects[k])), VersionID: "null", Latest: true, Modified: mod})
+					} else {
+						entries = append(entries, entry{Key: k, Size: int64(len(objects[k])), Modified: mod})
+					}
+				}
+				mu.Unlock()
+				if r.URL.Query().Has("versions") {
+					_ = xml.NewEncoder(w).Encode(struct {
+						XMLName   xml.Name `xml:"ListVersionsResult"`
+						Truncated bool     `xml:"IsTruncated"`
+						Entries   []entry  `xml:"Version"`
+					}{Entries: entries})
+				} else {
+					_ = xml.NewEncoder(w).Encode(struct {
+						XMLName   xml.Name `xml:"ListBucketResult"`
+						Truncated bool     `xml:"IsTruncated"`
+						Entries   []entry  `xml:"Contents"`
+					}{Entries: entries})
+				}
+				return
+			}
+			mu.Lock()
+			body, ok := objects[key]
+			body = bytes.Clone(body)
+			at, aged := modified[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if aged && !at.IsZero() {
+				w.Header().Set("Last-Modified", at.UTC().Format(http.TimeFormat))
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Header().Set("X-Amz-Version-Id", "null")
+			_, _ = w.Write(body)
+		case http.MethodHead:
+			headCount.Add(1)
+			mu.Lock()
+			body, ok := objects[key]
+			at, aged := modified[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if aged && !at.IsZero() {
+				w.Header().Set("Last-Modified", at.UTC().Format(http.TimeFormat))
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Header().Set("X-Amz-Version-Id", "null")
+		case http.MethodPut:
+			putCount.Add(1)
+			if r.Header.Get("If-None-Match") == "*" {
+				inmCount.Add(1)
+			}
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					mu.Unlock()
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			objects[key] = body
+			modified[key] = time.Now().UTC()
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag"`)
+			w.Header().Set("X-Amz-Version-Id", "null")
+		case http.MethodDelete:
+			deleteCount.Add(1)
+			mu.Lock()
+			delete(objects, key)
+			delete(modified, key)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer s3server.Close()
+
+	client, err := shareds3.New(shareds3.Config{Endpoint: s3server.URL, Bucket: "bucket", AccessKey: "test", SecretKey: "test", HTTP: s3server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	stores := storage.ObjectStores(func(_ context.Context, org string) (*blobstore.Objects, error) {
+		return blobstore.NewObjects(client, "kynotes", "local", org, scratch, 4096)
+	})
+	cfg := config.Defaults()
+	cfg.Server.DevInsecureCookies = true
+	cfg.DataDir = scratch
+	handler := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, u.db, cfg, stores, DatabaseRequestSlots(4))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	u.url = srv.URL
+
+	// Pre-seed a genuinely old unreferenced S3 orphan (> 1h old, no blobs row) in the same org.
+	oldPayload := []byte("genuinely-old-unreferenced-s3-orphan")
+	oldSum := sha256.Sum256(oldPayload)
+	oldDigest := hex.EncodeToString(oldSum[:])
+	oldKey, err := blobstore.BlobKey("kynotes", "local", storage.DefaultOrgID, oldDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	objects[oldKey] = oldPayload
+	modified[oldKey] = time.Now().UTC().Add(-2 * time.Hour)
+	mu.Unlock()
+
+	res := u.do(t, "POST", "/api/v1/containers/"+u.container+"/objects", []byte(`{"kind":"note"}`), true)
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&obj); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	freshPayload := []byte("freshly-published-note-survives-orphan-gc")
+	freshSum := sha256.Sum256(freshPayload)
+	freshDigest := hex.EncodeToString(freshSum[:])
+	freshKey, err := blobstore.BlobKey("kynotes", "local", storage.DefaultOrgID, freshDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Pause deterministically right between Finalize (S3 object published & unlocked) and claimBlob.
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	var pauseOnce sync.Once
+	hook := func() {
+		pauseOnce.Do(func() {
+			close(paused)
+			<-resume
+		})
+	}
+	onAfterObjectFinalize.Store(&hook)
+	t.Cleanup(func() {
+		onAfterObjectFinalize.Store(nil)
+		replicaBlobNow.Store(nil)
+	})
+
+	putDone := make(chan *http.Response, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, u.url+"/api/v1/objects/"+obj.ID, bytes.NewReader(freshPayload))
+		req.Header.Set("X-Kynotes-Key-Generation", fmt.Sprint(u.generation))
+		req.Header.Set("X-Kynotes-Base-Version", "0")
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		for _, cookie := range u.hc.Jar.Cookies(req.URL) {
+			if cookie.Name == "csrf_token" {
+				req.Header.Set("X-CSRF-Token", cookie.Value)
+			}
+		}
+		resp, err := u.hc.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		putDone <- resp
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("save never reached post-Finalize pause")
+	}
+
+	// Verify we are in the exact unlocked fast-path gap: S3 key exists, no blobs row, digest lock free.
+	if headCount.Load() != 0 || putCount.Load() != 1 || inmCount.Load() != 1 {
+		close(resume)
+		t.Fatalf("fast-path S3 calls = HEAD:%d PUT:%d INM:%d, want 0/1/1", headCount.Load(), putCount.Load(), inmCount.Load())
+	}
+	serves, existsInDB, lockFree, err := storage.ProbeBlobWrite(t.Context(), u.db, storage.DefaultOrgID, freshDigest)
+	if err != nil || !serves || existsInDB || !lockFree {
+		close(resume)
+		t.Fatalf("unexpected pre-claim probe: serves=%v existsInDB=%v lockFree=%v err=%v", serves, existsInDB, lockFree, err)
+	}
+	mu.Lock()
+	_, freshPresentBeforeGC := objects[freshKey]
+	_, oldPresentBeforeGC := objects[oldKey]
+	mu.Unlock()
+	if !freshPresentBeforeGC || !oldPresentBeforeGC {
+		close(resume)
+		t.Fatalf("pre-GC S3 presence fresh=%v old=%v, want true/true", freshPresentBeforeGC, oldPresentBeforeGC)
+	}
+
+	// 2) Run maintenance and full object/orphan GC while paused between Finalize and claimBlob.
+	if err := storage.RunObjectMaintenance(t.Context(), u.db, stores, time.Now().UTC()); err != nil {
+		close(resume)
+		t.Fatalf("RunObjectMaintenance failed: %v", err)
+	}
+	deleted, err := storage.RunObjectGC(t.Context(), u.db, stores, time.Now().UTC(), time.Hour)
+	if err != nil {
+		close(resume)
+		t.Fatalf("RunObjectGC failed: %v", err)
+	}
+	if deleted != 1 {
+		close(resume)
+		t.Fatalf("RunObjectGC deleted=%d, want 1 (only the >1h old orphan)", deleted)
+	}
+	swept, err := storage.SweepOrphanObjects(t.Context(), u.db, stores)
+	if err != nil || swept != 0 {
+		close(resume)
+		t.Fatalf("SweepOrphanObjects swept=%d err=%v, want 0/nil", swept, err)
+	}
+
+	// 3) Assert freshly published S3 object SURVIVED GC while the >1h old orphan WAS cleaned up.
+	mu.Lock()
+	gotFreshS3, freshPresentAfterGC := objects[freshKey]
+	_, oldPresentAfterGC := objects[oldKey]
+	mu.Unlock()
+	if !freshPresentAfterGC || !bytes.Equal(gotFreshS3, freshPayload) {
+		close(resume)
+		t.Fatalf("fresh S3 object lost during orphan GC: present=%v", freshPresentAfterGC)
+	}
+	if oldPresentAfterGC {
+		close(resume)
+		t.Fatalf("old unreferenced S3 orphan survived GC")
+	}
+
+	// 4) Resume claimBlob and verify 200 OK, blobs row exists, and GET returns exact payload bytes.
+	onAfterObjectFinalize.Store(nil)
+	close(resume)
+	resp := <-putDone
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), freshDigest) {
+		t.Fatalf("resumed save failed: %d %s", resp.StatusCode, raw)
+	}
+
+	var blobSize int64
+	if err := u.db.QueryRow(`SELECT size_bytes FROM blobs WHERE org_id=? AND digest=?`, storage.DefaultOrgID, freshDigest).Scan(&blobSize); err != nil {
+		t.Fatalf("claimed blobs row missing after save: %v", err)
+	}
+	if blobSize != int64(len(freshPayload)) {
+		t.Fatalf("claimed blobs size_bytes=%d, want %d", blobSize, len(freshPayload))
+	}
+
+	getResp := u.do(t, http.MethodGet, "/api/v1/objects/"+obj.ID, nil, false)
+	gotBody, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, freshPayload) {
+		t.Fatalf("GET saved object = %d %q, want 200 %q", getResp.StatusCode, gotBody, freshPayload)
+	}
+
+	// 5) Defense-in-depth: if an unlocked fast-path save stalls past fastPathClaimWindow before
+	// claimBlob, claimBlob refuses to commit a blobs row that could point to a swept object.
+	var clockNanos atomic.Int64
+	clockNanos.Store(time.Now().UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNanos.Load()) }
+	replicaBlobNow.Store(&nowFn)
+
+	paused2 := make(chan struct{})
+	resume2 := make(chan struct{})
+	var pauseOnce2 sync.Once
+	hook2 := func() {
+		pauseOnce2.Do(func() {
+			close(paused2)
+			<-resume2
+		})
+	}
+	onAfterObjectFinalize.Store(&hook2)
+
+	stalePayload := []byte("stalled-fast-path-save-past-claim-window")
+	staleSum := sha256.Sum256(stalePayload)
+	staleDigest := hex.EncodeToString(staleSum[:])
+
+	putDone2 := make(chan *http.Response, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, u.url+"/api/v1/objects/"+obj.ID, bytes.NewReader(stalePayload))
+		req.Header.Set("X-Kynotes-Key-Generation", fmt.Sprint(u.generation))
+		req.Header.Set("X-Kynotes-Base-Version", "1")
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		for _, cookie := range u.hc.Jar.Cookies(req.URL) {
+			if cookie.Name == "csrf_token" {
+				req.Header.Set("X-CSRF-Token", cookie.Value)
+			}
+		}
+		resp, err := u.hc.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		putDone2 <- resp
+	}()
+
+	select {
+	case <-paused2:
+	case <-time.After(10 * time.Second):
+		t.Fatal("second save never reached post-Finalize pause")
+	}
+
+	clockNanos.Store(time.Unix(0, clockNanos.Load()).Add(fastPathClaimWindow + time.Minute).UnixNano())
+	onAfterObjectFinalize.Store(nil)
+	close(resume2)
+
+	resp2 := <-putDone2
+	raw2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode == http.StatusOK {
+		t.Fatalf("stalled fast-path save past claim window unexpectedly succeeded: %s", raw2)
+	}
+	var staleRowCount int
+	if err := u.db.QueryRow(`SELECT count(*) FROM blobs WHERE org_id=? AND digest=?`, storage.DefaultOrgID, staleDigest).Scan(&staleRowCount); err != nil {
+		t.Fatal(err)
+	}
+	if staleRowCount != 0 {
+		t.Fatalf("stalled fast-path save inserted blobs row count=%d, want 0", staleRowCount)
+	}
+}
+
+func TestLocalPublishToClaimSurvivesConcurrentGC(t *testing.T) {
+	if storage.OnPostgresTest() {
+		t.Skip("SQLite single-mode RunGC path")
+	}
+	u := newUploadClient(t)
+	res := u.do(t, "POST", "/api/v1/containers/"+u.container+"/objects", []byte(`{"kind":"note"}`), true)
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&obj); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	payload := []byte("sqlite-publish-to-claim-survives-gc")
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	var pauseOnce sync.Once
+	hook := func() {
+		pauseOnce.Do(func() {
+			close(paused)
+			<-resume
+		})
+	}
+	onAfterObjectFinalize.Store(&hook)
+	t.Cleanup(func() { onAfterObjectFinalize.Store(nil) })
+
+	putDone := make(chan *http.Response, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, u.url+"/api/v1/objects/"+obj.ID, bytes.NewReader(payload))
+		req.Header.Set("X-Kynotes-Key-Generation", fmt.Sprint(u.generation))
+		req.Header.Set("X-Kynotes-Base-Version", "0")
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		for _, cookie := range u.hc.Jar.Cookies(req.URL) {
+			if cookie.Name == "csrf_token" {
+				req.Header.Set("X-CSRF-Token", cookie.Value)
+			}
+		}
+		resp, err := u.hc.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		putDone <- resp
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("save never reached post-Finalize pause")
+	}
+
+	if _, ok, err := u.blobs.Stat(digest); err != nil || !ok {
+		close(resume)
+		t.Fatalf("finalized local blob missing before GC: ok=%v err=%v", ok, err)
+	}
+	if _, err := storage.RunGC(u.db, u.blobs, time.Now().UTC().Add(2*time.Hour), time.Hour, true); err != nil {
+		close(resume)
+		t.Fatalf("RunGC failed: %v", err)
+	}
+	if _, ok, err := u.blobs.Stat(digest); err != nil || !ok {
+		close(resume)
+		t.Fatalf("finalized local blob deleted by RunGC before claimBlob: ok=%v err=%v", ok, err)
+	}
+
+	onAfterObjectFinalize.Store(nil)
+	close(resume)
+	resp := <-putDone
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resumed local save failed: %d %s", resp.StatusCode, raw)
+	}
+	var count int
+	if err := u.db.QueryRow(`SELECT count(*) FROM blobs WHERE digest=?`, digest).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("blobs row count=%d err=%v, want 1/nil", count, err)
+	}
+	getResp := u.do(t, http.MethodGet, "/api/v1/objects/"+obj.ID, nil, false)
+	gotBody, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, payload) {
+		t.Fatalf("GET saved local object = %d %q, want 200 %q", getResp.StatusCode, gotBody, payload)
 	}
 }

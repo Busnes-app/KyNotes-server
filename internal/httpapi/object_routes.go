@@ -18,8 +18,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// onAfterObjectFinalize is an optional test hook invoked right after tmp.Finalize succeeds
+// and before blobBegin/claimBlob commits the blobs row.
+var onAfterObjectFinalize atomic.Pointer[func()]
 
 func commitReceipt(objectID, digest string, version, bytes, generation, baseVersion, changeSeq int64) string {
 	h := sha256.New()
@@ -372,6 +377,9 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			}
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
+		}
+		if hook := onAfterObjectFinalize.Load(); hook != nil {
+			(*hook)()
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		tx, e := blobBegin(r, db, blobs)

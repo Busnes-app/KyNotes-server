@@ -135,7 +135,7 @@ func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now 
 	if err != nil {
 		return deleted, true, errors.Join(errs, err)
 	}
-	mark, cutoff, orphans := now.UTC().Format(time.RFC3339), time.Unix(dbNow, 0).Add(-orphanAge), 0
+	mark, cutoff, orphans := now.UTC().Format(time.RFC3339), time.Unix(dbNow, 0).Add(-OrphanAge), 0
 	for i, org := range orgs {
 		if i > 0 && !until.IsZero() && time.Now().After(until) {
 			return deleted, true, errs
@@ -231,9 +231,10 @@ func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark st
 	return sweepOrgOrphans(ctx, db, stores, org, cutoff, budget)
 }
 
-// orphanAge is how old, by the provider's clock, an object no row claims must be before the
-// sweep deletes it (spec: an hour). It exceeds LatePutWindow, so no admitted PUT is in flight.
-const orphanAge = time.Hour
+// OrphanAge is how old, by the provider's clock, an object no row claims must be before the
+// sweep deletes it (spec: an hour). It exceeds both LatePutWindow and the unlocked fast-path
+// publish-to-claim window (plus MaxProviderSkew), so no admitted PUT or pending claim is swept.
+const OrphanAge = time.Hour
 
 // SweepOrphanObjects deletes serving orgs' objects that no row claims, at most objectGCBatch:
 // see sweepOrgOrphans. The elected worker runs it org by org inside RunObjectGCSlice.
@@ -248,7 +249,7 @@ func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (i
 	}
 	deleted := 0
 	for _, org := range orgs {
-		n, _, err := sweepOrgOrphans(ctx, db, stores, org, time.Unix(now, 0).Add(-orphanAge), objectGCBatch-deleted)
+		n, _, err := sweepOrgOrphans(ctx, db, stores, org, time.Unix(now, 0).Add(-OrphanAge), objectGCBatch-deleted)
 		if deleted += n; err != nil || deleted >= objectGCBatch {
 			return deleted, err
 		}
