@@ -21,10 +21,6 @@ import (
 	"time"
 )
 
-// smallObjectPreQuotaSkipBytes is the body size threshold below which PUT /api/v1/objects/{id}
-// skips the redundant pre-Finalize quota scan and relies on the authoritative in-transaction check.
-const smallObjectPreQuotaSkipBytes = 1 << 20 // 1 MiB
-
 func commitReceipt(objectID, digest string, version, bytes, generation, baseVersion, changeSeq int64) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte("kynotes-commit-receipt-v1\x00"))
@@ -347,9 +343,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			return
 		}
 		// A body refused for quota, or for a page deleted while it streamed, never becomes a blob file:
-		// checked before Finalize for large bodies, outside the write lock, and always checked
-		// authoritatively inside the commit transaction below (small bodies skip the redundant
-		// pre-Finalize scan; refused local saves drop their file via dropUnclaimed).
+		// checked before Finalize, outside the write lock, and again inside the transaction below.
 		var stillLive int
 		if e = db.QueryRow(`SELECT COUNT(*) FROM objects WHERE id=? AND deleted_at=''`, oid).Scan(&stillLive); e != nil || stillLive == 0 {
 			_ = tmp.Abort()
@@ -360,16 +354,14 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			}
 			return
 		}
-		if tmp.Size() > smallObjectPreQuotaSkipBytes {
-			if over, err := quotaExceeded(db, db, limits, cid, "", tmp.Size()); err != nil || over {
-				_ = tmp.Abort()
-				if err != nil {
-					WriteError(w, r, 500, "internal", "internal server error")
-				} else {
-					WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
-				}
-				return
+		if over, err := quotaExceeded(db, db, limits, cid, "", tmp.Size()); err != nil || over {
+			_ = tmp.Abort()
+			if err != nil {
+				WriteError(w, r, 500, "internal", "internal server error")
+			} else {
+				WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
 			}
+			return
 		}
 		digest, size, e := tmp.Finalize("")
 		if e != nil {

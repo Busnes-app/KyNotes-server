@@ -542,3 +542,145 @@ func TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put(t *testing.T) {
 		t.Fatalf("duplicate ciphertext save failed: %d %s", resp2.StatusCode, raw2)
 	}
 }
+
+func TestReplicaSmallObjectOverQuotaWritesNoRemoteBlob(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("set KYNOTES_TEST_DATABASE_URL")
+	}
+	u := newUploadClient(t)
+	toMultiMode(t, u.db, "org_staff")
+	if _, err := u.db.Exec(`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at,seq) VALUES(?,100000000,'2099-01-01T00:00:00Z',1)`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	objects := map[string][]byte{}
+	var putCount atomic.Int32
+	s3server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+		switch r.Method {
+		case "HEAD":
+			mu.Lock()
+			raw, ok := objects[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprint(len(raw)))
+		case "GET":
+			mu.Lock()
+			raw, ok := objects[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprint(len(raw)))
+			_, _ = w.Write(raw)
+		case "PUT":
+			putCount.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			objects[key] = body
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag"`)
+		default:
+			w.WriteHeader(400)
+		}
+	}))
+	defer s3server.Close()
+
+	client, err := shareds3.New(shareds3.Config{Endpoint: s3server.URL, Bucket: "bucket", AccessKey: "test", SecretKey: "test", HTTP: s3server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	stores := storage.ObjectStores(func(_ context.Context, org string) (*blobstore.Objects, error) {
+		return blobstore.NewObjects(client, "kynotes", "local", org, scratch, 1024)
+	})
+	cfg := config.Defaults()
+	cfg.Server.DevInsecureCookies = true
+	cfg.DataDir = scratch
+	handler := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, u.db, cfg, stores, DatabaseRequestSlots(2))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	u.url = srv.URL
+
+	res := u.do(t, "POST", "/api/v1/containers/"+u.container+"/objects", []byte(`{"kind":"note"}`), true)
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&obj); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	saveSmall := func(body []byte) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPut, u.url+"/api/v1/objects/"+obj.ID, bytes.NewReader(body))
+		req.Header.Set("X-Kynotes-Key-Generation", fmt.Sprint(u.generation))
+		req.Header.Set("X-Kynotes-Base-Version", "0")
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		for _, cookie := range u.hc.Jar.Cookies(req.URL) {
+			if cookie.Name == "csrf_token" {
+				req.Header.Set("X-CSRF-Token", cookie.Value)
+			}
+		}
+		resp, err := u.hc.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, string(raw)
+	}
+
+	// 1) Exhaust user quota below the small (<= 1 MiB) payload size; no remote blob may be written.
+	if _, err := u.db.Exec(`UPDATE users SET quota_bytes=16 WHERE id=(SELECT owner_user_id FROM containers WHERE id=?)`, u.container); err != nil {
+		t.Fatal(err)
+	}
+	code, body := saveSmall([]byte("small-distinct-note-exceeding-user-quota-limit"))
+	if code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "quota_exceeded") {
+		t.Fatalf("over-user-quota small save = %d %s, want 413 quota_exceeded", code, body)
+	}
+	mu.Lock()
+	storedCount := len(objects)
+	mu.Unlock()
+	if putCount.Load() != 0 || storedCount != 0 {
+		t.Fatalf("over-user-quota small save wrote remote blob: puts=%d stored=%d, want 0/0", putCount.Load(), storedCount)
+	}
+
+	// 2) Exhaust org pool ceiling below the small payload size; still zero remote blobs written.
+	if _, err := u.db.Exec(`UPDATE users SET quota_bytes=0 WHERE id=(SELECT owner_user_id FROM containers WHERE id=?)`, u.container); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.db.Exec(`UPDATE org_pool SET ceiling_bytes=16 WHERE org_id=?`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	code, body = saveSmall([]byte("small-distinct-note-exceeding-org-pool-ceiling"))
+	if code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "quota_exceeded") {
+		t.Fatalf("over-pool-quota small save = %d %s, want 413 quota_exceeded", code, body)
+	}
+	mu.Lock()
+	storedCount = len(objects)
+	mu.Unlock()
+	if putCount.Load() != 0 || storedCount != 0 {
+		t.Fatalf("over-pool-quota small save wrote remote blob: puts=%d stored=%d, want 0/0", putCount.Load(), storedCount)
+	}
+
+	// 3) Restoring quota headroom allows the small save to write its remote blob and succeed.
+	if _, err := u.db.Exec(`UPDATE org_pool SET ceiling_bytes=100000000 WHERE org_id=?`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	code, body = saveSmall([]byte("small-distinct-note-within-quota-headroom"))
+	if code != http.StatusOK {
+		t.Fatalf("within-quota small save = %d %s, want 200", code, body)
+	}
+	mu.Lock()
+	storedCount = len(objects)
+	mu.Unlock()
+	if putCount.Load() != 1 || storedCount != 1 {
+		t.Fatalf("within-quota small save S3 state: puts=%d stored=%d, want 1/1", putCount.Load(), storedCount)
+	}
+}
