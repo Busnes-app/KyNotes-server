@@ -53,7 +53,9 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
   write plain delete markers, never a `versionId`; the bucket lifecycle expires noncurrent
   versions, and a prefix is done when a listing shows nothing current. Marker erasure hides the
   object from normal reads, but anyone holding the bucket's admin key can still read its earlier
-  versions until the lifecycle rule expires them. No scheduled version pruning. `Stored` feeds
+  versions until the lifecycle rule expires them. The hosted KyNotes key has no version-read
+  action, so it cannot; no hosted runtime path lists or reads versions (only
+  `QualifyProvider` does, run with the admin key). No scheduled version pruning. `Stored` feeds
   storage's orphan sweep, which deletes only with
   provider age proof (zero `LastModified` never deletes); store-ID creation still requires the
   shared client's create-exclusive operation.
@@ -86,7 +88,8 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
   the real shared client on PostgreSQL. `TestLatePutAfterPurgeIsErasedBeforeTheOrgIsMarkedPurged`
   and `TestOrphanSweepDeletesOnlyOldUnclaimedObjects` prove the late-PUT fence.
 - `TestMarkerErasure*` (versioned fixture refusing version deletes) and, in CI `object-store`,
-  `TestMarkerErasureHostedPolicy` (MinIO with the hosted app policy) pin marker erasure.
+  `TestMarkerErasureHostedPolicy` (MinIO with the hosted app policy) pin marker erasure; the
+  latter also checks that after a purge only the admin key can list or read the earlier versions.
 - `TestObjects*`/`TestObjectParts*` use the actual shared client and a local verified TLS fixture.
 - PostgreSQL CI runs `TestReplicaStoreIdentity*` against isolated schemas.
 - `go test -tags kye2e ./e2e` with a PostgreSQL URL: `TestTwoCellsShareABucket` (D13).

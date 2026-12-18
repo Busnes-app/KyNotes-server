@@ -537,7 +537,8 @@ below is kept for the record of the design; read every multi-mode `volume` case 
   elsewhere; the hosted build refuses `versions`. Under `markers` a purge's prefix step is done
   once a listing of the prefix shows no current object. Marker erasure hides the object from
   normal reads, but anyone holding the bucket's admin key can still read its earlier versions
-  until the lifecycle rule expires them.
+  until the lifecycle rule expires them. The hosted per-app key has no version-read action
+  (`s3:GetObjectVersion`, `s3:ListBucketVersions`), so it cannot read them.
 - `volume`, the launch fallback. `KYNOTES_BLOB_DIR` is a directory every replica mounts (a
   shared filesystem). Layout is `orgs/<org_id>/blobs/aa/bb/<digest>` and
   `orgs/<org_id>/uploads/<id>/<n>`, the same keys as `object` (N8), so `ListDigests` and the

@@ -3,7 +3,10 @@ package blobstore_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
@@ -18,8 +21,8 @@ import (
 
 // TestMarkerErasureHostedPolicy runs marker erasure against a disposable versioned store whose
 // app key has the hosted policy (.github/ci/hosted-app-policy.json mirrors ky-kubernetes
-// cell/backup/policies/app.json: s3:DeleteObjectVersion denied). The admin key reads versions and
-// stands in for the bucket lifecycle. CI object-store and Major use MinIO.
+// cell/backup/policies/app.json: s3:DeleteObjectVersion denied, no version reads). The admin key
+// reads versions and stands in for the bucket lifecycle. CI object-store and Major use MinIO.
 func TestMarkerErasureHostedPolicy(t *testing.T) {
 	endpoint := os.Getenv("KY_TEST_S3_HOSTED_ENDPOINT")
 	if endpoint == "" {
@@ -83,7 +86,8 @@ func TestMarkerErasureHostedPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	key, _ := blobstore.BlobKey("kynotes", "us-east-2", org, d)
-	// The policy holds: version-delete mode cannot erase under the app key.
+	// The policy holds: version-delete mode cannot erase under the app key, which may neither list
+	// nor delete versions.
 	if err := plain.Delete(ctx, d); err == nil {
 		t.Fatal("the app key deleted a version: the fixture lacks the hosted deny")
 	}
@@ -118,5 +122,51 @@ func TestMarkerErasureHostedPolicy(t *testing.T) {
 	}
 	if data, current := versions(prefix); data != 4 || current != 0 {
 		t.Fatalf("after Purge: data=%d current=%d, want 4 left for the lifecycle and 0 readable", data, current)
+	}
+	// Until the lifecycle expires them, the earlier versions are readable with the admin key only.
+	page, err := admin.ListObjectVersions(ctx, key, shareds3.VersionCursor{})
+	if err != nil {
+		t.Fatal("admin key ListObjectVersions:", err)
+	}
+	var noncurrent string
+	for _, v := range page.Objects {
+		if v.Key == key && !v.DeleteMarker && !v.IsLatest && v.VersionID != "" {
+			noncurrent = v.VersionID
+			break
+		}
+	}
+	if noncurrent == "" {
+		t.Fatal("the admin key lists no noncurrent version of the purged blob")
+	}
+	rc, _, err := admin.Get(ctx, key, noncurrent)
+	if err != nil {
+		t.Fatal("admin key GetObject by versionId:", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("admin key read of the noncurrent version: err=%v, %d bytes", err, len(got))
+	}
+	denied := func(err error) bool {
+		var e *shareds3.Error
+		return errors.As(err, &e) && e.StatusCode == http.StatusForbidden
+	}
+	if _, err := app.ListObjectVersions(ctx, prefix, shareds3.VersionCursor{}); !denied(err) {
+		t.Fatalf("app key ListObjectVersions after Purge: %v, want AccessDenied", err)
+	}
+	if rc, _, err := app.Get(ctx, key, noncurrent); !denied(err) {
+		if err == nil {
+			_ = rc.Close()
+		}
+		t.Fatalf("app key GetObject by versionId after Purge: %v, want AccessDenied", err)
+	}
+	if rc, _, err := app.Get(ctx, key, ""); !errors.Is(err, shareds3.ErrNotFound) {
+		if err == nil {
+			_ = rc.Close()
+		}
+		t.Fatalf("app key GetObject after Purge: %v, want not found", err)
+	}
+	if _, err := app.Delete(ctx, key, noncurrent); !denied(err) {
+		t.Fatalf("app key DeleteObject by versionId: %v, want AccessDenied", err)
 	}
 }
