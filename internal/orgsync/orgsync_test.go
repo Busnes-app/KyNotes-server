@@ -3,6 +3,8 @@ package orgsync
 import (
 	"context"
 	"errors"
+	"net/url"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -350,5 +352,79 @@ func TestPollRefusesStaffOrgDeletion(t *testing.T) {
 	}
 	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.staff_delete_refused' AND object_id='org_staff' AND outcome='denied' AND org_id IS NULL`); n != 2 {
 		t.Fatalf("stale staff refusal audits=%d, want 2", n)
+	}
+}
+
+func TestPollNoopSkipsGlobalWriterLock(t *testing.T) {
+	s := open(t)
+	p := New(s.DB(), func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		return nil, since, nil
+	})
+	if err := p.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := s.DB().QueryRow(`SELECT count(*) FROM server_settings WHERE key=?`, cursorKey).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("no-op poll wrote cursor row: count=%d err=%v", rows, err)
+	}
+	if !storage.OnPostgresTest() {
+		return
+	}
+	var schema string
+	if err := s.DB().QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(os.Getenv("KYNOTES_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	other, err := storage.OpenPostgres(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	// Hold the global exclusive writer lock on s while other runs a no-op poll and cursor-only advance.
+	tx, err := s.DB().BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	noop := New(other.DB(), func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		return nil, since, nil
+	})
+	if err := noop.Poll(ctx); err != nil {
+		t.Fatalf("no-op poll blocked on global writer lock: %v", err)
+	}
+	cursorOnly := New(other.DB(), func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		return nil, since + 5, nil
+	})
+	if err := cursorOnly.Poll(ctx); err != nil {
+		t.Fatalf("cursor-only poll blocked on global writer lock: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Changing org_b must not wait on an unrelated OrgWrite lock held by org_a.
+	orgTx, err := s.DB().BeginTx(storage.OrgWrite(context.Background(), "org_a"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer orgTx.Rollback()
+	changeB := New(other.DB(), func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		return []suitedir.Org{{ID: "org_b", Status: "active", Revision: since + 1, HomeRegion: "eu", Enabled: true}}, since + 1, nil
+	})
+	if err := changeB.Poll(ctx); err != nil {
+		t.Fatalf("org_b poll blocked on org_a lock: %v", err)
+	}
+	if got := orgState(t, s, "org_b"); got != "active/eu/on/6" {
+		t.Fatalf("org_b state=%s, want active/eu/on/6", got)
 	}
 }

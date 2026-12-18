@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -105,11 +106,52 @@ func SetServedCells(ctx context.Context, db *sql.DB, cells []string) error {
 	return tx.Commit()
 }
 
+// boundTenancy caches the immutable startup tenancy for PostgreSQL handles opened through
+// OpenPostgresReplica (where tenancy_mode, staff_org_id and region are verified and fixed for the
+// lifetime of the process). Test handles opened through storage.Open stay uncached so tests that
+// mutate server_settings observe their writes immediately.
+var boundTenancy sync.Map // *sql.DB -> Tenancy
+
+func registerBoundTenancy(db *sql.DB, t Tenancy) {
+	if db != nil {
+		boundTenancy.Store(db, t)
+	}
+}
+
+func clearBoundTenancy(db *sql.DB) {
+	if db != nil {
+		boundTenancy.Delete(db)
+	}
+}
+
+func cachedTenancy(db *sql.DB) (Tenancy, bool) {
+	if db == nil {
+		return Tenancy{}, false
+	}
+	v, ok := boundTenancy.Load(db)
+	if !ok {
+		return Tenancy{}, false
+	}
+	return v.(Tenancy), true
+}
+
+func tenancyOfWithDB(db *sql.DB, q rowQuerier) (Tenancy, error) {
+	if t, ok := cachedTenancy(db); ok {
+		return t, nil
+	}
+	return TenancyOf(q)
+}
+
 // TenancyOf reads the recorded mode, staff org and region; a database without the record is
 // single-tenant.
 func TenancyOf(q interface {
 	QueryRow(string, ...any) *sql.Row
 }) (Tenancy, error) {
+	if db, ok := q.(*sql.DB); ok {
+		if t, hit := cachedTenancy(db); hit {
+			return t, nil
+		}
+	}
 	var t Tenancy
 	err := q.QueryRow(tenancyQuery).Scan(&t.Mode, &t.StaffOrg, &t.Region)
 	return t, err
@@ -141,6 +183,11 @@ const tenancyQuery = `SELECT COALESCE(MAX(CASE WHEN key='tenancy_mode' THEN valu
 func TenancyOfContext(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }) (Tenancy, error) {
+	if db, ok := q.(*sql.DB); ok {
+		if t, hit := cachedTenancy(db); hit {
+			return t, nil
+		}
+	}
 	var t Tenancy
 	err := q.QueryRowContext(ctx, tenancyQuery).Scan(&t.Mode, &t.StaffOrg, &t.Region)
 	return t, err

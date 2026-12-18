@@ -17,6 +17,9 @@ func SharedMode(db *sql.DB) (bool, error) {
 	if db == nil || !IsPostgres(db) {
 		return false, nil
 	}
+	if t, ok := cachedTenancy(db); ok {
+		return t.Multi(), nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var mode string
@@ -132,15 +135,119 @@ func ReleaseLockout(ctx context.Context, db *sql.DB, namespace, key, generation 
 	return tx.Commit()
 }
 
+const sharedStateSweepBatch = 1000
+
 func SweepSharedState(ctx context.Context, db *sql.DB) error {
-	for _, q := range []string{
-		`DELETE FROM replica_logins WHERE expires_at<=extract(epoch FROM clock_timestamp())`,
-		`DELETE FROM replica_rates WHERE tat_us<=extract(epoch FROM clock_timestamp())*1000000`,
-		`DELETE FROM replica_presence WHERE expires_at<=extract(epoch FROM clock_timestamp())`,
-		`DELETE FROM replica_lockouts WHERE locked_until>0 AND locked_until<=extract(epoch FROM clock_timestamp())`,
-	} {
-		if _, err := db.ExecContext(ctx, q); err != nil {
+	atomicCtx := AtomicWrite(ctx)
+	var nowUS, nowSec int64
+	if IsPostgres(db) {
+		if err := db.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint`).Scan(&nowUS); err != nil {
 			return err
+		}
+		nowSec = nowUS / 1_000_000
+	} else {
+		now := time.Now().UTC()
+		nowUS = now.UnixMicro()
+		nowSec = now.Unix()
+	}
+	type sweepStmt struct {
+		q      string
+		cutoff int64
+	}
+	var stmts []sweepStmt
+	if IsPostgres(db) {
+		stmts = []sweepStmt{
+			{
+				q: `WITH doomed AS (
+	SELECT state_hash FROM replica_logins
+	WHERE expires_at<=?1
+	LIMIT ?2
+	FOR UPDATE SKIP LOCKED
+)
+DELETE FROM replica_logins l
+USING doomed d
+WHERE l.state_hash=d.state_hash AND l.expires_at<=?1`,
+				cutoff: nowSec,
+			},
+			{
+				q: `WITH doomed AS (
+	SELECT key_hash FROM replica_rates
+	WHERE tat_us<=?1
+	LIMIT ?2
+	FOR UPDATE SKIP LOCKED
+)
+DELETE FROM replica_rates r
+USING doomed d
+WHERE r.key_hash=d.key_hash AND r.tat_us<=?1`,
+				cutoff: nowUS,
+			},
+			{
+				q: `WITH doomed AS (
+	SELECT user_id,container_id FROM replica_presence
+	WHERE expires_at<=?1
+	LIMIT ?2
+	FOR UPDATE SKIP LOCKED
+)
+DELETE FROM replica_presence p
+USING doomed d
+WHERE p.user_id=d.user_id AND p.container_id=d.container_id AND p.expires_at<=?1`,
+				cutoff: nowSec,
+			},
+			{
+				q: `WITH doomed AS (
+	SELECT namespace,key_hash FROM replica_lockouts
+	WHERE locked_until>0 AND locked_until<=?1
+	LIMIT ?2
+	FOR UPDATE SKIP LOCKED
+)
+DELETE FROM replica_lockouts l
+USING doomed d
+WHERE l.namespace=d.namespace AND l.key_hash=d.key_hash AND l.locked_until>0 AND l.locked_until<=?1`,
+				cutoff: nowSec,
+			},
+			{
+				q: `WITH doomed AS (
+	SELECT org_id,digest,lease_id FROM replica_blob_publishes
+	WHERE expires_at<=?1
+	LIMIT ?2
+	FOR UPDATE SKIP LOCKED
+)
+DELETE FROM replica_blob_publishes p
+USING doomed d
+WHERE p.org_id=d.org_id AND p.digest=d.digest AND p.lease_id=d.lease_id AND p.expires_at<=?1`,
+				cutoff: nowSec,
+			},
+		}
+	} else {
+		stmts = []sweepStmt{
+			{
+				q:      `DELETE FROM replica_logins WHERE state_hash IN (SELECT state_hash FROM replica_logins WHERE expires_at<=?1 LIMIT ?2) AND expires_at<=?1`,
+				cutoff: nowSec,
+			},
+			{
+				q:      `DELETE FROM replica_rates WHERE key_hash IN (SELECT key_hash FROM replica_rates WHERE tat_us<=?1 LIMIT ?2) AND tat_us<=?1`,
+				cutoff: nowUS,
+			},
+			{
+				q:      `DELETE FROM replica_presence WHERE (user_id,container_id) IN (SELECT user_id,container_id FROM replica_presence WHERE expires_at<=?1 LIMIT ?2) AND expires_at<=?1`,
+				cutoff: nowSec,
+			},
+			{
+				q:      `DELETE FROM replica_lockouts WHERE (namespace,key_hash) IN (SELECT namespace,key_hash FROM replica_lockouts WHERE locked_until>0 AND locked_until<=?1 LIMIT ?2) AND locked_until>0 AND locked_until<=?1`,
+				cutoff: nowSec,
+			},
+		}
+	}
+	for _, s := range stmts {
+		for {
+			res, err := db.ExecContext(atomicCtx, s.q, s.cutoff, sharedStateSweepBatch)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil || n < sharedStateSweepBatch {
+				break
+			}
 		}
 	}
 	return nil

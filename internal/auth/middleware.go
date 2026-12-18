@@ -35,7 +35,7 @@ const (
 // Only the account's own routes use it: session, logout, password change and step-up.
 func RequireAccount(db *sql.DB, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, err := ResolveSession(db, r, time.Now().UTC())
+		s, ctx, err := ResolveSessionCached(db, r, time.Now().UTC())
 		if err != nil {
 			unauthenticated(w)
 			return
@@ -43,7 +43,7 @@ func RequireAccount(db *sql.DB, next http.Handler) http.Handler {
 		if refuseExportOnly(w, r, s) {
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, s)))
+		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionKey{}, s)))
 	})
 }
 
@@ -132,7 +132,9 @@ func RequireAdmin(db *sql.DB, next http.Handler) http.Handler {
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
-		checked.ServeHTTP(w, r)
+		// Always re-query the session after reading the request body so an administrator
+		// disabled while their body was arriving is refused as of the last byte.
+		checked.ServeHTTP(w, r.WithContext(WithoutCachedSession(r.Context())))
 	})
 }
 
@@ -247,11 +249,11 @@ func RequireEither(db *sql.DB, next http.Handler) http.Handler {
 				return
 			}
 		}
-		if s, e := ResolveSession(db, r, time.Now().UTC()); e == nil {
+		if s, ctx, e := ResolveSessionCached(db, r, time.Now().UTC()); e == nil {
 			if refuseExportOnly(w, r, s) || refuseSession(w, s, KindEveryday) {
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, s)))
+			next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionKey{}, s)))
 			return
 		}
 		unauthenticated(w)

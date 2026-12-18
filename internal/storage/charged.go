@@ -63,7 +63,16 @@ func OrgChargedBytesAt(db *sql.DB, q rowQuerier, org, skip string, at time.Time)
 // plus n are at most its grant's ceiling and the grant has not expired. No grant refuses growth.
 // Single mode, and a write that adds nothing, always pass.
 func PoolRefuses(db *sql.DB, q rowQuerier, org, skip string, n int64) (bool, error) {
-	tenancy, err := TenancyOf(q)
+	return poolRefuses(db, q, org, skip, n, -1)
+}
+
+// PoolRefusesWithUsage is PoolRefuses when the caller already computed OrgChargedBytes(db, q, org, skip).
+func PoolRefusesWithUsage(db *sql.DB, q rowQuerier, org, skip string, n, used int64) (bool, error) {
+	return poolRefuses(db, q, org, skip, n, used)
+}
+
+func poolRefuses(db *sql.DB, q rowQuerier, org, skip string, n, used int64) (bool, error) {
+	tenancy, err := tenancyOfWithDB(db, q)
 	if err != nil || !tenancy.Multi() || n <= 0 {
 		return false, err
 	}
@@ -90,6 +99,11 @@ func PoolRefuses(db *sql.DB, q rowQuerier, org, skip string, n int64) (bool, err
 	if until, perr := time.Parse(time.RFC3339Nano, expires); perr != nil || !time.Now().Before(until) {
 		return true, nil
 	}
-	used, err := OrgChargedBytes(db, q, org, skip)
-	return n > ceiling || used > ceiling-n, err
+	if used < 0 {
+		used, err = OrgChargedBytes(db, q, org, skip)
+		if err != nil {
+			return false, err
+		}
+	}
+	return n > ceiling || used > ceiling-n, nil
 }

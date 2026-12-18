@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Translate rewrites one SQLite-dialect statement (or script) for Postgres. It knows
@@ -32,29 +34,86 @@ func Translate(q string) string {
 	return out
 }
 
+const (
+	translateCacheLimit   = 4096
+	translateCacheMaxSize = 16 << 10
+)
+
+type translateKey struct {
+	q        string
+	renumber bool
+}
+
+type translateEntry struct {
+	out      string
+	keep     []int
+	identity bool // true when keep == [0, 1, ..., len(keep)-1]
+}
+
+type translateCacheState struct {
+	m     sync.Map
+	count atomic.Int64
+}
+
+var translateCache atomic.Pointer[translateCacheState]
+
+func init() {
+	translateCache.Store(&translateCacheState{})
+}
+
 // TranslateArgs is Translate for a statement bound to nargs arguments. SQLite lets a
 // statement leave arguments unused (code passes one list to several statements, each taking
 // what it needs: ?1 and ?3 but not ?2); PostgreSQL refuses both an unused argument and a
 // placeholder it cannot type. So the placeholders used are renumbered $1..$k in order, and
 // keep lists the 0-based arguments to pass, in that order. With nargs<0 numbers stay as
-// written and keep is nil.
+// written and keep is nil. Callers must not mutate the returned keep slice.
 func TranslateArgs(q string, nargs int) (string, []int) {
+	e := translateArgsCached(q, nargs >= 0)
+	return e.out, e.keep
+}
+
+func translateArgsCached(q string, renumber bool) translateEntry {
+	key := translateKey{q: q, renumber: renumber}
+	state := translateCache.Load()
+	if v, ok := state.m.Load(key); ok {
+		return v.(translateEntry)
+	}
+	entry := computeTranslateArgs(q, renumber)
+	if len(q) <= translateCacheMaxSize {
+		if _, loaded := state.m.LoadOrStore(key, entry); !loaded {
+			if state.count.Add(1) > translateCacheLimit {
+				translateCache.CompareAndSwap(state, &translateCacheState{})
+			}
+		}
+	}
+	return entry
+}
+
+func computeTranslateArgs(q string, renumber bool) translateEntry {
 	out, used := translate(q)
-	if nargs < 0 {
-		return placeholders.ReplaceAllString(out, "$$$1"), nil
+	if !renumber {
+		return translateEntry{out: placeholders.ReplaceAllString(out, "$$$1")}
 	}
 	nums := make([]int, 0, len(used))
 	for k := range used {
 		nums = append(nums, k)
 	}
 	sort.Ints(nums)
-	renumber := map[string]string{}
+	renum := make(map[string]string, len(nums))
 	keep := make([]int, len(nums))
+	identity := true
 	for i, k := range nums {
-		renumber[strconv.Itoa(k)] = "$" + strconv.Itoa(i+1)
+		renum[strconv.Itoa(k)] = "$" + strconv.Itoa(i+1)
 		keep[i] = k - 1
+		if k-1 != i {
+			identity = false
+		}
 	}
-	return placeholders.ReplaceAllStringFunc(out, func(m string) string { return renumber[m[1:len(m)-1]] }), keep
+	return translateEntry{
+		out:      placeholders.ReplaceAllStringFunc(out, func(m string) string { return renum[m[1:len(m)-1]] }),
+		keep:     keep,
+		identity: identity,
+	}
 }
 
 // placeholders marks the numbers translate writes; NUL never occurs in SQL text.

@@ -11,9 +11,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
+	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
 )
@@ -22,8 +24,11 @@ import (
 type DatabaseRequestSlots int
 
 const (
-	databaseAdmissionWait     = 250 * time.Millisecond
+	databaseAdmissionWait     = 650 * time.Millisecond
 	minDatabaseRequestSlots   = 2
+	maxPerUserBlobTransfers   = 4
+	defaultBlobTransferSlots  = 64
+	maxReplicaBlobTransfers   = 128
 	anonymousBodyTimeout      = 5 * time.Second
 	verifiedBodyIdleTimeout   = 5 * time.Second
 	verifiedBodyProgressBytes = 16 << 10
@@ -36,23 +41,33 @@ type databaseAdmission struct {
 }
 
 func newDatabaseAdmission(n int) databaseAdmission {
-	return databaseAdmission{make(chan struct{}, n), make(chan struct{}, n)}
+	return newDatabaseAdmissionWithWait(n, n)
 }
 
-func (a databaseAdmission) admit(ctx context.Context) bool {
+func newDatabaseAdmissionWithWait(active, waiting int) databaseAdmission {
+	return databaseAdmission{make(chan struct{}, active), make(chan struct{}, max(1, waiting))}
+}
+
+// onAdmissionWait is an optional test hook invoked when a request enters the admission wait queue.
+var onAdmissionWait atomic.Pointer[func()]
+
+func (a databaseAdmission) admitWithWait(ctx context.Context) (admitted, waited bool) {
 	if ctx.Err() != nil {
-		return false
+		return false, false
 	}
 	select {
 	case a.active <- struct{}{}:
-		return true
+		return true, false
 	default:
 	}
 	select {
 	case a.waiting <- struct{}{}:
 		defer func() { <-a.waiting }()
 	default:
-		return false
+		return false, true
+	}
+	if fn := onAdmissionWait.Load(); fn != nil && *fn != nil {
+		(*fn)()
 	}
 	wait, cancel := context.WithTimeout(ctx, databaseAdmissionWait)
 	defer cancel()
@@ -60,12 +75,17 @@ func (a databaseAdmission) admit(ctx context.Context) bool {
 	case a.active <- struct{}{}:
 		if wait.Err() != nil {
 			<-a.active
-			return false
+			return false, true
 		}
-		return true
+		return true, true
 	case <-wait.Done():
-		return false
+		return false, true
 	}
+}
+
+func (a databaseAdmission) admit(ctx context.Context) bool {
+	ok, _ := a.admitWithWait(ctx)
+	return ok
 }
 
 func (a databaseAdmission) release() { <-a.active }
@@ -115,19 +135,25 @@ func (p *userAdmissionPool) drop(userID string, s *userSlot) {
 	p.mu.Unlock()
 }
 
-func (p *userAdmissionPool) admit(ctx context.Context, userID string) (func(), bool) {
+func (p *userAdmissionPool) admitWithWait(ctx context.Context, userID string) (release func(), admitted, waited bool) {
 	if p == nil || userID == "" {
-		return func() {}, true
+		return func() {}, true, false
 	}
 	s := p.acquire(userID)
-	if !s.lane.admit(ctx) {
+	ok, w := s.lane.admitWithWait(ctx)
+	if !ok {
 		p.drop(userID, s)
-		return nil, false
+		return nil, false, w
 	}
 	return sync.OnceFunc(func() {
 		s.lane.release()
 		p.drop(userID, s)
-	}), true
+	}), true, w
+}
+
+func (p *userAdmissionPool) admit(ctx context.Context, userID string) (func(), bool) {
+	rel, ok, _ := p.admitWithWait(ctx, userID)
+	return rel, ok
 }
 
 func (p *userAdmissionPool) tryAdmit(userID string) (func(), bool) {
@@ -244,6 +270,63 @@ func yieldAdmission(ctx context.Context) func() bool {
 	}
 	a.release()
 	return func() bool { return a.reacquire(ctx) }
+}
+
+type blobTransferLimiterKey struct{}
+
+// blobTransferLimiter bounds concurrent blob downloads (and therefore active scratch temp copies
+// created by Objects.Open) per authenticated user and across the replica, independently of
+// database admission slots.
+type blobTransferLimiter struct {
+	global  databaseAdmission
+	perUser *userAdmissionPool
+}
+
+func newBlobTransferLimiter(slots DatabaseRequestSlots) *blobTransferLimiter {
+	total := defaultBlobTransferSlots
+	if slots > 0 {
+		total = min(max(int(slots)*2, maxPerUserBlobTransfers*4), maxReplicaBlobTransfers)
+	}
+	return &blobTransferLimiter{
+		global:  newDatabaseAdmissionWithWait(total, total),
+		perUser: newUserAdmissionPool(maxPerUserBlobTransfers, maxPerUserBlobTransfers),
+	}
+}
+
+func withBlobTransferLimiter(limiter *blobTransferLimiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), blobTransferLimiterKey{}, limiter)))
+	})
+}
+
+// acquireBlobTransfer releases database admission slots and, for replica object-store backends
+// (*requestObjects, where Objects.Open stages a temporary scratch copy on disk), acquires a
+// separate bounded per-user and replica-wide transfer permit held through response completion
+// (after f.Close removes the scratch copy). Local-volume backends read immutable files directly
+// without staging scratch copies, so they only yield database admission and apply no transfer cap.
+func acquireBlobTransfer(w http.ResponseWriter, r *http.Request, backend blobstore.Backend, userID string) (func(), bool) {
+	yieldAdmission(r.Context())
+	if _, isReplica := backend.(*requestObjects); !isReplica {
+		return func() {}, true
+	}
+	limiter, ok := r.Context().Value(blobTransferLimiterKey{}).(*blobTransferLimiter)
+	if !ok || limiter == nil {
+		return func() {}, true
+	}
+	releaseUser, ok := limiter.perUser.admit(r.Context(), userID)
+	if !ok {
+		writeAdmissionBusy(w, r)
+		return nil, false
+	}
+	if !limiter.global.admit(r.Context()) {
+		releaseUser()
+		writeAdmissionBusy(w, r)
+		return nil, false
+	}
+	return sync.OnceFunc(func() {
+		limiter.global.release()
+		releaseUser()
+	}), true
 }
 
 func writeAdmissionBusy(w http.ResponseWriter, r *http.Request) {
@@ -375,27 +458,39 @@ func hasAdmissionCredential(r *http.Request) bool {
 	return auth.HasSessionCookie(r) || auth.HasDeviceHeaders(r)
 }
 
-func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool) {
+// isSafeReadMethod reports whether method is a read-only HTTP method that may reuse a fresh
+// pre-admission session check when the request did not wait in admission.
+func isSafeReadMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool, nextCtx context.Context) {
 	if db == nil {
-		return "", false
+		return "", false, r.Context()
 	}
 	now := time.Now().UTC()
 	if auth.HasSessionCookie(r) {
-		session, err := auth.CheckSession(db, r, now)
+		session, ctx, err := auth.CheckSessionWithContext(db, r, now)
 		if err == nil {
 			if admin {
 				role, err := auth.SessionRole(db, session)
-				return session.UserID, err == nil && role == "admin"
+				// Never cache pre-body sessions for admin routes; RequireAdmin rechecks after body read.
+				return session.UserID, err == nil && role == "admin", r.Context()
 			}
-			return session.UserID, true
+			return session.UserID, true, ctx
 		}
 	}
 	if !admin && auth.HasDeviceHeaders(r) {
 		if d, ok := auth.CheckDevice(db, r, now); ok {
-			return d.UserID, true
+			return d.UserID, true, r.Context()
 		}
 	}
-	return "", false
+	return "", false, r.Context()
 }
 
 func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxControlBytes int64, server config.Server, db *sql.DB, next http.Handler) http.Handler {
@@ -406,12 +501,23 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 		}
 		n = minDatabaseRequestSlots
 	}
-	api, probe := newDatabaseAdmission(n), newDatabaseAdmission(1)
-	verifiedBodies := newDatabaseAdmission(n)
+	// Scale waiting queues and body intake above the minimum 2-slot budget so short bursts at
+	// higher KYNOTES_DB_MAX_OPEN_CONNS absorb cleanly instead of self-503ing, while keeping the
+	// minimum-slot and per-user anti-starvation contracts intact.
+	apiWait := n
+	bodySlots := n
+	userWait := n
+	if n > minDatabaseRequestSlots {
+		apiWait = min(n*4, 256)
+		bodySlots = min(n*2, 128)
+		userWait = min(n*2, 64)
+	}
+	api, probe := newDatabaseAdmissionWithWait(n, apiWait), newDatabaseAdmission(1)
+	verifiedBodies := newDatabaseAdmissionWithWait(bodySlots, apiWait)
 	publicBodies := newDatabaseAdmission(n)
 	perUser := perUserAdmissionCap(n)
-	userBodies := newUserAdmissionPool(perUser, n)
-	userAPI := newUserAdmissionPool(perUser, n)
+	userBodies := newUserAdmissionPool(perUser, userWait)
+	userAPI := newUserAdmissionPool(perUser, userWait)
 	var publicReaders sync.Map
 	proxies := parseTrustedProxies(server.TrustedProxies)
 	readTimeout, _ := time.ParseDuration(server.ReadTimeout)
@@ -432,6 +538,8 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 			checkReq := r.WithContext(auth.WithClientIP(r.Context(), ip))
 			var userID string
 			checkedCaller := false
+			waitedAfterCheck := false
+			reqCtx := r.Context()
 			if r.Body != nil && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !ciphertextRequest(r) {
 				var verified bool
 				admin := strings.HasPrefix(canonicalAPIPath(path), "/api/v1/admin/")
@@ -443,7 +551,11 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					func() {
 						defer api.release()
 						checkedCaller = true
-						userID, verified = checkAdmissionCaller(db, checkReq, admin)
+						var sessionCtx context.Context
+						userID, verified, sessionCtx = checkAdmissionCaller(db, checkReq, admin)
+						if verified && !admin {
+							reqCtx = sessionCtx
+						}
 					}()
 				}
 				if admin && !verified {
@@ -471,17 +583,21 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					}
 				} else {
 					ok := func() bool {
-						releaseUser, ok := userBodies.admit(r.Context(), userID)
+						releaseUser, ok, waitedUserBody := userBodies.admitWithWait(r.Context(), userID)
 						if !ok {
 							writeAdmissionBusy(w, r)
 							return false
 						}
 						defer releaseUser()
-						if !verifiedBodies.admit(r.Context()) {
+						ok, waitedVerifiedBody := verifiedBodies.admitWithWait(r.Context())
+						if !ok {
 							writeAdmissionBusy(w, r)
 							return false
 						}
 						defer verifiedBodies.release()
+						if waitedUserBody || waitedVerifiedBody {
+							waitedAfterCheck = true
+						}
 						guard := startBodyDeadline(w, readTimeout, verifiedBodyIdleTimeout, verifiedBodyProgressBytes)
 						return bufferControlBody(w, r, maxControlBytes, guard)
 					}()
@@ -492,16 +608,20 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 			}
 			var releaseUserAPI func()
 			if userID != "" {
-				var ok bool
-				releaseUserAPI, ok = userAPI.admit(r.Context(), userID)
+				var ok, waitedUser, waitedAPI bool
+				releaseUserAPI, ok, waitedUser = userAPI.admitWithWait(r.Context(), userID)
 				if !ok {
 					writeAdmissionBusy(w, r)
 					return
 				}
-				if !api.admit(r.Context()) {
+				ok, waitedAPI = api.admitWithWait(r.Context())
+				if !ok {
 					releaseUserAPI()
 					writeAdmissionBusy(w, r)
 					return
+				}
+				if waitedUser || waitedAPI {
+					waitedAfterCheck = true
 				}
 			} else {
 				if !api.admit(r.Context()) {
@@ -509,13 +629,15 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					return
 				}
 				if !checkedCaller && db != nil && hasAdmissionCredential(r) {
-					if id, ok := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
+					if id, ok, sessionCtx := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
 						userID = id
+						reqCtx = sessionCtx
 						var admitted bool
 						releaseUserAPI, admitted = userAPI.tryAdmit(userID)
 						if !admitted {
 							// Release the global API slot before waiting on this user's own cap.
 							api.release()
+							waitedAfterCheck = true
 							releaseUserAPI, admitted = userAPI.admit(r.Context(), userID)
 							if !admitted {
 								writeAdmissionBusy(w, r)
@@ -530,6 +652,12 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					}
 				}
 			}
+			// Never authorize a mutating request or any request that queued in admission
+			// against a pre-admission session snapshot; downstream auth must re-query live
+			// revocation and user status.
+			if waitedAfterCheck || !isSafeReadMethod(r.Method) {
+				reqCtx = auth.WithoutCachedSession(reqCtx)
+			}
 			permit := requestAdmission{
 				db:          api,
 				bodies:      verifiedBodies,
@@ -541,7 +669,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 				held:        true,
 			}
 			defer permit.release()
-			r = r.WithContext(context.WithValue(r.Context(), requestAdmissionKey{}, &permit))
+			r = r.WithContext(context.WithValue(reqCtx, requestAdmissionKey{}, &permit))
 		}
 		next.ServeHTTP(w, r)
 	})

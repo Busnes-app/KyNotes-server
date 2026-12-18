@@ -99,6 +99,51 @@ func (s *Objects) Put(ctx context.Context, digest string, body io.Reader, size i
 	return err
 }
 
+// PutVerified stores an already-hashed, seekable ciphertext stream of exact length size without
+// copying it into a second temporary file or hashing it again. When assumeNew is true, it uses a
+// single conditional PutIfAbsent (If-None-Match: *) with no preceding HEAD and reports existed=true
+// if the provider already holds the key so the caller can fall back to the locked verification path.
+func (s *Objects) PutVerified(ctx context.Context, digest string, body io.ReadSeeker, size int64, assumeNew bool) (existed bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, putDeadline)
+	defer cancel()
+	key, err := BlobKey(s.app, s.cell, s.org, digest)
+	if err != nil {
+		return false, err
+	}
+	if size < 0 || size > s.maxBytes {
+		return false, os.ErrInvalid
+	}
+	if assumeNew {
+		if _, err := body.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		_, err = s.client.PutIfAbsent(ctx, key, body, size)
+		if errors.Is(err, shareds3.ErrAlreadyExists) {
+			return true, nil
+		}
+		return false, err
+	}
+	existing, err := s.client.Head(ctx, key, "")
+	if err == nil {
+		if existing.Size != size {
+			return true, ErrCorruptBlob
+		}
+		verified, _, err := s.Open(ctx, digest)
+		if err != nil {
+			return true, err
+		}
+		return true, verified.Close()
+	}
+	if !errors.Is(err, shareds3.ErrNotFound) {
+		return false, err
+	}
+	if _, err := body.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	_, err = s.client.Put(ctx, key, body, size)
+	return false, err
+}
+
 // Open downloads and hashes before exposing seekable bytes. Each request owns its temporary
 // file; Close removes it. This is neither a persistent cache nor a volume fallback.
 func (s *Objects) Open(ctx context.Context, digest string) (io.ReadSeekCloser, int64, error) {

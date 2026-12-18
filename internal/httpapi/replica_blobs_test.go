@@ -118,6 +118,12 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 		}
 		switch r.Method {
 		case "PUT":
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
 			objects[key], _ = io.ReadAll(r.Body)
 			w.Header().Set("ETag", `"object"`)
 		case "HEAD", "GET":

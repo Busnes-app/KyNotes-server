@@ -156,9 +156,13 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 		}
 		ip := rateLimitClientIP(r, cfg.Server.BehindProxy, proxies)
 		identity := ip
+		reqCtx := r.Context()
 		if label != "" && label != "login" && label != "oidc" && db != nil {
-			if s, err := auth.ResolveSession(db, r, time.Now().UTC()); err == nil {
+			if uid, ok := auth.CachedSessionUserID(r, db); ok {
+				identity = uid
+			} else if s, sctx, err := auth.ResolveSessionCached(db, r, time.Now().UTC()); err == nil {
 				identity = s.UserID
+				reqCtx = sctx
 			}
 		}
 		// An office network skips only the per-IP sign-in buckets: login, OIDC start and the
@@ -179,7 +183,7 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 		}
 		// SSO step-up challenges are minted by whatever route asked for one: their own bucket at the login rate.
 		challenge := float64(cfg.RateLimit.LoginPerMinute) / 60
-		ctx := auth.WithChallengeLimit(auth.WithClientIP(r.Context(), ip), func(tx *sql.Tx, userID string) bool {
+		ctx := auth.WithChallengeLimit(auth.WithClientIP(reqCtx, ip), func(tx *sql.Tx, userID string) bool {
 			if l.allowChallenge(r.Context(), tx, "challenge\x00"+userID, challenge, cfg.RateLimit.LoginPerMinute) {
 				return true
 			}

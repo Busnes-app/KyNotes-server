@@ -112,7 +112,8 @@
   anonymous; 5 s idle/no-progress extended on 16 KiB control / 64 KiB streamed progress, capped
   at `server.read_timeout`, and cleared once the body is read), release body slots before handler
   execution, cap each authenticated user strictly below total slots (`max(1, slots/2)`) across
-  both body intake and API execution, and yield on streamed uploads before pinning a lease. SSO login and callback give their slots back across identity-provider calls (`yieldAdmission`) and retake them through the bounded queue (`TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`).
+  both body intake and API execution, and yield on streamed uploads before pinning a lease. SSO login, callback, blob/object reads (`GET /objects/{id}`, `/conflicts/{id}`, `/attachments/{id}`, `/attachments/{id}/preview`), and brand-new note saves (`PUT /objects/{id}`) give their slots back across external/S3 I/O and WAN streaming (`yieldAdmission`) and retake them through the bounded queue when further DB work remains; replica object-store (`*requestObjects`) blob downloads also hold a separate bounded per-user (`maxPerUserBlobTransfers = 4`) and replica-wide transfer permit (`acquireBlobTransfer`) from `blobs.Open` through response completion so staged scratch copies stay bounded per user, while local-volume backends apply no transfer cap (`TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`, `TestBlobReadYieldsDatabaseAdmission`, `TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit`, `TestLocalVolumeConcurrentDownloadsNoTransferCap`, `TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put`).
+  Intake session checks are cached on the request context with a verification timestamp (`maxSessionCacheAge = 100 ms`, enforced in `ResolveSessionCached` and `CachedSessionUserID`) for safe read methods (`GET`, `HEAD`, `OPTIONS`) on non-admin routes that do not wait in admission; any request that queues in admission, any non-safe/mutating HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`), and `RequireAdmin` always drop the pre-admission snapshot and re-query live revocation/user status after admission (`TestSingleSessionLookupPerHTTPRequest`, `TestDatabaseAdmissionRechecksRevokedAndDisabledSessions`, `TestResolveSessionCachedExpiresByAge`).
   Intake priority does not replace route authorization, and intake device checks read lockout
   state without reserving failures (`Lockout.Locked`). Verify `TestDatabaseAdmission*`,
   `TestCheckDevice*`, `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` and
@@ -291,7 +292,10 @@
   renewal until half TTL only while the ceiling exceeds all charged bytes (including pending
   reservations); exhausted grants retry once per minute, including after an org resumes. PostgreSQL's
   elected reporter selects due orgs by `org_usage.report_after`; migration 0037 invalidates that hint
-  in the same transaction as charge, grant or org-state changes. Keep the next upload/share expiry
+  in the same transaction as charge, grant or org-state changes, migration 0041 clamps small upward
+  `org_usage.bytes` edits to `attempted_at+60s` while ample headroom remains, and `Reporter.send` writes
+  the next `report_after` in the grant-commit transaction so accepted grants do not re-trigger on the
+  next 1 s tick (`TestReportSendSetsNextReportAfterWithoutLoop`). Keep the next upload/share expiry
   in the schedule even without a write; the worker reconciles on startup and every ten minutes.
   The hint only selects work, never admits growth. Verify `TestOrgUsage*`, `TestPool*`, `TestReport*`,
   `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.
@@ -352,8 +356,17 @@
   It uses fixed SSO, staff-only bootstrap, per-request org object stores and elected schedules.
   Fixed SSO caches only the validated authorization endpoint for one minute; callback and logout
   keep their own discovery paths. Verify `TestLoginAuthorizationDiscovery`.
-  Upload and digest session locks cover remote writes and short pinned-connection claims;
-  finalize replays committed results after waiting for ownership. Failure and preview SQL
+  Upload and digest session locks cover chunked remote writes and existing/contended digests;
+  brand-new note saves (`PUT /objects/{id}`) reserve a durable `replica_blob_publishes` lease via
+  `storage.ReserveBlobPublish` (one non-pinned CTE under `pg_try_advisory_xact_lock`), yield
+  admission, and publish via conditional `PutVerified(..., assumeNew=true)` without pinning a
+  PostgreSQL connection across S3 I/O (falling back to the digest session lock whenever a deletion
+  lock, `blobs` row, or existing S3 key is present). Orphan/GC deletion checks
+  `replica_blob_publishes` under the digest session lock and skips leased keys, and `claimBlob`
+  atomically consumes the lease (with `BlobPublishSafetyMargin` = 15m left) in the same per-org
+  transaction that inserts `blobs` (`TestReplicaSameKeyPublishFencedAgainstConcurrentOrphanDeletion`,
+  `TestReplicaPublishToClaimSurvivesConcurrentOrphanGC`).
+  Finalize replays committed results after waiting for ownership. Failure and preview SQL
   also reuse the pinned connection, so a one-connection pool cannot deadlock;
   `claimBlob` uses verified PUT evidence, and refused remote writes wait for the orphan sweep.
   Object maintenance fences expired uploads before deleting parts outside N3; disabled blob GC

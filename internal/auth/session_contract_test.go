@@ -243,3 +243,47 @@ func TestRecheckTxSeesCommitsAfterMiddleware(t *testing.T) {
 		t.Fatalf("revoked: %v %v", sessErr, stepErr)
 	}
 }
+
+func TestResolveSessionCachedExpiresByAge(t *testing.T) {
+	for _, action := range []struct {
+		name string
+		sql  string
+	}{
+		{"revoked_session", `UPDATE sessions SET revoked_at='2026-01-01T00:00:00Z' WHERE id=?`},
+		{"disabled_user", `UPDATE users SET status='disabled' WHERE id=(SELECT user_id FROM sessions WHERE id=?)`},
+	} {
+		t.Run(action.name, func(t *testing.T) {
+			f := newSessionFixture(t)
+			defer f.close()
+			now := time.Now().UTC()
+			_, r := mintFixtureSession(t, &f, now, true)
+
+			_, ctx, err := CheckSessionWithContext(f.db, &r, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := r.WithContext(ctx)
+			if uid, ok := CachedSessionUserID(req, f.db); !ok || uid != "usr_session" {
+				t.Fatalf("fresh CachedSessionUserID = %q, %v; want usr_session, true", uid, ok)
+			}
+
+			// Age the cached snapshot past maxSessionCacheAge, then revoke/disable in the DB.
+			cs := req.Context().Value(cachedSessionKey{}).(*cachedSession)
+			cs.checkedAt = time.Now().Add(-maxSessionCacheAge - time.Millisecond)
+
+			if _, err := f.db.Exec(action.sql, f.session.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := CachedSessionUserID(req, f.db); ok {
+				t.Fatal("stale cached session accepted by CachedSessionUserID")
+			}
+			_, nextCtx, err := ResolveSessionCached(f.db, req, now)
+			if err == nil {
+				t.Fatalf("stale cached session accepted after %s", action.name)
+			}
+			if _, ok := CachedSessionUserID(req.WithContext(nextCtx), f.db); ok {
+				t.Fatal("failed ResolveSessionCached did not clear cached session")
+			}
+		})
+	}
+}

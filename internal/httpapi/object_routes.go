@@ -18,8 +18,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// onAfterObjectFinalize is an optional test hook invoked right after tmp.Finalize succeeds
+// and before blobBegin/claimBlob commits the blobs row.
+var onAfterObjectFinalize atomic.Pointer[func()]
 
 func commitReceipt(objectID, digest string, version, bytes, generation, baseVersion, changeSeq int64) string {
 	h := sha256.New()
@@ -116,6 +121,15 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
+		if e := prepareBlobOpen(blobs); e != nil {
+			WriteError(w, r, 500, "internal", "internal server error")
+			return
+		}
+		releaseTransfer, ok := acquireBlobTransfer(w, r, blobs, uid)
+		if !ok {
+			return
+		}
+		defer releaseTransfer()
 		f, _, e := blobs.Open(digest)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
@@ -235,6 +249,15 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 				return
 			}
 		}
+		if e := prepareBlobOpen(blobs); e != nil {
+			WriteError(w, r, 500, "internal", "internal server error")
+			return
+		}
+		releaseTransfer, ok := acquireBlobTransfer(w, r, blobs, uid)
+		if !ok {
+			return
+		}
+		defer releaseTransfer()
 		f, size, e := blobs.Open(digest)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
@@ -356,8 +379,15 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		digest, size, e := tmp.Finalize("")
 		if e != nil {
 			_ = tmp.Abort()
+			if errors.Is(e, errAdmissionBusy) {
+				writeAdmissionBusy(w, r)
+				return
+			}
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
+		}
+		if hook := onAfterObjectFinalize.Load(); hook != nil {
+			(*hook)()
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		tx, e := blobBegin(r, db, blobs)
@@ -430,6 +460,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 				WriteError(w, r, 500, "internal", "internal server error")
 				return
 			}
+			blobsCommitted(blobs)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(409)
 			writeJSON(w, map[string]any{"error": map[string]any{"code": "version_conflict", "message": "base version is stale", "requestId": RequestID(r)}, "currentVersion": live, "conflictId": cidID})
@@ -455,6 +486,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
+		blobsCommitted(blobs)
 		writeJSON(w, map[string]any{"version": next, "digest": digest, "bytes": size, "commitReceipt": commitReceipt(oid, digest, next, size, generation, base, changeSeq)})
 	})))
 }
@@ -477,6 +509,9 @@ func dropUnclaimed(tx *sql.Tx, blobs blobstore.Backend, digest string) {
 func claimBlob(tx *sql.Tx, blobs blobstore.Backend, digest, cid string, size int64, now string) error {
 	if b, ok := blobs.(*requestObjects); ok {
 		if e := b.checkServes(tx, cid); e != nil {
+			return e
+		}
+		if e := b.consumePublishLease(tx, digest); e != nil {
 			return e
 		}
 	}

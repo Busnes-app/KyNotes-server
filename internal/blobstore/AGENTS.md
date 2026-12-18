@@ -41,7 +41,14 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
 - The local control-file test fixture is not a production shared-volume backend.
 - `Objects` callers authorize/bind the org before construction. Hold the org/digest session
   lock through PUT/claim or reference-drop/DELETE, and the upload lock through part/counter
-  updates. Object I/O never holds N3; one pinned connection serves each short claim transaction.
+  updates; brand-new immutable ciphertext streams may publish via `PutVerified(..., assumeNew=true)`
+  (`If-None-Match: *`) after `storage.ReserveBlobPublish` atomically acquires a durable
+  `replica_blob_publishes` lease under `pg_try_advisory_xact_lock`, falling back to the digest
+  session lock whenever a `blobs` row, existing key, or active deletion lock is present. Orphan and
+  unreferenced GC skip any digest with an unexpired publish lease, and `claimBlob` atomically
+  consumes the lease (requiring `BlobPublishSafetyMargin` = 15m left of the 45m lease TTL) in the
+  same per-org transaction that inserts `blobs`. Object I/O never holds N3; one pinned connection
+  serves each short claim transaction when locked.
 - Treat object/part GET bytes as opaque even with provider Content-Encoding metadata. The
   shared client must request identity encoding so GET/HEAD lengths and ciphertext hashes agree.
 - Bound transfers by configured maximum and declared size. Hash permanent ciphertext before

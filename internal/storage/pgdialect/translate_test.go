@@ -89,3 +89,43 @@ func TestTranslateArgsPassesOnlyTheArgumentsUsed(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslateArgsCacheBoundedAndConsistent(t *testing.T) {
+	// Reset cache to a fresh state for this test.
+	translateCache.Store(&translateCacheState{})
+	q := `SELECT s.id, s.user_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.org_id=?`
+	got1, keep1 := TranslateArgs(q, 2)
+	got2, keep2 := TranslateArgs(q, 2)
+	if got1 != got2 || fmt.Sprint(keep1) != fmt.Sprint(keep2) {
+		t.Fatalf("cached mismatch: %q %v vs %q %v", got1, keep1, got2, keep2)
+	}
+	// Overflow the cache limit and verify it resets cleanly without unbounded growth.
+	for i := range translateCacheLimit + 64 {
+		dq := fmt.Sprintf("SELECT %d FROM t WHERE id=?", i)
+		out, k := TranslateArgs(dq, 1)
+		if out != fmt.Sprintf("SELECT %d FROM t WHERE id=$1", i) || len(k) != 1 || k[0] != 0 {
+			t.Fatalf("unexpected translation at %d: %q %v", i, out, k)
+		}
+	}
+	if n := translateCache.Load().count.Load(); n > translateCacheLimit {
+		t.Fatalf("cache grew past limit: %d > %d", n, translateCacheLimit)
+	}
+}
+
+func BenchmarkTranslateArgs(b *testing.B) {
+	const q = `SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.org_id=?`
+	b.Run("uncached", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_ = computeTranslateArgs(q, true)
+		}
+	})
+	b.Run("cached", func(b *testing.B) {
+		TranslateArgs(q, 2)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_, _ = TranslateArgs(q, 2)
+		}
+	})
+}

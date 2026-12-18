@@ -135,7 +135,7 @@ func RunObjectGCSlice(ctx context.Context, db *sql.DB, stores ObjectStores, now 
 	if err != nil {
 		return deleted, true, errors.Join(errs, err)
 	}
-	mark, cutoff, orphans := now.UTC().Format(time.RFC3339), time.Unix(dbNow, 0).Add(-orphanAge), 0
+	mark, cutoff, orphans := now.UTC().Format(time.RFC3339), time.Unix(dbNow, 0).Add(-OrphanAge), 0
 	for i, org := range orgs {
 		if i > 0 && !until.IsZero() && time.Now().After(until) {
 			return deleted, true, errs
@@ -231,9 +231,10 @@ func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark st
 	return sweepOrgOrphans(ctx, db, stores, org, cutoff, budget)
 }
 
-// orphanAge is how old, by the provider's clock, an object no row claims must be before the
-// sweep deletes it (spec: an hour). It exceeds LatePutWindow, so no admitted PUT is in flight.
-const orphanAge = time.Hour
+// OrphanAge is how old, by the provider's clock, an object no row claims must be before the
+// sweep deletes it (spec: an hour). It exceeds both LatePutWindow and the unlocked fast-path
+// publish-to-claim window (plus MaxProviderSkew), so no admitted PUT or pending claim is swept.
+const OrphanAge = time.Hour
 
 // SweepOrphanObjects deletes serving orgs' objects that no row claims, at most objectGCBatch:
 // see sweepOrgOrphans. The elected worker runs it org by org inside RunObjectGCSlice.
@@ -248,7 +249,7 @@ func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (i
 	}
 	deleted := 0
 	for _, org := range orgs {
-		n, _, err := sweepOrgOrphans(ctx, db, stores, org, time.Unix(now, 0).Add(-orphanAge), objectGCBatch-deleted)
+		n, _, err := sweepOrgOrphans(ctx, db, stores, org, time.Unix(now, 0).Add(-OrphanAge), objectGCBatch-deleted)
 		if deleted += n; err != nil || deleted >= objectGCBatch {
 			return deleted, err
 		}
@@ -280,11 +281,18 @@ func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org s
 	if err != nil {
 		return 0, true, err
 	}
+	publishing, err := idList(ctx, db, `SELECT DISTINCT digest FROM replica_blob_publishes WHERE org_id=? AND expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint`, org)
+	if err != nil {
+		return 0, true, err
+	}
 	pending, err := idList(ctx, db, `SELECT id FROM upload_sessions WHERE org_id=? AND status='pending'`, org)
 	if err != nil {
 		return 0, true, err
 	}
 	for _, d := range claimedBlobs {
+		delete(blobs, d)
+	}
+	for _, d := range publishing {
 		delete(blobs, d)
 	}
 	for _, id := range pending {
@@ -298,7 +306,12 @@ func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org s
 	var due []orphan
 	for digest, at := range blobs {
 		if !at.IsZero() && at.Before(cutoff) {
-			due = append(due, orphan{BlobLockName(org, digest), `SELECT count(*) FROM blobs WHERE org_id=? AND digest=?`, digest, store.Delete})
+			due = append(due, orphan{
+				BlobLockName(org, digest),
+				`SELECT (SELECT count(*) FROM blobs WHERE org_id=?1 AND digest=?2)+(SELECT count(*) FROM replica_blob_publishes WHERE org_id=?1 AND digest=?2 AND expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`,
+				digest,
+				store.Delete,
+			})
 		}
 	}
 	for id, at := range uploads {
@@ -363,7 +376,7 @@ func sweepObject(ctx context.Context, db *sql.DB, stores ObjectStores, org, dige
 	}
 	defer tx.Rollback()
 	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE org_id=? AND digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced, org, digest, cut).Scan(&n); err != nil || n == 0 {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE org_id=? AND digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` AND NOT EXISTS(SELECT 1 FROM replica_blob_publishes p WHERE p.org_id=b.org_id AND p.digest=b.digest AND p.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`, org, digest, cut).Scan(&n); err != nil || n == 0 {
 		return false, err
 	}
 	// Tombstones older than the mark still hold the blob's foreign key.
@@ -410,19 +423,31 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 		}
 	}
 	// Same non-blob retention rules as the single-mode worker. No kept version is pruned.
-	tx, err := db.BeginTx(ctx, nil)
+	// Scope deleted-container attachment cleanup to affected orgs only, and run independent
+	// expiry deletes with AtomicWrite so maintenance never takes the global exclusive writer lock.
+	orgs, err := idList(ctx, db, `SELECT DISTINCT c.org_id FROM containers c WHERE c.deleted_at<>'' AND (EXISTS(SELECT 1 FROM attachments a WHERE a.container_id=c.id AND a.deleted_at='') OR EXISTS(SELECT 1 FROM attachment_refs ar JOIN attachments a ON a.id=ar.attachment_id WHERE a.container_id=c.id)) ORDER BY c.org_id`)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	for _, q := range []string{
-		`DELETE FROM attachment_refs WHERE attachment_id IN (SELECT id FROM attachments WHERE container_id IN (SELECT id FROM containers WHERE deleted_at<>''))`,
-		`UPDATE attachments SET deleted_at=(SELECT deleted_at FROM containers WHERE id=attachments.container_id) WHERE deleted_at='' AND container_id IN (SELECT id FROM containers WHERE deleted_at<>'')`,
-	} {
-		if _, err := tx.ExecContext(ctx, q); err != nil {
+	for _, org := range orgs {
+		tx, err := db.BeginTx(OrgWrite(ctx, org), nil)
+		if err != nil {
+			return err
+		}
+		for _, q := range []string{
+			`DELETE FROM attachment_refs WHERE attachment_id IN (SELECT id FROM attachments WHERE org_id=? AND container_id IN (SELECT id FROM containers WHERE org_id=? AND deleted_at<>''))`,
+			`UPDATE attachments SET deleted_at=(SELECT deleted_at FROM containers WHERE id=attachments.container_id) WHERE org_id=? AND deleted_at='' AND container_id IN (SELECT id FROM containers WHERE org_id=? AND deleted_at<>'')`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, org, org); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
+	atomicCtx := AtomicWrite(ctx)
 	at, cut := now.UTC().Format(time.RFC3339), now.Add(-24*time.Hour).UTC().Format(time.RFC3339)
 	for _, stmt := range []struct {
 		q    string
@@ -435,11 +460,11 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 		{`DELETE FROM link_requests WHERE expires_at<=?`, []any{at}},
 		{`DELETE FROM sealed_share_links WHERE expires_at<=? OR revoked_at<>''`, []any{at}},
 	} {
-		if _, err := tx.ExecContext(ctx, stmt.q, stmt.args...); err != nil {
+		if _, err := db.ExecContext(atomicCtx, stmt.q, stmt.args...); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 func expireObjectUpload(ctx context.Context, db *sql.DB, stores ObjectStores, org, id string, now time.Time) error {
 	// Resolve before locking: the lookup takes a pool connection and the lease pins one.

@@ -6,7 +6,8 @@ Elect one multi-tenant scheduler without an external coordination service.
 
 ## Ownership
 
-- `Run` owns session-lock election, one-second connection probes, job cancellation and retry.
+- `Run` owns session-lock election (standby retry backs off to `min(max(interval*5, interval), 5s)`),
+  one-second leader connection probes, job cancellation and retry.
 - The application owns schedule contents and drain ordering; single mode retains its app loops.
 
 ## Local Contracts
