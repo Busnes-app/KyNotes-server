@@ -51,7 +51,10 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
 - Delete/Purge/part cleanup are explicit unreferenced-key/org erasure, including physical
   versions/markers. Under `MarkerErasure` (hosted default, `KYNOTES_BLOB_S3_ERASURE`) they only
   write plain delete markers, never a `versionId`; the bucket lifecycle expires noncurrent
-  versions, and a prefix is done when a listing shows nothing current. No scheduled version pruning. `Stored` feeds storage's orphan sweep, which deletes only with
+  versions, and a prefix is done when a listing shows nothing current. Marker erasure hides the
+  object from normal reads, but anyone holding the bucket's admin key can still read its earlier
+  versions until the lifecycle rule expires them. No scheduled version pruning. `Stored` feeds
+  storage's orphan sweep, which deletes only with
   provider age proof (zero `LastModified` never deletes); store-ID creation still requires the
   shared client's create-exclusive operation.
 - Late-PUT fence: `Put`/`PutPart` bound the whole call by `putDeadline` from entry. Callers
