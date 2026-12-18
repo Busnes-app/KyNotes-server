@@ -161,7 +161,7 @@ func (s *Objects) DeletePartsFrom(ctx context.Context, id string, first int64) e
 		}
 	}
 	for _, key := range doomed {
-		if err := s.client.DeleteAllVersions(ctx, key); err != nil {
+		if err := s.erase(ctx, key); err != nil {
 			return err
 		}
 	}
@@ -175,5 +175,5 @@ func (s *Objects) DeleteParts(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return s.client.DeletePrefix(ctx, prefix)
+	return s.erasePrefix(ctx, prefix)
 }

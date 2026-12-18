@@ -1,0 +1,21 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+      "Resource": ["arn:aws:s3:::kynotes-hosted/kynotes/*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::kynotes-hosted"],
+      "Condition": {"StringLike": {"s3:prefix": ["kynotes/*"]}}
+    },
+    {
+      "Effect": "Deny",
+      "Action": ["s3:DeleteObjectVersion", "s3:PutBucketVersioning", "s3:PutLifecycleConfiguration", "s3:PutBucketPolicy", "s3:PutBucketObjectLockConfiguration"],
+      "Resource": ["arn:aws:s3:::kynotes-hosted", "arn:aws:s3:::kynotes-hosted/*"]
+    }
+  ]
+}
