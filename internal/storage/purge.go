@@ -453,7 +453,10 @@ func purgeStepsFor(db *sql.DB) []purgeStep {
 	if !IsPostgres(db) {
 		return purgeSteps
 	}
-	return append([]purgeStep{{"replica_presence", "user_id,container_id", "user_id IN " + orgUsers + " OR container_id IN " + orgContainers}}, purgeSteps...)
+	return append([]purgeStep{
+		{"replica_presence", "user_id,container_id", "user_id IN " + orgUsers + " OR container_id IN " + orgContainers},
+		{"replica_blob_publishes", "org_id,digest,lease_id", "org_id=?"},
+	}, purgeSteps...)
 }
 func eraseStepsFor(db *sql.DB) []purgeStep {
 	if !IsPostgres(db) {

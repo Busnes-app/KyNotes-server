@@ -81,7 +81,7 @@ func TestPostgresArchiveRoundTripsEveryRow(t *testing.T) {
 		}
 	}
 	slices.Sort(empty)
-	if len(got) != len(want) || strings.Join(empty, ",") != "idempotency,idempotency_keys,replica_lockouts,replica_logins,replica_rates,sso_logout_events,sso_sync_events" {
+	if len(got) != len(want) || strings.Join(empty, ",") != "idempotency,idempotency_keys,replica_blob_publishes,replica_lockouts,replica_logins,replica_rates,sso_logout_events,sso_sync_events" {
 		t.Fatalf("tables %d/%d; empty %v: seed the new table in purgeFixture or archiveFixture", len(got), len(want), empty)
 	}
 	var odd string

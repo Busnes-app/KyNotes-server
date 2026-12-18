@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -29,23 +30,9 @@ type replicaBlobs struct {
 
 var errAdmissionBusy = errors.New("database admission busy")
 
-// fastPathClaimWindow bounds how long an unlocked PutIfAbsent publish may wait before claimBlob
-// commits its blobs row. Staying well below storage.OrphanAge - blobstore.MaxProviderSkew (55m)
-// guarantees sweepOrgOrphans cannot consider the freshly published key an eligible orphan before
-// claimBlob either commits or refuses the stale write.
-const fastPathClaimWindow = 30 * time.Minute
-
-// Compile-time guard: fastPathClaimWindow must stay strictly below OrphanAge - MaxProviderSkew.
-const _ uint = uint(storage.OrphanAge - blobstore.MaxProviderSkew - fastPathClaimWindow - time.Minute)
-
-var replicaBlobNow atomic.Pointer[func() time.Time]
-
-func nowReplicaBlob() time.Time {
-	if fn := replicaBlobNow.Load(); fn != nil {
-		return (*fn)()
-	}
-	return time.Now()
-}
+// onAfterBlobPublishReserve is a test-only synchronization hook invoked right after
+// storage.ReserveBlobPublish commits a durable publish lease and before PutVerified.
+var onAfterBlobPublishReserve atomic.Pointer[func()]
 
 type requestObjects struct {
 	unavailableBlobs
@@ -57,7 +44,8 @@ type requestObjects struct {
 	upload, blob     *storage.SessionLease
 	inherited        bool
 	verified         bool
-	publishedAt      time.Time
+	publishLeaseID   string
+	publishDigest    string
 	blobUnlock       func()
 	uploadID, digest string
 	size             int64
@@ -99,6 +87,13 @@ func (b *requestObjects) close() {
 	if b.upload != nil && !b.inherited {
 		b.upload.Release()
 	}
+	if b.publishLeaseID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = storage.ReleaseBlobPublish(ctx, b.db, b.org, b.publishDigest, b.publishLeaseID)
+		cancel()
+		b.publishLeaseID = ""
+		b.publishDigest = ""
+	}
 }
 func (b *requestObjects) resolve() error {
 	if b.objects != nil {
@@ -130,18 +125,30 @@ func (b *requestObjects) Open(digest string) (io.ReadSeekCloser, int64, error) {
 func (b *requestObjects) Stat(digest string) (int64, bool, error) {
 	// claimBlob may only ask about bytes this request successfully PUT.
 	// It runs inside N3: no network call is permitted here.
-	if (b.blob == nil && !b.verified) || digest != b.digest {
+	if (b.blob == nil && (!b.verified || b.publishLeaseID == "")) || digest != b.digest {
 		return 0, false, errors.New("object claim has no verified write")
 	}
-	if b.blob == nil {
-		// Unlocked fast-path publishes rely on storage.OrphanAge (1h from provider LastModified)
-		// to survive concurrent orphan sweeps until claimBlob commits. Refuse to commit if the
-		// request stalled past fastPathClaimWindow (30m < 1h - MaxProviderSkew).
-		if b.publishedAt.IsZero() || nowReplicaBlob().Sub(b.publishedAt) > fastPathClaimWindow {
-			return 0, false, errors.New("object claim window expired")
-		}
-	}
 	return b.size, true, nil
+}
+
+func (b *requestObjects) consumePublishLease(tx *sql.Tx, digest string) error {
+	if b.blob == nil {
+		if !b.verified || digest != b.digest || b.publishLeaseID == "" {
+			return errors.New("object claim has no verified write")
+		}
+		return storage.ConsumeBlobPublish(b.r.Context(), tx, b.org, digest, b.publishLeaseID, true)
+	}
+	if b.publishLeaseID != "" {
+		return storage.ConsumeBlobPublish(b.r.Context(), tx, b.org, b.publishDigest, b.publishLeaseID, false)
+	}
+	return nil
+}
+
+func blobsCommitted(backend blobstore.Backend) {
+	if b, ok := backend.(*requestObjects); ok {
+		b.publishLeaseID = ""
+		b.publishDigest = ""
+	}
 }
 func (b *requestObjects) Delete(string) error { return errors.ErrUnsupported }
 func (b *requestObjects) NewTemp(id string) (blobstore.Temporary, error) {
@@ -368,21 +375,24 @@ func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 		}
 		defer body.Close()
 	}
-	// Fast path for brand-new immutable note ciphertext (no upload session lock): verify in one
-	// non-pinned query that the org serves, no blobs row exists, and no GC/orphan deletion holds
-	// the digest lock. Then yield the DB admission slot and publish via conditional PutIfAbsent so
-	// no PostgreSQL connection or admission slot is pinned across S3 network I/O. If the key
-	// already exists in S3 (or DB/lock is present), fall back to the locked verification path.
+	// Fast path for brand-new immutable note ciphertext (no upload session lock): atomically
+	// verify org serving, no blobs row, and no active digest session lock while recording a
+	// durable replica_blob_publishes lease under pg_try_advisory_xact_lock. That fences
+	// concurrent orphan/GC deletion on (org, digest) from before PutIfAbsent through claimBlob
+	// commit without pinning a PostgreSQL connection or admission slot across S3 network I/O.
 	if t.b.upload == nil {
-		serves, existsInDB, lockFree, err := storage.ProbeBlobWrite(t.b.r.Context(), t.b.db, t.b.org, t.digest)
+		leaseID, serves, _, _, err := storage.ReserveBlobPublish(t.b.r.Context(), t.b.db, t.b.org, t.digest, storage.BlobPublishLeaseTTL)
 		if err != nil {
 			return "", 0, err
 		}
 		if !serves {
 			return "", 0, errors.New("org no longer serves")
 		}
-		if !existsInDB && lockFree {
-			publishedAt := nowReplicaBlob()
+		if leaseID != "" {
+			t.b.publishLeaseID, t.b.publishDigest = leaseID, t.digest
+			if hook := onAfterBlobPublishReserve.Load(); hook != nil {
+				(*hook)()
+			}
 			retake := yieldAdmission(t.b.r.Context())
 			existed, putErr := t.b.objects.PutVerified(t.b.r.Context(), t.digest, body, t.size, true)
 			if !retake() {
@@ -392,7 +402,7 @@ func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 				return "", 0, putErr
 			}
 			if !existed {
-				t.b.digest, t.b.size, t.b.verified, t.b.publishedAt = t.digest, t.size, true, publishedAt
+				t.b.digest, t.b.size, t.b.verified = t.digest, t.size, true
 				if t.file != nil {
 					_ = t.Close()
 				}

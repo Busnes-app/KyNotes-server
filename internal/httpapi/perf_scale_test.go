@@ -875,7 +875,7 @@ func TestReplicaPublishToClaimSurvivesConcurrentOrphanGC(t *testing.T) {
 	onAfterObjectFinalize.Store(&hook)
 	t.Cleanup(func() {
 		onAfterObjectFinalize.Store(nil)
-		replicaBlobNow.Store(nil)
+		onAfterBlobPublishReserve.Store(nil)
 	})
 
 	putDone := make(chan *http.Response, 1)
@@ -903,15 +903,16 @@ func TestReplicaPublishToClaimSurvivesConcurrentOrphanGC(t *testing.T) {
 		t.Fatal("save never reached post-Finalize pause")
 	}
 
-	// Verify we are in the exact unlocked fast-path gap: S3 key exists, no blobs row, digest lock free.
+	// Verify we are in the exact unlocked fast-path gap: S3 key exists, no blobs row,
+	// durable replica_blob_publishes lease active, and digest session lock free.
 	if headCount.Load() != 0 || putCount.Load() != 1 || inmCount.Load() != 1 {
 		close(resume)
 		t.Fatalf("fast-path S3 calls = HEAD:%d PUT:%d INM:%d, want 0/1/1", headCount.Load(), putCount.Load(), inmCount.Load())
 	}
-	serves, existsInDB, lockFree, err := storage.ProbeBlobWrite(t.Context(), u.db, storage.DefaultOrgID, freshDigest)
-	if err != nil || !serves || existsInDB || !lockFree {
+	var leaseCount, blobRows int
+	if err := u.db.QueryRow(`SELECT (SELECT count(*) FROM replica_blob_publishes WHERE org_id=? AND digest=? AND expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint), (SELECT count(*) FROM blobs WHERE org_id=? AND digest=?)`, storage.DefaultOrgID, freshDigest, storage.DefaultOrgID, freshDigest).Scan(&leaseCount, &blobRows); err != nil || leaseCount != 1 || blobRows != 0 {
 		close(resume)
-		t.Fatalf("unexpected pre-claim probe: serves=%v existsInDB=%v lockFree=%v err=%v", serves, existsInDB, lockFree, err)
+		t.Fatalf("unexpected pre-claim state: leases=%d blobs=%d err=%v", leaseCount, blobRows, err)
 	}
 	mu.Lock()
 	_, freshPresentBeforeGC := objects[freshKey]
@@ -973,6 +974,9 @@ func TestReplicaPublishToClaimSurvivesConcurrentOrphanGC(t *testing.T) {
 	if blobSize != int64(len(freshPayload)) {
 		t.Fatalf("claimed blobs size_bytes=%d, want %d", blobSize, len(freshPayload))
 	}
+	if err := u.db.QueryRow(`SELECT count(*) FROM replica_blob_publishes WHERE org_id=? AND digest=?`, storage.DefaultOrgID, freshDigest).Scan(&leaseCount); err != nil || leaseCount != 0 {
+		t.Fatalf("publish lease not consumed on commit: %d %v", leaseCount, err)
+	}
 
 	getResp := u.do(t, http.MethodGet, "/api/v1/objects/"+obj.ID, nil, false)
 	gotBody, _ := io.ReadAll(getResp.Body)
@@ -981,12 +985,8 @@ func TestReplicaPublishToClaimSurvivesConcurrentOrphanGC(t *testing.T) {
 		t.Fatalf("GET saved object = %d %q, want 200 %q", getResp.StatusCode, gotBody, freshPayload)
 	}
 
-	// 5) Defense-in-depth: if an unlocked fast-path save stalls past fastPathClaimWindow before
-	// claimBlob, claimBlob refuses to commit a blobs row that could point to a swept object.
-	var clockNanos atomic.Int64
-	clockNanos.Store(time.Now().UnixNano())
-	nowFn := func() time.Time { return time.Unix(0, clockNanos.Load()) }
-	replicaBlobNow.Store(&nowFn)
+	// 5) Defense-in-depth: if an unlocked fast-path save stalls past BlobPublishClaimWindow
+	// (entering BlobPublishSafetyMargin) before claimBlob, claimBlob refuses to commit.
 
 	paused2 := make(chan struct{})
 	resume2 := make(chan struct{})
@@ -1028,7 +1028,10 @@ func TestReplicaPublishToClaimSurvivesConcurrentOrphanGC(t *testing.T) {
 		t.Fatal("second save never reached post-Finalize pause")
 	}
 
-	clockNanos.Store(time.Unix(0, clockNanos.Load()).Add(fastPathClaimWindow + time.Minute).UnixNano())
+	if _, err := u.db.Exec(`UPDATE replica_blob_publishes SET expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+60 WHERE org_id=? AND digest=?`, storage.DefaultOrgID, staleDigest); err != nil {
+		close(resume2)
+		t.Fatal(err)
+	}
 	onAfterObjectFinalize.Store(nil)
 	close(resume2)
 
@@ -1132,5 +1135,409 @@ func TestLocalPublishToClaimSurvivesConcurrentGC(t *testing.T) {
 	getResp.Body.Close()
 	if getResp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, payload) {
 		t.Fatalf("GET saved local object = %d %q, want 200 %q", getResp.StatusCode, gotBody, payload)
+	}
+}
+
+func TestReplicaSameKeyPublishFencedAgainstConcurrentOrphanDeletion(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("set KYNOTES_TEST_DATABASE_URL")
+	}
+	u := newUploadClient(t)
+	toMultiMode(t, u.db, "org_staff")
+	if _, err := u.db.Exec(`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at,seq) VALUES(?,100000000,'2099-01-01T00:00:00Z',1)`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+
+	type objVersion struct {
+		id       string
+		body     []byte
+		modified time.Time
+	}
+	var mu sync.Mutex
+	versions := map[string][]objVersion{}
+	nextVer := 0
+	var putCount, deleteCount atomic.Int32
+	var forceOldTimestamp atomic.Bool
+	var pauseAfterFirstDelete atomic.Bool
+	deletePaused := make(chan struct{})
+	resumeDelete := make(chan struct{})
+	var pauseDeleteOnce sync.Once
+
+	s3server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+		if r.URL.Path == "/bucket" {
+			key = ""
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if key == "" {
+				prefix := r.URL.Query().Get("prefix")
+				mu.Lock()
+				var keys []string
+				for k, vs := range versions {
+					if len(vs) > 0 && strings.HasPrefix(k, prefix) {
+						keys = append(keys, k)
+					}
+				}
+				sort.Strings(keys)
+				type entry struct {
+					Key       string
+					Size      int64
+					VersionID string `xml:"VersionId,omitempty"`
+					Latest    bool   `xml:"IsLatest,omitempty"`
+					Modified  string `xml:"LastModified,omitempty"`
+				}
+				var entries []entry
+				for _, k := range keys {
+					vs := versions[k]
+					if r.URL.Query().Has("versions") {
+						for i, v := range vs {
+							entries = append(entries, entry{
+								Key:       k,
+								Size:      int64(len(v.body)),
+								VersionID: v.id,
+								Latest:    i == len(vs)-1,
+								Modified:  v.modified.UTC().Format(time.RFC3339),
+							})
+						}
+					} else {
+						latest := vs[len(vs)-1]
+						mod := latest.modified
+						if forceOldTimestamp.Load() {
+							mod = time.Now().UTC().Add(-2 * time.Hour)
+						}
+						entries = append(entries, entry{
+							Key:      k,
+							Size:     int64(len(latest.body)),
+							Modified: mod.UTC().Format(time.RFC3339),
+						})
+					}
+				}
+				mu.Unlock()
+				if r.URL.Query().Has("versions") {
+					_ = xml.NewEncoder(w).Encode(struct {
+						XMLName   xml.Name `xml:"ListVersionsResult"`
+						Truncated bool     `xml:"IsTruncated"`
+						Entries   []entry  `xml:"Version"`
+					}{Entries: entries})
+				} else {
+					_ = xml.NewEncoder(w).Encode(struct {
+						XMLName   xml.Name `xml:"ListBucketResult"`
+						Truncated bool     `xml:"IsTruncated"`
+						Entries   []entry  `xml:"Contents"`
+					}{Entries: entries})
+				}
+				return
+			}
+			mu.Lock()
+			vs := versions[key]
+			var body []byte
+			var ver objVersion
+			ok := len(vs) > 0
+			if ok {
+				ver = vs[len(vs)-1]
+				body = bytes.Clone(ver.body)
+			}
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Last-Modified", ver.modified.UTC().Format(http.TimeFormat))
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Header().Set("X-Amz-Version-Id", ver.id)
+			_, _ = w.Write(body)
+		case http.MethodHead:
+			mu.Lock()
+			vs := versions[key]
+			ok := len(vs) > 0
+			var ver objVersion
+			if ok {
+				ver = vs[len(vs)-1]
+			}
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Last-Modified", ver.modified.UTC().Format(http.TimeFormat))
+			w.Header().Set("Content-Length", strconv.Itoa(len(ver.body)))
+			w.Header().Set("X-Amz-Version-Id", ver.id)
+		case http.MethodPut:
+			putCount.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			if r.Header.Get("If-None-Match") == "*" && len(versions[key]) > 0 {
+				mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			nextVer++
+			vid := fmt.Sprintf("v%d", nextVer)
+			versions[key] = append(versions[key], objVersion{id: vid, body: body, modified: time.Now().UTC()})
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag"`)
+			w.Header().Set("X-Amz-Version-Id", vid)
+		case http.MethodDelete:
+			deleteCount.Add(1)
+			vid := r.URL.Query().Get("versionId")
+			mu.Lock()
+			if vid == "" {
+				delete(versions, key)
+			} else {
+				vs := versions[key]
+				kept := vs[:0]
+				for _, v := range vs {
+					if v.id != vid {
+						kept = append(kept, v)
+					}
+				}
+				if len(kept) == 0 {
+					delete(versions, key)
+				} else {
+					versions[key] = kept
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			if pauseAfterFirstDelete.Load() {
+				pauseDeleteOnce.Do(func() {
+					close(deletePaused)
+					select {
+					case <-resumeDelete:
+					case <-r.Context().Done():
+					}
+				})
+			}
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer s3server.Close()
+
+	client, err := shareds3.New(shareds3.Config{Endpoint: s3server.URL, Bucket: "bucket", AccessKey: "test", SecretKey: "test", HTTP: s3server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	stores := storage.ObjectStores(func(_ context.Context, org string) (*blobstore.Objects, error) {
+		return blobstore.NewObjects(client, "kynotes", "local", org, scratch, 4096)
+	})
+	cfg := config.Defaults()
+	cfg.Server.DevInsecureCookies = true
+	cfg.DataDir = scratch
+	handler := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, u.db, cfg, stores, DatabaseRequestSlots(4))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	u.url = srv.URL
+
+	t.Cleanup(func() {
+		onAfterBlobPublishReserve.Store(nil)
+		onAfterObjectFinalize.Store(nil)
+	})
+
+	newNote := func() string {
+		t.Helper()
+		res := u.do(t, "POST", "/api/v1/containers/"+u.container+"/objects", []byte(`{"kind":"note"}`), true)
+		var obj struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&obj); err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return obj.ID
+	}
+	startSave := func(oid string, base int, payload []byte) <-chan *http.Response {
+		ch := make(chan *http.Response, 1)
+		go func() {
+			req, _ := http.NewRequest(http.MethodPut, u.url+"/api/v1/objects/"+oid, bytes.NewReader(payload))
+			req.Header.Set("X-Kynotes-Key-Generation", fmt.Sprint(u.generation))
+			req.Header.Set("X-Kynotes-Base-Version", fmt.Sprint(base))
+			req.Header.Set(keySchemeHeader, keySchemeShared)
+			for _, cookie := range u.hc.Jar.Cookies(req.URL) {
+				if cookie.Name == "csrf_token" {
+					req.Header.Set("X-CSRF-Token", cookie.Value)
+				}
+			}
+			resp, err := u.hc.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ch <- resp
+		}()
+		return ch
+	}
+
+	// Case 1: Cleanup acquires SessionLock first and pauses mid-DeleteAllVersions right after
+	// deleting old version v1 (before DeleteAllVersions's second ListObjectVersions pass).
+	// A concurrent save for the EXACT SAME digest must wait for DeleteAllVersions to finish
+	// rather than publishing into its delete loop, and must stay readable after cleanup finishes.
+	oid1 := newNote()
+	payload1 := []byte("same-key-orphan-race-cleanup-first")
+	sum1 := sha256.Sum256(payload1)
+	digest1 := hex.EncodeToString(sum1[:])
+	key1, err := blobstore.BlobKey("kynotes", "local", storage.DefaultOrgID, digest1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	versions[key1] = []objVersion{{id: "old-v1", body: payload1, modified: time.Now().UTC().Add(-2 * time.Hour)}}
+	mu.Unlock()
+
+	pauseAfterFirstDelete.Store(true)
+	gcDone1 := make(chan error, 1)
+	go func() {
+		_, err := storage.RunObjectGC(t.Context(), u.db, stores, time.Now().UTC(), time.Hour)
+		gcDone1 <- err
+	}()
+	select {
+	case <-deletePaused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunObjectGC never paused mid-DeleteAllVersions")
+	}
+
+	// Start save for the exact same digest while DeleteAllVersions is paused between delete and re-list.
+	save1Ch := startSave(oid1, 0, payload1)
+	time.Sleep(100 * time.Millisecond)
+	if got := putCount.Load(); got != 0 {
+		close(resumeDelete)
+		t.Fatalf("save published into active DeleteAllVersions loop: putCount=%d, want 0", got)
+	}
+
+	// Release DeleteAllVersions so cleanup completes, then verify save succeeds and remains readable.
+	pauseAfterFirstDelete.Store(false)
+	close(resumeDelete)
+	if err := <-gcDone1; err != nil {
+		t.Fatalf("Case 1 RunObjectGC: %v", err)
+	}
+	resp1 := <-save1Ch
+	raw1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || !strings.Contains(string(raw1), digest1) {
+		t.Fatalf("Case 1 save failed: %d %s", resp1.StatusCode, raw1)
+	}
+	get1 := u.do(t, http.MethodGet, "/api/v1/objects/"+oid1, nil, false)
+	got1, _ := io.ReadAll(get1.Body)
+	get1.Body.Close()
+	if get1.StatusCode != http.StatusOK || !bytes.Equal(got1, payload1) {
+		t.Fatalf("Case 1 GET after cleanup = %d %q, want 200 %q", get1.StatusCode, got1, payload1)
+	}
+
+	// Case 2: Save reserves its durable publish lease FIRST and pauses before PutIfAbsent while
+	// an >1h old orphan already exists at the exact same key. Concurrent orphan cleanup must skip
+	// the leased key so the save succeeds and remains readable after cleanup finishes.
+	oid2 := newNote()
+	payload2 := []byte("same-key-orphan-race-save-reserves-first")
+	sum2 := sha256.Sum256(payload2)
+	digest2 := hex.EncodeToString(sum2[:])
+	key2, err := blobstore.BlobKey("kynotes", "local", storage.DefaultOrgID, digest2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	versions[key2] = []objVersion{{id: "old-v2", body: payload2, modified: time.Now().UTC().Add(-2 * time.Hour)}}
+	mu.Unlock()
+	deletesBeforeCase2 := deleteCount.Load()
+
+	reservedPaused := make(chan struct{})
+	resumeReserved := make(chan struct{})
+	var reserveOnce sync.Once
+	reserveHook := func() {
+		reserveOnce.Do(func() {
+			close(reservedPaused)
+			<-resumeReserved
+		})
+	}
+	onAfterBlobPublishReserve.Store(&reserveHook)
+
+	save2Ch := startSave(oid2, 0, payload2)
+	select {
+	case <-reservedPaused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Case 2 save never reached post-ReserveBlobPublish pause")
+	}
+
+	deleted2, err := storage.RunObjectGC(t.Context(), u.db, stores, time.Now().UTC(), time.Hour)
+	if err != nil {
+		close(resumeReserved)
+		t.Fatalf("Case 2 RunObjectGC: %v", err)
+	}
+	if deleted2 != 0 || deleteCount.Load() != deletesBeforeCase2 {
+		close(resumeReserved)
+		t.Fatalf("Case 2 RunObjectGC deleted leased same-key orphan: deleted=%d s3Deletes=%d", deleted2, deleteCount.Load()-deletesBeforeCase2)
+	}
+
+	onAfterBlobPublishReserve.Store(nil)
+	close(resumeReserved)
+	resp2 := <-save2Ch
+	raw2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(raw2), digest2) {
+		t.Fatalf("Case 2 save failed: %d %s", resp2.StatusCode, raw2)
+	}
+	get2 := u.do(t, http.MethodGet, "/api/v1/objects/"+oid2, nil, false)
+	got2, _ := io.ReadAll(get2.Body)
+	get2.Body.Close()
+	if get2.StatusCode != http.StatusOK || !bytes.Equal(got2, payload2) {
+		t.Fatalf("Case 2 GET after cleanup = %d %q, want 200 %q", get2.StatusCode, got2, payload2)
+	}
+
+	// Case 3: Save publishes via PutIfAbsent and pauses before claimBlob while S3 reports an
+	// aged (>1h) LastModified on that key. The durable lease still fences cleanup from deleting it.
+	oid3 := newNote()
+	payload3 := []byte("same-key-orphan-race-aged-post-put")
+	sum3 := sha256.Sum256(payload3)
+	digest3 := hex.EncodeToString(sum3[:])
+	deletesBeforeCase3 := deleteCount.Load()
+
+	finPaused := make(chan struct{})
+	resumeFin := make(chan struct{})
+	var finOnce sync.Once
+	finHook := func() {
+		finOnce.Do(func() {
+			close(finPaused)
+			<-resumeFin
+		})
+	}
+	onAfterObjectFinalize.Store(&finHook)
+
+	save3Ch := startSave(oid3, 0, payload3)
+	select {
+	case <-finPaused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Case 3 save never reached post-Finalize pause")
+	}
+
+	forceOldTimestamp.Store(true)
+	deleted3, err := storage.RunObjectGC(t.Context(), u.db, stores, time.Now().UTC(), time.Hour)
+	forceOldTimestamp.Store(false)
+	if err != nil {
+		close(resumeFin)
+		t.Fatalf("Case 3 RunObjectGC: %v", err)
+	}
+	if deleted3 != 0 || deleteCount.Load() != deletesBeforeCase3 {
+		close(resumeFin)
+		t.Fatalf("Case 3 RunObjectGC deleted leased freshly-published key: deleted=%d s3Deletes=%d", deleted3, deleteCount.Load()-deletesBeforeCase3)
+	}
+
+	onAfterObjectFinalize.Store(nil)
+	close(resumeFin)
+	resp3 := <-save3Ch
+	raw3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || !strings.Contains(string(raw3), digest3) {
+		t.Fatalf("Case 3 save failed: %d %s", resp3.StatusCode, raw3)
+	}
+	get3 := u.do(t, http.MethodGet, "/api/v1/objects/"+oid3, nil, false)
+	got3, _ := io.ReadAll(get3.Body)
+	get3.Body.Close()
+	if get3.StatusCode != http.StatusOK || !bytes.Equal(got3, payload3) {
+		t.Fatalf("Case 3 GET after cleanup = %d %q, want 200 %q", get3.StatusCode, got3, payload3)
+	}
+	var remainingLeases int
+	if err := u.db.QueryRow(`SELECT count(*) FROM replica_blob_publishes`).Scan(&remainingLeases); err != nil || remainingLeases != 0 {
+		t.Fatalf("replica_blob_publishes left %d rows after all saves committed: %v", remainingLeases, err)
 	}
 }

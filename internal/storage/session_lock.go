@@ -2,13 +2,17 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 )
 
 // dbSchemaCache caches PostgreSQL's current_schema() per *sql.DB handle. Each pool fixes its
@@ -52,23 +56,111 @@ func schemaForDB(ctx context.Context, db *sql.DB) (string, error) {
 	return schema, nil
 }
 
-// ProbeBlobWrite checks in one non-pinned query whether org serves, whether (org, digest) already
-// has a blobs row, and whether its blob session lock is currently uncontended (not held by a
-// concurrent GC or orphan deletion).
-func ProbeBlobWrite(ctx context.Context, db *sql.DB, org, digest string) (serves, existsInDB, lockFree bool, err error) {
+const (
+	// BlobPublishClaimWindow is the maximum time an unlocked fast-path publish may take between
+	// ReserveBlobPublish and claimBlob commit.
+	BlobPublishClaimWindow = 30 * time.Minute
+	// BlobPublishSafetyMargin is the non-overlapping deadband after BlobPublishClaimWindow during
+	// which claimBlob refuses to commit while orphan GC still respects the lease row.
+	BlobPublishSafetyMargin = 15 * time.Minute
+	// BlobPublishLeaseTTL is the durable lifetime of a replica_blob_publishes row.
+	BlobPublishLeaseTTL = BlobPublishClaimWindow + BlobPublishSafetyMargin
+)
+
+// Compile-time guard: a crashed publish lease must expire strictly before OrphanAge - MaxProviderSkew.
+const _ uint = uint(OrphanAge - blobstore.MaxProviderSkew - BlobPublishLeaseTTL - time.Minute)
+
+// ErrBlobPublishLeaseExpired is returned when an unlocked fast-path claim cannot consume its
+// live durable publish lease inside the claim transaction.
+var ErrBlobPublishLeaseExpired = errors.New("object publish lease expired")
+
+// ReserveBlobPublish atomically checks in one non-pinned PostgreSQL statement whether org serves,
+// whether (org, digest) already has a blobs row, and whether the digest session lock is free; if
+// all three hold, it inserts a durable replica_blob_publishes lease before releasing the xact
+// advisory lock so no concurrent orphan or GC deletion can run against (org, digest).
+func ReserveBlobPublish(ctx context.Context, db *sql.DB, org, digest string, ttl time.Duration) (leaseID string, serves, existsInDB, lockFree bool, err error) {
 	schema, err := schemaForDB(ctx, db)
 	if err != nil {
-		return false, false, false, err
+		return "", false, false, false, err
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", false, false, false, err
+	}
+	candidate := hex.EncodeToString(raw[:])
+	ttlSec := int64(ttl / time.Second)
+	if ttlSec < 1 {
+		ttlSec = 1
 	}
 	key := sessionKey(schema, BlobLockName(org, digest))
-	var servesCount int
-	err = db.QueryRowContext(ctx,
-		`SELECT (SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgServes("o.id")+`),
-		 EXISTS(SELECT 1 FROM blobs WHERE org_id=? AND digest=?),
-		 CASE WHEN pg_try_advisory_lock(?) THEN pg_advisory_unlock(?) ELSE false END`,
-		org, org, digest, key, key,
-	).Scan(&servesCount, &existsInDB, &lockFree)
-	return servesCount == 1, existsInDB, lockFree, err
+	var inserted bool
+	err = db.QueryRowContext(AtomicWrite(ctx),
+		`WITH gate AS MATERIALIZED (
+			SELECT
+				(SELECT count(*) FROM orgs o WHERE o.id=?1 AND `+OrgServes("o.id")+`) AS serves,
+				EXISTS(SELECT 1 FROM blobs WHERE org_id=?1 AND digest=?2) AS exists_in_db,
+				pg_try_advisory_xact_lock(?3) AS locked
+		),
+		ins AS (
+			INSERT INTO replica_blob_publishes(org_id,digest,lease_id,expires_at)
+			SELECT ?1,?2,?4,floor(extract(epoch FROM clock_timestamp()))::bigint+?5
+			FROM gate
+			WHERE gate.serves=1 AND NOT gate.exists_in_db AND gate.locked
+			RETURNING 1
+		)
+		SELECT gate.serves=1, gate.exists_in_db, gate.locked, EXISTS(SELECT 1 FROM ins)
+		FROM gate`,
+		org, digest, key, candidate, ttlSec,
+	).Scan(&serves, &existsInDB, &lockFree, &inserted)
+	if err != nil {
+		return "", false, false, false, err
+	}
+	if inserted {
+		leaseID = candidate
+	}
+	return leaseID, serves, existsInDB, lockFree, nil
+}
+
+// ConsumeBlobPublish removes a durable publish lease inside the claim transaction so the handoff
+// from replica_blob_publishes to blobs is atomic under the per-org write lock. When requireValid
+// is true (unlocked fast path), the lease must still have at least BlobPublishSafetyMargin left.
+func ConsumeBlobPublish(ctx context.Context, tx *sql.Tx, org, digest, leaseID string, requireValid bool) error {
+	if leaseID == "" {
+		if requireValid {
+			return ErrBlobPublishLeaseExpired
+		}
+		return nil
+	}
+	if !requireValid {
+		_, err := tx.ExecContext(ctx, `DELETE FROM replica_blob_publishes WHERE org_id=? AND digest=? AND lease_id=?`, org, digest, leaseID)
+		return err
+	}
+	marginSec := int64(BlobPublishSafetyMargin / time.Second)
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM replica_blob_publishes WHERE org_id=? AND digest=? AND lease_id=? AND expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint+?`,
+		org, digest, leaseID, marginSec,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrBlobPublishLeaseExpired
+	}
+	return nil
+}
+
+// ReleaseBlobPublish removes an uncommitted publish lease on abort or rollback so any refused
+// remote write can be swept once OrphanAge elapses.
+func ReleaseBlobPublish(ctx context.Context, db *sql.DB, org, digest, leaseID string) error {
+	if leaseID == "" {
+		return nil
+	}
+	_, err := db.ExecContext(AtomicWrite(ctx), `DELETE FROM replica_blob_publishes WHERE org_id=? AND digest=? AND lease_id=?`, org, digest, leaseID)
+	return err
 }
 
 // SessionLock pins a PostgreSQL connection for the lock's whole lifetime. It never holds N3's

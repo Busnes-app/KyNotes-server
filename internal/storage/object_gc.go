@@ -281,11 +281,18 @@ func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org s
 	if err != nil {
 		return 0, true, err
 	}
+	publishing, err := idList(ctx, db, `SELECT DISTINCT digest FROM replica_blob_publishes WHERE org_id=? AND expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint`, org)
+	if err != nil {
+		return 0, true, err
+	}
 	pending, err := idList(ctx, db, `SELECT id FROM upload_sessions WHERE org_id=? AND status='pending'`, org)
 	if err != nil {
 		return 0, true, err
 	}
 	for _, d := range claimedBlobs {
+		delete(blobs, d)
+	}
+	for _, d := range publishing {
 		delete(blobs, d)
 	}
 	for _, id := range pending {
@@ -299,7 +306,12 @@ func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org s
 	var due []orphan
 	for digest, at := range blobs {
 		if !at.IsZero() && at.Before(cutoff) {
-			due = append(due, orphan{BlobLockName(org, digest), `SELECT count(*) FROM blobs WHERE org_id=? AND digest=?`, digest, store.Delete})
+			due = append(due, orphan{
+				BlobLockName(org, digest),
+				`SELECT (SELECT count(*) FROM blobs WHERE org_id=?1 AND digest=?2)+(SELECT count(*) FROM replica_blob_publishes WHERE org_id=?1 AND digest=?2 AND expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`,
+				digest,
+				store.Delete,
+			})
 		}
 	}
 	for id, at := range uploads {
@@ -364,7 +376,7 @@ func sweepObject(ctx context.Context, db *sql.DB, stores ObjectStores, org, dige
 	}
 	defer tx.Rollback()
 	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE org_id=? AND digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced, org, digest, cut).Scan(&n); err != nil || n == 0 {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE org_id=? AND digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` AND NOT EXISTS(SELECT 1 FROM replica_blob_publishes p WHERE p.org_id=b.org_id AND p.digest=b.digest AND p.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`, org, digest, cut).Scan(&n); err != nil || n == 0 {
 		return false, err
 	}
 	// Tombstones older than the mark still hold the blob's foreign key.

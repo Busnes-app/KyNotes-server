@@ -357,12 +357,15 @@
   Fixed SSO caches only the validated authorization endpoint for one minute; callback and logout
   keep their own discovery paths. Verify `TestLoginAuthorizationDiscovery`.
   Upload and digest session locks cover chunked remote writes and existing/contended digests;
-  brand-new note saves (`PUT /objects/{id}`) probe serving/DB/lock state in one non-pinned query,
-  yield admission, and publish via conditional `PutVerified(..., assumeNew=true)` without pinning a
-  PostgreSQL connection across S3 I/O (falling back to the digest session lock on existing keys).
-  Unlocked fast-path writes are protected between `Finalize` and `claimBlob` by `storage.OrphanAge`
-  (1h provider `LastModified` floor) and refused at `claimBlob` if stalled past
-  `fastPathClaimWindow` (30m < 1h - `MaxProviderSkew`; `TestReplicaPublishToClaimSurvivesConcurrentOrphanGC`).
+  brand-new note saves (`PUT /objects/{id}`) reserve a durable `replica_blob_publishes` lease via
+  `storage.ReserveBlobPublish` (one non-pinned CTE under `pg_try_advisory_xact_lock`), yield
+  admission, and publish via conditional `PutVerified(..., assumeNew=true)` without pinning a
+  PostgreSQL connection across S3 I/O (falling back to the digest session lock whenever a deletion
+  lock, `blobs` row, or existing S3 key is present). Orphan/GC deletion checks
+  `replica_blob_publishes` under the digest session lock and skips leased keys, and `claimBlob`
+  atomically consumes the lease (with `BlobPublishSafetyMargin` = 15m left) in the same per-org
+  transaction that inserts `blobs` (`TestReplicaSameKeyPublishFencedAgainstConcurrentOrphanDeletion`,
+  `TestReplicaPublishToClaimSurvivesConcurrentOrphanGC`).
   Finalize replays committed results after waiting for ownership. Failure and preview SQL
   also reuse the pinned connection, so a one-connection pool cannot deadlock;
   `claimBlob` uses verified PUT evidence, and refused remote writes wait for the orphan sweep.

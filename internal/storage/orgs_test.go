@@ -30,11 +30,11 @@ var (
 		"schema_migrations": true, "pairing_nonces": true, "idempotency": true, "idempotency_keys": true,
 		"server_settings": true, "sso_sync_events": true, "sso_logout_events": true,
 		"sso_directory_state": true, "sso_login_cutoffs": true, "orgs": true, "erased_subjects": true,
-		"org_pool": true, "sso_native_flows": true, "replica_logins": true, "replica_rates": true, "replica_lockouts": true,
+		"org_pool": true, "sso_native_flows": true, "replica_logins": true, "replica_rates": true, "replica_lockouts": true, "replica_blob_publishes": true,
 	}
 	offInMulti = map[string]bool{"blob_replicas": true}
 	// Tables the PostgreSQL schema leaves out (tenancy spec, Replica work, item 6).
-	sqliteOmits   = map[string]bool{"org_usage": true, "replica_logins": true, "replica_rates": true, "replica_lockouts": true, "replica_presence": true}
+	sqliteOmits   = map[string]bool{"org_usage": true, "replica_logins": true, "replica_rates": true, "replica_lockouts": true, "replica_presence": true, "replica_blob_publishes": true}
 	postgresOmits = map[string]bool{"cleanup_audit_slots": true, "blob_replicas": true}
 )
 

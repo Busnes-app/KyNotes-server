@@ -205,6 +205,18 @@ USING doomed d
 WHERE l.namespace=d.namespace AND l.key_hash=d.key_hash AND l.locked_until>0 AND l.locked_until<=?1`,
 				cutoff: nowSec,
 			},
+			{
+				q: `WITH doomed AS (
+	SELECT org_id,digest,lease_id FROM replica_blob_publishes
+	WHERE expires_at<=?1
+	LIMIT ?2
+	FOR UPDATE SKIP LOCKED
+)
+DELETE FROM replica_blob_publishes p
+USING doomed d
+WHERE p.org_id=d.org_id AND p.digest=d.digest AND p.lease_id=d.lease_id AND p.expires_at<=?1`,
+				cutoff: nowSec,
+			},
 		}
 	} else {
 		stmts = []sweepStmt{

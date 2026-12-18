@@ -29,6 +29,9 @@ func TestReplicaRestoreResetIsAtomicAndKeepsDeletionFences(t *testing.T) {
 	if _, _, err := ReserveLockout(ctx, a, "login", "old-user", 1, 10, time.Hour); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.Exec(`INSERT INTO replica_blob_publishes(org_id,digest,lease_id,expires_at) VALUES('org_customer','d1','lease1',9999999999)`); err != nil {
+		t.Fatal(err)
+	}
 	tx, err := a.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +62,7 @@ func TestReplicaRestoreResetIsAtomicAndKeepsDeletionFences(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"replica_logins", "replica_rates", "replica_lockouts", "replica_presence", "org_pool"} {
+	for _, table := range []string{"replica_logins", "replica_rates", "replica_lockouts", "replica_presence", "replica_blob_publishes", "org_pool"} {
 		if err := a.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("restored state survived in %s: %d %v", table, n, err)
 		}
