@@ -1779,3 +1779,110 @@ func TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit(t *testing.T) 
 		t.Fatalf("post-release attachment download = %d len %d, want 200 len %d", afterResp.StatusCode, len(afterBody), len(payload))
 	}
 }
+
+func TestLocalVolumeConcurrentDownloadsNoTransferCap(t *testing.T) {
+	for _, slots := range []DatabaseRequestSlots{0, 2} {
+		name := fmt.Sprintf("slots=%d", slots)
+		t.Run(name, func(t *testing.T) {
+			s, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { s.Close() })
+			now := time.Now().UTC().Format(time.RFC3339)
+			cookie, _ := mintAdmissionUser(t, s, "usr_local_dl", "localdl")
+
+			dir := t.TempDir()
+			realBlobs, err := blobstore.New(filepath.Join(dir, "blobs"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp, err := realBlobs.NewTemp("seed-local")
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload := []byte("local-volume-attachment-payload")
+			if _, err := tmp.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			digest, size, err := tmp.Finalize("")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cid, _ := ids.Mint("cnt")
+			att, _ := ids.Mint("att")
+			for _, q := range []struct {
+				sql  string
+				args []any
+			}{
+				{`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at) VALUES(?,'workbook','usr_local_dl',?,?)`, []any{cid, now, now}},
+				{`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES('mem_ldl',?,'usr_local_dl','owner',?)`, []any{cid, now}},
+				{`INSERT INTO blobs(digest,size_bytes,created_at) VALUES(?,?,?)`, []any{digest, size, now}},
+				{`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at) VALUES(?,?,?,?,X'',1,1,?)`, []any{att, cid, digest, size, now}},
+			} {
+				if _, err := s.DB().Exec(q.sql, q.args...); err != nil {
+					t.Fatalf("%s: %v", q.sql, err)
+				}
+			}
+
+			const concurrent = 12 // > 8 and 3x maxPerUserBlobTransfers
+			blocking := &blockingOpenBackend{
+				Backend: realBlobs,
+				entered: make(chan struct{}, concurrent),
+				release: make(chan struct{}),
+			}
+			cfg := config.Defaults()
+			cfg.DataDir = dir
+			extras := []any{s.DB(), blocking, cfg}
+			if slots > 0 {
+				extras = append(extras, slots)
+			}
+			h := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, extras...)
+
+			var wg sync.WaitGroup
+			codes := make(chan int, concurrent)
+			for i := range concurrent {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+att, nil)
+					req.Header.Set("Cookie", cookie)
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, req)
+					codes <- rec.Code
+				}()
+				// When DB admission is enabled (slots=2), wait for each download to yield its DB
+				// admission slot into blobs.Open so all 12 overlap simultaneously inside Open.
+				if slots > 0 {
+					select {
+					case <-blocking.entered:
+					case <-time.After(5 * time.Second):
+						close(blocking.release)
+						t.Fatalf("only %d/%d local downloads reached blobs.Open concurrently", i, concurrent)
+					}
+				}
+			}
+
+			// Every single concurrent local download must reach Open simultaneously without 503.
+			if slots == 0 {
+				for i := range concurrent {
+					select {
+					case <-blocking.entered:
+					case <-time.After(5 * time.Second):
+						close(blocking.release)
+						t.Fatalf("only %d/%d local downloads reached blobs.Open concurrently", i, concurrent)
+					}
+				}
+			}
+			close(blocking.release)
+			wg.Wait()
+			close(codes)
+			for code := range codes {
+				if code != http.StatusOK {
+					t.Fatalf("local volume download returned %d, want 200 (no 503 transfer cap)", code)
+				}
+			}
+		})
+	}
+}

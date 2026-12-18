@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
+	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
 )
@@ -298,11 +299,16 @@ func withBlobTransferLimiter(limiter *blobTransferLimiter, next http.Handler) ht
 	})
 }
 
-// acquireBlobTransfer releases database admission slots before waiting on a separate bounded
-// per-user and replica-wide transfer permit, which the caller must hold from blobs.Open through
-// response completion (after f.Close removes any scratch copy).
-func acquireBlobTransfer(w http.ResponseWriter, r *http.Request, userID string) (func(), bool) {
+// acquireBlobTransfer releases database admission slots and, for replica object-store backends
+// (*requestObjects, where Objects.Open stages a temporary scratch copy on disk), acquires a
+// separate bounded per-user and replica-wide transfer permit held through response completion
+// (after f.Close removes the scratch copy). Local-volume backends read immutable files directly
+// without staging scratch copies, so they only yield database admission and apply no transfer cap.
+func acquireBlobTransfer(w http.ResponseWriter, r *http.Request, backend blobstore.Backend, userID string) (func(), bool) {
 	yieldAdmission(r.Context())
+	if _, isReplica := backend.(*requestObjects); !isReplica {
+		return func() {}, true
+	}
 	limiter, ok := r.Context().Value(blobTransferLimiterKey{}).(*blobTransferLimiter)
 	if !ok || limiter == nil {
 		return func() {}, true

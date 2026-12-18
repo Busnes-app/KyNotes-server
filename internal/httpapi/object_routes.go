@@ -125,7 +125,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		releaseTransfer, ok := acquireBlobTransfer(w, r, uid)
+		releaseTransfer, ok := acquireBlobTransfer(w, r, blobs, uid)
 		if !ok {
 			return
 		}
@@ -253,7 +253,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		releaseTransfer, ok := acquireBlobTransfer(w, r, uid)
+		releaseTransfer, ok := acquireBlobTransfer(w, r, blobs, uid)
 		if !ok {
 			return
 		}
