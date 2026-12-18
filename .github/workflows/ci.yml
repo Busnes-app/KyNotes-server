@@ -96,6 +96,31 @@ jobs:
         run: |
           go test -race -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
           GODEBUG=fips140=on go test -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
+      # A second store whose app key has the hosted policy (no version deletes;
+      # .github/ci/hosted-app-policy.json mirrors ky-kubernetes cell/backup/policies/app.json).
+      - name: Start disposable versioned store with the hosted app policy
+        run: |
+          docker run -d --name hosted --memory=512m --memory-swap=512m --cpus=1 --pids-limit=256 \
+            -p 127.0.0.1:9000:9000 -v "$PWD/.github/ci:/ci:ro" \
+            -e MINIO_ROOT_USER=kyadmin -e MINIO_ROOT_PASSWORD=kyadmin-fixture-secret \
+            mirror.gcr.io/pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372 server /data
+          for _ in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
+          docker exec hosted mc alias set ky http://127.0.0.1:9000 kyadmin kyadmin-fixture-secret
+          docker exec hosted mc mb --with-versioning ky/kynotes-hosted
+          docker exec hosted mc admin user add ky kyapp kyapp-fixture-secret
+          docker exec hosted mc admin policy create ky hosted-app /ci/hosted-app-policy.json
+          docker exec hosted mc admin policy attach ky hosted-app --user kyapp
+      - name: Marker erasure under the hosted policy
+        env:
+          KY_TEST_S3_HOSTED_ENDPOINT: http://127.0.0.1:9000
+          KY_TEST_S3_HOSTED_BUCKET: kynotes-hosted
+          KY_TEST_S3_HOSTED_APP_ACCESS_KEY: kyapp
+          KY_TEST_S3_HOSTED_APP_SECRET_KEY: kyapp-fixture-secret
+          KY_TEST_S3_HOSTED_ADMIN_ACCESS_KEY: kyadmin
+          KY_TEST_S3_HOSTED_ADMIN_SECRET_KEY: kyadmin-fixture-secret
+        run: go test -race -count=1 -timeout 5m -run '^TestMarkerErasure' ./internal/blobstore
+      - if: failure()
+        run: docker logs hosted || true
 
   # The suites that open a store, again with every storage.Open on a schema in a real
   # PostgreSQL (KYNOTES_TEST_DATABASE_URL; tenancy spec PR 2). Left out: internal/backup and

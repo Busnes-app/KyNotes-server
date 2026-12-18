@@ -95,8 +95,12 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 		return err
 	}
 	maxBytes := max(c.Limits.ObjectMaxBytes, c.Limits.AttachmentMaxBytes)
+	var erasure []blobstore.Option
+	if in.BlobMarkers {
+		erasure = append(erasure, blobstore.MarkerErasure())
+	}
 	stores := storage.CellObjectStores(store.DB(), func(cell, org string) (*blobstore.Objects, error) {
-		return blobstore.NewObjects(client, in.BlobPrefix, cell, org, c.DataDir, maxBytes)
+		return blobstore.NewObjects(client, in.BlobPrefix, cell, org, c.DataDir, maxBytes, erasure...)
 	})
 	directory := suitedir.Client{Issuer: in.SSO.IssuerURL, ClientID: in.SSO.ClientID, ClientSecret: in.SSO.ClientSecret}
 	orgs := orgsync.New(store.DB(), directory.Orgs)

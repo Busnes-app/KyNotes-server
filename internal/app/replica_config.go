@@ -34,6 +34,7 @@ type replicaInputs struct {
 	VAPID                                *ecdsa.PrivateKey
 	BlobEndpoint, BlobBucket, BlobRegion string
 	BlobPrefix                           string // KYNOTES_BLOB_S3_PREFIX: every object key is under it
+	BlobMarkers                          bool   // KYNOTES_BLOB_S3_ERASURE=markers (blobstore.MarkerErasure)
 }
 
 // readReplicaInputs never reads/mints local keys. Multi replicas take their shared keys only
@@ -115,7 +116,29 @@ func readReplicaInputs(c config.Config) (config.Config, replicaInputs, error) {
 	if in.BlobPrefix, err = blobPrefix(); err != nil {
 		return c, in, fmt.Errorf("replicas: %w", err)
 	}
+	if in.BlobMarkers, err = blobMarkers(config.HostedBuild); err != nil {
+		return c, in, fmt.Errorf("replicas: %w", err)
+	}
 	return c, in, nil
+}
+
+// blobMarkers reads KYNOTES_BLOB_S3_ERASURE: "versions" deletes every version at once; "markers"
+// writes delete markers and leaves noncurrent versions to the bucket lifecycle. Unset is
+// "markers" in the hosted build, whose app key may not delete a version, and "versions" elsewhere.
+func blobMarkers(hosted bool) (bool, error) {
+	switch os.Getenv("KYNOTES_BLOB_S3_ERASURE") {
+	case "":
+		return hosted, nil
+	case "markers":
+		return true, nil
+	case "versions":
+		// The hosted bucket policy denies s3:DeleteObjectVersion: every erasure would fail there.
+		if hosted {
+			return false, errors.New("KYNOTES_BLOB_S3_ERASURE=versions: the hosted build erases with delete markers only")
+		}
+		return false, nil
+	}
+	return false, errors.New("KYNOTES_BLOB_S3_ERASURE must be markers or versions")
 }
 
 // blobPrefix reads KYNOTES_BLOB_S3_PREFIX, the app's first key segment, so apps can share a

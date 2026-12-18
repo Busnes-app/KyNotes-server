@@ -172,3 +172,32 @@ func TestReplicaBlobPrefixIsValidatedAndFingerprinted(t *testing.T) {
 		}
 	}
 }
+
+// The hosted build erases with delete markers by default and refuses version deletes; elsewhere
+// version deletes stay the default (KYNOTES_BLOB_S3_ERASURE).
+func TestBlobErasureModeHostedDefaultsAndRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		value        string
+		hosted, want bool
+		fails        bool
+	}{
+		{"", true, true, false}, {"markers", true, true, false}, {"versions", true, false, true},
+		{"", false, false, false}, {"markers", false, true, false}, {"versions", false, false, false},
+		{"lifecycle", false, false, true}, {"Markers", true, false, true},
+	} {
+		t.Setenv("KYNOTES_BLOB_S3_ERASURE", tc.value)
+		got, err := blobMarkers(tc.hosted)
+		if (err != nil) != tc.fails || got != tc.want {
+			t.Errorf("%q hosted=%v: markers=%v err=%v", tc.value, tc.hosted, got, err)
+		}
+	}
+	replicaEnvironment(t)
+	t.Setenv("KYNOTES_BLOB_S3_ERASURE", "markers")
+	if _, in, err := readReplicaInputs(config.Defaults()); err != nil || !in.BlobMarkers {
+		t.Fatalf("startup did not read markers: %v %v", in.BlobMarkers, err)
+	}
+	t.Setenv("KYNOTES_BLOB_S3_ERASURE", "bogus")
+	if _, _, err := readReplicaInputs(config.Defaults()); err == nil {
+		t.Fatal("startup accepted a bad erasure mode")
+	}
+}

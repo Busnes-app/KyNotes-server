@@ -48,8 +48,10 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
   publishing seekable bytes; every private file is 0600 and removed on Close/error. No persistent
   content cache or storage fallback. Identical writes reuse verified bytes; parts remain live
   until explicit post-commit/cancel/expiry cleanup. Tail removal validates every index first.
-- Delete/Purge are explicit unreferenced-key/org erasure, including physical versions/markers.
-  No scheduled version pruning. `Stored` feeds storage's orphan sweep, which deletes only with
+- Delete/Purge/part cleanup are explicit unreferenced-key/org erasure, including physical
+  versions/markers. Under `MarkerErasure` (hosted default, `KYNOTES_BLOB_S3_ERASURE`) they only
+  write plain delete markers, never a `versionId`; the bucket lifecycle expires noncurrent
+  versions, and a prefix is done when a listing shows nothing current. No scheduled version pruning. `Stored` feeds storage's orphan sweep, which deletes only with
   provider age proof (zero `LastModified` never deletes); store-ID creation still requires the
   shared client's create-exclusive operation.
 - Late-PUT fence: `Put`/`PutPart` bound the whole call by `putDeadline` from entry. Callers
@@ -80,6 +82,8 @@ Own opaque blob streams, single-volume compatibility and the tenancy blob seam.
 - `TestObjectGC*`/`TestPurgeDeletesOnlyTheDeletedOrgsPrefix` drive storage's GC and purge through
   the real shared client on PostgreSQL. `TestLatePutAfterPurgeIsErasedBeforeTheOrgIsMarkedPurged`
   and `TestOrphanSweepDeletesOnlyOldUnclaimedObjects` prove the late-PUT fence.
+- `TestMarkerErasure*` (versioned fixture refusing version deletes) and, in CI `object-store`,
+  `TestMarkerErasureHostedPolicy` (MinIO with the hosted app policy) pin marker erasure.
 - `TestObjects*`/`TestObjectParts*` use the actual shared client and a local verified TLS fixture.
 - PostgreSQL CI runs `TestReplicaStoreIdentity*` against isolated schemas.
 - `go test -tags kye2e ./e2e` with a PostgreSQL URL: `TestTwoCellsShareABucket` (D13).

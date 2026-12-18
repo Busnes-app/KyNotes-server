@@ -529,6 +529,13 @@ below is kept for the record of the design; read every multi-mode `volume` case 
   reach a log, an error body, `/admin/settings` or the fingerprint; the fingerprint holds the
   endpoint, bucket, region and key prefix only. `KYNOTES_BLOB_S3_PREFIX` (default `kynotes`) is
   the first segment of every object key (Cells, "App prefix").
+  `KYNOTES_BLOB_S3_ERASURE` picks how blobs, parts and an org's prefix are erased: `versions`
+  deletes every version and marker; `markers` writes a plain delete marker over each current
+  object, never sends a `versionId`, and leaves the noncurrent versions to the bucket's
+  lifecycle rule. Unset is `markers` in the hosted build, whose per-app key is denied
+  `s3:DeleteObjectVersion` (ky-kubernetes `cell/backup/policies/app.json`), and `versions`
+  elsewhere; the hosted build refuses `versions`. Under `markers` a purge's prefix step is done
+  once a listing of the prefix shows no current object.
 - `volume`, the launch fallback. `KYNOTES_BLOB_DIR` is a directory every replica mounts (a
   shared filesystem). Layout is `orgs/<org_id>/blobs/aa/bb/<digest>` and
   `orgs/<org_id>/uploads/<id>/<n>`, the same keys as `object` (N8), so `ListDigests` and the
@@ -1677,7 +1684,8 @@ multi startup or complete the native backup/object/runtime prerequisites.
 The published shared ky-primitives S3 client supplies permanent ciphertext and numbered-part
 operations through `blobstore.Objects`, scoped to one resolved org. Bounded private files verify
 size/hash before PUT/download publication and are removed on Close/error. Existing immutable
-keys/parts are checked and reused. Explicit key/org cleanup covers physical versions/markers;
+keys/parts are checked and reused. Explicit key/org cleanup covers physical versions/markers
+(delete markers only under `KYNOTES_BLOB_S3_ERASURE=markers`, the hosted default);
 no kept logical version is pruned. Parts survive final assembly until explicit post-commit
 cleanup; a rolled-back counter explicitly trims its uncommitted tail. Assembly verifies ordered
 sizes and the final digest. Independent single-connection PG pools hold a key lock across I/O
@@ -1717,7 +1725,7 @@ explicit remaining gates, alongside store controls/age/provider proof and lifecy
 `storage.RunObjectGC` is the multi-mode blob sweep. Candidates and the in-lock re-check are per
 `(org_id, digest)` with org-qualified references, at most 100 a pass, serving orgs only. Each
 blob takes `BlobLockName(org, digest)`, deletes its rows in a short transaction on that
-connection, commits, then deletes every version of the object. A failed delete leaves an
+connection, commits, then erases the object (every version, or a delete marker in hosted mode). A failed delete leaves an
 object with no row. `PurgeOrg` takes a `PurgeObjects` step and refuses without one; it deletes
 the `orgs/<org_id>/` prefix after the rows and marks the tombstone purged only on success.
 Tests use the real shared client over the local TLS fixture on PostgreSQL. Each property fails
@@ -1779,7 +1787,8 @@ deletes again on success and failure:
   the orphan sweep ages objects by provider time.
 - **Versions and erasure:** an overwrite and a delete, then a prefix delete, leave no version or
   delete marker. Versioning on or off is reported; both qualify, because Delete and Purge remove
-  every version.
+  every version in `versions` mode. A hosted per-app key, denied version deletes, cannot pass
+  this check; qualify a hosted bucket with its admin key.
 
 It needs only read, write, list and delete in the bucket. `TestProviderQualificationOnVersionedS3`
 runs it against the suite's signature-checking, versioned SeaweedFS fixture behind a verified TLS
