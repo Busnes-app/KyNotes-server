@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1539,5 +1540,242 @@ func TestReplicaSameKeyPublishFencedAgainstConcurrentOrphanDeletion(t *testing.T
 	var remainingLeases int
 	if err := u.db.QueryRow(`SELECT count(*) FROM replica_blob_publishes`).Scan(&remainingLeases); err != nil || remainingLeases != 0 {
 		t.Fatalf("replica_blob_publishes left %d rows after all saves committed: %v", remainingLeases, err)
+	}
+}
+
+func TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("set KYNOTES_TEST_DATABASE_URL")
+	}
+	u := newUploadClient(t)
+	toMultiMode(t, u.db, "org_staff")
+	if _, err := u.db.Exec(`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at,seq) VALUES(?,100000000,'2099-01-01T00:00:00Z',1)`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a second active user in the same org to prove per-user isolation and yielded DB admission.
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	if _, err := u.db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,status,created_at,updated_at,org_id) VALUES('usr_att_other2','attother2','h','s',1,'user','active',?,?,?)`, now, now, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.db.Exec(`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES('mem_att_other2',?,'usr_att_other2','editor',?)`, u.container, now); err != nil {
+		t.Fatal(err)
+	}
+	otherRec := httptest.NewRecorder()
+	if _, err := auth.MintSession(u.db, otherRec, "usr_att_other2", true, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	var otherCookies []string
+	for _, c := range otherRec.Result().Cookies() {
+		otherCookies = append(otherCookies, c.Name+"="+c.Value)
+	}
+	otherCookieHeader := strings.Join(otherCookies, "; ")
+
+	payload := bytes.Repeat([]byte("A"), 64<<10) // 64 KiB attachment ciphertext
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	attKey, err := blobstore.BlobKey("kynotes", "local", storage.DefaultOrgID, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var activeGets, peakGets atomic.Int32
+	var pauseGets atomic.Bool
+	getEntered := make(chan struct{}, 32)
+	releaseGets := make(chan struct{})
+
+	s3server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+		switch r.Method {
+		case http.MethodGet:
+			if key != attKey {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			cur := activeGets.Add(1)
+			defer activeGets.Add(-1)
+			for {
+				prev := peakGets.Load()
+				if cur <= prev || peakGets.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.Header().Set("X-Amz-Version-Id", "v1")
+			// Write the first chunk and flush so Objects.snapshot opens its scratch temp file on disk,
+			// then pause mid-transfer while pauseGets is true.
+			_, _ = w.Write(payload[:1024])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			if pauseGets.Load() {
+				getEntered <- struct{}{}
+				select {
+				case <-releaseGets:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_, _ = w.Write(payload[1024:])
+		case http.MethodHead:
+			if key != attKey {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.Header().Set("X-Amz-Version-Id", "v1")
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer s3server.Close()
+
+	client, err := shareds3.New(shareds3.Config{Endpoint: s3server.URL, Bucket: "bucket", AccessKey: "test", SecretKey: "test", HTTP: s3server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	stores := storage.ObjectStores(func(_ context.Context, org string) (*blobstore.Objects, error) {
+		return blobstore.NewObjects(client, "kynotes", "local", org, scratch, 1<<20)
+	})
+	cfg := config.Defaults()
+	cfg.Server.DevInsecureCookies = true
+	cfg.DataDir = scratch
+	handler := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, u.db, cfg, stores, DatabaseRequestSlots(2))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	u.url = srv.URL
+
+	attID, _ := ids.Mint("att")
+	if _, err := u.db.Exec(`INSERT INTO blobs(org_id,digest,size_bytes,created_at) VALUES(?,?,?,?)`, storage.DefaultOrgID, digest, len(payload), now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.db.Exec(`INSERT INTO blob_containers(org_id,digest,container_id,first_seen_at) VALUES(?,?,?,?)`, storage.DefaultOrgID, digest, u.container, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.db.Exec(`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at,org_id) VALUES(?,?,?,?,X'',1,1,?,?)`, attID, u.container, digest, len(payload), now, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+
+	countScratchTemps := func() int {
+		entries, err := os.ReadDir(scratch)
+		if err != nil {
+			t.Fatalf("ReadDir(scratch): %v", err)
+		}
+		n := 0
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".kynotes-object-") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Fire 3x the per-user transfer limit concurrently from one authenticated member.
+	pauseGets.Store(true)
+	totalReqs := maxPerUserBlobTransfers * 3
+	type dlResult struct {
+		status int
+		size   int
+		body   []byte
+	}
+	results := make(chan dlResult, totalReqs)
+	for range totalReqs {
+		go func() {
+			req, _ := http.NewRequest(http.MethodGet, u.url+"/api/v1/attachments/"+attID, nil)
+			resp, err := u.hc.Do(req)
+			if err != nil {
+				results <- dlResult{status: -1}
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			results <- dlResult{status: resp.StatusCode, size: len(body), body: body}
+		}()
+	}
+
+	// Wait for the maxPerUserBlobTransfers allowed downloads to enter S3 GET.
+	for range maxPerUserBlobTransfers {
+		select {
+		case <-getEntered:
+		case <-time.After(10 * time.Second):
+			close(releaseGets)
+			t.Fatal("admitted attachment downloads did not reach S3 GET")
+		}
+	}
+
+	// Wait for all excess requests (totalReqs - maxPerUserBlobTransfers) to finish with 503
+	// while the maxPerUserBlobTransfers active downloads remain paused mid-transfer.
+	excessCount := totalReqs - maxPerUserBlobTransfers
+	var excess503 int
+	for range excessCount {
+		select {
+		case res := <-results:
+			if res.status != http.StatusServiceUnavailable {
+				close(releaseGets)
+				t.Fatalf("excess attachment download status = %d, want 503", res.status)
+			}
+			excess503++
+		case <-time.After(10 * time.Second):
+			close(releaseGets)
+			t.Fatalf("timed out waiting for excess downloads to shed (got %d/%d)", excess503, excessCount)
+		}
+		if temps := countScratchTemps(); temps > maxPerUserBlobTransfers {
+			close(releaseGets)
+			t.Fatalf("active scratch temp copies = %d, exceeds per-user cap %d", temps, maxPerUserBlobTransfers)
+		}
+	}
+
+	// Verify active temp files on disk and peak concurrent S3 GETs never exceeded maxPerUserBlobTransfers.
+	if peak := int(peakGets.Load()); peak > maxPerUserBlobTransfers {
+		close(releaseGets)
+		t.Fatalf("peak concurrent S3 GETs = %d, exceeds per-user cap %d", peak, maxPerUserBlobTransfers)
+	}
+	if temps := countScratchTemps(); temps == 0 || temps > maxPerUserBlobTransfers {
+		close(releaseGets)
+		t.Fatalf("active scratch temp copies while paused = %d, want in [1, %d]", temps, maxPerUserBlobTransfers)
+	}
+
+	// Another authenticated user on the same replica can still call API routes AND download the
+	// attachment (proving DB admission was yielded AND transfer permits are isolated per user).
+	otherClient := &http.Client{Timeout: 5 * time.Second}
+	listReq, _ := http.NewRequest(http.MethodGet, u.url+"/api/v1/containers", nil)
+	listReq.Header.Set("Cookie", otherCookieHeader)
+	listResp, err := otherClient.Do(listReq)
+	if err != nil {
+		close(releaseGets)
+		t.Fatalf("other user GET /containers failed: %v", err)
+	}
+	listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK {
+		close(releaseGets)
+		t.Fatalf("other user GET /containers = %d, want 200", listResp.StatusCode)
+	}
+
+	// Unblock paused transfers and verify all maxPerUserBlobTransfers admitted downloads succeed.
+	pauseGets.Store(false)
+	close(releaseGets)
+	for range maxPerUserBlobTransfers {
+		res := <-results
+		if res.status != http.StatusOK || !bytes.Equal(res.body, payload) {
+			t.Fatalf("admitted attachment download = status %d len %d, want 200 len %d", res.status, res.size, len(payload))
+		}
+	}
+
+	// Wait briefly for server-side defers (f.Close + releaseTransfer) to finish, then confirm
+	// zero scratch temp files remain and the user can download again cleanly.
+	deadline := time.Now().Add(3 * time.Second)
+	for countScratchTemps() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if temps := countScratchTemps(); temps != 0 {
+		t.Fatalf("scratch temp copies leaked after completion: %d", temps)
+	}
+	afterResp := u.do(t, http.MethodGet, "/api/v1/attachments/"+attID, nil, false)
+	afterBody, _ := io.ReadAll(afterResp.Body)
+	afterResp.Body.Close()
+	if afterResp.StatusCode != http.StatusOK || !bytes.Equal(afterBody, payload) {
+		t.Fatalf("post-release attachment download = %d len %d, want 200 len %d", afterResp.StatusCode, len(afterBody), len(payload))
 	}
 }

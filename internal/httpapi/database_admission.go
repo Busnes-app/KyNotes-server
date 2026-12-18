@@ -25,6 +25,9 @@ type DatabaseRequestSlots int
 const (
 	databaseAdmissionWait     = 650 * time.Millisecond
 	minDatabaseRequestSlots   = 2
+	maxPerUserBlobTransfers   = 4
+	defaultBlobTransferSlots  = 64
+	maxReplicaBlobTransfers   = 128
 	anonymousBodyTimeout      = 5 * time.Second
 	verifiedBodyIdleTimeout   = 5 * time.Second
 	verifiedBodyProgressBytes = 16 << 10
@@ -266,6 +269,58 @@ func yieldAdmission(ctx context.Context) func() bool {
 	}
 	a.release()
 	return func() bool { return a.reacquire(ctx) }
+}
+
+type blobTransferLimiterKey struct{}
+
+// blobTransferLimiter bounds concurrent blob downloads (and therefore active scratch temp copies
+// created by Objects.Open) per authenticated user and across the replica, independently of
+// database admission slots.
+type blobTransferLimiter struct {
+	global  databaseAdmission
+	perUser *userAdmissionPool
+}
+
+func newBlobTransferLimiter(slots DatabaseRequestSlots) *blobTransferLimiter {
+	total := defaultBlobTransferSlots
+	if slots > 0 {
+		total = min(max(int(slots)*2, maxPerUserBlobTransfers*4), maxReplicaBlobTransfers)
+	}
+	return &blobTransferLimiter{
+		global:  newDatabaseAdmissionWithWait(total, total),
+		perUser: newUserAdmissionPool(maxPerUserBlobTransfers, maxPerUserBlobTransfers),
+	}
+}
+
+func withBlobTransferLimiter(limiter *blobTransferLimiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), blobTransferLimiterKey{}, limiter)))
+	})
+}
+
+// acquireBlobTransfer releases database admission slots before waiting on a separate bounded
+// per-user and replica-wide transfer permit, which the caller must hold from blobs.Open through
+// response completion (after f.Close removes any scratch copy).
+func acquireBlobTransfer(w http.ResponseWriter, r *http.Request, userID string) (func(), bool) {
+	yieldAdmission(r.Context())
+	limiter, ok := r.Context().Value(blobTransferLimiterKey{}).(*blobTransferLimiter)
+	if !ok || limiter == nil {
+		return func() {}, true
+	}
+	releaseUser, ok := limiter.perUser.admit(r.Context(), userID)
+	if !ok {
+		writeAdmissionBusy(w, r)
+		return nil, false
+	}
+	if !limiter.global.admit(r.Context()) {
+		releaseUser()
+		writeAdmissionBusy(w, r)
+		return nil, false
+	}
+	return sync.OnceFunc(func() {
+		limiter.global.release()
+		releaseUser()
+	}), true
 }
 
 func writeAdmissionBusy(w http.ResponseWriter, r *http.Request) {

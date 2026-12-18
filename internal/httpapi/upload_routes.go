@@ -548,7 +548,11 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		yieldAdmission(r.Context())
+		releaseTransfer, ok := acquireBlobTransfer(w, r, s.UserID)
+		if !ok {
+			return
+		}
+		defer releaseTransfer()
 		f, _, e := blobs.Open(digest)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
@@ -575,7 +579,11 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		yieldAdmission(r.Context())
+		releaseTransfer, ok := acquireBlobTransfer(w, r, s.UserID)
+		if !ok {
+			return
+		}
+		defer releaseTransfer()
 		f, _, e := blobs.Open(digest)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
