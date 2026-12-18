@@ -22,7 +22,17 @@ type Objects struct {
 	client                  *shareds3.Client
 	app, cell, org, scratch string
 	maxBytes                int64
+	markers                 bool // erase with delete markers, never a version delete
 }
+
+// Option configures Objects.
+type Option func(*Objects)
+
+// MarkerErasure is the hosted erasure contract: the app key may write delete markers but never
+// delete a version (ky-kubernetes cell/backup/policies/app.json), and the bucket lifecycle
+// expires the noncurrent versions. Every Delete, Purge and part cleanup then hides the current
+// object with a plain DELETE and never sends a versionId.
+func MarkerErasure() Option { return func(s *Objects) { s.markers = true } }
 
 // putDeadline bounds every Put/PutPart call, from entry, so a write admitted before an erasure
 // or purge cannot reach the provider after LatePutWindow. Callers pass already-received bytes
@@ -37,14 +47,18 @@ const LatePutWindow = 20 * time.Minute
 func (Objects) String() string   { return "blobstore.Objects" }
 func (Objects) GoString() string { return "blobstore.Objects" }
 
-func NewObjects(client *shareds3.Client, app, cell, org, scratch string, maxBytes int64) (*Objects, error) {
+func NewObjects(client *shareds3.Client, app, cell, org, scratch string, maxBytes int64, opts ...Option) (*Objects, error) {
 	if _, err := OrgPrefix(app, cell, org); err != nil {
 		return nil, err
 	}
 	if client == nil || maxBytes <= 0 || maxBytes == 1<<63-1 {
 		return nil, os.ErrInvalid
 	}
-	return &Objects{client: client, app: app, cell: cell, org: org, scratch: scratch, maxBytes: maxBytes}, nil
+	s := &Objects{client: client, app: app, cell: cell, org: org, scratch: scratch, maxBytes: maxBytes}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s, nil
 }
 
 // Put verifies a bounded private snapshot before any PUT. The caller's session lock makes
@@ -177,21 +191,65 @@ func (s *Objects) Stat(ctx context.Context, digest string) (int64, bool, error) 
 	return meta.Size, true, nil
 }
 
-// Delete is explicit removal after references are gone. Remove every physical version of the
-// one immutable ciphertext key; this does not prune any kept logical object_versions row.
+// Delete is explicit removal after references are gone. It erases the one immutable ciphertext
+// key (see erase); this does not prune any kept logical object_versions row.
 func (s *Objects) Delete(ctx context.Context, digest string) error {
 	key, err := BlobKey(s.app, s.cell, s.org, digest)
 	if err != nil {
 		return err
 	}
-	return s.client.DeleteAllVersions(ctx, key)
+	return s.erase(ctx, key)
 }
 
 // Purge deletes only this org's namespace after its audited deletion has fenced all writers.
 // Provider retention/replica refusals remain errors; no success is inferred from a partial purge.
 func (s *Objects) Purge(ctx context.Context) error {
 	prefix, _ := OrgPrefix(s.app, s.cell, s.org) // validated at construction
-	return s.client.DeletePrefix(ctx, prefix)
+	return s.erasePrefix(ctx, prefix)
+}
+
+// erase removes every version and marker of key, or, under MarkerErasure, writes a delete
+// marker over it and leaves the noncurrent versions to the bucket lifecycle.
+func (s *Objects) erase(ctx context.Context, key string) error {
+	if !s.markers {
+		return s.client.DeleteAllVersions(ctx, key)
+	}
+	_, err := s.client.Delete(ctx, key, "")
+	if errors.Is(err, shareds3.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// errStillListed is a provider that keeps listing an object it accepted a delete marker for.
+var errStillListed = errors.New("blobstore: provider still lists a hidden object")
+
+// erasePrefix erases everything under a slash-terminated prefix. Under MarkerErasure it hides
+// each current object until a listing from the start shows none, so a rerun resumes and the
+// step is done once nothing under the prefix is readable.
+func (s *Objects) erasePrefix(ctx context.Context, prefix string) error {
+	if !s.markers {
+		return s.client.DeletePrefix(ctx, prefix)
+	}
+	seen := map[string]int{}
+	for {
+		page, err := s.client.ListObjects(ctx, prefix, "")
+		if err != nil {
+			return err
+		}
+		if len(page.Objects) == 0 {
+			return nil
+		}
+		for _, o := range page.Objects {
+			// A late PUT may legitimately return a key once; a provider that ignores markers must not spin.
+			if seen[o.Key]++; seen[o.Key] > 3 {
+				return errStillListed
+			}
+			if err := s.erase(ctx, o.Key); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 func (s *Objects) ListDigests(ctx context.Context) ([]string, error) {
