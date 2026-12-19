@@ -46,7 +46,7 @@ func TestPostgresOrgWriterGlobalGate(t *testing.T) {
 
 func TestPostgresAtomicWritesIgnoreWriterGate(t *testing.T) {
 	a, b := sharedReplicas(t)
-	if err := PutLogin(t.Context(), a, "one", []byte("state"), time.Minute); err != nil {
+	if err := PutLogin(t.Context(), a, "one", "192.0.2.1", []byte("state"), time.Minute, 600); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := a.BeginTx(t.Context(), nil)

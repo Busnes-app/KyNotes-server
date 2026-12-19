@@ -348,15 +348,23 @@ which let any host on those networks choose its rate-limit address.
 ## Office networks
 
 Staff in one office usually reach KyNotes from one public NAT address, so they share every
-per-address sign-in bucket (`ratelimit.login_per_minute` for login, login parameters, OIDC
-sign-in start and account recovery) and can be refused together on a busy morning. List the
+per-address sign-in bucket and can be refused together on a busy morning. Single Sign-On has
+its own bucket, `ratelimit.sso_start_per_minute` (`KYNOTES_RATELIMIT_SSO_START_PER_MINUTE`,
+default 300 a minute per address, IPv6 grouped by /64): the OIDC sign-in start, the sign-in
+route lookup, the Android sign-in start and exchange and the keyring-binding claim. Those only
+hand the user to the identity provider, which checks the credentials, so 200 people behind
+one address can each start SSO within a minute. What a flood can store is bounded instead:
+one address holds at most twice that rate (600) pending browser sign-ins, replacing its own
+oldest past that, and 10,000 at most are pending in total, where the address with the most
+loses its oldest first. Password login, login parameters and account recovery keep
+`ratelimit.login_per_minute`. List the
 office's networks under **Server → Office networks** in the administrator console, or set
 `ratelimit.exempt_networks` (`KYNOTES_RATELIMIT_EXEMPT_NETWORKS`, comma-separated); the two
 lists are combined and the configured half is shown read-only. The list is empty by default.
 
 Requests from a listed network skip those per-address buckets only, and only while the
 office budget lasts: all listed networks together may make 300 requests a minute to each
-bucket (login, OIDC sign-in start, recovery). Past that, their requests meet the ordinary
+bucket (login, OIDC sign-in start, sign-in route, recovery). Past that, their requests meet the ordinary
 per-address bucket again, so one host inside the office cannot make unlimited attempts. The per-account lockouts
 (3 failed sign-ins per account and address for 15 minutes, 3 failed recoveries for 60), every
 per-account bucket (step-up, password change, pairing, uploads and the rest) and the

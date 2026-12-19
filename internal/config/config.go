@@ -67,6 +67,11 @@ type RateLimit struct {
 	UploadPerMinute   int `yaml:"upload_per_minute"`
 	InvitationPerHour int `yaml:"invitation_per_hour"`
 	LinkPollPerMinute int `yaml:"link_poll_per_minute"`
+	// SSOStartPerMinute is the per-address (IPv6 /64) bucket for starting and finishing Single
+	// Sign-On: the browser OIDC start, the sign-in route lookup, the Android start and exchange and
+	// the keyring-binding claim. Those only hand the user to the identity provider, which checks
+	// credentials, so it is sized for a whole office behind one NAT address, not for guessing.
+	SSOStartPerMinute int `yaml:"sso_start_per_minute" json:",omitempty"`
 	// ExemptNetworks are office networks whose sign-in requests skip the per-IP buckets
 	// (ky-primitives/netallow rules); the admin setting adds to them.
 	ExemptNetworks []string `yaml:"exempt_networks"`
@@ -95,7 +100,7 @@ const AppName = "KyNotes"
 const MinBackupDepositInterval = 15 * time.Minute
 
 func Defaults() Config {
-	return Config{Server: Server{Bind: "0.0.0.0:8080", BehindProxy: true, TrustedProxies: []string{"127.0.0.1/32"}, ReadHeaderTimeout: "10s", ReadTimeout: "60s", WriteTimeout: "120s", IdleTimeout: "120s", ShutdownGrace: "20s", MaxRequestBytes: 1048576}, DataDir: "/data", Limits: Limits{AttachmentMaxBytes: 26214400, ChunkBytes: 4194304, ObjectMaxBytes: 10485760, UploadSessionTTL: "15m", UserQuotaBytes: 1073741824, TeamQuotaBytes: 5368709120}, GC: GC{Enabled: true, Retention: "168h", Interval: "1h"}, RateLimit: RateLimit{LoginPerMinute: 10, PairingPerHour: 20, UploadPerMinute: 60, InvitationPerHour: 30, LinkPollPerMinute: 60}, Log: Log{Level: "info", Format: "json"}, Backup: Backup{Keep: 7, DepositInterval: "24h"}}
+	return Config{Server: Server{Bind: "0.0.0.0:8080", BehindProxy: true, TrustedProxies: []string{"127.0.0.1/32"}, ReadHeaderTimeout: "10s", ReadTimeout: "60s", WriteTimeout: "120s", IdleTimeout: "120s", ShutdownGrace: "20s", MaxRequestBytes: 1048576}, DataDir: "/data", Limits: Limits{AttachmentMaxBytes: 26214400, ChunkBytes: 4194304, ObjectMaxBytes: 10485760, UploadSessionTTL: "15m", UserQuotaBytes: 1073741824, TeamQuotaBytes: 5368709120}, GC: GC{Enabled: true, Retention: "168h", Interval: "1h"}, RateLimit: RateLimit{LoginPerMinute: 10, PairingPerHour: 20, UploadPerMinute: 60, InvitationPerHour: 30, LinkPollPerMinute: 60, SSOStartPerMinute: 300}, Log: Log{Level: "info", Format: "json"}, Backup: Backup{Keep: 7, DepositInterval: "24h"}}
 }
 
 func Load(path string) (Config, error) { return load(path, false) }
@@ -332,6 +337,11 @@ func applyEnvValues(c *Config) error {
 			return err
 		}
 	}
+	if v := os.Getenv("KYNOTES_RATELIMIT_SSO_START_PER_MINUTE"); v != "" {
+		if err := parseEnvLimit(v, &c.RateLimit.SSOStartPerMinute, "KYNOTES_RATELIMIT_SSO_START_PER_MINUTE"); err != nil {
+			return err
+		}
+	}
 	if v := os.Getenv("KYNOTES_RATELIMIT_EXEMPT_NETWORKS"); v != "" {
 		c.RateLimit.ExemptNetworks = splitList(v)
 	}
@@ -535,7 +545,7 @@ func validate(c Config, probeWrite bool) error {
 	if c.Limits.AttachmentMaxBytes < 0 || c.Limits.ObjectMaxBytes < 0 || c.Limits.UserQuotaBytes < 0 || c.Limits.TeamQuotaBytes < 0 || c.Server.MaxRequestBytes < 0 {
 		return errors.New("limits: byte sizes must not be negative")
 	}
-	if r := c.RateLimit; r.LoginPerMinute < 1 || r.PairingPerHour < 1 || r.UploadPerMinute < 1 || r.InvitationPerHour < 1 || r.LinkPollPerMinute < 1 {
+	if r := c.RateLimit; r.LoginPerMinute < 1 || r.PairingPerHour < 1 || r.UploadPerMinute < 1 || r.InvitationPerHour < 1 || r.LinkPollPerMinute < 1 || r.SSOStartPerMinute < 1 {
 		return errors.New("ratelimit: every limit must be a positive integer")
 	}
 	if _, err := netallow.Parse(strings.Join(c.RateLimit.ExemptNetworks, ",")); err != nil {

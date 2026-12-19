@@ -132,7 +132,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	if len(orgPoll) > 0 {
 		poller = orgPoll[0]
 	}
-	transactions := &ssoTransactions{db: db, pending: make(map[string]ssoTransaction)}
+	transactions := &ssoTransactions{db: db, pending: make(map[string]ssoTransaction), perClient: ssoPendingPerClient(cfg)}
 	viaProxy := forwardedFromProxy(cfg)
 	isRequestSecure := func(r *http.Request) bool { return requestScheme(r, viaProxy(r)) == "https" }
 	registerSSOLogout(mux, db, ssoStore, cfg)
@@ -294,7 +294,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		if keyringPK != "" {
 			lifetime = auth.SSOKeyringLoginLifetime // the user may unlock at KyIdentity first
 		}
-		if err := transactions.add(state, ssoTransaction{ReturnTo: returnTo, Verifier: verifier, Nonce: nonce, RedirectURI: redirectURI, Settings: settings, ReauthSession: reauthSession, Challenge: challengeID, Started: started, Expires: time.Now().Add(lifetime), KeyringPK: keyringPK}); err != nil {
+		if err := transactions.add(state, auth.ClientIP(r), ssoTransaction{ReturnTo: returnTo, Verifier: verifier, Nonce: nonce, RedirectURI: redirectURI, Settings: settings, ReauthSession: reauthSession, Challenge: challengeID, Started: started, Expires: time.Now().Add(lifetime), KeyringPK: keyringPK}); err != nil {
 			WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
 			return
 		}
@@ -690,14 +690,28 @@ type ssoTransaction struct {
 	Expires                      time.Time
 	SettingsHash                 string
 	KeyringPK                    string `json:",omitempty"` // hosted keyring_pk flow: the browser's X-Wing public key
+	client                       string // rate-limit address (IPv6 /64) that started it; in-memory store only
 }
 type ssoTransactions struct {
-	db      *sql.DB
-	mu      sync.Mutex
-	pending map[string]ssoTransaction
+	db        *sql.DB
+	mu        sync.Mutex
+	pending   map[string]ssoTransaction
+	perClient int
 }
 
-func (s *ssoTransactions) add(state string, tx ssoTransaction) error {
+// ssoPendingMax bounds pending SSO sign-ins in memory and in replica_logins. A pending sign-in
+// lives 5 minutes (10 with a keyring), so 10,000 covers a cell-wide Monday sign-in wave.
+const ssoPendingMax = storage.LoginStateMax
+
+// ssoPendingPerClient bounds what one address (IPv6 /64) may hold pending: two minutes of its
+// start bucket (600 by default), room for a 200-person office behind one NAT address to start
+// twice each. Past it the address replaces its own oldest pending sign-in, so a flood from one
+// address churns only its own rows and cannot evict anyone else's.
+func ssoPendingPerClient(cfg config.Config) int {
+	return min(2*cfg.RateLimit.SSOStartPerMinute, ssoPendingMax)
+}
+
+func (s *ssoTransactions) add(state, client string, tx ssoTransaction) error {
 	shared, err := storage.SharedMode(s.db)
 	if err != nil {
 		return err
@@ -711,29 +725,47 @@ func (s *ssoTransactions) add(state string, tx ssoTransaction) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return storage.PutLogin(ctx, s.db, state, payload, time.Until(tx.Expires))
+		return storage.PutLogin(ctx, s.db, state, client, payload, time.Until(tx.Expires), s.perClient)
 	}
+	tx.client = client
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
+	counts := make(map[string]int)
 	for key, item := range s.pending {
-		if !time.Now().Before(item.Expires) {
+		if !now.Before(item.Expires) {
 			delete(s.pending, key)
+			continue
 		}
+		counts[item.client]++
 	}
-	// ponytail: bounded per-process login state; oldest eviction keeps admission open.
+	// ponytail: per-process login state, bounded per address and in total by scanning the map.
 	// Upgrade path: a shared expiring transaction store for multiple replicas.
-	if len(s.pending) >= 1024 {
-		var oldest string
-		var expiry time.Time
-		for key, item := range s.pending {
-			if expiry.IsZero() || item.Expires.Before(expiry) {
-				oldest, expiry = key, item.Expires
+	if counts[client] >= s.perClient {
+		s.evictOldest(client)
+	} else if len(s.pending) >= ssoPendingMax {
+		heaviest := ""
+		for c, n := range counts {
+			if n > counts[heaviest] {
+				heaviest = c
 			}
 		}
-		delete(s.pending, oldest)
+		s.evictOldest(heaviest)
 	}
 	s.pending[state] = tx
 	return nil
+}
+
+// evictOldest drops client's pending sign-in that expires first. Callers hold s.mu.
+func (s *ssoTransactions) evictOldest(client string) {
+	var oldest string
+	var expiry time.Time
+	for key, item := range s.pending {
+		if item.client == client && (expiry.IsZero() || item.Expires.Before(expiry)) {
+			oldest, expiry = key, item.Expires
+		}
+	}
+	delete(s.pending, oldest)
 }
 func (s *ssoTransactions) take(state string) (ssoTransaction, bool, error) {
 	shared, err := storage.SharedMode(s.db)

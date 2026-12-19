@@ -303,7 +303,9 @@
 - Tenancy PR 5a-1: PostgreSQL `replica_logins`, `replica_rates`, `replica_lockouts` and
   `replica_presence` hold cross-replica security/presence state only in recorded multi mode;
   SQLite keeps its original memory paths and schema layout. Pending logins are hashed,
-  one-use, expiring and capped at 1024 by oldest expiry; their settings hash never copies
+  one-use and expiring; `client_hash` (migration 0043, hash of the rate-limit address) caps one address at
+  `ssoPendingPerClient` (2 x `sso_start_per_minute`, replacing its own oldest) and `storage.LoginStateMax`
+  (10,000) caps the table, where the heaviest address loses its oldest; their settings hash never copies
   environment secrets into the payload. Lockout wrappers are per request (`Lockout.For`),
   with generation-bound success/refunds so a slow request cannot clear a newer window.
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
@@ -737,10 +739,19 @@
 - Admin settings grid content must allow shrinking (`min-width: 0`); backup inputs
   stay within their card. Verify the backup surface at 390px and desktop after layout edits.
 
-- OIDC login aliases share a per-IP token bucket. Pending login state stays bounded
-  at 1024 entries and evicts the oldest expiry rather than refusing every new user;
-  expired/evicted/consumed callbacks fail closed. Verify with
-  `TestSSOLoginSurvivesPendingFlood` and `TestSSOTransactionExpiryAndCapacity`.
+- SSO start capacity (office NAT): the OIDC login aliases, `sign-in-route` (`sso-route`), the Android
+  native start/exchange and the keyring-binding claim use `ratelimit.sso_start_per_minute`
+  (`KYNOTES_RATELIMIT_SSO_START_PER_MINUTE`, default 300, per IPv6 /64), never `login_per_minute`;
+  they only redirect to KyIdentity, which checks and throttles credentials. Password login,
+  login-params, recovery and step-up keep `login_per_minute`. The OIDC callback has no per-address
+  bucket: without a live one-time state it stores nothing. Bound what a flood stores, not users:
+  pending browser login state is capped per address at `ssoPendingPerClient` (2 x the SSO rate,
+  its own oldest replaced) and in total at 10,000 (`ssoPendingMax`, heaviest address first), in
+  memory and in `replica_logins`; native flows keep their per-prefix row quotas. Expired, evicted or
+  consumed callbacks fail closed. Verify `TestSSOStartAdmitsAnOfficeBehindOneAddress`,
+  `TestSignInRouteUsesTheSSOBudget`, `TestSSOLoginSurvivesPendingFlood`,
+  `TestSSOTransactionExpiryAndCapacity`, `TestNativeStartRateLimit` and
+  `TestReplicaLoginOneUseExpiryAndFloodEviction`.
 - CLI server mode accepts flags only. Removed `backup` names `copy-data-dir`/`deposit`
   in its error; unknown commands and trailing positional arguments exit before loading
   configuration or starting the server. `TestUnknownSubcommandIsRejected` covers dispatch.
@@ -760,7 +771,7 @@
   `server_settings` key `rate_limit_exempt_networks` (GET admin, PUT step-up + CSRF at
   `/api/v1/admin/rate-limit-networks`; validated first, setting and `admin.rate_limit_networks` audit in one
   transaction, then the live list swaps). A stored list that no longer parses is dropped at startup. The match
-  is `resolvedClientIP`'s exact address. Only the per-IP `login`, `oidc` and sessionless `auth` buckets skip;
+  is `resolvedClientIP`'s exact address. Only the per-IP `login`, `oidc`, `sso-route` and sessionless `auth` buckets skip;
   lockouts, session-keyed buckets, `challenge`, the back-channel logout throttle and device lockouts never do.
   Skipping draws on one shared `officeBudget` bucket per label (300 a minute; at 60 minutes, the longest
   cooldown, that stays under the 50,000-key lockout tables, so office churn cannot evict live counters); once

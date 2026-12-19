@@ -712,6 +712,8 @@ func TestLegacyDeviceKeepsItsContract(t *testing.T) {
 // Test 10: per-prefix rate limits on start and exchange.
 func TestNativeStartRateLimit(t *testing.T) {
 	f := nativeFixture(t)
+	f.cfg.RateLimit.SSOStartPerMinute = 20 // the default 300 is sized for an office NAT
+	f.restartRouter()
 	for i := 0; i < 20; i++ {
 		if fl := f.nativeBegin(t, fmt.Sprintf("198.51.100.7:%d", 1000+i)); fl.start.Code != 200 {
 			t.Fatalf("start %d: %d %s", i, fl.start.Code, fl.start.Body)

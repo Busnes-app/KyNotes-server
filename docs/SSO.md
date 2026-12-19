@@ -17,6 +17,11 @@ for the KyNotes client at the issuer (replace `notes.example.com`):
 Sign-in starts at `GET /api/v1/auth/oidc/login` (aliases `/api/auth/oidc/login` and
 `/auth/oidc/login`). It redirects (302) to the issuer with PKCE `S256`, or returns 503
 `sso_disabled` when SSO is not configured. It is not registered at the issuer.
+Starting sign-in has its own per-address bucket, `ratelimit.sso_start_per_minute` (default 300
+a minute, IPv6 grouped by /64), sized so a whole office behind one NAT address can sign in
+together; KySignOn checks and throttles the credentials. Each start stores one pending login
+(5 minutes, 10 with a keyring); one address holds at most twice that rate pending and replaces
+its own oldest past that, so a flood cannot push out other people's sign-ins.
 
 Register the back-channel URI in KySignOn's client settings. KySignOn advertises
 session support in discovery; KyNotes then requires a
@@ -108,7 +113,8 @@ email domains; they are compared without case or a trailing dot, and do not
 include subdomains. Unicode and Punycode spellings of the same accepted domain
 match. KyNotes caches the resulting policy for up to one minute per replica.
 
-With a policy, the rate-limited email step checks only the domain, never whether
+With a policy, the email step (its own per-address bucket at
+`ratelimit.sso_start_per_minute`) checks only the domain, never whether
 an account exists. A match offers **Continue to single sign-on** and forwards
 the email as an optional `login_hint`, plus **Use a password instead** for
 local accounts. A nonmatching domain opens the password form, which still offers

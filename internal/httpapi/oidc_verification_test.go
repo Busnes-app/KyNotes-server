@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -196,24 +197,37 @@ func TestOIDCVerifiedLogin(t *testing.T) {
 }
 
 func TestSSOTransactionExpiryAndCapacity(t *testing.T) {
-	pending := &ssoTransactions{pending: make(map[string]ssoTransaction)}
-	pending.add("expired", ssoTransaction{Expires: time.Now().Add(-time.Second)})
+	pending := &ssoTransactions{pending: make(map[string]ssoTransaction), perClient: 3}
+	pending.add("expired", "192.0.2.1", ssoTransaction{Expires: time.Now().Add(-time.Second)})
 	if _, ok, _ := pending.take("expired"); ok {
 		t.Fatal("expired transaction")
 	}
-	oldest := time.Now().Add(time.Minute)
-	for i := 0; i < 1024; i++ {
-		pending.add(strings.Repeat("x", i+1), ssoTransaction{Expires: oldest.Add(time.Duration(i) * time.Millisecond)})
+	// One address past its share replaces its own oldest pending sign-in.
+	soon := time.Now().Add(time.Minute)
+	for i, state := range []string{"office-1", "office-2", "office-3", "office-4"} {
+		pending.add(state, "203.0.113.9", ssoTransaction{Expires: soon.Add(time.Duration(i) * time.Second)})
 	}
-	pending.add("overflow", ssoTransaction{Expires: time.Now().Add(5 * time.Minute)})
-	if len(pending.pending) != 1024 {
-		t.Fatal("unbounded pending logins")
+	if _, ok, _ := pending.take("office-1"); ok {
+		t.Fatal("over-share address kept its oldest pending login")
 	}
-	if _, ok, _ := pending.take("x"); ok {
-		t.Fatal("oldest pending login retained")
+	// At the total cap the heaviest address pays, never a neighbour.
+	pending.perClient = ssoPendingMax
+	pending.add("neighbour", "192.0.2.2", ssoTransaction{Expires: soon})
+	first := len(pending.pending)
+	for i := first; i < ssoPendingMax; i++ {
+		pending.pending["flood-"+strconv.Itoa(i)] = ssoTransaction{Expires: soon.Add(time.Duration(i) * time.Millisecond), client: "198.51.100.1"}
 	}
-	if _, ok, _ := pending.take("overflow"); !ok {
-		t.Fatal("new pending login missing")
+	pending.add("overflow", "192.0.2.3", ssoTransaction{Expires: time.Now().Add(5 * time.Minute)})
+	if len(pending.pending) != ssoPendingMax {
+		t.Fatalf("unbounded pending logins: %d", len(pending.pending))
+	}
+	if _, ok := pending.pending["flood-"+strconv.Itoa(first)]; ok {
+		t.Fatal("heaviest address kept its oldest pending login")
+	}
+	for _, state := range []string{"neighbour", "office-2", "office-4", "overflow"} {
+		if _, ok, _ := pending.take(state); !ok {
+			t.Fatalf("%s evicted", state)
+		}
 	}
 	if _, ok, _ := pending.take("overflow"); ok {
 		t.Fatal("consumed transaction reused")
@@ -251,7 +265,7 @@ func TestSSOLoginSurvivesPendingFlood(t *testing.T) {
 	if fresh.Code != 302 || len(fresh.Result().Cookies()) == 0 {
 		t.Fatalf("flood denied new client: %d", fresh.Code)
 	}
-	cfg.RateLimit.LoginPerMinute = 2
+	cfg.RateLimit.SSOStartPerMinute = 2
 	limited := rateLimitMiddleware(cfg, db, mux)
 	for i, path := range aliases {
 		got := call(limited, path, "192.0.2.3")

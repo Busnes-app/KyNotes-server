@@ -35,7 +35,6 @@ const (
 	nativeStartPath    = "/api/v1/auth/native/oidc/start"
 	nativeExchangePath = "/api/v1/auth/native/oidc/exchange"
 	assetLinksPath     = "/.well-known/assetlinks.json"
-	nativeAttempts     = 20 // per leaf prefix per minute, on start and on exchange
 )
 
 const nativeFallbackScript = `history.replaceState(null,"",location.pathname);`
@@ -132,6 +131,9 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
 	attempts := newLimiter()
 	attempts.db, attempts.namespace = db, "native-sso"
+	// Per leaf prefix per minute, on start and on exchange: sized for an office behind one NAT
+	// address. What a flood can store is bounded by the per-prefix pending-flow quotas.
+	nativeAttempts := cfg.RateLimit.SSOStartPerMinute
 	clientPrefix := func(r *http.Request) (leaf, mid, agg string) {
 		ip := ""
 		if addr := resolvedClientIP(r, cfg.Server.BehindProxy, proxies); addr != nil {
@@ -159,7 +161,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		leaf, mid, agg := clientPrefix(r)
-		if !attempts.allow("start\x00"+leaf, nativeAttempts/60.0, nativeAttempts, time.Now()) {
+		if !attempts.allow("start\x00"+leaf, float64(nativeAttempts)/60, nativeAttempts, time.Now()) {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "too many sign-in attempts")
 			return
@@ -245,7 +247,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		leaf, _, _ := clientPrefix(r)
-		if !attempts.allow("exchange\x00"+leaf, nativeAttempts/60.0, nativeAttempts, time.Now()) {
+		if !attempts.allow("exchange\x00"+leaf, float64(nativeAttempts)/60, nativeAttempts, time.Now()) {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "too many sign-in attempts")
 			return
