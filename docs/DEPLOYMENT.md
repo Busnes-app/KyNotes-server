@@ -309,11 +309,13 @@ they do not interrupt a checked-out connection or revoke the worker's election l
 
 Setting any of the four enables admission before API and OIDC requests touch the database.
 Three slots are reserved: one for worker election, one for scheduled work, and one shared by
-`/healthz` and `/readyz`. The remaining slots (at least two) serve API and OIDC requests. At most
-one request per slot can wait in the application for up to 250 ms; a full queue or expired wait
-returns HTTP 503 with `Retry-After: 1`. Each authenticated user is capped strictly below the
-replica's total slots (`max(1, slots/2)`) on both body intake and API execution, so one account
-cannot hold every slot. Static assets and `/livez` are not queued. This bounds admission wait,
+`/healthz` and `/readyz`. The remaining slots (at least two) serve API and OIDC requests. Up to
+four requests per slot, and never fewer than 16 (at most 256), can wait in the application for
+up to 650 ms; a full queue or expired wait returns HTTP 503 with `Retry-After: 1`. Each
+authenticated user is capped strictly below the replica's total slots (`max(1, slots/2)`) on both
+body intake and API execution, so one account cannot hold every slot, and can queue up to two
+more requests per slot (at least 8, at most 64) behind its own cap. With the minimum of 5
+connections, two request slots still absorb a short burst instead of refusing it. Static assets and `/livez` are not queued. This bounds admission wait,
 not the execution time of an admitted request.
 
 Body intake is separate from database work and releases its slot as soon as reading finishes. A

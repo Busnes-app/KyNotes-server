@@ -90,6 +90,23 @@ func (a databaseAdmission) admit(ctx context.Context) bool {
 
 func (a databaseAdmission) release() { <-a.active }
 
+// Wait-queue floors keep small slot budgets (KYNOTES_DB_MAX_OPEN_CONNS 5 leaves 2 request slots)
+// from answering 503 to a short burst: below 4 slots the scaled queues would hold only a
+// handful of waiters, so a brief slowdown refused requests that would have been admitted
+// well within databaseAdmissionWait.
+const (
+	minAPIWaiters     = 16
+	minPerUserWaiters = 8
+)
+
+// admissionQueueSizes returns the replica-wide wait queue, the verified body-intake slots and
+// each user's own wait queue for n request slots. Every size is bounded; the per-user active
+// cap (perUserAdmissionCap) is unchanged, and a user's own queue sits in front of the
+// replica-wide one, so one account still occupies at most its cap there.
+func admissionQueueSizes(n int) (apiWait, bodySlots, userWait int) {
+	return min(max(n*4, minAPIWaiters), 256), min(n*2, 128), min(max(n*2, minPerUserWaiters), 64)
+}
+
 // perUserAdmissionCap keeps every single account strictly below the replica's total slots.
 func perUserAdmissionCap(slots int) int {
 	return max(1, slots/2)
@@ -501,17 +518,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 		}
 		n = minDatabaseRequestSlots
 	}
-	// Scale waiting queues and body intake above the minimum 2-slot budget so short bursts at
-	// higher KYNOTES_DB_MAX_OPEN_CONNS absorb cleanly instead of self-503ing, while keeping the
-	// minimum-slot and per-user anti-starvation contracts intact.
-	apiWait := n
-	bodySlots := n
-	userWait := n
-	if n > minDatabaseRequestSlots {
-		apiWait = min(n*4, 256)
-		bodySlots = min(n*2, 128)
-		userWait = min(n*2, 64)
-	}
+	apiWait, bodySlots, userWait := admissionQueueSizes(n)
 	api, probe := newDatabaseAdmissionWithWait(n, apiWait), newDatabaseAdmission(1)
 	verifiedBodies := newDatabaseAdmissionWithWait(bodySlots, apiWait)
 	publicBodies := newDatabaseAdmission(n)
