@@ -67,10 +67,10 @@ type RateLimit struct {
 	UploadPerMinute   int `yaml:"upload_per_minute"`
 	InvitationPerHour int `yaml:"invitation_per_hour"`
 	LinkPollPerMinute int `yaml:"link_poll_per_minute"`
-	// SSOStartPerMinute is the per-address (IPv6 /64) bucket for starting and finishing Single
-	// Sign-On: the browser OIDC start, the sign-in route lookup, the Android start and exchange and
-	// the keyring-binding claim. Those only hand the user to the identity provider, which checks
-	// credentials, so it is sized for a whole office behind one NAT address, not for guessing.
+	// SSOStartPerMinute is the per-address (IPv6 /64) bucket for starting Single Sign-On: the
+	// browser OIDC start, the sign-in route lookup and the Android start. Those only hand the user
+	// to the identity provider, which checks credentials, so it is sized for a whole office behind
+	// one NAT address, not for guessing. Steps that bind or register anything stay tight.
 	SSOStartPerMinute int `yaml:"sso_start_per_minute" json:",omitempty"`
 	// ExemptNetworks are office networks whose sign-in requests skip the per-IP buckets
 	// (ky-primitives/netallow rules); the admin setting adds to them.

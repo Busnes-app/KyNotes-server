@@ -253,39 +253,12 @@ WHERE p.org_id=d.org_id AND p.digest=d.digest AND p.lease_id=d.lease_id AND p.ex
 	return nil
 }
 
-// LoginStateMax bounds the pending SSO sign-ins replica_logins holds across the cell.
-const LoginStateMax = 10000
-
-// PutLogin stores one pending SSO sign-in. client is the rate-limit address that started it
-// (stored only as a hash); once it holds perClient live rows its oldest is replaced, and at
-// LoginStateMax the oldest row of the heaviest address goes, so one address flooding sign-in
-// starts churns its own rows and never evicts another address's.
-func PutLogin(ctx context.Context, db *sql.DB, state, client string, payload []byte, ttl time.Duration, perClient int) error {
-	clientHash := StateHash("client\x00" + client)
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM replica_logins WHERE expires_at<=extract(epoch FROM clock_timestamp())`); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM replica_logins WHERE state_hash IN (SELECT state_hash FROM replica_logins WHERE client_hash=? ORDER BY expires_at,state_hash LIMIT (SELECT GREATEST(count(*)-?,0) FROM replica_logins WHERE client_hash=?))`, clientHash, perClient-1, clientHash); err != nil {
-		return err
-	}
-	var total int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM replica_logins`).Scan(&total); err != nil {
-		return err
-	}
-	if total >= LoginStateMax {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM replica_logins WHERE state_hash IN (SELECT state_hash FROM replica_logins WHERE client_hash=(SELECT client_hash FROM replica_logins GROUP BY client_hash ORDER BY count(*) DESC,client_hash LIMIT 1) ORDER BY expires_at,state_hash LIMIT ?)`, total-LoginStateMax+1); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO replica_logins(state_hash,payload,expires_at,client_hash) VALUES(?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+?,?)`, StateHash(state), payload, int64(ttl/time.Second), clientHash); err != nil {
-		return err
-	}
-	return tx.Commit()
+// PutLogin stores one pending SSO sign-in: one insert, no scan. The caller bounds how many it
+// admits (in memory, per replica); expired rows go with the shared-state sweep and TakeLogin
+// never returns one. No client address, or hash of one, is stored.
+func PutLogin(ctx context.Context, db *sql.DB, state string, payload []byte, ttl time.Duration) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO replica_logins(state_hash,payload,expires_at) VALUES(?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+?)`, StateHash(state), payload, int64(ttl/time.Second))
+	return err
 }
 
 func TakeLogin(ctx context.Context, db *sql.DB, state string) ([]byte, bool, error) {

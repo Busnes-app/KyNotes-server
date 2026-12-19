@@ -40,7 +40,7 @@ func postgresRestoreFixture(t *testing.T) *storage.Store {
 			t.Fatalf("fixture: %v", err)
 		}
 	}
-	if err := storage.PutLogin(t.Context(), st.DB(), "old-pkce", "192.0.2.1", []byte("old-proof"), time.Hour, 600); err != nil {
+	if err := storage.PutLogin(t.Context(), st.DB(), "old-pkce", []byte("old-proof"), time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	return st

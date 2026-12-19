@@ -351,13 +351,16 @@ Staff in one office usually reach KyNotes from one public NAT address, so they s
 per-address sign-in bucket and can be refused together on a busy morning. Single Sign-On has
 its own bucket, `ratelimit.sso_start_per_minute` (`KYNOTES_RATELIMIT_SSO_START_PER_MINUTE`,
 default 300 a minute per address, IPv6 grouped by /64): the OIDC sign-in start, the sign-in
-route lookup, the Android sign-in start and exchange and the keyring-binding claim. Those only
-hand the user to the identity provider, which checks the credentials, so 200 people behind
-one address can each start SSO within a minute. What a flood can store is bounded instead:
-one address holds at most twice that rate (600) pending browser sign-ins, replacing its own
-oldest past that, and 10,000 at most are pending in total, where the address with the most
-loses its oldest first. Password login, login parameters and account recovery keep
-`ratelimit.login_per_minute`. List the
+route lookup and the Android sign-in start. Those only hand the user to the identity provider,
+which checks the credentials, so 200 people behind one address can each start SSO within a
+minute. What a flood can store is bounded instead, per replica and in memory: one address may
+hold at most twice that rate (600) pending browser sign-ins and is then refused (429) until
+they finish or expire, and a replica holds at most 20,000, then refuses new starts (503 with
+`Retry-After`); a pending sign-in is never evicted. The count uses a keyed hash of the address
+that rotates every 24 hours and is never stored. Password login, login parameters, account
+recovery and step-up keep `ratelimit.login_per_minute`, and so do the steps that bind or
+register something: the keyring-binding claim (per account) and the Android exchange, which
+registers a device (20 a minute per address and `login_per_minute` per account). List the
 office's networks under **Server → Office networks** in the administrator console, or set
 `ratelimit.exempt_networks` (`KYNOTES_RATELIMIT_EXEMPT_NETWORKS`, comma-separated); the two
 lists are combined and the configured half is shown read-only. The list is empty by default.

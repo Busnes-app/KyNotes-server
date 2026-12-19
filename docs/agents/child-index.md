@@ -303,9 +303,8 @@
 - Tenancy PR 5a-1: PostgreSQL `replica_logins`, `replica_rates`, `replica_lockouts` and
   `replica_presence` hold cross-replica security/presence state only in recorded multi mode;
   SQLite keeps its original memory paths and schema layout. Pending logins are hashed,
-  one-use and expiring; `client_hash` (migration 0043, hash of the rate-limit address) caps one address at
-  `ssoPendingPerClient` (2 x `sso_start_per_minute`, replacing its own oldest) and `storage.LoginStateMax`
-  (10,000) caps the table, where the heaviest address loses its oldest; their settings hash never copies
+  one-use and expiring; `PutLogin` is one insert (no scan, no eviction; the shared-state sweep removes
+  expired rows) and stores no client address or hash of one; their settings hash never copies
   environment secrets into the payload. Lockout wrappers are per request (`Lockout.For`),
   with generation-bound success/refunds so a slow request cannot clear a newer window.
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
@@ -739,19 +738,25 @@
 - Admin settings grid content must allow shrinking (`min-width: 0`); backup inputs
   stay within their card. Verify the backup surface at 390px and desktop after layout edits.
 
-- SSO start capacity (office NAT): the OIDC login aliases, `sign-in-route` (`sso-route`), the Android
-  native start/exchange and the keyring-binding claim use `ratelimit.sso_start_per_minute`
-  (`KYNOTES_RATELIMIT_SSO_START_PER_MINUTE`, default 300, per IPv6 /64), never `login_per_minute`;
-  they only redirect to KyIdentity, which checks and throttles credentials. Password login,
+- SSO start capacity (office NAT): only pure starts/redirects (the OIDC login aliases,
+  `sign-in-route` as `sso-route`, the Android native start) use `ratelimit.sso_start_per_minute`
+  (`KYNOTES_RATELIMIT_SSO_START_PER_MINUTE`, default 300, per IPv6 /64); KyIdentity checks and
+  throttles credentials. Anything that binds or registers stays tight: the keyring-binding claim at
+  `login_per_minute` per account (a native device, sessionless, meets the start rate per address in
+  the middleware and `login_per_minute` per device account in its handler), the Android exchange at
+  `nativeExchangePerMinute` (20) per leaf prefix plus `login_per_minute` per account. Password login,
   login-params, recovery and step-up keep `login_per_minute`. The OIDC callback has no per-address
-  bucket: without a live one-time state it stores nothing. Bound what a flood stores, not users:
-  pending browser login state is capped per address at `ssoPendingPerClient` (2 x the SSO rate,
-  its own oldest replaced) and in total at 10,000 (`ssoPendingMax`, heaviest address first), in
-  memory and in `replica_logins`; native flows keep their per-prefix row quotas. Expired, evicted or
-  consumed callbacks fail closed. Verify `TestSSOStartAdmitsAnOfficeBehindOneAddress`,
-  `TestSignInRouteUsesTheSSOBudget`, `TestSSOLoginSurvivesPendingFlood`,
-  `TestSSOTransactionExpiryAndCapacity`, `TestNativeStartRateLimit` and
-  `TestReplicaLoginOneUseExpiryAndFloodEviction`.
+  bucket: without a live one-time state it stores nothing.
+  Bound what a flood stores, not users, and never evict a sign-in in flight: `ssoTransactions` counts
+  pending sign-ins in memory per replica, keyed by a ky-primitives `iphash` token (keyed, rotating
+  every 24 h, never persisted; a rotation restarts an address's count). An address at
+  `ssoPendingPerClient` (2 x the SSO rate) gets 429; a replica at `ssoPendingMax` (20,000) refuses new
+  starts with 503 + `Retry-After`. Both caps are per replica (`ponytail:`). `replica_logins` holds no
+  address or address hash and has no per-start aggregate query; native flows keep their per-prefix
+  row quotas. Expired or consumed callbacks fail closed. Verify `TestSSOStartAdmitsAnOfficeBehindOneAddress`,
+  `TestSignInRouteUsesTheSSOBudget`, `TestSSOLoginSurvivesPendingFlood`, `TestSSOTransactionExpiryAndCapacity`,
+  `TestSSOPendingFullRefusesAndKeepsInFlight`, `TestSSOPendingPayloadHoldsNoAddress`, `TestNativeStartRateLimit`,
+  `TestNativeExchangeAndBindingArePerAccountTight` and `TestReplicaLoginOneUseExpiryAndFloodEviction`.
 - CLI server mode accepts flags only. Removed `backup` names `copy-data-dir`/`deposit`
   in its error; unknown commands and trailing positional arguments exit before loading
   configuration or starting the server. `TestUnknownSubcommandIsRejected` covers dispatch.

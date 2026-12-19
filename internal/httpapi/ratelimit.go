@@ -116,8 +116,10 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 			// users, not guesses; what each start stores is bounded per address in ssoTransactions.
 			limit, rate, label = cfg.RateLimit.SSOStartPerMinute, cfg.RateLimit.SSOStartPerMinute, "oidc"
 		case r.Method == http.MethodPost && path == "/api/v1/auth/sso/keyring-binding":
-			// A one-time claim by a just-signed-in session or device; it stores nothing.
-			limit, rate, label = cfg.RateLimit.SSOStartPerMinute, cfg.RateLimit.SSOStartPerMinute, "keyring-binding"
+			// Claims a binding: login_per_minute per signed-in account. A native device sends no
+			// session, so here it meets only the address ceiling below; its handler applies the
+			// per-account limit once the device credential is verified.
+			limit, rate, label = cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginPerMinute, "keyring-binding"
 		case path == "/api/v1/auth/sign-in-route":
 			// Answers only from the configured SSO domains, never from accounts.
 			limit, rate, label = cfg.RateLimit.SSOStartPerMinute, cfg.RateLimit.SSOStartPerMinute, "sso-route"
@@ -171,6 +173,10 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 				identity = s.UserID
 				reqCtx = sctx
 			}
+		}
+		if label == "keyring-binding" && identity == ip {
+			limit = cfg.RateLimit.SSOStartPerMinute
+			refill = float64(limit) / 60
 		}
 		// An office network skips only the per-IP sign-in buckets: login, OIDC start, the SSO
 		// route lookup and the sessionless auth routes (recover). It draws on one shared office budget per bucket

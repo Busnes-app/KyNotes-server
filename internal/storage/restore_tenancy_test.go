@@ -20,7 +20,7 @@ func TestReplicaRestoreResetIsAtomicAndKeepsDeletionFences(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := PutLogin(ctx, a, "old-login", "192.0.2.1", []byte("old-proof"), time.Hour, 600); err != nil {
+	if err := PutLogin(ctx, a, "old-login", []byte("old-proof"), time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := AllowRate(ctx, a, "login", "old-ip", 1, 1); err != nil {

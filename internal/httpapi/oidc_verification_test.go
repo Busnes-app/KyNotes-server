@@ -7,6 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/Busnes-app/kynotes-server/internal/config"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -197,40 +200,84 @@ func TestOIDCVerifiedLogin(t *testing.T) {
 }
 
 func TestSSOTransactionExpiryAndCapacity(t *testing.T) {
-	pending := &ssoTransactions{pending: make(map[string]ssoTransaction), perClient: 3}
-	pending.add("expired", "192.0.2.1", ssoTransaction{Expires: time.Now().Add(-time.Second)})
+	pending := newSSOTransactions(nil, config.Defaults())
+	pending.perClient = 3
+	if err := pending.add("expired", "192.0.2.1", ssoTransaction{Expires: time.Now().Add(-time.Second)}); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok, _ := pending.take("expired"); ok {
 		t.Fatal("expired transaction")
 	}
-	// One address past its share replaces its own oldest pending sign-in.
+	// One address past its share is refused; nobody's pending sign-in is evicted.
 	soon := time.Now().Add(time.Minute)
-	for i, state := range []string{"office-1", "office-2", "office-3", "office-4"} {
-		pending.add(state, "203.0.113.9", ssoTransaction{Expires: soon.Add(time.Duration(i) * time.Second)})
-	}
-	if _, ok, _ := pending.take("office-1"); ok {
-		t.Fatal("over-share address kept its oldest pending login")
-	}
-	// At the total cap the heaviest address pays, never a neighbour.
-	pending.perClient = ssoPendingMax
-	pending.add("neighbour", "192.0.2.2", ssoTransaction{Expires: soon})
-	first := len(pending.pending)
-	for i := first; i < ssoPendingMax; i++ {
-		pending.pending["flood-"+strconv.Itoa(i)] = ssoTransaction{Expires: soon.Add(time.Duration(i) * time.Millisecond), client: "198.51.100.1"}
-	}
-	pending.add("overflow", "192.0.2.3", ssoTransaction{Expires: time.Now().Add(5 * time.Minute)})
-	if len(pending.pending) != ssoPendingMax {
-		t.Fatalf("unbounded pending logins: %d", len(pending.pending))
-	}
-	if _, ok := pending.pending["flood-"+strconv.Itoa(first)]; ok {
-		t.Fatal("heaviest address kept its oldest pending login")
-	}
-	for _, state := range []string{"neighbour", "office-2", "office-4", "overflow"} {
-		if _, ok, _ := pending.take(state); !ok {
-			t.Fatalf("%s evicted", state)
+	for _, state := range []string{"office-1", "office-2", "office-3"} {
+		if err := pending.add(state, "203.0.113.9", ssoTransaction{Expires: soon}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if _, ok, _ := pending.take("overflow"); ok {
+	if err := pending.add("office-4", "203.0.113.9", ssoTransaction{Expires: soon}); !errors.Is(err, errSSOAddressBusy) {
+		t.Fatalf("over-share address admitted: %v", err)
+	}
+	if _, ok, _ := pending.take("office-1"); !ok {
+		t.Fatal("in-flight sign-in lost")
+	}
+	if err := pending.add("office-4", "203.0.113.9", ssoTransaction{Expires: soon}); err != nil {
+		t.Fatalf("a finished sign-in did not free its address's share: %v", err)
+	}
+	if _, ok, _ := pending.take("office-4"); !ok {
+		t.Fatal("consumed transaction missing")
+	}
+	if _, ok, _ := pending.take("office-4"); ok {
 		t.Fatal("consumed transaction reused")
+	}
+	if len(pending.counts) != 1 || pending.counts[pending.hasher.HashBucket("203.0.113.9")] != 2 {
+		t.Fatalf("per-address counts %v", pending.counts)
+	}
+}
+
+// A distributed flood (many addresses, a few starts each) fills the replica: new starts are
+// refused with errSSOPendingFull and the office's in-flight sign-ins all still complete.
+func TestSSOPendingFullRefusesAndKeepsInFlight(t *testing.T) {
+	pending := newSSOTransactions(nil, config.Defaults())
+	soon := time.Now().Add(time.Minute)
+	for i := 0; i < 200; i++ {
+		if err := pending.add("office-"+strconv.Itoa(i), "203.0.113.9", ssoTransaction{Expires: soon}); err != nil {
+			t.Fatalf("office user %d: %v", i, err)
+		}
+	}
+	for i := 0; len(pending.pending) < ssoPendingMax; i++ {
+		addr := fmt.Sprintf("10.%d.%d.%d", i/(256*256)%256, i/256%256, i%256)
+		if err := pending.add("flood-"+strconv.Itoa(i), addr, ssoTransaction{Expires: soon}); err != nil {
+			t.Fatalf("flood start %d: %v", i, err)
+		}
+	}
+	if err := pending.add("late", "198.51.100.200", ssoTransaction{Expires: soon}); !errors.Is(err, errSSOPendingFull) {
+		t.Fatalf("a start past the replica's cap: %v, want errSSOPendingFull", err)
+	}
+	for i := 0; i < 200; i++ {
+		if _, ok, _ := pending.take("office-" + strconv.Itoa(i)); !ok {
+			t.Fatalf("office sign-in %d was evicted by the flood", i)
+		}
+	}
+	if err := pending.add("late", "198.51.100.200", ssoTransaction{Expires: soon}); err != nil {
+		t.Fatalf("finished sign-ins did not free room: %v", err)
+	}
+}
+
+// The pending payload never carries the client's address or a hash of it.
+func TestSSOPendingPayloadHoldsNoAddress(t *testing.T) {
+	raw, err := json.Marshal(ssoTransaction{Expires: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	for field := range top {
+		if lower := strings.ToLower(field); lower == "client" || strings.Contains(lower, "ip") || strings.Contains(lower, "addr") {
+			t.Fatalf("pending payload has an address field %q: %s", field, raw)
+		}
 	}
 }
 
@@ -258,8 +305,13 @@ func TestSSOLoginSurvivesPendingFlood(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w
 	}
-	for i := 0; i < 1025; i++ {
-		call(mux, aliases[i%len(aliases)], "192.0.2.1")
+	for i := 0; i < ssoPendingPerClient(cfg); i++ {
+		if got := call(mux, aliases[i%len(aliases)], "192.0.2.1"); got.Code != 302 {
+			t.Fatalf("start %d from one address: %d", i, got.Code)
+		}
+	}
+	if got := call(mux, aliases[0], "192.0.2.1"); got.Code != 429 || got.Header().Get("Retry-After") == "" {
+		t.Fatalf("a start past the address's pending share: %d", got.Code)
 	}
 	fresh := call(mux, aliases[0], "192.0.2.2")
 	if fresh.Code != 302 || len(fresh.Result().Cookies()) == 0 {

@@ -3,10 +3,10 @@ package storage
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -113,7 +113,7 @@ func TestReplicaSecurityStateIsSharedAndAtomic(t *testing.T) {
 func TestReplicaLoginOneUseExpiryAndFloodEviction(t *testing.T) {
 	a, b := sharedReplicas(t)
 	ctx := context.Background()
-	if err := PutLogin(ctx, a, "state", "198.51.100.7", []byte("nonce and verifier"), time.Minute, 600); err != nil {
+	if err := PutLogin(ctx, a, "state", []byte("nonce and verifier"), time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	var taken atomic.Int32
@@ -138,48 +138,43 @@ func TestReplicaLoginOneUseExpiryAndFloodEviction(t *testing.T) {
 	if taken.Load() != 1 {
 		t.Fatalf("PKCE state consumed %d times", taken.Load())
 	}
-	if err := PutLogin(ctx, a, "expired", "198.51.100.7", []byte("no"), -time.Second, 600); err != nil {
+	if err := PutLogin(ctx, a, "expired", []byte("no"), -time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, err := TakeLogin(ctx, b, "expired"); err != nil || ok {
 		t.Fatalf("expired login accepted: %v %v", ok, err)
 	}
-	// One address holds at most perClient pending sign-ins: its own oldest makes room.
-	for i, state := range []string{"office-1", "office-2", "office-3", "office-4"} {
-		if err := PutLogin(ctx, a, state, "203.0.113.9", []byte(state), time.Duration(i+1)*time.Minute, 3); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, ok, err := TakeLogin(ctx, a, "office-1"); err != nil || ok {
-		t.Fatalf("over-quota address kept its oldest: %v %v", ok, err)
-	}
-	if _, ok, err := TakeLogin(ctx, b, "office-4"); err != nil || !ok {
-		t.Fatalf("newest missing: %v %v", ok, err)
-	}
-	// At the cell-wide cap the heaviest address loses its oldest row, never a neighbour's.
-	if err := PutLogin(ctx, a, "neighbour", "192.0.2.1", []byte("n"), time.Minute, 600); err != nil {
+	// Admission is bounded in memory by the caller: the table never evicts a pending sign-in.
+	if err := PutLogin(ctx, a, "in-flight", []byte("office"), time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	var n int
-	if err := a.QueryRow(`SELECT count(*) FROM replica_logins`).Scan(&n); err != nil {
+	if _, err := a.Exec(`INSERT INTO replica_logins(state_hash,payload,expires_at) SELECT lpad(n::text,64,'0'),X'00',floor(extract(epoch FROM clock_timestamp()))::bigint+120+n FROM generate_series(1,2048) n`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Exec(`INSERT INTO replica_logins(state_hash,payload,expires_at,client_hash) SELECT lpad(g::text,64,'0'),X'00',floor(extract(epoch FROM clock_timestamp()))::bigint+120+g,'flood' FROM generate_series(1,?) g`, LoginStateMax-n); err != nil {
+	if err := PutLogin(ctx, b, "fresh", []byte("new"), 5*time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if err := PutLogin(ctx, b, "fresh", "198.51.100.200", []byte("new"), 5*time.Minute, 600); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.QueryRow(`SELECT count(*) FROM replica_logins`).Scan(&n); err != nil || n != LoginStateMax {
-		t.Fatalf("capacity %d %v", n, err)
-	}
-	if err := a.QueryRow(`SELECT count(*) FROM replica_logins WHERE state_hash=?`, fmt.Sprintf("%064d", 1)).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("heaviest address kept its oldest: %d %v", n, err)
-	}
-	for _, state := range []string{"neighbour", "fresh"} {
+	for _, state := range []string{"in-flight", "fresh"} {
 		if _, ok, err := TakeLogin(ctx, a, state); err != nil || !ok {
 			t.Fatalf("%s evicted: %v %v", state, ok, err)
 		}
+	}
+	// No client address, or hash of one, is persisted with a pending sign-in.
+	rows, err := a.Query(`SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='replica_logins' ORDER BY column_name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var columns []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		columns = append(columns, c)
+	}
+	if strings.Join(columns, ",") != "expires_at,payload,state_hash" {
+		t.Fatalf("replica_logins columns %v: no address column may be added", columns)
 	}
 }
 

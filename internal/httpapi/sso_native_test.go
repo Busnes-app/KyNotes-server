@@ -739,7 +739,7 @@ func TestNativeStartRateLimit(t *testing.T) {
 	if res := f.nativeBegin(t, "[2001:db8:1:3::1]:1").start; res.Code != 200 {
 		t.Fatalf("another /64: %d", res.Code)
 	}
-	// The exchange has its own per-prefix limit.
+	// The exchange registers a device: its own tight per-prefix limit (20), whatever the start's.
 	var last int
 	for i := 0; i < 21; i++ {
 		last = f.nativePost(nativeExchangePath, "203.0.113.9:1", map[string]string{"state": "x"}).Code
@@ -1141,5 +1141,35 @@ func TestNativeDevicesDieWithTheSSOConfiguration(t *testing.T) {
 	var left int
 	if err := f.db.QueryRow(`SELECT (SELECT count(*) FROM sso_device_keyring_bindings WHERE device_id=?) + (SELECT count(*) FROM sso_device_key_setup WHERE device_id=?)`, c.ID, c.ID).Scan(&left); err != nil || left != 0 {
 		t.Fatalf("binding/allowance survived the rotation: %d %v", left, err)
+	}
+}
+
+// The exchange registers a paired device: login_per_minute per account, however many
+// addresses the sign-ins come from; the claim of its binding is limited per account the same way.
+func TestNativeExchangeAndBindingArePerAccountTight(t *testing.T) {
+	f := nativeFixture(t)
+	f.cfg.RateLimit.LoginPerMinute = 2
+	f.restartRouter()
+	for i := 0; i < 3; i++ {
+		fl := f.nativeBegin(t, fmt.Sprintf("198.51.100.%d:1", i+1))
+		if fl.start.Code != 200 {
+			t.Fatalf("start %d: %d %s", i, fl.start.Code, fl.start.Body)
+		}
+		res := f.nativeFinish(t, fl, "alice", nil, nil)
+		want := 200
+		if i == 2 {
+			want = 429
+		}
+		if res.Code != want {
+			t.Fatalf("exchange %d for one account: %d %s, want %d", i, res.Code, res.Body, want)
+		}
+	}
+	creds := f.nativeLogin(t, "bob", nil)
+	codes := []int{}
+	for i := 0; i < 3; i++ {
+		codes = append(codes, f.asDevice(creds, "POST", deviceBindingPath, "").Code)
+	}
+	if codes[2] != 429 {
+		t.Fatalf("binding claims for one account: %v, want the third refused", codes)
 	}
 }

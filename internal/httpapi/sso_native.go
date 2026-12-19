@@ -35,6 +35,9 @@ const (
 	nativeStartPath    = "/api/v1/auth/native/oidc/start"
 	nativeExchangePath = "/api/v1/auth/native/oidc/exchange"
 	assetLinksPath     = "/.well-known/assetlinks.json"
+	// nativeExchangePerMinute is per leaf prefix: the exchange completes sign-in and registers a
+	// paired device, so it keeps a tight per-address limit, plus login_per_minute per account.
+	nativeExchangePerMinute = 20
 )
 
 const nativeFallbackScript = `history.replaceState(null,"",location.pathname);`
@@ -131,8 +134,8 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
 	attempts := newLimiter()
 	attempts.db, attempts.namespace = db, "native-sso"
-	// Per leaf prefix per minute, on start and on exchange: sized for an office behind one NAT
-	// address. What a flood can store is bounded by the per-prefix pending-flow quotas.
+	// The start only redirects: sso_start_per_minute per leaf prefix, sized for an office behind
+	// one NAT address. What a flood of starts can store is bounded by the per-prefix flow quotas.
 	nativeAttempts := cfg.RateLimit.SSOStartPerMinute
 	clientPrefix := func(r *http.Request) (leaf, mid, agg string) {
 		ip := ""
@@ -247,7 +250,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		leaf, _, _ := clientPrefix(r)
-		if !attempts.allow("exchange\x00"+leaf, float64(nativeAttempts)/60, nativeAttempts, time.Now()) {
+		if !attempts.allow("exchange\x00"+leaf, nativeExchangePerMinute/60.0, nativeExchangePerMinute, time.Now()) {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "too many sign-in attempts")
 			return
@@ -336,6 +339,11 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		claims.AppAdmin = claims.AppAdmin && claims.OrgID == tenancy.StaffOrg
+		if limit := cfg.RateLimit.LoginPerMinute; !attempts.allow("exchange-account\x00"+settings.IssuerURL+"\x00"+claims.Subject, float64(limit)/60, limit, time.Now()) {
+			w.Header().Set("Retry-After", "60")
+			WriteError(w, r, 429, "rate_limited", "too many device sign-ins for this account")
+			return
+		}
 		if claims.Keyring != nil && claims.Keyring.OrgID != claims.OrgID {
 			WriteError(w, r, http.StatusBadGateway, "invalid_claims", "ID token verification failed")
 			return

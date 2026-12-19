@@ -20,8 +20,9 @@ Sign-in starts at `GET /api/v1/auth/oidc/login` (aliases `/api/auth/oidc/login` 
 Starting sign-in has its own per-address bucket, `ratelimit.sso_start_per_minute` (default 300
 a minute, IPv6 grouped by /64), sized so a whole office behind one NAT address can sign in
 together; KySignOn checks and throttles the credentials. Each start stores one pending login
-(5 minutes, 10 with a keyring); one address holds at most twice that rate pending and replaces
-its own oldest past that, so a flood cannot push out other people's sign-ins.
+(5 minutes, 10 with a keyring). Per replica, one address may hold at most twice that rate
+pending (then 429) and the replica at most 20,000 (then 503 with `Retry-After`); a pending
+sign-in is never evicted, so a flood cannot push out other people's sign-ins.
 
 Register the back-channel URI in KySignOn's client settings. KySignOn advertises
 session support in discovery; KyNotes then requires a

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Busnes-app/ky-primitives/iphash"
 	"net/http"
 	"net/url"
 	"os"
@@ -132,11 +133,11 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	if len(orgPoll) > 0 {
 		poller = orgPoll[0]
 	}
-	transactions := &ssoTransactions{db: db, pending: make(map[string]ssoTransaction), perClient: ssoPendingPerClient(cfg)}
+	transactions := newSSOTransactions(db, cfg)
 	viaProxy := forwardedFromProxy(cfg)
 	isRequestSecure := func(r *http.Request) bool { return requestScheme(r, viaProxy(r)) == "https" }
 	registerSSOLogout(mux, db, ssoStore, cfg)
-	registerKeyringBinding(mux, db)
+	registerKeyringBinding(mux, db, cfg)
 	registerNativeKeyring(mux, db, cfg, ssoStore, poller)
 	domains := &signInDomains{override: strings.TrimSpace(os.Getenv("KYNOTES_SSO_EMAIL_DOMAINS"))}
 	loopKey := ssoLoopKey(cfg.Secrets.PairingSecret)
@@ -294,7 +295,15 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		if keyringPK != "" {
 			lifetime = auth.SSOKeyringLoginLifetime // the user may unlock at KyIdentity first
 		}
-		if err := transactions.add(state, auth.ClientIP(r), ssoTransaction{ReturnTo: returnTo, Verifier: verifier, Nonce: nonce, RedirectURI: redirectURI, Settings: settings, ReauthSession: reauthSession, Challenge: challengeID, Started: started, Expires: time.Now().Add(lifetime), KeyringPK: keyringPK}); err != nil {
+		if err := transactions.add(state, auth.ClientIP(r), ssoTransaction{ReturnTo: returnTo, Verifier: verifier, Nonce: nonce, RedirectURI: redirectURI, Settings: settings, ReauthSession: reauthSession, Challenge: challengeID, Started: started, Expires: time.Now().Add(lifetime), KeyringPK: keyringPK}); errors.Is(err, errSSOAddressBusy) {
+			w.Header().Set("Retry-After", "60")
+			WriteError(w, r, http.StatusTooManyRequests, "rate_limited", "too many pending sign-ins from this address")
+			return
+		} else if errors.Is(err, errSSOPendingFull) {
+			w.Header().Set("Retry-After", "30")
+			WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in is busy; try again shortly")
+			return
+		} else if err != nil {
 			WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
 			return
 		}
@@ -690,88 +699,133 @@ type ssoTransaction struct {
 	Expires                      time.Time
 	SettingsHash                 string
 	KeyringPK                    string `json:",omitempty"` // hosted keyring_pk flow: the browser's X-Wing public key
-	client                       string // rate-limit address (IPv6 /64) that started it; in-memory store only
-}
-type ssoTransactions struct {
-	db        *sql.DB
-	mu        sync.Mutex
-	pending   map[string]ssoTransaction
-	perClient int
 }
 
-// ssoPendingMax bounds pending SSO sign-ins in memory and in replica_logins. A pending sign-in
-// lives 5 minutes (10 with a keyring), so 10,000 covers a cell-wide Monday sign-in wave.
-const ssoPendingMax = storage.LoginStateMax
+var (
+	errSSOAddressBusy = errors.New("sso: this address holds its share of pending sign-ins")
+	errSSOPendingFull = errors.New("sso: pending sign-ins are full")
+)
 
-// ssoPendingPerClient bounds what one address (IPv6 /64) may hold pending: two minutes of its
-// start bucket (600 by default), room for a 200-person office behind one NAT address to start
-// twice each. Past it the address replaces its own oldest pending sign-in, so a flood from one
-// address churns only its own rows and cannot evict anyone else's.
+// ssoPendingMax bounds the sign-ins one replica holds pending. A pending sign-in lives 5 minutes
+// (10 with a keyring), so 20,000 is 2,000 to 4,000 starts a minute per replica, far above a
+// Monday sign-in wave; an entry is small. Full refuses new starts and never evicts one in flight.
+const ssoPendingMax = 20000
+
+// ssoPendingPerClient bounds what one address (IPv6 /64) may hold pending on a replica: two
+// minutes of its start bucket (600 by default), room for a 200-person office behind one NAT
+// address to start twice each. Past it that address is refused until its sign-ins finish or expire.
 func ssoPendingPerClient(cfg config.Config) int {
 	return min(2*cfg.RateLimit.SSOStartPerMinute, ssoPendingMax)
 }
 
+// pendingSSO is one pending sign-in as this replica counts it. client is an iphash token (a
+// keyed hash, rotated every 24 hours, held only in memory), never the address. tx is kept only
+// in single mode; shared mode keeps the payload in replica_logins, with no address in it.
+type pendingSSO struct {
+	tx      ssoTransaction
+	client  string
+	expires time.Time
+}
+
+// ssoTransactions holds pending SSO sign-ins and counts them per address in memory.
+// ponytail: the per-address and total caps are per replica (a cell of n replicas holds up to
+// n times as many rows in replica_logins). Upgrade path: a shared, keyed per-address counter.
+type ssoTransactions struct {
+	db        *sql.DB
+	mu        sync.Mutex
+	pending   map[string]pendingSSO
+	counts    map[string]int
+	swept     time.Time
+	perClient int
+	hasher    *iphash.Hasher
+}
+
+func newSSOTransactions(db *sql.DB, cfg config.Config) *ssoTransactions {
+	return &ssoTransactions{db: db, pending: make(map[string]pendingSSO), counts: make(map[string]int), perClient: ssoPendingPerClient(cfg), hasher: iphash.New()}
+}
+
+// add admits one pending sign-in, or refuses it: errSSOAddressBusy when client's address holds
+// perClient, errSSOPendingFull when the replica holds ssoPendingMax. It never evicts another.
 func (s *ssoTransactions) add(state, client string, tx ssoTransaction) error {
 	shared, err := storage.SharedMode(s.db)
 	if err != nil {
 		return err
 	}
-	if shared {
-		tx.SettingsHash = ssoSettingsHash(tx.Settings)
-		tx.Settings = sso.SSOSettings{}
-		payload, err := json.Marshal(tx)
-		if err != nil {
-			return err
-		}
+	now := time.Now()
+	key := s.hasher.HashBucket(client)
+	entry := pendingSSO{client: key, expires: tx.Expires}
+	if !shared {
+		entry.tx = tx
+	}
+	s.mu.Lock()
+	s.sweepLocked(now, time.Second)
+	if s.counts[key] >= s.perClient || len(s.pending) >= ssoPendingMax {
+		s.sweepLocked(now, 100*time.Millisecond) // at a cap: drop what expired before refusing
+	}
+	switch {
+	case s.counts[key] >= s.perClient:
+		s.mu.Unlock()
+		return errSSOAddressBusy
+	case len(s.pending) >= ssoPendingMax:
+		s.mu.Unlock()
+		return errSSOPendingFull
+	}
+	s.pending[state] = entry
+	s.counts[key]++
+	s.mu.Unlock()
+	if !shared {
+		return nil
+	}
+	tx.SettingsHash = ssoSettingsHash(tx.Settings)
+	tx.Settings = sso.SSOSettings{}
+	payload, err := json.Marshal(tx)
+	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return storage.PutLogin(ctx, s.db, state, client, payload, time.Until(tx.Expires), s.perClient)
+		err = storage.PutLogin(ctx, s.db, state, payload, time.Until(tx.Expires))
 	}
-	tx.client = client
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	counts := make(map[string]int)
-	for key, item := range s.pending {
-		if !now.Before(item.Expires) {
-			delete(s.pending, key)
-			continue
-		}
-		counts[item.client]++
+	if err != nil {
+		s.mu.Lock()
+		s.dropLocked(state)
+		s.mu.Unlock()
 	}
-	// ponytail: per-process login state, bounded per address and in total by scanning the map.
-	// Upgrade path: a shared expiring transaction store for multiple replicas.
-	if counts[client] >= s.perClient {
-		s.evictOldest(client)
-	} else if len(s.pending) >= ssoPendingMax {
-		heaviest := ""
-		for c, n := range counts {
-			if n > counts[heaviest] {
-				heaviest = c
-			}
-		}
-		s.evictOldest(heaviest)
-	}
-	s.pending[state] = tx
-	return nil
+	return err
 }
 
-// evictOldest drops client's pending sign-in that expires first. Callers hold s.mu.
-func (s *ssoTransactions) evictOldest(client string) {
-	var oldest string
-	var expiry time.Time
-	for key, item := range s.pending {
-		if item.client == client && (expiry.IsZero() || item.Expires.Before(expiry)) {
-			oldest, expiry = key, item.Expires
+// sweepLocked drops expired entries, at most once per every. Callers hold s.mu.
+func (s *ssoTransactions) sweepLocked(now time.Time, every time.Duration) {
+	if now.Sub(s.swept) < every {
+		return
+	}
+	s.swept = now
+	for state, p := range s.pending {
+		if !now.Before(p.expires) {
+			s.dropLocked(state)
 		}
 	}
-	delete(s.pending, oldest)
 }
+
+// dropLocked forgets one pending sign-in and its address's count. Callers hold s.mu.
+func (s *ssoTransactions) dropLocked(state string) (pendingSSO, bool) {
+	p, ok := s.pending[state]
+	if !ok {
+		return p, false
+	}
+	delete(s.pending, state)
+	if s.counts[p.client]--; s.counts[p.client] <= 0 {
+		delete(s.counts, p.client)
+	}
+	return p, true
+}
+
 func (s *ssoTransactions) take(state string) (ssoTransaction, bool, error) {
 	shared, err := storage.SharedMode(s.db)
 	if err != nil {
 		return ssoTransaction{}, false, err
 	}
+	s.mu.Lock()
+	p, ok := s.dropLocked(state) // another replica's start stays counted there until it expires
+	s.mu.Unlock()
 	if shared {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -785,11 +839,7 @@ func (s *ssoTransactions) take(state string) (ssoTransaction, bool, error) {
 		}
 		return tx, true, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tx, ok := s.pending[state]
-	delete(s.pending, state)
-	return tx, ok && time.Now().Before(tx.Expires), nil
+	return p.tx, ok && time.Now().Before(p.expires), nil
 }
 
 // A pending PKCE flow binds configuration without copying environment secrets into its row.

@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	github.com/Busnes-app/ky-primitives v0.13.2-0.20261209190041-8a0bebe82fae
+	github.com/Busnes-app/ky-primitives v0.14.0
 	github.com/Busnes-app/ky-primitives/offsite v0.3.0
 	github.com/cloudflare/circl v1.6.5
 	github.com/jackc/pgx/v5 v5.13.0
