@@ -85,8 +85,8 @@ func TestReplicaSSOCallbackCrossesPoolsAndRemainsOneUse(t *testing.T) {
 	settings := f.settings.Load()
 	settings.ClientSecret = "environment-client-secret"
 	settings.HMACSecret = strings.Repeat("h", 32)
-	pending := &ssoTransactions{db: f.db, pending: make(map[string]ssoTransaction)}
-	if err := pending.add("inspect", ssoTransaction{Settings: settings, Verifier: "verifier", Nonce: "nonce", Expires: time.Now().Add(time.Minute)}); err != nil {
+	pending := newSSOTransactions(f.db, config.Defaults())
+	if err := pending.add("inspect", "192.0.2.1", ssoTransaction{Settings: settings, Verifier: "verifier", Nonce: "nonce", Expires: time.Now().Add(time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
 	var payload []byte
@@ -96,10 +96,14 @@ func TestReplicaSSOCallbackCrossesPoolsAndRemainsOneUse(t *testing.T) {
 	if strings.Contains(string(payload), settings.ClientSecret) || strings.Contains(string(payload), settings.HMACSecret) {
 		t.Fatal("environment secrets copied into PKCE state")
 	}
+	// Nor the client's address or any hash of it: per-address accounting stays in memory.
+	if strings.Contains(string(payload), "192.0.2.1") || strings.Contains(string(payload), "iph_") || pending.pending["inspect"].tx.Verifier != "" {
+		t.Fatal("client address in PKCE state, or the payload kept in memory in shared mode")
+	}
 	if _, err := f.db.Exec(`DROP TABLE replica_logins`); err != nil {
 		t.Fatal(err)
 	}
-	if err := pending.add("must-not-fallback", ssoTransaction{Expires: time.Now().Add(time.Minute)}); err == nil || len(pending.pending) != 0 {
+	if err := pending.add("must-not-fallback", "192.0.2.1", ssoTransaction{Expires: time.Now().Add(time.Minute)}); err == nil || len(pending.pending) != 1 {
 		t.Fatal("failed shared state fell back to memory")
 	}
 }

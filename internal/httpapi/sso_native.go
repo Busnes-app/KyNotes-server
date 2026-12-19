@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/iphash"
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
@@ -35,7 +37,9 @@ const (
 	nativeStartPath    = "/api/v1/auth/native/oidc/start"
 	nativeExchangePath = "/api/v1/auth/native/oidc/exchange"
 	assetLinksPath     = "/.well-known/assetlinks.json"
-	nativeAttempts     = 20 // per leaf prefix per minute, on start and on exchange
+	// nativeExchangePerMinute is per leaf prefix: the exchange completes sign-in and registers a
+	// paired device, so it keeps a tight per-address limit, plus login_per_minute per account.
+	nativeExchangePerMinute = 20
 )
 
 const nativeFallbackScript = `history.replaceState(null,"",location.pathname);`
@@ -127,17 +131,39 @@ func nativeRedirectURI(r *http.Request, settings sso.SSOSettings, viaProxy bool)
 	return origin + nativeCallbackPath, true
 }
 
+// nativeQuotaKeys is storage.NativePrefixHierarchy with each block replaced by its address family
+// and an iphash token of the block, so a stored flow carries no address or prefix.
+// ponytail: the token key is per process and rotates every 24 hours, so each replica counts its own
+// tokens and a flow started before a rotation counts under the old one until it expires (18 min).
+func nativeQuotaKeys(h *iphash.Hasher, ip string) (leaf, mid, agg string) {
+	token := func(block string) string {
+		family, cidr, _ := strings.Cut(block, ":")
+		p, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return block // "unknown:/0": no address in it
+		}
+		return family + ":" + h.Hash(p.Addr().String())
+	}
+	leaf, mid, agg = storage.NativePrefixHierarchy(ip)
+	return token(leaf), token(mid), token(agg)
+}
+
 func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store, poller *orgsync.Poller) {
 	viaProxy := forwardedFromProxy(cfg)
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
 	attempts := newLimiter()
 	attempts.db, attempts.namespace = db, "native-sso"
+	// The start only redirects: sso_start_per_minute per leaf prefix, sized for an office behind
+	// one NAT address. What a flood of starts can store is bounded by the per-prefix flow quotas
+	// (600 per address) and the table cap, refused when full and never evicted.
+	nativeAttempts := cfg.RateLimit.SSOStartPerMinute
+	hasher := iphash.New()
 	clientPrefix := func(r *http.Request) (leaf, mid, agg string) {
 		ip := ""
 		if addr := resolvedClientIP(r, cfg.Server.BehindProxy, proxies); addr != nil {
 			ip = addr.String()
 		}
-		return storage.NativePrefixHierarchy(ip)
+		return nativeQuotaKeys(hasher, ip)
 	}
 	// hosted answers the shared preamble: 404 outside hosted mode, so self-hosted installs have no such route.
 	hosted := func(w http.ResponseWriter, r *http.Request) bool {
@@ -159,7 +185,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		leaf, mid, agg := clientPrefix(r)
-		if !attempts.allow("start\x00"+leaf, nativeAttempts/60.0, nativeAttempts, time.Now()) {
+		if !attempts.allow("start\x00"+leaf, float64(nativeAttempts)/60, nativeAttempts, time.Now()) {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "too many sign-in attempts")
 			return
@@ -233,6 +259,11 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			WriteError(w, r, 429, "rate_limited", "too many pending sign-in attempts")
 			return
 		}
+		if errors.Is(err, storage.ErrNativeFlowsFull) {
+			w.Header().Set("Retry-After", "30")
+			WriteError(w, r, 503, "unavailable", "too many sign-ins in progress, try again shortly")
+			return
+		}
 		if err != nil {
 			writeInternal(w, r, "sso.native_start", err)
 			return
@@ -245,7 +276,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		leaf, _, _ := clientPrefix(r)
-		if !attempts.allow("exchange\x00"+leaf, nativeAttempts/60.0, nativeAttempts, time.Now()) {
+		if !attempts.allow("exchange\x00"+leaf, nativeExchangePerMinute/60.0, nativeExchangePerMinute, time.Now()) {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "too many sign-in attempts")
 			return
@@ -334,6 +365,13 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		claims.AppAdmin = claims.AppAdmin && claims.OrgID == tenancy.StaffOrg
+		// The account is known only from the redeemed ID token, so by now the IdP code is spent and
+		// the pending flow taken: retrying this exchange cannot succeed. No Retry-After; the client
+		// starts sign-in again from the start route.
+		if limit := cfg.RateLimit.LoginPerMinute; !attempts.allow("exchange-account\x00"+settings.IssuerURL+"\x00"+claims.Subject, float64(limit)/60, limit, time.Now()) {
+			WriteError(w, r, 429, "restart_sign_in", "too many device sign-ins for this account; start sign-in again shortly")
+			return
+		}
 		if claims.Keyring != nil && claims.Keyring.OrgID != claims.OrgID {
 			WriteError(w, r, http.StatusBadGateway, "invalid_claims", "ID token verification failed")
 			return

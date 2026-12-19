@@ -712,6 +712,8 @@ func TestLegacyDeviceKeepsItsContract(t *testing.T) {
 // Test 10: per-prefix rate limits on start and exchange.
 func TestNativeStartRateLimit(t *testing.T) {
 	f := nativeFixture(t)
+	f.cfg.RateLimit.SSOStartPerMinute = 20 // the default 300 is sized for an office NAT
+	f.restartRouter()
 	for i := 0; i < 20; i++ {
 		if fl := f.nativeBegin(t, fmt.Sprintf("198.51.100.7:%d", 1000+i)); fl.start.Code != 200 {
 			t.Fatalf("start %d: %d %s", i, fl.start.Code, fl.start.Body)
@@ -737,7 +739,7 @@ func TestNativeStartRateLimit(t *testing.T) {
 	if res := f.nativeBegin(t, "[2001:db8:1:3::1]:1").start; res.Code != 200 {
 		t.Fatalf("another /64: %d", res.Code)
 	}
-	// The exchange has its own per-prefix limit.
+	// The exchange registers a device: its own tight per-prefix limit (20), whatever the start's.
 	var last int
 	for i := 0; i < 21; i++ {
 		last = f.nativePost(nativeExchangePath, "203.0.113.9:1", map[string]string{"state": "x"}).Code
@@ -755,7 +757,7 @@ func nativeFlowRow(t *testing.T, f *logoutFixture, ip string, at time.Time) stor
 	return storage.NativeFlow{State: state, Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h", RedirectURI: nativeCallbackURL, PrefixLeaf: leaf, PrefixMid: mid, PrefixAgg: agg, CreatedAt: at.Unix(), ExpiresAt: at.Add(storage.NativeFlowTTL).Unix()}
 }
 
-// Test 10: the /56 (400), /48 (1,000) and v4 /24 (500) row ceilings and the /64 and /32 (100).
+// Test 10: the /56 (2,400), /48 (6,000) and v4 /24 (3,000) row ceilings and the /64 and /32 (600).
 func TestNativeFlowRowQuotas(t *testing.T) {
 	f := nativeFixture(t)
 	now := time.Now()
@@ -773,29 +775,29 @@ func TestNativeFlowRowQuotas(t *testing.T) {
 			t.Fatalf("%s: %v, want the quota", name, err)
 		}
 	}
-	// 100 rows per leaf.
-	fill(100, func(int) string { return "192.0.2.1" })
-	over("/32 at 100", "192.0.2.1")
-	fill(100, func(int) string { return "[2001:db8:a:1::1]" })
-	over("/64 at 100", "[2001:db8:a:1::9]")
-	// /56 at 400: four /64s of 100 under 2001:db8:a:0-3... fill the rest of the /56 (one /64 already has 100).
+	// 600 rows per leaf.
+	fill(600, func(int) string { return "192.0.2.1" })
+	over("/32 at 600", "192.0.2.1")
+	fill(600, func(int) string { return "[2001:db8:a:1::1]" })
+	over("/64 at 600", "[2001:db8:a:1::9]")
+	// /56 at 2,400: fill the rest of the /56 (one /64 already has 600).
 	for _, sub := range []string{"2", "3", "4"} {
-		fill(100, func(int) string { return "[2001:db8:a:" + sub + "::1]" })
+		fill(600, func(int) string { return "[2001:db8:a:" + sub + "::1]" })
 	}
-	over("/56 at 400", "[2001:db8:a:5::1]")
-	// /48 at 1,000: ten /56s (the fourth hextet's high byte) of 100 each.
+	over("/56 at 2,400", "[2001:db8:a:5::1]")
+	// /48 at 6,000: ten /56s (the fourth hextet's high byte) of 600 each.
 	for k := 1; k <= 10; k++ {
-		fill(100, func(int) string { return fmt.Sprintf("[2001:db8:f:%x00::1]", k) })
+		fill(600, func(int) string { return fmt.Sprintf("[2001:db8:f:%x00::1]", k) })
 	}
-	if got := countFlows(t, f, "v6:2001:db8:f::/48"); got != 1000 {
-		t.Fatalf("/48 holds %d, want 1000", got)
+	if got := countFlows(t, f, "v6:2001:db8:f::/48"); got != 6000 {
+		t.Fatalf("/48 holds %d, want 6000", got)
 	}
-	over("/48 at 1,000", "[2001:db8:f:b00::1]")
-	// v4 /24 at 500.
+	over("/48 at 6,000", "[2001:db8:f:b00::1]")
+	// v4 /24 at 3,000.
 	for i := 0; i < 5; i++ {
-		fill(100, func(int) string { return fmt.Sprintf("198.18.0.%d", i+1) })
+		fill(600, func(int) string { return fmt.Sprintf("198.18.0.%d", i+1) })
 	}
-	over("/24 at 500", "198.18.0.200")
+	over("/24 at 3,000", "198.18.0.200")
 }
 
 func countFlows(t *testing.T, f *logoutFixture, agg string) (n int) {
@@ -806,97 +808,77 @@ func countFlows(t *testing.T, f *logoutFixture, agg string) (n int) {
 	return n
 }
 
-// Test 10: at the global cap the heaviest over-share block pays, and an unrelated caller is never locked out.
-func TestNativeStartCapNoGlobalLockout(t *testing.T) {
+// A 200-person office behind one address starts 200 Android sign-ins without finishing any, and
+// every one is admitted; the stored flows carry no address or prefix. Past the per-address quota
+// (600) a start is refused 429.
+func TestNativeOfficeBehindOneAddress(t *testing.T) {
 	f := nativeFixture(t)
-	storage.SetNativeFlowMaxRowsForTest(20)
-	t.Cleanup(func() { storage.SetNativeFlowMaxRowsForTest(0) })
-	now := time.Now()
-	old := now.Add(-5 * time.Minute)
-
-	// An unrelated fair-share caller whose flow is mid-way through its sign-in.
-	victim := f.nativeBegin(t, "192.0.2.77:1")
-	if victim.start.Code != 200 {
-		t.Fatal(victim.start.Body)
-	}
-	if _, err := f.db.Exec(`UPDATE sso_native_flows SET created_at=? WHERE state=?`, old.Unix(), victim.state); err != nil {
-		t.Fatal(err)
-	}
-	// A heavy /24 (two flows per host, 18 hosts' worth) fills the table to its cap of 20 with one more.
-	for i := 0; i < 18; i++ {
-		ip := fmt.Sprintf("203.0.113.%d", i/2+1)
-		if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, ip, old.Add(time.Duration(i)*time.Second)), old); err != nil {
-			t.Fatalf("heavy %d: %v", i, err)
+	f.cfg.RateLimit.SSOStartPerMinute = 1000 // isolate the pending-flow quota from the start bucket
+	f.restartRouter()
+	for i := 0; i < 600; i++ {
+		if fl := f.nativeBegin(t, fmt.Sprintf("198.51.100.7:%d", 1000+i)); fl.start.Code != 200 {
+			t.Fatalf("office start %d: %d %s", i+1, fl.start.Code, fl.start.Body)
+		}
+		if i == 199 {
+			var n int
+			if err := f.db.QueryRow(`SELECT count(*) FROM sso_native_flows`).Scan(&n); err != nil || n != 200 {
+				t.Fatalf("200 office starts stored %d flows (%v)", n, err)
+			}
 		}
 	}
-	if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, "192.0.2.78", old), old); err != nil {
+	res := f.nativeBegin(t, "198.51.100.7:9999").start
+	if res.Code != 429 || res.Header().Get("Retry-After") == "" {
+		t.Fatalf("start past the per-address quota: %d %s", res.Code, res.Body)
+	}
+	if fl := f.nativeBegin(t, "[2001:db8:7:1::1]:1"); fl.start.Code != 200 {
+		t.Fatalf("another address: %d", fl.start.Code)
+	}
+	rows, err := f.db.Query(`SELECT prefix_leaf, prefix_mid, prefix_agg FROM sso_native_flows`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var total int
-	_ = f.db.QueryRow(`SELECT count(*) FROM sso_native_flows`).Scan(&total)
-	if total != 20 {
-		t.Fatalf("table holds %d, want the cap of 20", total)
-	}
-	// A fresh caller from an unrelated prefix still starts: the heavy block's oldest row goes.
-	if fresh := f.nativeBegin(t, "198.51.100.9:1"); fresh.start.Code != 200 {
-		t.Fatalf("an unrelated start at the cap: %d %s", fresh.start.Code, fresh.start.Body)
-	}
-	if got := countFlows(t, f, "v4:203.0.113.0/24"); got != 17 {
-		t.Fatalf("the heavy /24 holds %d, want 17 after one eviction", got)
-	}
-	// The earlier fair-share flow was not evicted and completes.
-	if res := f.nativeFinish(t, victim, "alice", delivered(true), nil); res.Code != 200 {
-		t.Fatalf("the unrelated fair-share flow was evicted or refused: %d %s", res.Code, res.Body)
-	}
-
-	// Rows younger than 60 s are never evicted: with only young over-share rows, the heavy block is
-	// refused and an unrelated caller is still let in.
-	if _, err := f.db.Exec(`DELETE FROM sso_native_flows`); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 20; i++ {
-		ip := fmt.Sprintf("203.0.113.%d", i/2+1)
-		if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, ip, now), now); err != nil {
-			t.Fatalf("young %d: %v", i, err)
+	defer rows.Close()
+	for rows.Next() {
+		var leaf, mid, agg string
+		if err := rows.Scan(&leaf, &mid, &agg); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if res := f.nativeBegin(t, "203.0.113.200:1").start; res.Code != 429 || res.Header().Get("Retry-After") == "" {
-		t.Fatalf("the over-share /24 at the cap: %d %s", res.Code, res.Body)
-	}
-	if res := f.nativeBegin(t, "192.0.2.99:1").start; res.Code != 200 {
-		t.Fatalf("an unrelated caller was locked out: %d %s", res.Code, res.Body)
-	}
-	if got := countFlows(t, f, "v4:203.0.113.0/24"); got != 20 {
-		t.Fatalf("a row under 60 s was evicted: %d left", got)
+		for _, v := range []string{leaf, mid, agg} {
+			if strings.Contains(v, "198.51.100") || strings.Contains(v, "2001:db8") || strings.Contains(v, "/") || !strings.Contains(v, ":iph_") {
+				t.Fatalf("stored quota key %q is not an opaque token", v)
+			}
+		}
 	}
 }
 
-// At the cap the eviction ranks by aggregate block, not by age: an older row in a lightly over-share
-// block survives while the heaviest block pays.
-func TestNativeEvictionTargetsTheHeaviestBlock(t *testing.T) {
+// At the cap a start is refused 503 with Retry-After, and no flow in flight is evicted: an earlier
+// flow, however old, still completes.
+func TestNativeStartFullRefusesNeverEvicts(t *testing.T) {
 	f := nativeFixture(t)
 	storage.SetNativeFlowMaxRowsForTest(20)
 	t.Cleanup(func() { storage.SetNativeFlowMaxRowsForTest(0) })
-	now := time.Now()
-	for i := 0; i < 3; i++ {
-		if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, "192.0.2.50", now.Add(-10*time.Minute)), now); err != nil {
-			t.Fatal(err)
+	old := time.Now().Add(-10 * time.Minute)
+	earlier := f.nativeBegin(t, "192.0.2.77:1")
+	if earlier.start.Code != 200 {
+		t.Fatal(earlier.start.Body)
+	}
+	if _, err := f.db.Exec(`UPDATE sso_native_flows SET created_at=? WHERE state=?`, old.Unix(), earlier.state); err != nil {
+		t.Fatal(err)
+	}
+	// A heavy /24 fills the rest of the table.
+	for i := 0; i < 19; i++ {
+		if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, "203.0.113.9", old), old); err != nil {
+			t.Fatalf("fill %d: %v", i, err)
 		}
 	}
-	for i := 0; i < 17; i++ {
-		ip := fmt.Sprintf("203.0.113.%d", i/2+1)
-		if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, ip, now.Add(-5*time.Minute)), now); err != nil {
-			t.Fatal(err)
-		}
+	if res := f.nativeBegin(t, "198.51.100.9:1").start; res.Code != 503 || res.Header().Get("Retry-After") == "" {
+		t.Fatalf("start into a full table: %d %s", res.Code, res.Body)
 	}
-	if res := f.nativeBegin(t, "198.51.100.9:1").start; res.Code != 200 {
-		t.Fatalf("start at the cap: %d %s", res.Code, res.Body)
+	if got := countFlows(t, f, "v4:203.0.113.0/24"); got != 19 {
+		t.Fatalf("the fill lost rows: %d left", got)
 	}
-	if got := countFlows(t, f, "v4:192.0.2.0/24"); got != 3 {
-		t.Fatalf("the lightly over-share block lost a row: %d left", got)
-	}
-	if got := countFlows(t, f, "v4:203.0.113.0/24"); got != 16 {
-		t.Fatalf("the heaviest block holds %d, want 16", got)
+	if res := f.nativeFinish(t, earlier, "alice", delivered(true), nil); res.Code != 200 {
+		t.Fatalf("the earlier flow was evicted or refused: %d %s", res.Code, res.Body)
 	}
 }
 
@@ -952,31 +934,29 @@ func TestNativeExchangeAcceptsAPostQuantumIdentityAndMaxLabel(t *testing.T) {
 	}
 }
 
-// The table never grows past the cap plus its reserved headroom, even when every caller is under its
-// fair share and nothing is evictable.
+// The table never grows past the cap, however many distinct prefixes call.
 func TestNativeStartCapIsHard(t *testing.T) {
 	f := nativeFixture(t)
 	storage.SetNativeFlowMaxRowsForTest(20)
 	t.Cleanup(func() { storage.SetNativeFlowMaxRowsForTest(0) })
 	now := time.Now()
-	// Fresh rows (under the 60 s floor) from distinct prefixes: none can be evicted, none is over share.
 	admitted := 0
 	for i := 0; i < 40; i++ {
 		ip := fmt.Sprintf("198.51.%d.1", i)
 		err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, ip, now), now)
 		if err == nil {
 			admitted++
-		} else if err != storage.ErrNativeFlowQuota {
+		} else if err != storage.ErrNativeFlowsFull {
 			t.Fatal(err)
 		}
 	}
 	var total int
 	_ = f.db.QueryRow(`SELECT count(*) FROM sso_native_flows`).Scan(&total)
-	if total != 22 || admitted != 22 {
-		t.Fatalf("table holds %d (admitted %d), want the cap of 20 plus 2 headroom", total, admitted)
+	if total != 20 || admitted != 20 {
+		t.Fatalf("table holds %d (admitted %d), want the cap of 20", total, admitted)
 	}
-	if res := f.nativeBegin(t, "192.0.2.200:1").start; res.Code != 429 {
-		t.Fatalf("a start past the hard bound: %d %s", res.Code, res.Body)
+	if res := f.nativeBegin(t, "192.0.2.200:1").start; res.Code != 503 {
+		t.Fatalf("a start past the cap: %d %s", res.Code, res.Body)
 	}
 }
 
@@ -1059,63 +1039,6 @@ func TestRecheckNativeDeviceTxKeepsTheWipeTiers(t *testing.T) {
 	}
 }
 
-// Rows spread over several IPv6 /48s, mixed young and old, with the table at its cap: the heaviest
-// /48 pays with its oldest row, ranked by /56 and /48, and the unrelated IPv4 flow survives.
-func TestNativeEvictionAcrossIPv6Blocks(t *testing.T) {
-	f := nativeFixture(t)
-	storage.SetNativeFlowMaxRowsForTest(52)
-	t.Cleanup(func() { storage.SetNativeFlowMaxRowsForTest(0) })
-	now := time.Now()
-	old, young := now.Add(-2*time.Minute), now
-	// An unrelated IPv4 caller mid sign-in, old enough to be evictable if ranking were wrong.
-	legit := f.nativeBegin(t, "203.0.113.5:1")
-	if legit.start.Code != 200 {
-		t.Fatal(legit.start.Body)
-	}
-	if _, err := f.db.Exec(`UPDATE sso_native_flows SET created_at=? WHERE state=?`, old.Unix(), legit.state); err != nil {
-		t.Fatal(err)
-	}
-	seed := func(block string, n int, at func(i int) time.Time) {
-		t.Helper()
-		for i := 0; i < n; i++ {
-			ip := fmt.Sprintf("2001:db8:%s:%x00::1", block, i)
-			if err := storage.CreateNativeFlow(t.Context(), f.db, nativeFlowRow(t, f, ip, at(i)), now); err != nil {
-				t.Fatalf("%s row %d: %v", block, i, err)
-			}
-		}
-	}
-	// Two over-share /48s (fair share 20), each row in its own /56 and /64: ca00 is the heavier, with old
-	// rows then young ones; ca01 is lighter and holds the oldest rows overall.
-	seed("ca00", 30, func(i int) time.Time {
-		if i < 15 {
-			return old.Add(time.Duration(i) * time.Second)
-		}
-		return young
-	})
-	seed("ca01", 21, func(int) time.Time { return old.Add(-4 * time.Minute) })
-	if total := countFlows(t, f, "v6:2001:db8:ca00::/48") + countFlows(t, f, "v6:2001:db8:ca01::/48"); total != 51 {
-		t.Fatalf("seeded %d rows, want 51", total)
-	}
-	// With the legit flow the table is at its cap of 52: one more start from an unrelated prefix evicts.
-	if res := f.nativeBegin(t, "[2001:db8:ffff:1::1]:1").start; res.Code != 200 {
-		t.Fatalf("start at the cap: %d %s", res.Code, res.Body)
-	}
-	if got := countFlows(t, f, "v6:2001:db8:ca00::/48"); got != 29 {
-		t.Fatalf("the heaviest /48 holds %d, want 29 after one eviction", got)
-	}
-	if got := countFlows(t, f, "v6:2001:db8:ca01::/48"); got != 21 {
-		t.Fatalf("the lighter /48 lost a row: %d", got)
-	}
-	// Young rows are never evicted: 15 young rows remain in the heavy /48.
-	var youngLeft int
-	if err := f.db.QueryRow(`SELECT count(*) FROM sso_native_flows WHERE prefix_agg='v6:2001:db8:ca00::/48' AND created_at>=?`, now.Add(-time.Minute).Unix()).Scan(&youngLeft); err != nil || youngLeft != 15 {
-		t.Fatalf("young rows left: %d (%v)", youngLeft, err)
-	}
-	if res := f.nativeFinish(t, legit, "alice", delivered(true), nil); res.Code != 200 {
-		t.Fatalf("the unrelated IPv4 flow was evicted: %d %s", res.Code, res.Body)
-	}
-}
-
 // Accepting a changed issuer, client or disabling SSO revokes the native devices minted under the old
 // configuration, with their pending bindings and allowances; an unchanged save leaves them alone.
 func TestNativeDevicesDieWithTheSSOConfiguration(t *testing.T) {
@@ -1139,5 +1062,46 @@ func TestNativeDevicesDieWithTheSSOConfiguration(t *testing.T) {
 	var left int
 	if err := f.db.QueryRow(`SELECT (SELECT count(*) FROM sso_device_keyring_bindings WHERE device_id=?) + (SELECT count(*) FROM sso_device_key_setup WHERE device_id=?)`, c.ID, c.ID).Scan(&left); err != nil || left != 0 {
 		t.Fatalf("binding/allowance survived the rotation: %d %v", left, err)
+	}
+}
+
+// The exchange registers a paired device: login_per_minute per account, however many
+// addresses the sign-ins come from; the claim of its binding is limited per account the same way.
+func TestNativeExchangeAndBindingArePerAccountTight(t *testing.T) {
+	f := nativeFixture(t)
+	f.cfg.RateLimit.LoginPerMinute = 2
+	f.restartRouter()
+	for i := 0; i < 3; i++ {
+		fl := f.nativeBegin(t, fmt.Sprintf("198.51.100.%d:1", i+1))
+		if fl.start.Code != 200 {
+			t.Fatalf("start %d: %d %s", i, fl.start.Code, fl.start.Body)
+		}
+		res := f.nativeFinish(t, fl, "alice", nil, nil)
+		want := 200
+		if i == 2 {
+			want = 429
+		}
+		if res.Code != want {
+			t.Fatalf("exchange %d for one account: %d %s, want %d", i, res.Code, res.Body, want)
+		}
+		if i == 2 {
+			// The code is redeemed and the flow taken before the account is known: the refusal says
+			// to restart sign-in, with no Retry-After inviting a retry of this exchange.
+			if code := authErrorCode(t, res); code != "restart_sign_in" || res.Header().Get("Retry-After") != "" {
+				t.Fatalf("per-account refusal: code %q, Retry-After %q; want restart_sign_in and none", code, res.Header().Get("Retry-After"))
+			}
+			var left int
+			if err := f.db.QueryRow(`SELECT count(*) FROM sso_native_flows WHERE state=?`, fl.state).Scan(&left); err != nil || left != 0 {
+				t.Fatalf("refused exchange left its flow: %d (%v)", left, err)
+			}
+		}
+	}
+	creds := f.nativeLogin(t, "bob", nil)
+	codes := []int{}
+	for i := 0; i < 3; i++ {
+		codes = append(codes, f.asDevice(creds, "POST", deviceBindingPath, "").Code)
+	}
+	if codes[2] != 429 {
+		t.Fatalf("binding claims for one account: %v, want the third refused", codes)
 	}
 }

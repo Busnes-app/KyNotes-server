@@ -8,14 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
+	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/keyprotocol"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
@@ -100,7 +103,9 @@ func claimKeyringBindingTx(tx *sql.Tx, table, setup, column, id, userID string, 
 }
 
 // registerKeyringBinding adds POST .../keyring-binding: the browser, or a native device, claims its binding once.
-func registerKeyringBinding(mux RouteMux, db *sql.DB) {
+func registerKeyringBinding(mux RouteMux, db *sql.DB, cfg config.Config) {
+	perDevice := newLimiter()
+	perDevice.db, perDevice.namespace = db, "keyring-binding-device"
 	reply := func(w http.ResponseWriter, r *http.Request, raw string, err error) {
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && raw == "") {
 			WriteError(w, r, 404, "not_found", "not found")
@@ -131,6 +136,11 @@ func registerKeyringBinding(mux RouteMux, db *sql.DB) {
 	claimDevice := requireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		d, _ := auth.DeviceFromContext(r)
+		if limit := cfg.RateLimit.LoginPerMinute; !perDevice.allow("account\x00"+d.UserID, float64(limit)/60, limit, time.Now().UTC()) {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(60/float64(limit)))))
+			WriteError(w, r, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
+			return
+		}
 		var raw string
 		err := requestOrgTx(db, r, func(tx *sql.Tx) (err error) {
 			raw, err = claimKeyringBindingTx(tx, "sso_device_keyring_bindings", "sso_device_key_setup", "device_id", d.ID, d.UserID, time.Now().UTC())

@@ -165,6 +165,12 @@ func replicaFields(c config.Config, in replicaInputs) map[string]string {
 	encode := func(value any) string { raw, _ := json.Marshal(value); return string(raw) }
 	server := c.Server
 	server.Bind = ""
+	// The SSO start limit joins the fingerprint only when changed, so cells accepted before it
+	// existed keep their fingerprint across the upgrade (no accept-replica-config step).
+	rateLimit := c.RateLimit
+	if rateLimit.SSOStartPerMinute == config.Defaults().RateLimit.SSOStartPerMinute {
+		rateLimit.SSOStartPerMinute = 0
+	}
 	server.TrustedProxies = nil
 	vapid, _ := in.VAPID.PublicKey.Bytes() // P-256 was validated at the environment boundary.
 	backupID := "off"
@@ -180,7 +186,7 @@ func replicaFields(c config.Config, in replicaInputs) map[string]string {
 		"tenancy_mode":  in.Tenancy.Mode, "staff_org_id": in.Tenancy.StaffOrg, "cells": encode(slices.Sorted(slices.Values(in.Cells))),
 		"pairing_secret": c.Secrets.PairingSecret, "server_salt_key": c.Secrets.ServerSaltKey,
 		"sso": encode(in.SSO), "vapid_key": base64.StdEncoding.EncodeToString(vapid),
-		"server": encode(server), "limits": encode(c.Limits), "ratelimit": encode(c.RateLimit), "gc": encode(c.GC),
+		"server": encode(server), "limits": encode(c.Limits), "ratelimit": encode(rateLimit), "gc": encode(c.GC),
 		"backup_deposit_interval": c.Backup.DepositInterval, "backup_allow_private_recovery": strconv.FormatBool(c.Backup.AllowPrivateRecovery),
 		"strong_crypto": strconv.FormatBool(fips140.Enabled()), "blob_backend": "object",
 		"blob_endpoint": in.BlobEndpoint, "blob_bucket": in.BlobBucket, "blob_region": in.BlobRegion, "blob_prefix": in.BlobPrefix,

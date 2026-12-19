@@ -146,16 +146,26 @@ func TestSingleBrowserSSOOmitsAnOverlongLoginHint(t *testing.T) {
 	}
 }
 
-func TestSignInRouteUsesPasswordLoginBudget(t *testing.T) {
+func TestSignInRouteUsesTheSSOBudget(t *testing.T) {
 	f := newLogoutFixture(t)
 	f.cfg.RateLimit.LoginPerMinute = 1
+	f.cfg.RateLimit.SSOStartPerMinute = 1
 	h := rateLimitMiddleware(f.cfg, f.db, f.router)
-	allowed := httptest.NewRecorder()
-	h.ServeHTTP(allowed, httptest.NewRequest(http.MethodPost, signInRoutePath, strings.NewReader(`{"email":"name@suite.example"}`)))
-	limited := httptest.NewRecorder()
-	h.ServeHTTP(limited, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login-params", strings.NewReader(`{"username":"name"}`)))
-	if allowed.Code != 200 || limited.Code != 429 {
-		t.Fatalf("expected one shared attempt, got %d then %d", allowed.Code, limited.Code)
+	route := func() int {
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest(http.MethodPost, signInRoutePath, strings.NewReader(`{"email":"name@suite.example"}`)))
+		return res.Code
+	}
+	if got := route(); got != 200 {
+		t.Fatalf("first route lookup: %d", got)
+	}
+	params := httptest.NewRecorder()
+	h.ServeHTTP(params, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login-params", strings.NewReader(`{"username":"name"}`)))
+	if params.Code != 200 {
+		t.Fatalf("the route lookup spent the password-login bucket: %d", params.Code)
+	}
+	if got := route(); got != 429 {
+		t.Fatalf("second route lookup past sso_start_per_minute: %d, want 429", got)
 	}
 }
 

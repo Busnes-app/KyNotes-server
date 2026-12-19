@@ -111,10 +111,19 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 			next.ServeHTTP(w, r)
 			return
 		case path == "/api/v1/auth/oidc/login" || path == "/auth/oidc/login":
-			limit, rate, label = cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginPerMinute, "oidc"
+			// Starting SSO only redirects to the identity provider, which checks credentials and
+			// throttles them. A whole office shares one NAT address, so this bucket is sized for
+			// users, not guesses; what each start stores is bounded per address in ssoTransactions.
+			limit, rate, label = cfg.RateLimit.SSOStartPerMinute, cfg.RateLimit.SSOStartPerMinute, "oidc"
 		case r.Method == http.MethodPost && path == "/api/v1/auth/sso/keyring-binding":
+			// Claims a binding: login_per_minute per signed-in account. A native device sends no
+			// session, so here it meets only the address ceiling below; its handler applies the
+			// per-account limit once the device credential is verified.
 			limit, rate, label = cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginPerMinute, "keyring-binding"
-		case path == "/api/v1/auth/login" || path == "/api/v1/auth/login-params" || path == "/api/v1/auth/sign-in-route":
+		case path == "/api/v1/auth/sign-in-route":
+			// Answers only from the configured SSO domains, never from accounts.
+			limit, rate, label = cfg.RateLimit.SSOStartPerMinute, cfg.RateLimit.SSOStartPerMinute, "sso-route"
+		case path == "/api/v1/auth/login" || path == "/api/v1/auth/login-params":
 			limit, rate, label = cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginPerMinute, "login"
 		case path == "/api/v1/auth/oidc/step-up" || path == "/api/v1/auth/step-up" || path == "/api/v1/auth/password" || path == "/api/v1/auth/login-upgrade" || path == "/api/v1/auth/recover":
 			limit, rate, label = cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginPerMinute, "auth"
@@ -157,7 +166,7 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 		ip := rateLimitClientIP(r, cfg.Server.BehindProxy, proxies)
 		identity := ip
 		reqCtx := r.Context()
-		if label != "" && label != "login" && label != "oidc" && db != nil {
+		if label != "" && label != "login" && label != "oidc" && label != "sso-route" && db != nil {
 			if uid, ok := auth.CachedSessionUserID(r, db); ok {
 				identity = uid
 			} else if s, sctx, err := auth.ResolveSessionCached(db, r, time.Now().UTC()); err == nil {
@@ -165,12 +174,16 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 				reqCtx = sctx
 			}
 		}
-		// An office network skips only the per-IP sign-in buckets: login, OIDC start and the
-		// sessionless auth routes (recover). It draws on one shared office budget per bucket
+		if label == "keyring-binding" && identity == ip {
+			limit = cfg.RateLimit.SSOStartPerMinute
+			refill = float64(limit) / 60
+		}
+		// An office network skips only the per-IP sign-in buckets: login, OIDC start, the SSO
+		// route lookup and the sessionless auth routes (recover). It draws on one shared office budget per bucket
 		// instead, and meets its per-IP bucket again once that is spent. Lockouts and every
 		// per-account bucket still apply.
 		officeExempt := false
-		if identity == ip && (label == "login" || label == "oidc" || label == "auth") {
+		if identity == ip && (label == "login" || label == "oidc" || label == "sso-route" || label == "auth") {
 			if addr, ok := exempt.office(r, cfg.Server.BehindProxy, proxies); ok && l.allow(label+"\x00office", officeBudget/60.0, officeBudget, time.Now().UTC()) {
 				exempt.list.Load().Exempt(addr) // counted only when the per-IP bucket was skipped
 				officeExempt = true

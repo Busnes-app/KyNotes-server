@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -143,24 +144,37 @@ func TestReplicaLoginOneUseExpiryAndFloodEviction(t *testing.T) {
 	if _, ok, err := TakeLogin(ctx, b, "expired"); err != nil || ok {
 		t.Fatalf("expired login accepted: %v %v", ok, err)
 	}
-	if err := PutLogin(ctx, a, "oldest", []byte("old"), time.Minute); err != nil {
+	// Admission is bounded in memory by the caller: the table never evicts a pending sign-in.
+	if err := PutLogin(ctx, a, "in-flight", []byte("office"), time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Exec(`INSERT INTO replica_logins(state_hash,payload,expires_at) SELECT lpad(n::text,64,'0'),X'00',floor(extract(epoch FROM clock_timestamp()))::bigint+120+n FROM generate_series(1,1023) n`); err != nil {
+	if _, err := a.Exec(`INSERT INTO replica_logins(state_hash,payload,expires_at) SELECT lpad(n::text,64,'0'),X'00',floor(extract(epoch FROM clock_timestamp()))::bigint+120+n FROM generate_series(1,2048) n`); err != nil {
 		t.Fatal(err)
 	}
 	if err := PutLogin(ctx, b, "fresh", []byte("new"), 5*time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	var n int
-	if err := a.QueryRow(`SELECT count(*) FROM replica_logins`).Scan(&n); err != nil || n != 1024 {
-		t.Fatalf("capacity %d %v", n, err)
+	for _, state := range []string{"in-flight", "fresh"} {
+		if _, ok, err := TakeLogin(ctx, a, state); err != nil || !ok {
+			t.Fatalf("%s evicted: %v %v", state, ok, err)
+		}
 	}
-	if _, ok, err := TakeLogin(ctx, a, "oldest"); err != nil || ok {
-		t.Fatalf("oldest retained: %v %v", ok, err)
+	// No client address, or hash of one, is persisted with a pending sign-in.
+	rows, err := a.Query(`SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='replica_logins' ORDER BY column_name`)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok, err := TakeLogin(ctx, a, "fresh"); err != nil || !ok {
-		t.Fatalf("fresh missing: %v %v", ok, err)
+	defer rows.Close()
+	var columns []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		columns = append(columns, c)
+	}
+	if strings.Join(columns, ",") != "expires_at,payload,state_hash" {
+		t.Fatalf("replica_logins columns %v: no address column may be added", columns)
 	}
 }
 

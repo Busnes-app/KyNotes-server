@@ -126,6 +126,14 @@ func TestReplicaFingerprintSeparatesSharedAndPerHostSettings(t *testing.T) {
 	if reflect.DeepEqual(fields, replicaFields(changed, in)) {
 		t.Fatal("rate-limit difference omitted")
 	}
+	if strings.Contains(fields["ratelimit"], "SSOStartPerMinute") {
+		t.Fatalf("the default SSO start limit changed the accepted fingerprint: %s", fields["ratelimit"])
+	}
+	changed = c
+	changed.RateLimit.SSOStartPerMinute++
+	if reflect.DeepEqual(fields, replicaFields(changed, in)) {
+		t.Fatal("SSO start limit difference omitted")
+	}
 	other := in
 	other.Tenancy.StaffOrg = "org_other"
 	if reflect.DeepEqual(fields, replicaFields(c, other)) {

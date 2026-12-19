@@ -184,7 +184,7 @@ func matrixRoutes(t *testing.T) []string {
 // A's roles, and B's rows do not change (spec, Isolation, "Cross-org matrix").
 func TestCrossOrgMatrix(t *testing.T) {
 	pairConfig = func(c *config.Config) {
-		c.RateLimit = config.RateLimit{LoginPerMinute: 100000, PairingPerHour: 100000, UploadPerMinute: 100000, InvitationPerHour: 100000, LinkPollPerMinute: 100000}
+		c.RateLimit = config.RateLimit{LoginPerMinute: 100000, PairingPerHour: 100000, UploadPerMinute: 100000, InvitationPerHour: 100000, LinkPollPerMinute: 100000, SSOStartPerMinute: 100000}
 	}
 	t.Cleanup(func() { pairConfig = nil })
 	tm := newTeam(t)
