@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/iphash"
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
@@ -129,20 +131,39 @@ func nativeRedirectURI(r *http.Request, settings sso.SSOSettings, viaProxy bool)
 	return origin + nativeCallbackPath, true
 }
 
+// nativeQuotaKeys is storage.NativePrefixHierarchy with each block replaced by its address family
+// and an iphash token of the block, so a stored flow carries no address or prefix.
+// ponytail: the token key is per process and rotates every 24 hours, so each replica counts its own
+// tokens and a flow started before a rotation counts under the old one until it expires (18 min).
+func nativeQuotaKeys(h *iphash.Hasher, ip string) (leaf, mid, agg string) {
+	token := func(block string) string {
+		family, cidr, _ := strings.Cut(block, ":")
+		p, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return block // "unknown:/0": no address in it
+		}
+		return family + ":" + h.Hash(p.Addr().String())
+	}
+	leaf, mid, agg = storage.NativePrefixHierarchy(ip)
+	return token(leaf), token(mid), token(agg)
+}
+
 func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store, poller *orgsync.Poller) {
 	viaProxy := forwardedFromProxy(cfg)
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
 	attempts := newLimiter()
 	attempts.db, attempts.namespace = db, "native-sso"
 	// The start only redirects: sso_start_per_minute per leaf prefix, sized for an office behind
-	// one NAT address. What a flood of starts can store is bounded by the per-prefix flow quotas.
+	// one NAT address. What a flood of starts can store is bounded by the per-prefix flow quotas
+	// (600 per address) and the table cap, refused when full and never evicted.
 	nativeAttempts := cfg.RateLimit.SSOStartPerMinute
+	hasher := iphash.New()
 	clientPrefix := func(r *http.Request) (leaf, mid, agg string) {
 		ip := ""
 		if addr := resolvedClientIP(r, cfg.Server.BehindProxy, proxies); addr != nil {
 			ip = addr.String()
 		}
-		return storage.NativePrefixHierarchy(ip)
+		return nativeQuotaKeys(hasher, ip)
 	}
 	// hosted answers the shared preamble: 404 outside hosted mode, so self-hosted installs have no such route.
 	hosted := func(w http.ResponseWriter, r *http.Request) bool {
@@ -236,6 +257,11 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 		if errors.Is(err, storage.ErrNativeFlowQuota) {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "too many pending sign-in attempts")
+			return
+		}
+		if errors.Is(err, storage.ErrNativeFlowsFull) {
+			w.Header().Set("Retry-After", "30")
+			WriteError(w, r, 503, "unavailable", "too many sign-ins in progress, try again shortly")
 			return
 		}
 		if err != nil {
