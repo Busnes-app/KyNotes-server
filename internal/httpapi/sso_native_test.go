@@ -1084,6 +1084,17 @@ func TestNativeExchangeAndBindingArePerAccountTight(t *testing.T) {
 		if res.Code != want {
 			t.Fatalf("exchange %d for one account: %d %s, want %d", i, res.Code, res.Body, want)
 		}
+		if i == 2 {
+			// The code is redeemed and the flow taken before the account is known: the refusal says
+			// to restart sign-in, with no Retry-After inviting a retry of this exchange.
+			if code := authErrorCode(t, res); code != "restart_sign_in" || res.Header().Get("Retry-After") != "" {
+				t.Fatalf("per-account refusal: code %q, Retry-After %q; want restart_sign_in and none", code, res.Header().Get("Retry-After"))
+			}
+			var left int
+			if err := f.db.QueryRow(`SELECT count(*) FROM sso_native_flows WHERE state=?`, fl.state).Scan(&left); err != nil || left != 0 {
+				t.Fatalf("refused exchange left its flow: %d (%v)", left, err)
+			}
+		}
 	}
 	creds := f.nativeLogin(t, "bob", nil)
 	codes := []int{}

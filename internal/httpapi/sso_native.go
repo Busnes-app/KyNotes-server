@@ -365,9 +365,11 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		claims.AppAdmin = claims.AppAdmin && claims.OrgID == tenancy.StaffOrg
+		// The account is known only from the redeemed ID token, so by now the IdP code is spent and
+		// the pending flow taken: retrying this exchange cannot succeed. No Retry-After; the client
+		// starts sign-in again from the start route.
 		if limit := cfg.RateLimit.LoginPerMinute; !attempts.allow("exchange-account\x00"+settings.IssuerURL+"\x00"+claims.Subject, float64(limit)/60, limit, time.Now()) {
-			w.Header().Set("Retry-After", "60")
-			WriteError(w, r, 429, "rate_limited", "too many device sign-ins for this account")
+			WriteError(w, r, 429, "restart_sign_in", "too many device sign-ins for this account; start sign-in again shortly")
 			return
 		}
 		if claims.Keyring != nil && claims.Keyring.OrgID != claims.OrgID {
