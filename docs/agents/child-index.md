@@ -764,8 +764,8 @@
   Sign-in never waits for the install-wide writer gate to store or spend its state (Run 21u, 20 Dec
   2026: a >4.6 s global holder turned PutLogin into 5 s 503s). A pending-state failure, or an org
   write on the callback (provision, mint, keyring binding) that hits `lock_timeout`, answers 503
-  `unavailable` with `Retry-After: 1` (`writeSignInBusy`, `storage.WriteBusy`), never 500; the state
-  store and take are bounded at 2 s. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
+  `unavailable` with `Retry-After: 1` (`writeSignInBusy`, `storage.WriteBusy`, logged), never 500;
+  the state store and take keep their 5 s budget, which now holds no lock wait. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
   `TestPostgresWriteBusyClassifiesLockTimeout` and `TestReplicaSSOSignInWhileInstallWriterHeld`.
 - CLI server mode accepts flags only. Removed `backup` names `copy-data-dir`/`deposit`
   in its error; unknown commands and trailing positional arguments exit before loading

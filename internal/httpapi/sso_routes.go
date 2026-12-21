@@ -304,7 +304,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in is busy; try again shortly")
 			return
 		} else if err != nil {
-			writeSignInBusy(w, r)
+			writeSignInBusy(w, r, "sso.pending_store", err)
 			return
 		}
 		http.SetCookie(w, &http.Cookie{Name: ssoCookieName, Value: state, Path: "/", HttpOnly: true, Secure: !cfg.Server.DevInsecureCookies && isRequestSecure(r), SameSite: http.SameSiteLaxMode, MaxAge: int(lifetime / time.Second)})
@@ -427,7 +427,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		transaction, ok, err := transactions.take(state)
 		if err != nil {
 			// The cookie stays: if the delete did not commit, the same callback can be retried.
-			writeSignInBusy(w, r)
+			writeSignInBusy(w, r, "sso.pending_take", err)
 			return
 		}
 		clearCookie(w, ssoCookieName, true, !cfg.Server.DevInsecureCookies && isRequestSecure(r))
@@ -546,7 +546,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 				return
 			}
 			if storage.WriteBusy(err) {
-				writeSignInBusy(w, r)
+				writeSignInBusy(w, r, "sso.mint", err)
 				return
 			}
 			WriteError(w, r, http.StatusInternalServerError, "internal", "failed to create session")
@@ -562,7 +562,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			expected := claims.Keyring != nil && !claims.ExportOnly && !claims.AppAdmin && kind != auth.KindAdmin
 			binding := keyringhandoff.Binding{HandoffExpected: expected, Issuer: settings.IssuerURL, OrgID: claims.OrgID, UserID: claims.Subject, ClientID: settings.ClientID, RedirectURI: redirectURI, Code: code, Nonce: transaction.Nonce, KeyringPK: transaction.KeyringPK}
 			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered, time.Now().UTC()); storage.WriteBusy(err) {
-				writeSignInBusy(w, r)
+				writeSignInBusy(w, r, "sso.keyring_binding", err)
 				return
 			} else if err != nil {
 				writeInternal(w, r, "sso.keyring_binding", err)
@@ -652,7 +652,7 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org, claims.Subject)
 		err = insertErr
 		if storage.WriteBusy(err) {
-			writeSignInBusy(w, r)
+			writeSignInBusy(w, r, "user.auto_provision", err)
 			return
 		} else if err != nil {
 			writeInternal(w, r, "user.auto_provision", err)
@@ -829,18 +829,18 @@ func (s *ssoTransactions) dropLocked(state string) (pendingSSO, bool) {
 	return p, true
 }
 
-// writeSignInBusy answers a sign-in write that could not finish in time (pending-state store,
-// or an org write that timed out behind an install-wide writer): retryable, never a 500.
-func writeSignInBusy(w http.ResponseWriter, r *http.Request) {
+// writeSignInBusy answers a sign-in write that could not finish (pending-state store or take,
+// or an org write that hit lock_timeout behind an install-wide writer): retryable, never a 500.
+func writeSignInBusy(w http.ResponseWriter, r *http.Request, event string, err error) {
 	w.Header().Set("Retry-After", "1")
 	w.Header().Set("Cache-Control", "no-store")
-	WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in temporarily unavailable")
+	writeLogged(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in temporarily unavailable", event, err)
 }
 
 // ssoStateTimeout bounds one pending-login row write or take. Both are single-row atomic
-// statements with no writer gate, so they finish in milliseconds unless the database itself is
-// unreachable; the caller then answers a retryable 503 rather than hanging the browser.
-const ssoStateTimeout = 2 * time.Second
+// statements with no writer gate, so no lock wait sits inside this budget: only a pool
+// connection and the statement itself on a slow or CPU-starved replica, which it rides out.
+const ssoStateTimeout = 5 * time.Second
 
 func (s *ssoTransactions) take(state string) (ssoTransaction, bool, error) {
 	shared, err := storage.SharedMode(s.db)
