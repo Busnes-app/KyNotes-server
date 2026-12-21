@@ -304,7 +304,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in is busy; try again shortly")
 			return
 		} else if err != nil {
-			WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
+			writeSignInBusy(w, r, "sso.pending_store", err)
 			return
 		}
 		http.SetCookie(w, &http.Cookie{Name: ssoCookieName, Value: state, Path: "/", HttpOnly: true, Secure: !cfg.Server.DevInsecureCookies && isRequestSecure(r), SameSite: http.SameSiteLaxMode, MaxAge: int(lifetime / time.Second)})
@@ -426,7 +426,8 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		transaction, ok, err := transactions.take(state)
 		if err != nil {
-			WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
+			// The one-use delete may have committed before the error: terminal, not retryable.
+			writeSignInRestart(w, r, cfg, "sso.pending_take", err)
 			return
 		}
 		clearCookie(w, ssoCookieName, true, !cfg.Server.DevInsecureCookies && isRequestSecure(r))
@@ -544,6 +545,10 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 				WriteError(w, r, 403, "sso_login_rejected", "restart Single Sign-On login")
 				return
 			}
+			if storage.WriteBusy(err) {
+				writeSignInRestart(w, r, cfg, "sso.mint", err)
+				return
+			}
 			WriteError(w, r, http.StatusInternalServerError, "internal", "failed to create session")
 			return
 		}
@@ -556,7 +561,10 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			// everyday member's authorization carries the claim. delivered is KyIdentity's own verdict.
 			expected := claims.Keyring != nil && !claims.ExportOnly && !claims.AppAdmin && kind != auth.KindAdmin
 			binding := keyringhandoff.Binding{HandoffExpected: expected, Issuer: settings.IssuerURL, OrgID: claims.OrgID, UserID: claims.Subject, ClientID: settings.ClientID, RedirectURI: redirectURI, Code: code, Nonce: transaction.Nonce, KeyringPK: transaction.KeyringPK}
-			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered, time.Now().UTC()); err != nil {
+			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered, time.Now().UTC()); storage.WriteBusy(err) {
+				writeSignInRestart(w, r, cfg, "sso.keyring_binding", err)
+				return
+			} else if err != nil {
 				writeInternal(w, r, "sso.keyring_binding", err)
 				return
 			}
@@ -643,7 +651,10 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		res, insertErr := db.ExecContext(storage.OrgWrite(context.Background(), org), `INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) SELECT ?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ? WHERE COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR NOT EXISTS(SELECT 1 FROM erased_subjects WHERE subject=?)`,
 			userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org, claims.Subject)
 		err = insertErr
-		if err != nil {
+		if storage.WriteBusy(err) {
+			writeSignInRestart(w, r, cfg, "user.auto_provision", err)
+			return
+		} else if err != nil {
 			writeInternal(w, r, "user.auto_provision", err)
 			return
 		}
@@ -707,9 +718,11 @@ var (
 )
 
 // ssoPendingMax bounds the sign-ins one replica holds pending. A pending sign-in lives 5 minutes
-// (10 with a keyring), so 20,000 is 2,000 to 4,000 starts a minute per replica, far above a
-// Monday sign-in wave; an entry is small. Full refuses new starts and never evicts one in flight.
-const ssoPendingMax = 20000
+// (10 with a keyring), so 20,000 is 2,000 to 4,000 starts a minute, far above a Monday sign-in
+// wave; an entry is small. Full refuses new starts and never evicts one in flight. In shared mode
+// replica_logins applies the same number install-wide (storage.LoginStateMax), so adding replicas
+// does not multiply it.
+const ssoPendingMax = storage.LoginStateMax
 
 // ssoPendingPerClient bounds what one address (IPv6 /64) may hold pending on a replica: two
 // minutes of its start bucket (600 by default), room for a 200-person office behind one NAT
@@ -727,9 +740,13 @@ type pendingSSO struct {
 	expires time.Time
 }
 
-// ssoTransactions holds pending SSO sign-ins and counts them per address in memory.
-// ponytail: the per-address and total caps are per replica (a cell of n replicas holds up to
-// n times as many rows in replica_logins). Upgrade path: a shared, keyed per-address counter.
+// ssoTransactions holds pending SSO sign-ins and counts them per address in memory. In shared
+// mode the total is also capped install-wide by PutLogin, and each address's starts are limited
+// install-wide by the shared sso_start_per_minute bucket (replica_rates), which bounds what one
+// address can hold across replicas to about that rate times the 10-minute lifetime.
+// ponytail: the per-address pending cap itself is per replica (an address spread over n replicas
+// may hold n times perClient, within its shared start rate). Upgrade path: a shared, keyed
+// per-address counter; replica_logins deliberately stores no address or hash of one.
 type ssoTransactions struct {
 	db        *sql.DB
 	mu        sync.Mutex
@@ -745,7 +762,8 @@ func newSSOTransactions(db *sql.DB, cfg config.Config) *ssoTransactions {
 }
 
 // add admits one pending sign-in, or refuses it: errSSOAddressBusy when client's address holds
-// perClient, errSSOPendingFull when the replica holds ssoPendingMax. It never evicts another.
+// perClient, errSSOPendingFull when the replica holds ssoPendingMax or, in shared mode, the install
+// holds storage.LoginStateMax live ones. It never evicts another.
 func (s *ssoTransactions) add(state, client string, tx ssoTransaction) error {
 	shared, err := storage.SharedMode(s.db)
 	if err != nil {
@@ -780,9 +798,12 @@ func (s *ssoTransactions) add(state, client string, tx ssoTransaction) error {
 	tx.Settings = sso.SSOSettings{}
 	payload, err := json.Marshal(tx)
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), ssoStateTimeout)
 		defer cancel()
 		err = storage.PutLogin(ctx, s.db, state, payload, time.Until(tx.Expires))
+		if errors.Is(err, storage.ErrLoginStateFull) {
+			err = errSSOPendingFull
+		}
 	}
 	if err != nil {
 		s.mu.Lock()
@@ -818,6 +839,30 @@ func (s *ssoTransactions) dropLocked(state string) (pendingSSO, bool) {
 	return p, true
 }
 
+// writeSignInBusy answers a sign-in start whose pending-state store could not finish. Nothing
+// was consumed yet, so it is retryable: 503 with Retry-After.
+func writeSignInBusy(w http.ResponseWriter, r *http.Request, event string, err error) {
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	writeLogged(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in temporarily unavailable", event, err)
+}
+
+// writeSignInRestart ends a sign-in that failed after its one-use state was consumed (the take
+// itself, or an org write on the callback or native exchange that hit lock_timeout behind an
+// install-wide writer). Replaying the same callback could only find no state, so it is terminal:
+// clear the state cookie and ask for a fresh sign-in, no-store and no Retry-After, never a 500.
+func writeSignInRestart(w http.ResponseWriter, r *http.Request, cfg config.Config, event string, err error) {
+	secure := !cfg.Server.DevInsecureCookies && requestScheme(r, forwardedFromProxy(cfg)(r)) == "https"
+	clearCookie(w, ssoCookieName, true, secure)
+	w.Header().Set("Cache-Control", "no-store")
+	writeLogged(w, r, http.StatusBadRequest, "invalid_state", "sign-in could not be completed; start sign-in again", event, err)
+}
+
+// ssoStateTimeout bounds one pending-login row write or take. Both are single-row atomic
+// statements with no writer gate, so no lock wait sits inside this budget: only a pool
+// connection and the statement itself on a slow or CPU-starved replica, which it rides out.
+const ssoStateTimeout = 5 * time.Second
+
 func (s *ssoTransactions) take(state string) (ssoTransaction, bool, error) {
 	shared, err := storage.SharedMode(s.db)
 	if err != nil {
@@ -827,7 +872,7 @@ func (s *ssoTransactions) take(state string) (ssoTransaction, bool, error) {
 	p, ok := s.dropLocked(state) // another replica's start stays counted there until it expires
 	s.mu.Unlock()
 	if shared {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), ssoStateTimeout)
 		defer cancel()
 		raw, ok, err := storage.TakeLogin(ctx, s.db, state)
 		if err != nil || !ok {

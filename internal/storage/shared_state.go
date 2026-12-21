@@ -118,7 +118,9 @@ func LockoutActive(ctx context.Context, db *sql.DB, namespace, key string) (bool
 func ReleaseLockout(ctx context.Context, db *sql.DB, namespace, key, generation string, limit int, success bool) error {
 	key = StateHash(key)
 	if success {
-		_, err := db.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE namespace=? AND key_hash=? AND generation=?`, namespace, key, generation)
+		// Atomic scope: a verified secret drops only its own generation's row. It frees cap room,
+		// never takes it, so it needs no writer gate; every device request runs this.
+		_, err := db.ExecContext(AtomicWrite(ctx), `DELETE FROM replica_lockouts WHERE namespace=? AND key_hash=? AND generation=?`, namespace, key, generation)
 		return err
 	}
 	tx, err := db.BeginTx(ctx, nil)
@@ -253,14 +255,42 @@ WHERE p.org_id=d.org_id AND p.digest=d.digest AND p.lease_id=d.lease_id AND p.ex
 	return nil
 }
 
-// PutLogin stores one pending SSO sign-in: one insert, no scan. The caller bounds how many it
-// admits (in memory, per replica); expired rows go with the shared-state sweep and TakeLogin
-// never returns one. No client address, or hash of one, is stored.
+// LoginStateMax bounds the live pending SSO sign-ins replica_logins holds across the install,
+// whatever the replica count. A pending sign-in lives 5 minutes (10 with a keyring).
+const LoginStateMax = 20000
+
+// ErrLoginStateFull refuses a pending sign-in while LoginStateMax live rows exist.
+var ErrLoginStateFull = errors.New("storage: pending sign-ins are full")
+
+// PutLogin stores one pending SSO sign-in, or refuses it with ErrLoginStateFull when the install
+// holds LoginStateMax live ones. It never evicts a sign-in in flight; expired rows go with the
+// shared-state sweep and TakeLogin never returns one. No client address, or hash of one, is stored.
+//
+// Atomic scope: the row is keyed by a fresh random state, so it takes no writer gate and a long
+// global holder cannot stall a sign-in start. A plain INSERT, never an upsert: a colliding state
+// fails rather than replacing another pending sign-in. The cap is a conditional insert counting at
+// most LoginStateMax live index entries. ponytail: under READ COMMITTED concurrent inserts can each
+// see the same count, so the table can overshoot by at most the PutLogins in flight at that moment
+// (bounded by the replicas' connection pools); the upgrade path is a counter row, which would
+// reintroduce a hot row every start serializes on.
 func PutLogin(ctx context.Context, db *sql.DB, state string, payload []byte, ttl time.Duration) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO replica_logins(state_hash,payload,expires_at) VALUES(?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+?)`, StateHash(state), payload, int64(ttl/time.Second))
-	return err
+	res, err := db.ExecContext(AtomicWrite(ctx), `INSERT INTO replica_logins(state_hash,payload,expires_at)
+ SELECT ?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+?
+ WHERE (SELECT count(*) FROM (SELECT 1 FROM replica_logins WHERE expires_at>extract(epoch FROM clock_timestamp()) LIMIT ?) live)<?`,
+		StateHash(state), payload, int64(ttl/time.Second), LoginStateMax, LoginStateMax)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrLoginStateFull
+	}
+	return nil
 }
 
+// TakeLogin spends one live pending sign-in: a single DELETE … RETURNING, so of any number of
+// concurrent takes exactly one gets the payload; an expired row is never returned.
 func TakeLogin(ctx context.Context, db *sql.DB, state string) ([]byte, bool, error) {
 	var payload []byte
 	err := db.QueryRowContext(AtomicWrite(ctx), `DELETE FROM replica_logins WHERE state_hash=? AND expires_at>extract(epoch FROM clock_timestamp()) RETURNING payload`, StateHash(state)).Scan(&payload)

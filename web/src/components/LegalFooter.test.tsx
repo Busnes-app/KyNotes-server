@@ -24,14 +24,28 @@ describe('legal footer', () => {
       }
     });
   }
-  it("boxes the code-not-verified notice under the operator line only when asked", async () => {
+  it('shows the notice on every Krotri page, after the line', async () => {
     vi.resetModules();
     vi.doMock('../ky-ui/brand-build.json', () => ({ default: krotri }));
+    vi.doMock('../ky-ui/brand.json', async () => ({ default: (await import('../ky-ui/brand-krotri.json')).default }));
     const { LegalFooter } = await import('./LegalFooter');
-    const { CODE_NOTICE } = await import('../brand');
-    expect(renderToStaticMarkup(<LegalFooter />)).not.toContain('role="note"');
-    const html = renderToStaticMarkup(<LegalFooter notice />);
-    expect(html).toContain(`<p class="ky-code-notice" role="note">${CODE_NOTICE.replaceAll("'", '&#x27;')}</p>`);
-    expect(html.indexOf('ky-legal-line')).toBeLessThan(html.indexOf('ky-code-notice'));
+    for (const html of [renderToStaticMarkup(<LegalFooter />), renderToStaticMarkup(<LegalFooter notice />)]) {
+      expect(html).toBe('<footer class="ky-legal-footer"><div class="ky-legal-links">'
+        + `<a href="${krotri.legal.eula}" target="_blank" rel="noopener noreferrer">EULA</a><span aria-hidden="true">·</span>`
+        + `<a href="${krotri.legal.privacy}" target="_blank" rel="noopener noreferrer">Privacy Policy</a></div>`
+        + `<p class="ky-legal-line">${krotri.strings.operatorLine}</p>`
+        + '<p class="ky-code-notice" role="note">Code not verified: you&#x27;re trusting Krotri&#x27;s server for this page.</p></footer>');
+      expect(html).not.toMatch(/Status|Support/);
+    }
+    vi.doUnmock('../ky-ui/brand.json');
+  });
+
+  it('shows the notice in the Ky build only when asked', async () => {
+    vi.resetModules();
+    vi.doMock('../ky-ui/brand-build.json', () => ({ default: ky }));
+    const { LegalFooter } = await import('./LegalFooter');
+    expect(renderToStaticMarkup(<LegalFooter />)).toBe('<footer class="ky-legal-footer"><p class="ky-legal-line">Built on Ky Technologies.</p></footer>');
+    expect(renderToStaticMarkup(<LegalFooter notice />)).toBe('<footer class="ky-legal-footer"><p class="ky-legal-line">Built on Ky Technologies.</p>'
+      + '<p class="ky-code-notice" role="note">Code not verified: you&#x27;re trusting Ky&#x27;s server for this page.</p></footer>');
   });
 });

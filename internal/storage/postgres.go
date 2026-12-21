@@ -36,6 +36,9 @@ func OrgWrite(ctx context.Context, orgs ...string) context.Context {
 // AtomicWrite marks a standalone statement that needs no advisory fence.
 func AtomicWrite(ctx context.Context) context.Context { return pgdialect.AtomicWrite(ctx) }
 
+// WriteBusy reports a write that timed out waiting for a lock or its deadline: retryable.
+func WriteBusy(err error) bool { return pgdialect.Busy(err) }
+
 // IsPostgres reports whether db is a PostgreSQL store's handle, for code that holds only the
 // *sql.DB and must skip a SQLite-only mechanism.
 func IsPostgres(db interface{ Driver() driver.Driver }) bool {

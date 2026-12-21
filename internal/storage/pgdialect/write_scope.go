@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"database/sql/driver"
 	"encoding/binary"
+	"errors"
 	"slices"
 	"strconv"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type orgWriteKey struct{}
@@ -65,4 +68,14 @@ func (c *conn) lock(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Busy reports a write that gave up waiting rather than failed: PostgreSQL's lock_timeout
+// (55P03), a cancelled statement (57014) or the caller's deadline. Retrying shortly may succeed.
+func Busy(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014")
 }
