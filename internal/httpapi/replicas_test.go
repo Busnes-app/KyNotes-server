@@ -22,7 +22,9 @@ import (
 	"github.com/Busnes-app/kynotes-server/internal/webpush"
 )
 
-func replicaDB(t *testing.T, db *sql.DB) *sql.DB {
+// replicaDB opens a second pool on db's schema, as another replica does. params are extra
+// connection settings, as key/value pairs (for example "lock_timeout", "300ms").
+func replicaDB(t *testing.T, db *sql.DB, params ...string) *sql.DB {
 	t.Helper()
 	if !storage.OnPostgresTest() {
 		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
@@ -37,6 +39,9 @@ func replicaDB(t *testing.T, db *sql.DB) *sql.DB {
 	}
 	q := dsn.Query()
 	q.Set("search_path", schema)
+	for i := 0; i+1 < len(params); i += 2 {
+		q.Set(params[i], params[i+1])
+	}
 	dsn.RawQuery = q.Encode()
 	other, err := sql.Open("kynotespg", dsn.String())
 	if err != nil {
@@ -105,6 +110,95 @@ func TestReplicaSSOCallbackCrossesPoolsAndRemainsOneUse(t *testing.T) {
 	}
 	if err := pending.add("must-not-fallback", "192.0.2.1", ssoTransaction{Expires: time.Now().Add(time.Minute)}); err == nil || len(pending.pending) != 1 {
 		t.Fatal("failed shared state fell back to memory")
+	}
+}
+
+// Run 21u (20 Dec 2026): sign-ins failed with 503 after 5 s while one connection held the
+// install-wide writer gate. Starting a sign-in and spending its state now take no gate; the
+// org-scoped session mint still waits for it (logout and directory fences), and a timeout there
+// is a quick retryable 503, as is a pending-state store failure.
+func TestReplicaSSOSignInWhileInstallWriterHeld(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
+	}
+	f := newLogoutFixture(t)
+	other := &logoutFixture{t: t, db: replicaDB(t, f.db, "lock_timeout", "300ms"), cfg: f.cfg}
+	other.restartRouter()
+	toMultiMode(t, f.db, "org_staff")
+	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region) VALUES(?,'active','local') ON CONFLICT(id) DO NOTHING`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	// start begins a sign-in on replica r and returns its callback, with the IdP's proof set.
+	start := func(r *logoutFixture) (*http.Request, *httptest.ResponseRecorder) {
+		res := r.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
+		if res.Code != 302 {
+			return nil, res
+		}
+		dest, err := url.Parse(res.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := dest.Query().Get("state")
+		now := time.Now()
+		f.mu.Lock()
+		f.proofs[state] = map[string]any{"iss": f.issuer.URL, "aud": "kynotes", "sub": "gate-user", "sid": "sid", "preferred_username": "gate-user", "role": "user", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "nonce": dest.Query().Get("nonce"), "org_id": storage.DefaultOrgID}
+		f.mu.Unlock()
+		req := httptest.NewRequest("GET", "/api/v1/auth/oidc/callback?code="+state+"&state="+state, nil)
+		for _, c := range res.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		return req, res
+	}
+	// Provision the account first: auto-provisioning is an org write, like the mint.
+	if req, res := start(f); req == nil {
+		t.Fatalf("login: %d %s", res.Code, res.Body.String())
+	} else if res := f.send(req); res.Code != 302 {
+		t.Fatalf("first sign-in: %d %s", res.Code, res.Body.String())
+	}
+
+	holder, err := f.db.BeginTx(t.Context(), nil) // the exclusive install writer, held throughout
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback()
+	began := time.Now()
+	req, res := start(other)
+	if req == nil {
+		t.Fatalf("sign-in start behind the writer gate: %d %s", res.Code, res.Body.String())
+	}
+	if elapsed := time.Since(began); elapsed > time.Second {
+		t.Fatalf("sign-in start waited %v for the writer gate", elapsed)
+	}
+	began = time.Now()
+	res = other.send(req)
+	if res.Code != 503 || res.Header().Get("Retry-After") != "1" || errorCode(t, res.Body.String()) != "unavailable" {
+		t.Fatalf("mint behind the writer gate: %d Retry-After=%q %s", res.Code, res.Header().Get("Retry-After"), res.Body.String())
+	}
+	if elapsed := time.Since(began); elapsed > 2*time.Second {
+		t.Fatalf("retryable refusal took %v", elapsed)
+	}
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// The state was spent before the mint; a retried sign-in completes once the gate is free.
+	if res := other.send(req); res.Code != 400 {
+		t.Fatalf("spent state replayed: %d %s", res.Code, res.Body.String())
+	}
+	req, res = start(other)
+	if req == nil {
+		t.Fatalf("restart: %d %s", res.Code, res.Body.String())
+	}
+	if res := f.send(req); res.Code != 302 {
+		t.Fatalf("retried sign-in: %d %s", res.Code, res.Body.String())
+	}
+
+	// A pending-state store failure is a quick retryable 503 that sets no cookie.
+	if _, err := f.db.Exec(`DROP TABLE replica_logins`); err != nil {
+		t.Fatal(err)
+	}
+	res = other.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
+	if res.Code != 503 || res.Header().Get("Retry-After") != "1" || len(res.Result().Cookies()) != 0 {
+		t.Fatalf("store failure: %d Retry-After=%q cookies=%v %s", res.Code, res.Header().Get("Retry-After"), res.Result().Cookies(), res.Body.String())
 	}
 }
 

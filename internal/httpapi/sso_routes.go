@@ -304,7 +304,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in is busy; try again shortly")
 			return
 		} else if err != nil {
-			WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
+			writeSignInBusy(w, r)
 			return
 		}
 		http.SetCookie(w, &http.Cookie{Name: ssoCookieName, Value: state, Path: "/", HttpOnly: true, Secure: !cfg.Server.DevInsecureCookies && isRequestSecure(r), SameSite: http.SameSiteLaxMode, MaxAge: int(lifetime / time.Second)})
@@ -426,7 +426,8 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		transaction, ok, err := transactions.take(state)
 		if err != nil {
-			WriteError(w, r, 503, "unavailable", "sign-in temporarily unavailable")
+			// The cookie stays: if the delete did not commit, the same callback can be retried.
+			writeSignInBusy(w, r)
 			return
 		}
 		clearCookie(w, ssoCookieName, true, !cfg.Server.DevInsecureCookies && isRequestSecure(r))
@@ -544,6 +545,10 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 				WriteError(w, r, 403, "sso_login_rejected", "restart Single Sign-On login")
 				return
 			}
+			if storage.WriteBusy(err) {
+				writeSignInBusy(w, r)
+				return
+			}
 			WriteError(w, r, http.StatusInternalServerError, "internal", "failed to create session")
 			return
 		}
@@ -556,7 +561,10 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			// everyday member's authorization carries the claim. delivered is KyIdentity's own verdict.
 			expected := claims.Keyring != nil && !claims.ExportOnly && !claims.AppAdmin && kind != auth.KindAdmin
 			binding := keyringhandoff.Binding{HandoffExpected: expected, Issuer: settings.IssuerURL, OrgID: claims.OrgID, UserID: claims.Subject, ClientID: settings.ClientID, RedirectURI: redirectURI, Code: code, Nonce: transaction.Nonce, KeyringPK: transaction.KeyringPK}
-			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered, time.Now().UTC()); err != nil {
+			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered, time.Now().UTC()); storage.WriteBusy(err) {
+				writeSignInBusy(w, r)
+				return
+			} else if err != nil {
 				writeInternal(w, r, "sso.keyring_binding", err)
 				return
 			}
@@ -643,7 +651,10 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		res, insertErr := db.ExecContext(storage.OrgWrite(context.Background(), org), `INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) SELECT ?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ? WHERE COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR NOT EXISTS(SELECT 1 FROM erased_subjects WHERE subject=?)`,
 			userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org, claims.Subject)
 		err = insertErr
-		if err != nil {
+		if storage.WriteBusy(err) {
+			writeSignInBusy(w, r)
+			return
+		} else if err != nil {
 			writeInternal(w, r, "user.auto_provision", err)
 			return
 		}
@@ -780,7 +791,7 @@ func (s *ssoTransactions) add(state, client string, tx ssoTransaction) error {
 	tx.Settings = sso.SSOSettings{}
 	payload, err := json.Marshal(tx)
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), ssoStateTimeout)
 		defer cancel()
 		err = storage.PutLogin(ctx, s.db, state, payload, time.Until(tx.Expires))
 	}
@@ -818,6 +829,19 @@ func (s *ssoTransactions) dropLocked(state string) (pendingSSO, bool) {
 	return p, true
 }
 
+// writeSignInBusy answers a sign-in write that could not finish in time (pending-state store,
+// or an org write that timed out behind an install-wide writer): retryable, never a 500.
+func writeSignInBusy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in temporarily unavailable")
+}
+
+// ssoStateTimeout bounds one pending-login row write or take. Both are single-row atomic
+// statements with no writer gate, so they finish in milliseconds unless the database itself is
+// unreachable; the caller then answers a retryable 503 rather than hanging the browser.
+const ssoStateTimeout = 2 * time.Second
+
 func (s *ssoTransactions) take(state string) (ssoTransaction, bool, error) {
 	shared, err := storage.SharedMode(s.db)
 	if err != nil {
@@ -827,7 +851,7 @@ func (s *ssoTransactions) take(state string) (ssoTransaction, bool, error) {
 	p, ok := s.dropLocked(state) // another replica's start stays counted there until it expires
 	s.mu.Unlock()
 	if shared {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), ssoStateTimeout)
 		defer cancel()
 		raw, ok, err := storage.TakeLogin(ctx, s.db, state)
 		if err != nil || !ok {

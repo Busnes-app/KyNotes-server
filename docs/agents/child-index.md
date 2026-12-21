@@ -307,8 +307,8 @@
 - Tenancy PR 5a-1: PostgreSQL `replica_logins`, `replica_rates`, `replica_lockouts` and
   `replica_presence` hold cross-replica security/presence state only in recorded multi mode;
   SQLite keeps its original memory paths and schema layout. Pending logins are hashed,
-  one-use and expiring; `PutLogin` is one insert (no scan, no eviction; the shared-state sweep removes
-  expired rows) and stores no client address or hash of one; their settings hash never copies
+  one-use and expiring; `PutLogin` is one atomic insert (no writer gate, no scan, no eviction, never an
+  upsert; the shared-state sweep removes expired rows) and stores no client address or hash of one; their settings hash never copies
   environment secrets into the payload. Lockout wrappers are per request (`Lockout.For`),
   with generation-bound success/refunds so a slow request cannot clear a newer window.
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
@@ -761,6 +761,12 @@
   `TestSignInRouteUsesTheSSOBudget`, `TestSSOLoginSurvivesPendingFlood`, `TestSSOTransactionExpiryAndCapacity`,
   `TestSSOPendingFullRefusesAndKeepsInFlight`, `TestSSOPendingPayloadHoldsNoAddress`, `TestNativeStartRateLimit`,
   `TestNativeExchangeAndBindingArePerAccountTight` and `TestReplicaLoginOneUseExpiryAndFloodEviction`.
+  Sign-in never waits for the install-wide writer gate to store or spend its state (Run 21u, 20 Dec
+  2026: a >4.6 s global holder turned PutLogin into 5 s 503s). A pending-state failure, or an org
+  write on the callback (provision, mint, keyring binding) that hits `lock_timeout`, answers 503
+  `unavailable` with `Retry-After: 1` (`writeSignInBusy`, `storage.WriteBusy`), never 500; the state
+  store and take are bounded at 2 s. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
+  `TestPostgresWriteBusyClassifiesLockTimeout` and `TestReplicaSSOSignInWhileInstallWriterHeld`.
 - CLI server mode accepts flags only. Removed `backup` names `copy-data-dir`/`deposit`
   in its error; unknown commands and trailing positional arguments exit before loading
   configuration or starting the server. `TestUnknownSubcommandIsRejected` covers dispatch.

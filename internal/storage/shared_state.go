@@ -118,7 +118,9 @@ func LockoutActive(ctx context.Context, db *sql.DB, namespace, key string) (bool
 func ReleaseLockout(ctx context.Context, db *sql.DB, namespace, key, generation string, limit int, success bool) error {
 	key = StateHash(key)
 	if success {
-		_, err := db.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE namespace=? AND key_hash=? AND generation=?`, namespace, key, generation)
+		// Atomic scope: a verified secret drops only its own generation's row. It frees cap room,
+		// never takes it, so it needs no writer gate; every device request runs this.
+		_, err := db.ExecContext(AtomicWrite(ctx), `DELETE FROM replica_lockouts WHERE namespace=? AND key_hash=? AND generation=?`, namespace, key, generation)
 		return err
 	}
 	tx, err := db.BeginTx(ctx, nil)
@@ -256,11 +258,17 @@ WHERE p.org_id=d.org_id AND p.digest=d.digest AND p.lease_id=d.lease_id AND p.ex
 // PutLogin stores one pending SSO sign-in: one insert, no scan. The caller bounds how many it
 // admits (in memory, per replica); expired rows go with the shared-state sweep and TakeLogin
 // never returns one. No client address, or hash of one, is stored.
+//
+// Atomic scope: the row is keyed by a fresh random state and depends on no other row, so it
+// takes no writer gate and a long global holder cannot stall a sign-in start. A plain INSERT,
+// never an upsert: a colliding state fails rather than replacing another pending sign-in.
 func PutLogin(ctx context.Context, db *sql.DB, state string, payload []byte, ttl time.Duration) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO replica_logins(state_hash,payload,expires_at) VALUES(?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+?)`, StateHash(state), payload, int64(ttl/time.Second))
+	_, err := db.ExecContext(AtomicWrite(ctx), `INSERT INTO replica_logins(state_hash,payload,expires_at) VALUES(?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+?)`, StateHash(state), payload, int64(ttl/time.Second))
 	return err
 }
 
+// TakeLogin spends one live pending sign-in: a single DELETE … RETURNING, so of any number of
+// concurrent takes exactly one gets the payload; an expired row is never returned.
 func TakeLogin(ctx context.Context, db *sql.DB, state string) ([]byte, bool, error) {
 	var payload []byte
 	err := db.QueryRowContext(AtomicWrite(ctx), `DELETE FROM replica_logins WHERE state_hash=? AND expires_at>extract(epoch FROM clock_timestamp()) RETURNING payload`, StateHash(state)).Scan(&payload)
