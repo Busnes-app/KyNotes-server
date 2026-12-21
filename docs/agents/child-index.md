@@ -765,12 +765,13 @@
   `TestSSOPendingFullRefusesAndKeepsInFlight`, `TestSSOPendingPayloadHoldsNoAddress`, `TestNativeStartRateLimit`,
   `TestNativeExchangeAndBindingArePerAccountTight` and `TestReplicaLoginOneUseExpiryAndFloodEviction`.
   Sign-in never waits for the install-wide writer gate to store or spend its state (Run 21u, 20 Dec
-  2026: a >4.6 s global holder turned PutLogin into 5 s 503s). A pending-state failure, or an org
-  write on the callback (provision, mint, keyring binding) that hits `lock_timeout`, answers 503
-  `unavailable` with `Retry-After: 1` (`writeSignInBusy`, `storage.WriteBusy`, logged), never 500;
-  the state store keeps its 5 s budget, which now holds no lock wait. A failed take is terminal (the
-  delete may have committed and the replica already dropped its copy): clear the state cookie and
-  answer 400 `invalid_state` "start sign-in again", no-store. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
+  2026: a >4.6 s global holder turned PutLogin into 5 s 503s). Only a pending-state store failure at
+  the start, before anything is consumed, is retryable: 503 `unavailable`, `Retry-After: 1`
+  (`writeSignInBusy`, logged); the store keeps its 5 s budget, which now holds no lock wait. Every
+  failure after the one-use state is spent (a failed take, which may have committed, or a
+  provision/mint/keyring-binding write that hits `lock_timeout`, `storage.WriteBusy`) is terminal
+  (`writeSignInRestart`): clear the state cookie and answer 400 `invalid_state` "start sign-in
+  again", no-store, no `Retry-After`, never 500. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
   `TestPostgresPendingLoginInstallCap`, `TestPostgresWriteBusyClassifiesLockTimeout`,
   `TestReplicaSSOSignInWhileInstallWriterHeld`, `TestReplicaSSOPendingCapIsInstallWide` and
   `TestReplicaSSOTakeFailureIsTerminal`.

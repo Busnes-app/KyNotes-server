@@ -426,12 +426,8 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		transaction, ok, err := transactions.take(state)
 		if err != nil {
-			// Terminal, not retryable: the one-use delete may have committed before the error, and
-			// this replica has already forgotten its copy, so a retry could only find no state.
-			// Clear the cookie and ask for a fresh sign-in.
-			clearCookie(w, ssoCookieName, true, !cfg.Server.DevInsecureCookies && isRequestSecure(r))
-			w.Header().Set("Cache-Control", "no-store")
-			writeLogged(w, r, http.StatusBadRequest, "invalid_state", "sign-in could not be completed; start sign-in again", "sso.pending_take", err)
+			// The one-use delete may have committed before the error: terminal, not retryable.
+			writeSignInRestart(w, r, cfg, "sso.pending_take", err)
 			return
 		}
 		clearCookie(w, ssoCookieName, true, !cfg.Server.DevInsecureCookies && isRequestSecure(r))
@@ -550,7 +546,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 				return
 			}
 			if storage.WriteBusy(err) {
-				writeSignInBusy(w, r, "sso.mint", err)
+				writeSignInRestart(w, r, cfg, "sso.mint", err)
 				return
 			}
 			WriteError(w, r, http.StatusInternalServerError, "internal", "failed to create session")
@@ -566,7 +562,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			expected := claims.Keyring != nil && !claims.ExportOnly && !claims.AppAdmin && kind != auth.KindAdmin
 			binding := keyringhandoff.Binding{HandoffExpected: expected, Issuer: settings.IssuerURL, OrgID: claims.OrgID, UserID: claims.Subject, ClientID: settings.ClientID, RedirectURI: redirectURI, Code: code, Nonce: transaction.Nonce, KeyringPK: transaction.KeyringPK}
 			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered, time.Now().UTC()); storage.WriteBusy(err) {
-				writeSignInBusy(w, r, "sso.keyring_binding", err)
+				writeSignInRestart(w, r, cfg, "sso.keyring_binding", err)
 				return
 			} else if err != nil {
 				writeInternal(w, r, "sso.keyring_binding", err)
@@ -656,7 +652,7 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org, claims.Subject)
 		err = insertErr
 		if storage.WriteBusy(err) {
-			writeSignInBusy(w, r, "user.auto_provision", err)
+			writeSignInRestart(w, r, cfg, "user.auto_provision", err)
 			return
 		} else if err != nil {
 			writeInternal(w, r, "user.auto_provision", err)
@@ -843,12 +839,23 @@ func (s *ssoTransactions) dropLocked(state string) (pendingSSO, bool) {
 	return p, true
 }
 
-// writeSignInBusy answers a sign-in write that could not finish (the pending-state store, or an
-// org write on the callback that hit lock_timeout behind an install-wide writer): retryable, never a 500.
+// writeSignInBusy answers a sign-in start whose pending-state store could not finish. Nothing
+// was consumed yet, so it is retryable: 503 with Retry-After.
 func writeSignInBusy(w http.ResponseWriter, r *http.Request, event string, err error) {
 	w.Header().Set("Retry-After", "1")
 	w.Header().Set("Cache-Control", "no-store")
 	writeLogged(w, r, http.StatusServiceUnavailable, "unavailable", "sign-in temporarily unavailable", event, err)
+}
+
+// writeSignInRestart ends a sign-in that failed after its one-use state was consumed (the take
+// itself, or an org write on the callback or native exchange that hit lock_timeout behind an
+// install-wide writer). Replaying the same callback could only find no state, so it is terminal:
+// clear the state cookie and ask for a fresh sign-in, no-store and no Retry-After, never a 500.
+func writeSignInRestart(w http.ResponseWriter, r *http.Request, cfg config.Config, event string, err error) {
+	secure := !cfg.Server.DevInsecureCookies && requestScheme(r, forwardedFromProxy(cfg)(r)) == "https"
+	clearCookie(w, ssoCookieName, true, secure)
+	w.Header().Set("Cache-Control", "no-store")
+	writeLogged(w, r, http.StatusBadRequest, "invalid_state", "sign-in could not be completed; start sign-in again", event, err)
 }
 
 // ssoStateTimeout bounds one pending-login row write or take. Both are single-row atomic

@@ -116,8 +116,9 @@ func TestReplicaSSOCallbackCrossesPoolsAndRemainsOneUse(t *testing.T) {
 
 // Run 21u (20 Dec 2026): sign-ins failed with 503 after 5 s while one connection held the
 // install-wide writer gate. Starting a sign-in and spending its state now take no gate; the
-// org-scoped session mint still waits for it (logout and directory fences), and a timeout there
-// is a quick retryable 503, as is a pending-state store failure.
+// org-scoped provision and mint still wait for it (logout and directory fences). A timeout there
+// comes after the state is spent, so it is a terminal "start sign-in again" (cookie cleared,
+// no-store, no Retry-After); only a pending-state store failure at the start is a retryable 503.
 func TestReplicaSSOSignInWhileInstallWriterHeld(t *testing.T) {
 	if !storage.OnPostgresTest() {
 		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
@@ -130,7 +131,7 @@ func TestReplicaSSOSignInWhileInstallWriterHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	// start begins a sign-in on replica r and returns its callback, with the IdP's proof set.
-	start := func(r *logoutFixture) (*http.Request, *httptest.ResponseRecorder) {
+	start := func(r *logoutFixture, subject string) (*http.Request, *httptest.ResponseRecorder) {
 		res := r.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
 		if res.Code != 302 {
 			return nil, res
@@ -142,7 +143,7 @@ func TestReplicaSSOSignInWhileInstallWriterHeld(t *testing.T) {
 		state := dest.Query().Get("state")
 		now := time.Now()
 		f.mu.Lock()
-		f.proofs[state] = map[string]any{"iss": f.issuer.URL, "aud": "kynotes", "sub": "gate-user", "sid": "sid", "preferred_username": "gate-user", "role": "user", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "nonce": dest.Query().Get("nonce"), "org_id": storage.DefaultOrgID}
+		f.proofs[state] = map[string]any{"iss": f.issuer.URL, "aud": "kynotes", "sub": subject, "sid": "sid", "preferred_username": subject, "role": "user", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "nonce": dest.Query().Get("nonce"), "org_id": storage.DefaultOrgID}
 		f.mu.Unlock()
 		req := httptest.NewRequest("GET", "/api/v1/auth/oidc/callback?code="+state+"&state="+state, nil)
 		for _, c := range res.Result().Cookies() {
@@ -151,7 +152,7 @@ func TestReplicaSSOSignInWhileInstallWriterHeld(t *testing.T) {
 		return req, res
 	}
 	// Provision the account first: auto-provisioning is an org write, like the mint.
-	if req, res := start(f); req == nil {
+	if req, res := start(f, "gate-user"); req == nil {
 		t.Fatalf("login: %d %s", res.Code, res.Body.String())
 	} else if res := f.send(req); res.Code != 302 {
 		t.Fatalf("first sign-in: %d %s", res.Code, res.Body.String())
@@ -163,29 +164,46 @@ func TestReplicaSSOSignInWhileInstallWriterHeld(t *testing.T) {
 	}
 	defer holder.Rollback()
 	began := time.Now()
-	req, res := start(other)
+	req, res := start(other, "gate-user")
 	if req == nil {
 		t.Fatalf("sign-in start behind the writer gate: %d %s", res.Code, res.Body.String())
 	}
 	if elapsed := time.Since(began); elapsed > time.Second {
 		t.Fatalf("sign-in start waited %v for the writer gate", elapsed)
 	}
+	// terminal checks the post-consume answer: start again, never "retry this callback".
+	terminal := func(what string, res *httptest.ResponseRecorder, began time.Time) {
+		t.Helper()
+		cleared := false
+		for _, c := range res.Result().Cookies() {
+			cleared = cleared || (c.Name == ssoCookieName && c.MaxAge < 0)
+		}
+		if res.Code != 400 || errorCode(t, res.Body.String()) != "invalid_state" || !cleared ||
+			res.Header().Get("Retry-After") != "" || res.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s behind the writer gate: %d Retry-After=%q Cache-Control=%q cleared=%v %s", what, res.Code, res.Header().Get("Retry-After"), res.Header().Get("Cache-Control"), cleared, res.Body.String())
+		}
+		if elapsed := time.Since(began); elapsed > 2*time.Second {
+			t.Fatalf("%s refusal took %v", what, elapsed)
+		}
+	}
 	began = time.Now()
-	res = other.send(req)
-	if res.Code != 503 || res.Header().Get("Retry-After") != "1" || errorCode(t, res.Body.String()) != "unavailable" {
-		t.Fatalf("mint behind the writer gate: %d Retry-After=%q %s", res.Code, res.Header().Get("Retry-After"), res.Body.String())
+	terminal("mint", other.send(req), began)
+	newcomer, res := start(other, "gate-newcomer")
+	if newcomer == nil {
+		t.Fatalf("newcomer start behind the writer gate: %d %s", res.Code, res.Body.String())
 	}
-	if elapsed := time.Since(began); elapsed > 2*time.Second {
-		t.Fatalf("retryable refusal took %v", elapsed)
-	}
+	began = time.Now()
+	terminal("auto-provision", other.send(newcomer), began)
 	if err := holder.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	// The state was spent before the mint; a retried sign-in completes once the gate is free.
-	if res := other.send(req); res.Code != 400 {
-		t.Fatalf("spent state replayed: %d %s", res.Code, res.Body.String())
+	// The states were spent before the org writes; a fresh sign-in completes once the gate is free.
+	for _, spent := range []*http.Request{req, newcomer} {
+		if res := other.send(spent); res.Code != 400 {
+			t.Fatalf("spent state replayed: %d %s", res.Code, res.Body.String())
+		}
 	}
-	req, res = start(other)
+	req, res = start(other, "gate-user")
 	if req == nil {
 		t.Fatalf("restart: %d %s", res.Code, res.Body.String())
 	}
