@@ -17,6 +17,8 @@ async function checkFooter(page: Page, auth: boolean, zoom = false) {
   await expect(line).toBeVisible();
   expect(await line.textContent()).toBe(brand.strings.operatorLine);
   await expect(footer.getByRole('link')).toHaveCount(krotri ? 2 : 0);
+  // Krotri shows the code notice under the line on every page.
+  if (krotri) await expect(footer.getByRole('note')).toHaveText(`Code not verified: you're trusting ${hosted.suite}'s server for this page.`);
   if (krotri) {
     for (const [label, href] of [['EULA', hosted.legal.eula], ['Privacy Policy', hosted.legal.privacy]]) {
       const link = footer.getByRole('link', { name: label, exact: true });
