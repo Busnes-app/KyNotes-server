@@ -203,7 +203,8 @@ func TestPostgresPendingLoginInstallCap(t *testing.T) {
 	}
 
 	// Concurrent starts on both replicas: no refusal while there is room, and any overshoot is
-	// smaller than the number of inserts racing for the last places.
+	// smaller than the number of inserts racing for the last places (the documented soft bound;
+	// on a many-core host nearly all of them may land together).
 	fill(LoginStateMax - 10)
 	const workers = 40
 	var ok atomic.Int32

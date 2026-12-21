@@ -243,7 +243,17 @@ func TestReplicaSSOTakeFailureIsTerminal(t *testing.T) {
 	}
 	f := newLogoutFixture(t)
 	toMultiMode(t, f.db, "org_staff")
-	req := f.beginLogin("take-user", "sid", time.Now())
+	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region) VALUES(?,'active','local') ON CONFLICT(id) DO NOTHING`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	begin := func() *http.Request {
+		req := f.beginLogin("take-user", "sid", time.Now())
+		f.mu.Lock()
+		f.proofs[req.URL.Query().Get("state")]["org_id"] = storage.DefaultOrgID
+		f.mu.Unlock()
+		return req
+	}
+	req := begin()
 	if _, err := f.db.Exec(`ALTER TABLE replica_logins RENAME TO replica_logins_away`); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +269,7 @@ func TestReplicaSSOTakeFailureIsTerminal(t *testing.T) {
 	if _, err := f.db.Exec(`ALTER TABLE replica_logins_away RENAME TO replica_logins`); err != nil {
 		t.Fatal(err)
 	}
-	if res := f.send(f.beginLogin("take-user", "sid", time.Now())); res.Code != 302 {
+	if res := f.send(begin()); res.Code != 302 {
 		t.Fatalf("fresh sign-in after a failed take: %d %s", res.Code, res.Body.String())
 	}
 }
