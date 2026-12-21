@@ -307,8 +307,8 @@
 - Tenancy PR 5a-1: PostgreSQL `replica_logins`, `replica_rates`, `replica_lockouts` and
   `replica_presence` hold cross-replica security/presence state only in recorded multi mode;
   SQLite keeps its original memory paths and schema layout. Pending logins are hashed,
-  one-use and expiring; `PutLogin` is one insert (no scan, no eviction; the shared-state sweep removes
-  expired rows) and stores no client address or hash of one; their settings hash never copies
+  one-use and expiring; `PutLogin` is one atomic insert (no writer gate, no scan, no eviction, never an
+  upsert; the shared-state sweep removes expired rows) and stores no client address or hash of one; their settings hash never copies
   environment secrets into the payload. Lockout wrappers are per request (`Lockout.For`),
   with generation-bound success/refunds so a slow request cannot clear a newer window.
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
@@ -755,12 +755,26 @@
   pending sign-ins in memory per replica, keyed by a ky-primitives `iphash` token (keyed, rotating
   every 24 h, never persisted; a rotation restarts an address's count). An address at
   `ssoPendingPerClient` (2 x the SSO rate) gets 429; a replica at `ssoPendingMax` (20,000) refuses new
-  starts with 503 + `Retry-After`. Both caps are per replica (`ponytail:`). `replica_logins` holds no
-  address or address hash and has no per-start aggregate query; native flows keep their per-prefix
+  starts with 503 + `Retry-After`. In shared mode `PutLogin` applies the same 20,000 install-wide
+  (`storage.LoginStateMax`, a conditional insert counting at most that many live index entries, no
+  writer gate; racing inserts may overshoot by those in flight, `ponytail:`), and the start bucket is
+  shared, so an address spread over replicas is held to its shared start rate; its pending cap itself
+  stays per replica (`ponytail:`). `replica_logins` holds no address or address hash; native flows keep their per-prefix
   row quotas. Expired or consumed callbacks fail closed. Verify `TestSSOStartAdmitsAnOfficeBehindOneAddress`,
   `TestSignInRouteUsesTheSSOBudget`, `TestSSOLoginSurvivesPendingFlood`, `TestSSOTransactionExpiryAndCapacity`,
   `TestSSOPendingFullRefusesAndKeepsInFlight`, `TestSSOPendingPayloadHoldsNoAddress`, `TestNativeStartRateLimit`,
   `TestNativeExchangeAndBindingArePerAccountTight` and `TestReplicaLoginOneUseExpiryAndFloodEviction`.
+  Sign-in never waits for the install-wide writer gate to store or spend its state (Run 21u, 20 Dec
+  2026: a >4.6 s global holder turned PutLogin into 5 s 503s). Only a pending-state store failure at
+  the start, before anything is consumed, is retryable: 503 `unavailable`, `Retry-After: 1`
+  (`writeSignInBusy`, logged); the store keeps its 5 s budget, which now holds no lock wait. Every
+  failure after the one-use state is spent (a failed take, which may have committed, or a
+  provision/mint/keyring-binding write that hits `lock_timeout`, `storage.WriteBusy`) is terminal
+  (`writeSignInRestart`): clear the state cookie and answer 400 `invalid_state` "start sign-in
+  again", no-store, no `Retry-After`, never 500. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
+  `TestPostgresPendingLoginInstallCap`, `TestPostgresWriteBusyClassifiesLockTimeout`,
+  `TestReplicaSSOSignInWhileInstallWriterHeld`, `TestReplicaSSOPendingCapIsInstallWide` and
+  `TestReplicaSSOTakeFailureIsTerminal`.
 - CLI server mode accepts flags only. Removed `backup` names `copy-data-dir`/`deposit`
   in its error; unknown commands and trailing positional arguments exit before loading
   configuration or starting the server. `TestUnknownSubcommandIsRejected` covers dispatch.

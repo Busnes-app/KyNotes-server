@@ -355,10 +355,11 @@ its own bucket, `ratelimit.sso_start_per_minute` (`KYNOTES_RATELIMIT_SSO_START_P
 default 300 a minute per address, IPv6 grouped by /64): the OIDC sign-in start, the sign-in
 route lookup and the Android sign-in start. Those only hand the user to the identity provider,
 which checks the credentials, so 200 people behind one address can each start SSO within a
-minute. What a flood can store is bounded instead, per replica and in memory: one address may
-hold at most twice that rate (600) pending browser sign-ins and is then refused (429) until
-they finish or expire, and a replica holds at most 20,000, then refuses new starts (503 with
-`Retry-After`); a pending sign-in is never evicted. The count uses a keyed hash of the address
+minute. What a flood can store is bounded instead: one address may hold at most twice that rate
+(600) pending browser sign-ins on a replica and is then refused (429) until they finish or
+expire, and at most 20,000 are pending at once (per replica, and across all replicas sharing
+PostgreSQL), after which new starts are refused (503 with `Retry-After`); a pending sign-in is
+never evicted. The count uses a keyed hash of the address
 that rotates every 24 hours and is never stored. Password login, login parameters, account
 recovery and step-up keep `ratelimit.login_per_minute`, and so do the steps that bind or
 register something: the keyring-binding claim (per account) and the Android exchange, which
