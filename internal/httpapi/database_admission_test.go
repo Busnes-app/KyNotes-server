@@ -1088,3 +1088,93 @@ func TestDatabaseAdmissionRechecksRevokedAndDisabledSessions(t *testing.T) {
 		})
 	}
 }
+
+// The standard cell gives each replica 2 request slots (KYNOTES_DB_MAX_OPEN_CONNS=5). A short
+// slowdown there must queue and succeed, not answer 503, while a flood past the bounded
+// queue is still refused at once.
+func TestDatabaseAdmissionTwoSlotBurstWaitsAndFloodIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 2 running and 16 queued: the size of burst the UAT stress test refused at 2 slots.
+		const slots, burst = 2, 18
+		hold := make(chan struct{})
+		h := limitDatabaseRequests(nil, slots, 0, config.Server{}, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-hold
+		}))
+		serve := func() int {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/notebooks", nil))
+			return rec.Code
+		}
+		codes := make(chan int, burst)
+		for range burst {
+			go func() { codes <- serve() }()
+		}
+		synctest.Wait() // slots running, the rest queued
+		start := time.Now()
+		if code := serve(); code != http.StatusServiceUnavailable || time.Since(start) != 0 {
+			t.Fatalf("request past the full queue answered %d after %v, want an immediate 503", code, time.Since(start))
+		}
+		time.Sleep(200 * time.Millisecond) // the slowdown, well inside databaseAdmissionWait
+		close(hold)
+		for range burst {
+			if code := <-codes; code != http.StatusOK {
+				t.Fatalf("burst request answered %d, want 200 after waiting", code)
+			}
+		}
+	})
+}
+
+// One account still runs at most perUserAdmissionCap requests and queues a bounded number
+// behind them at 2 slots; its queued requests do not take the replica-wide slots.
+func TestDatabaseAdmissionTwoSlotPerUserQueueBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// One running and 8 queued: a page load's parallel requests from one account.
+		const slots, userWait = 2, 8
+		_, _, queue := admissionQueueSizes(slots)
+		pool := newUserAdmissionPool(perUserAdmissionCap(slots), queue)
+		release, ok := pool.admit(t.Context(), "usr_a")
+		if !ok {
+			t.Fatal("first request refused")
+		}
+		results := make(chan bool, userWait)
+		for range userWait {
+			go func() {
+				rel, ok := pool.admit(t.Context(), "usr_a")
+				if ok {
+					rel()
+				}
+				results <- ok
+			}()
+		}
+		synctest.Wait()
+		start := time.Now()
+		if _, ok := pool.admit(t.Context(), "usr_a"); ok || time.Since(start) != 0 {
+			t.Fatal("same user's request past its queue was not refused at once")
+		}
+		other, ok := pool.tryAdmit("usr_b")
+		if !ok {
+			t.Fatal("another user was blocked by usr_a's queue")
+		}
+		other()
+		time.Sleep(50 * time.Millisecond)
+		release()
+		for range userWait {
+			if !<-results {
+				t.Fatal("same user's queued request was refused after a short wait")
+			}
+		}
+	})
+}
+
+func TestAdmissionQueueSizesBounded(t *testing.T) {
+	for _, n := range []int{minDatabaseRequestSlots, 3, 4, 7, 64, 1000} {
+		apiWait, bodySlots, userWait := admissionQueueSizes(n)
+		if apiWait < minAPIWaiters || apiWait > 256 || bodySlots < n && n <= 64 || bodySlots > 128 ||
+			userWait < minPerUserWaiters || userWait > 64 {
+			t.Fatalf("slots %d: apiWait=%d bodySlots=%d userWait=%d out of bounds", n, apiWait, bodySlots, userWait)
+		}
+		if perUserAdmissionCap(n) >= n {
+			t.Fatalf("slots %d: per-user cap %d not below total", n, perUserAdmissionCap(n))
+		}
+	}
+}

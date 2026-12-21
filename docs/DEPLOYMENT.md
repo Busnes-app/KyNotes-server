@@ -309,11 +309,13 @@ they do not interrupt a checked-out connection or revoke the worker's election l
 
 Setting any of the four enables admission before API and OIDC requests touch the database.
 Three slots are reserved: one for worker election, one for scheduled work, and one shared by
-`/healthz` and `/readyz`. The remaining slots (at least two) serve API and OIDC requests. At most
-one request per slot can wait in the application for up to 250 ms; a full queue or expired wait
-returns HTTP 503 with `Retry-After: 1`. Each authenticated user is capped strictly below the
-replica's total slots (`max(1, slots/2)`) on both body intake and API execution, so one account
-cannot hold every slot. Static assets and `/livez` are not queued. This bounds admission wait,
+`/healthz` and `/readyz`. The remaining slots (at least two) serve API and OIDC requests. Up to
+four requests per slot, and never fewer than 16 (at most 256), can wait in the application for
+up to 650 ms; a full queue or expired wait returns HTTP 503 with `Retry-After: 1`. Each
+authenticated user is capped strictly below the replica's total slots (`max(1, slots/2)`) on both
+body intake and API execution, so one account cannot hold every slot, and can queue up to two
+more requests per slot (at least 8, at most 64) behind its own cap. With the minimum of 5
+connections, two request slots still absorb a short burst instead of refusing it. Static assets and `/livez` are not queued. This bounds admission wait,
 not the execution time of an admitted request.
 
 Body intake is separate from database work and releases its slot as soon as reading finishes. A
@@ -353,10 +355,11 @@ its own bucket, `ratelimit.sso_start_per_minute` (`KYNOTES_RATELIMIT_SSO_START_P
 default 300 a minute per address, IPv6 grouped by /64): the OIDC sign-in start, the sign-in
 route lookup and the Android sign-in start. Those only hand the user to the identity provider,
 which checks the credentials, so 200 people behind one address can each start SSO within a
-minute. What a flood can store is bounded instead, per replica and in memory: one address may
-hold at most twice that rate (600) pending browser sign-ins and is then refused (429) until
-they finish or expire, and a replica holds at most 20,000, then refuses new starts (503 with
-`Retry-After`); a pending sign-in is never evicted. The count uses a keyed hash of the address
+minute. What a flood can store is bounded instead: one address may hold at most twice that rate
+(600) pending browser sign-ins on a replica and is then refused (429) until they finish or
+expire, and at most 20,000 are pending at once (per replica, and across all replicas sharing
+PostgreSQL), after which new starts are refused (503 with `Retry-After`); a pending sign-in is
+never evicted. The count uses a keyed hash of the address
 that rotates every 24 hours and is never stored. Password login, login parameters, account
 recovery and step-up keep `ratelimit.login_per_minute`, and so do the steps that bind or
 register something: the keyring-binding claim (per account) and the Android exchange, which

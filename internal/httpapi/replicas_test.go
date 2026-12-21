@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,9 @@ import (
 	"github.com/Busnes-app/kynotes-server/internal/webpush"
 )
 
-func replicaDB(t *testing.T, db *sql.DB) *sql.DB {
+// replicaDB opens a second pool on db's schema, as another replica does. params are extra
+// connection settings, as key/value pairs (for example "lock_timeout", "300ms").
+func replicaDB(t *testing.T, db *sql.DB, params ...string) *sql.DB {
 	t.Helper()
 	if !storage.OnPostgresTest() {
 		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
@@ -37,6 +40,9 @@ func replicaDB(t *testing.T, db *sql.DB) *sql.DB {
 	}
 	q := dsn.Query()
 	q.Set("search_path", schema)
+	for i := 0; i+1 < len(params); i += 2 {
+		q.Set(params[i], params[i+1])
+	}
 	dsn.RawQuery = q.Encode()
 	other, err := sql.Open("kynotespg", dsn.String())
 	if err != nil {
@@ -105,6 +111,184 @@ func TestReplicaSSOCallbackCrossesPoolsAndRemainsOneUse(t *testing.T) {
 	}
 	if err := pending.add("must-not-fallback", "192.0.2.1", ssoTransaction{Expires: time.Now().Add(time.Minute)}); err == nil || len(pending.pending) != 1 {
 		t.Fatal("failed shared state fell back to memory")
+	}
+}
+
+// Run 21u (20 Dec 2026): sign-ins failed with 503 after 5 s while one connection held the
+// install-wide writer gate. Starting a sign-in and spending its state now take no gate; the
+// org-scoped provision and mint still wait for it (logout and directory fences). A timeout there
+// comes after the state is spent, so it is a terminal "start sign-in again" (cookie cleared,
+// no-store, no Retry-After); only a pending-state store failure at the start is a retryable 503.
+func TestReplicaSSOSignInWhileInstallWriterHeld(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
+	}
+	f := newLogoutFixture(t)
+	other := &logoutFixture{t: t, db: replicaDB(t, f.db, "lock_timeout", "300ms"), cfg: f.cfg}
+	other.restartRouter()
+	toMultiMode(t, f.db, "org_staff")
+	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region) VALUES(?,'active','local') ON CONFLICT(id) DO NOTHING`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	// start begins a sign-in on replica r and returns its callback, with the IdP's proof set.
+	start := func(r *logoutFixture, subject string) (*http.Request, *httptest.ResponseRecorder) {
+		res := r.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
+		if res.Code != 302 {
+			return nil, res
+		}
+		dest, err := url.Parse(res.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := dest.Query().Get("state")
+		now := time.Now()
+		f.mu.Lock()
+		f.proofs[state] = map[string]any{"iss": f.issuer.URL, "aud": "kynotes", "sub": subject, "sid": "sid", "preferred_username": subject, "role": "user", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "nonce": dest.Query().Get("nonce"), "org_id": storage.DefaultOrgID}
+		f.mu.Unlock()
+		req := httptest.NewRequest("GET", "/api/v1/auth/oidc/callback?code="+state+"&state="+state, nil)
+		for _, c := range res.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		return req, res
+	}
+	// Provision the account first: auto-provisioning is an org write, like the mint.
+	if req, res := start(f, "gate-user"); req == nil {
+		t.Fatalf("login: %d %s", res.Code, res.Body.String())
+	} else if res := f.send(req); res.Code != 302 {
+		t.Fatalf("first sign-in: %d %s", res.Code, res.Body.String())
+	}
+
+	holder, err := f.db.BeginTx(t.Context(), nil) // the exclusive install writer, held throughout
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback()
+	began := time.Now()
+	req, res := start(other, "gate-user")
+	if req == nil {
+		t.Fatalf("sign-in start behind the writer gate: %d %s", res.Code, res.Body.String())
+	}
+	if elapsed := time.Since(began); elapsed > time.Second {
+		t.Fatalf("sign-in start waited %v for the writer gate", elapsed)
+	}
+	// terminal checks the post-consume answer: start again, never "retry this callback".
+	terminal := func(what string, res *httptest.ResponseRecorder, began time.Time) {
+		t.Helper()
+		cleared := false
+		for _, c := range res.Result().Cookies() {
+			cleared = cleared || (c.Name == ssoCookieName && c.MaxAge < 0)
+		}
+		if res.Code != 400 || errorCode(t, res.Body.String()) != "invalid_state" || !cleared ||
+			res.Header().Get("Retry-After") != "" || res.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s behind the writer gate: %d Retry-After=%q Cache-Control=%q cleared=%v %s", what, res.Code, res.Header().Get("Retry-After"), res.Header().Get("Cache-Control"), cleared, res.Body.String())
+		}
+		if elapsed := time.Since(began); elapsed > 2*time.Second {
+			t.Fatalf("%s refusal took %v", what, elapsed)
+		}
+	}
+	began = time.Now()
+	terminal("mint", other.send(req), began)
+	newcomer, res := start(other, "gate-newcomer")
+	if newcomer == nil {
+		t.Fatalf("newcomer start behind the writer gate: %d %s", res.Code, res.Body.String())
+	}
+	began = time.Now()
+	terminal("auto-provision", other.send(newcomer), began)
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// The states were spent before the org writes; a fresh sign-in completes once the gate is free.
+	for _, spent := range []*http.Request{req, newcomer} {
+		if res := other.send(spent); res.Code != 400 {
+			t.Fatalf("spent state replayed: %d %s", res.Code, res.Body.String())
+		}
+	}
+	req, res = start(other, "gate-user")
+	if req == nil {
+		t.Fatalf("restart: %d %s", res.Code, res.Body.String())
+	}
+	if res := f.send(req); res.Code != 302 {
+		t.Fatalf("retried sign-in: %d %s", res.Code, res.Body.String())
+	}
+
+	// A pending-state store failure is a quick retryable 503 that sets no cookie.
+	if _, err := f.db.Exec(`DROP TABLE replica_logins`); err != nil {
+		t.Fatal(err)
+	}
+	res = other.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
+	if res.Code != 503 || res.Header().Get("Retry-After") != "1" || len(res.Result().Cookies()) != 0 {
+		t.Fatalf("store failure: %d Retry-After=%q cookies=%v %s", res.Code, res.Header().Get("Retry-After"), res.Result().Cookies(), res.Body.String())
+	}
+}
+
+// Pending sign-ins are capped install-wide, not per replica: once two replicas together hold
+// storage.LoginStateMax live ones, either refuses a new start (503, Retry-After) and keeps nothing.
+func TestReplicaSSOPendingCapIsInstallWide(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
+	}
+	f := newLogoutFixture(t)
+	other := &logoutFixture{t: t, db: replicaDB(t, f.db), cfg: f.cfg}
+	other.restartRouter()
+	toMultiMode(t, f.db, "org_staff")
+	if _, err := f.db.Exec(`INSERT INTO replica_logins(state_hash,payload,expires_at) SELECT 'live-'||n,X'00',floor(extract(epoch FROM clock_timestamp()))::bigint+300 FROM generate_series(1,?) n`, storage.LoginStateMax-1); err != nil {
+		t.Fatal(err)
+	}
+	a, b := newSSOTransactions(f.db, f.cfg), newSSOTransactions(other.db, f.cfg)
+	if err := a.add("last-place", "192.0.2.1", ssoTransaction{Expires: time.Now().Add(time.Minute)}); err != nil {
+		t.Fatalf("replica A, last place: %v", err)
+	}
+	if err := b.add("over", "198.51.100.1", ssoTransaction{Expires: time.Now().Add(time.Minute)}); !errors.Is(err, errSSOPendingFull) || len(b.pending) != 0 || len(b.counts) != 0 {
+		t.Fatalf("replica B over the install cap: %v, %d kept in memory", err, len(b.pending))
+	}
+	res := other.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
+	if res.Code != 503 || res.Header().Get("Retry-After") != "30" || len(res.Result().Cookies()) != 0 {
+		t.Fatalf("start over the install cap: %d Retry-After=%q %s", res.Code, res.Header().Get("Retry-After"), res.Body.String())
+	}
+	if _, ok, err := a.take("last-place"); err != nil || !ok {
+		t.Fatalf("take: ok=%v err=%v", ok, err)
+	}
+	if res := other.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil)); res.Code != 302 {
+		t.Fatalf("start after a place freed: %d %s", res.Code, res.Body.String())
+	}
+}
+
+// A failed take may already have spent the state, so it is terminal: the callback clears the
+// cookie and asks for a fresh sign-in (400 invalid_state, no-store), never a retryable 503.
+func TestReplicaSSOTakeFailureIsTerminal(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
+	}
+	f := newLogoutFixture(t)
+	toMultiMode(t, f.db, "org_staff")
+	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region) VALUES(?,'active','local') ON CONFLICT(id) DO NOTHING`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	begin := func() *http.Request {
+		req := f.beginLogin("take-user", "sid", time.Now())
+		f.mu.Lock()
+		f.proofs[req.URL.Query().Get("state")]["org_id"] = storage.DefaultOrgID
+		f.mu.Unlock()
+		return req
+	}
+	req := begin()
+	if _, err := f.db.Exec(`ALTER TABLE replica_logins RENAME TO replica_logins_away`); err != nil {
+		t.Fatal(err)
+	}
+	res := f.send(req)
+	cleared := false
+	for _, c := range res.Result().Cookies() {
+		cleared = cleared || (c.Name == ssoCookieName && c.MaxAge < 0)
+	}
+	if res.Code != 400 || errorCode(t, res.Body.String()) != "invalid_state" || !cleared ||
+		res.Header().Get("Retry-After") != "" || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("failed take: %d Retry-After=%q Cache-Control=%q cleared=%v %s", res.Code, res.Header().Get("Retry-After"), res.Header().Get("Cache-Control"), cleared, res.Body.String())
+	}
+	if _, err := f.db.Exec(`ALTER TABLE replica_logins_away RENAME TO replica_logins`); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.send(begin()); res.Code != 302 {
+		t.Fatalf("fresh sign-in after a failed take: %d %s", res.Code, res.Body.String())
 	}
 }
 
