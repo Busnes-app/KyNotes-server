@@ -755,8 +755,11 @@
   pending sign-ins in memory per replica, keyed by a ky-primitives `iphash` token (keyed, rotating
   every 24 h, never persisted; a rotation restarts an address's count). An address at
   `ssoPendingPerClient` (2 x the SSO rate) gets 429; a replica at `ssoPendingMax` (20,000) refuses new
-  starts with 503 + `Retry-After`. Both caps are per replica (`ponytail:`). `replica_logins` holds no
-  address or address hash and has no per-start aggregate query; native flows keep their per-prefix
+  starts with 503 + `Retry-After`. In shared mode `PutLogin` applies the same 20,000 install-wide
+  (`storage.LoginStateMax`, a conditional insert counting at most that many live index entries, no
+  writer gate; racing inserts may overshoot by those in flight, `ponytail:`), and the start bucket is
+  shared, so an address spread over replicas is held to its shared start rate; its pending cap itself
+  stays per replica (`ponytail:`). `replica_logins` holds no address or address hash; native flows keep their per-prefix
   row quotas. Expired or consumed callbacks fail closed. Verify `TestSSOStartAdmitsAnOfficeBehindOneAddress`,
   `TestSignInRouteUsesTheSSOBudget`, `TestSSOLoginSurvivesPendingFlood`, `TestSSOTransactionExpiryAndCapacity`,
   `TestSSOPendingFullRefusesAndKeepsInFlight`, `TestSSOPendingPayloadHoldsNoAddress`, `TestNativeStartRateLimit`,
@@ -765,8 +768,12 @@
   2026: a >4.6 s global holder turned PutLogin into 5 s 503s). A pending-state failure, or an org
   write on the callback (provision, mint, keyring binding) that hits `lock_timeout`, answers 503
   `unavailable` with `Retry-After: 1` (`writeSignInBusy`, `storage.WriteBusy`, logged), never 500;
-  the state store and take keep their 5 s budget, which now holds no lock wait. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
-  `TestPostgresWriteBusyClassifiesLockTimeout` and `TestReplicaSSOSignInWhileInstallWriterHeld`.
+  the state store keeps its 5 s budget, which now holds no lock wait. A failed take is terminal (the
+  delete may have committed and the replica already dropped its copy): clear the state cookie and
+  answer 400 `invalid_state` "start sign-in again", no-store. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
+  `TestPostgresPendingLoginInstallCap`, `TestPostgresWriteBusyClassifiesLockTimeout`,
+  `TestReplicaSSOSignInWhileInstallWriterHeld`, `TestReplicaSSOPendingCapIsInstallWide` and
+  `TestReplicaSSOTakeFailureIsTerminal`.
 - CLI server mode accepts flags only. Removed `backup` names `copy-data-dir`/`deposit`
   in its error; unknown commands and trailing positional arguments exit before loading
   configuration or starting the server. `TestUnknownSubcommandIsRejected` covers dispatch.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -199,6 +200,67 @@ func TestReplicaSSOSignInWhileInstallWriterHeld(t *testing.T) {
 	res = other.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
 	if res.Code != 503 || res.Header().Get("Retry-After") != "1" || len(res.Result().Cookies()) != 0 {
 		t.Fatalf("store failure: %d Retry-After=%q cookies=%v %s", res.Code, res.Header().Get("Retry-After"), res.Result().Cookies(), res.Body.String())
+	}
+}
+
+// Pending sign-ins are capped install-wide, not per replica: once two replicas together hold
+// storage.LoginStateMax live ones, either refuses a new start (503, Retry-After) and keeps nothing.
+func TestReplicaSSOPendingCapIsInstallWide(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
+	}
+	f := newLogoutFixture(t)
+	other := &logoutFixture{t: t, db: replicaDB(t, f.db), cfg: f.cfg}
+	other.restartRouter()
+	toMultiMode(t, f.db, "org_staff")
+	if _, err := f.db.Exec(`INSERT INTO replica_logins(state_hash,payload,expires_at) SELECT 'live-'||n,X'00',floor(extract(epoch FROM clock_timestamp()))::bigint+300 FROM generate_series(1,?) n`, storage.LoginStateMax-1); err != nil {
+		t.Fatal(err)
+	}
+	a, b := newSSOTransactions(f.db, f.cfg), newSSOTransactions(other.db, f.cfg)
+	if err := a.add("last-place", "192.0.2.1", ssoTransaction{Expires: time.Now().Add(time.Minute)}); err != nil {
+		t.Fatalf("replica A, last place: %v", err)
+	}
+	if err := b.add("over", "198.51.100.1", ssoTransaction{Expires: time.Now().Add(time.Minute)}); !errors.Is(err, errSSOPendingFull) || len(b.pending) != 0 || len(b.counts) != 0 {
+		t.Fatalf("replica B over the install cap: %v, %d kept in memory", err, len(b.pending))
+	}
+	res := other.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
+	if res.Code != 503 || res.Header().Get("Retry-After") != "30" || len(res.Result().Cookies()) != 0 {
+		t.Fatalf("start over the install cap: %d Retry-After=%q %s", res.Code, res.Header().Get("Retry-After"), res.Body.String())
+	}
+	if _, ok, err := a.take("last-place"); err != nil || !ok {
+		t.Fatalf("take: ok=%v err=%v", ok, err)
+	}
+	if res := other.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil)); res.Code != 302 {
+		t.Fatalf("start after a place freed: %d %s", res.Code, res.Body.String())
+	}
+}
+
+// A failed take may already have spent the state, so it is terminal: the callback clears the
+// cookie and asks for a fresh sign-in (400 invalid_state, no-store), never a retryable 503.
+func TestReplicaSSOTakeFailureIsTerminal(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("needs KYNOTES_TEST_DATABASE_URL")
+	}
+	f := newLogoutFixture(t)
+	toMultiMode(t, f.db, "org_staff")
+	req := f.beginLogin("take-user", "sid", time.Now())
+	if _, err := f.db.Exec(`ALTER TABLE replica_logins RENAME TO replica_logins_away`); err != nil {
+		t.Fatal(err)
+	}
+	res := f.send(req)
+	cleared := false
+	for _, c := range res.Result().Cookies() {
+		cleared = cleared || (c.Name == ssoCookieName && c.MaxAge < 0)
+	}
+	if res.Code != 400 || errorCode(t, res.Body.String()) != "invalid_state" || !cleared ||
+		res.Header().Get("Retry-After") != "" || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("failed take: %d Retry-After=%q Cache-Control=%q cleared=%v %s", res.Code, res.Header().Get("Retry-After"), res.Header().Get("Cache-Control"), cleared, res.Body.String())
+	}
+	if _, err := f.db.Exec(`ALTER TABLE replica_logins_away RENAME TO replica_logins`); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.send(f.beginLogin("take-user", "sid", time.Now())); res.Code != 302 {
+		t.Fatalf("fresh sign-in after a failed take: %d %s", res.Code, res.Body.String())
 	}
 }
 

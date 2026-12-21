@@ -150,3 +150,79 @@ func TestPostgresWriteBusyClassifiesLockTimeout(t *testing.T) {
 		t.Fatal("deadline not retryable")
 	}
 }
+
+// The pending sign-in cap is install-wide: two replicas together admit no more than
+// LoginStateMax live rows, expired rows do not count, and a spent row frees its place.
+func TestPostgresPendingLoginInstallCap(t *testing.T) {
+	a, b := sharedReplicas(t)
+	ctx := t.Context()
+	fill := func(live int) {
+		t.Helper()
+		if _, err := a.ExecContext(ctx, `DELETE FROM replica_logins`); err != nil {
+			t.Fatal(err)
+		}
+		// 500 expired rows the sweep has not reached yet, then live ones up to live.
+		if _, err := a.ExecContext(ctx, `INSERT INTO replica_logins(state_hash,payload,expires_at) SELECT 'expired-'||n,X'00',floor(extract(epoch FROM clock_timestamp()))::bigint-1 FROM generate_series(1,500) n`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ExecContext(ctx, `INSERT INTO replica_logins(state_hash,payload,expires_at) SELECT 'live-'||n,X'00',floor(extract(epoch FROM clock_timestamp()))::bigint+300 FROM generate_series(1,?) n`, live); err != nil {
+			t.Fatal(err)
+		}
+	}
+	liveRows := func() int {
+		t.Helper()
+		var n int
+		if err := a.QueryRowContext(ctx, `SELECT count(*) FROM replica_logins WHERE expires_at>extract(epoch FROM clock_timestamp())`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	fill(LoginStateMax - 10)
+	admitted := 0
+	for i := range 30 {
+		err := PutLogin(ctx, []*sql.DB{a, b}[i%2], fmt.Sprintf("seq-%d", i), []byte("x"), time.Minute)
+		switch {
+		case err == nil:
+			admitted++
+		case !errors.Is(err, ErrLoginStateFull):
+			t.Fatal(err)
+		}
+	}
+	if admitted != 10 || liveRows() != LoginStateMax {
+		t.Fatalf("two replicas admitted %d (live %d), want 10 up to %d", admitted, liveRows(), LoginStateMax)
+	}
+	if _, ok, err := TakeLogin(ctx, b, "seq-0"); err != nil || !ok {
+		t.Fatalf("take at capacity: ok=%v err=%v", ok, err)
+	}
+	if err := PutLogin(ctx, a, "after-take", []byte("x"), time.Minute); err != nil {
+		t.Fatalf("a spent sign-in did not free its place: %v", err)
+	}
+	if err := PutLogin(ctx, b, "over", []byte("x"), time.Minute); !errors.Is(err, ErrLoginStateFull) {
+		t.Fatalf("over the install cap: %v", err)
+	}
+
+	// Concurrent starts on both replicas: no refusal while there is room, and any overshoot is
+	// smaller than the number of inserts racing for the last places.
+	fill(LoginStateMax - 10)
+	const workers = 40
+	var ok atomic.Int32
+	var wg sync.WaitGroup
+	for i := range workers {
+		db := []*sql.DB{a, b}[i%2]
+		wg.Go(func() {
+			err := PutLogin(ctx, db, fmt.Sprintf("race-%d", i), []byte("x"), time.Minute)
+			if err == nil {
+				ok.Add(1)
+			} else if !errors.Is(err, ErrLoginStateFull) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if live := liveRows(); ok.Load() < 10 || live-LoginStateMax >= workers {
+		t.Fatalf("racing admissions: %d admitted, %d live (cap %d)", ok.Load(), live, LoginStateMax)
+	} else {
+		t.Logf("racing admissions: %d admitted, overshoot %d", ok.Load(), live-LoginStateMax)
+	}
+}

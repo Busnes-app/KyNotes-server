@@ -21,7 +21,8 @@ Starting sign-in has its own per-address bucket, `ratelimit.sso_start_per_minute
 a minute, IPv6 grouped by /64), sized so a whole office behind one NAT address can sign in
 together; KySignOn checks and throttles the credentials. Each start stores one pending login
 (5 minutes, 10 with a keyring). Per replica, one address may hold at most twice that rate
-pending (then 429) and the replica at most 20,000 (then 503 with `Retry-After`); a pending
+pending (then 429). At most 20,000 sign-ins are pending at once, per replica and, with several
+replicas sharing PostgreSQL, across all of them together (then 503 with `Retry-After`); a pending
 sign-in is never evicted, so a flood cannot push out other people's sign-ins.
 
 Register the back-channel URI in KySignOn's client settings. KySignOn advertises

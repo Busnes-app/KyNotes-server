@@ -426,8 +426,12 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		transaction, ok, err := transactions.take(state)
 		if err != nil {
-			// The cookie stays: if the delete did not commit, the same callback can be retried.
-			writeSignInBusy(w, r, "sso.pending_take", err)
+			// Terminal, not retryable: the one-use delete may have committed before the error, and
+			// this replica has already forgotten its copy, so a retry could only find no state.
+			// Clear the cookie and ask for a fresh sign-in.
+			clearCookie(w, ssoCookieName, true, !cfg.Server.DevInsecureCookies && isRequestSecure(r))
+			w.Header().Set("Cache-Control", "no-store")
+			writeLogged(w, r, http.StatusBadRequest, "invalid_state", "sign-in could not be completed; start sign-in again", "sso.pending_take", err)
 			return
 		}
 		clearCookie(w, ssoCookieName, true, !cfg.Server.DevInsecureCookies && isRequestSecure(r))
@@ -718,9 +722,11 @@ var (
 )
 
 // ssoPendingMax bounds the sign-ins one replica holds pending. A pending sign-in lives 5 minutes
-// (10 with a keyring), so 20,000 is 2,000 to 4,000 starts a minute per replica, far above a
-// Monday sign-in wave; an entry is small. Full refuses new starts and never evicts one in flight.
-const ssoPendingMax = 20000
+// (10 with a keyring), so 20,000 is 2,000 to 4,000 starts a minute, far above a Monday sign-in
+// wave; an entry is small. Full refuses new starts and never evicts one in flight. In shared mode
+// replica_logins applies the same number install-wide (storage.LoginStateMax), so adding replicas
+// does not multiply it.
+const ssoPendingMax = storage.LoginStateMax
 
 // ssoPendingPerClient bounds what one address (IPv6 /64) may hold pending on a replica: two
 // minutes of its start bucket (600 by default), room for a 200-person office behind one NAT
@@ -738,9 +744,13 @@ type pendingSSO struct {
 	expires time.Time
 }
 
-// ssoTransactions holds pending SSO sign-ins and counts them per address in memory.
-// ponytail: the per-address and total caps are per replica (a cell of n replicas holds up to
-// n times as many rows in replica_logins). Upgrade path: a shared, keyed per-address counter.
+// ssoTransactions holds pending SSO sign-ins and counts them per address in memory. In shared
+// mode the total is also capped install-wide by PutLogin, and each address's starts are limited
+// install-wide by the shared sso_start_per_minute bucket (replica_rates), which bounds what one
+// address can hold across replicas to about that rate times the 10-minute lifetime.
+// ponytail: the per-address pending cap itself is per replica (an address spread over n replicas
+// may hold n times perClient, within its shared start rate). Upgrade path: a shared, keyed
+// per-address counter; replica_logins deliberately stores no address or hash of one.
 type ssoTransactions struct {
 	db        *sql.DB
 	mu        sync.Mutex
@@ -756,7 +766,8 @@ func newSSOTransactions(db *sql.DB, cfg config.Config) *ssoTransactions {
 }
 
 // add admits one pending sign-in, or refuses it: errSSOAddressBusy when client's address holds
-// perClient, errSSOPendingFull when the replica holds ssoPendingMax. It never evicts another.
+// perClient, errSSOPendingFull when the replica holds ssoPendingMax or, in shared mode, the install
+// holds storage.LoginStateMax live ones. It never evicts another.
 func (s *ssoTransactions) add(state, client string, tx ssoTransaction) error {
 	shared, err := storage.SharedMode(s.db)
 	if err != nil {
@@ -794,6 +805,9 @@ func (s *ssoTransactions) add(state, client string, tx ssoTransaction) error {
 		ctx, cancel := context.WithTimeout(context.Background(), ssoStateTimeout)
 		defer cancel()
 		err = storage.PutLogin(ctx, s.db, state, payload, time.Until(tx.Expires))
+		if errors.Is(err, storage.ErrLoginStateFull) {
+			err = errSSOPendingFull
+		}
 	}
 	if err != nil {
 		s.mu.Lock()
@@ -829,8 +843,8 @@ func (s *ssoTransactions) dropLocked(state string) (pendingSSO, bool) {
 	return p, true
 }
 
-// writeSignInBusy answers a sign-in write that could not finish (pending-state store or take,
-// or an org write that hit lock_timeout behind an install-wide writer): retryable, never a 500.
+// writeSignInBusy answers a sign-in write that could not finish (the pending-state store, or an
+// org write on the callback that hit lock_timeout behind an install-wide writer): retryable, never a 500.
 func writeSignInBusy(w http.ResponseWriter, r *http.Request, event string, err error) {
 	w.Header().Set("Retry-After", "1")
 	w.Header().Set("Cache-Control", "no-store")
