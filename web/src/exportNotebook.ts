@@ -1,6 +1,6 @@
 import type { PartialBlock } from "@blocknote/core";
 import type { Note } from "./api";
-import { CANVAS_FORMAT, pageBlocks } from "./document";
+import { CANVAS_FORMAT, isStructuredNoteBody, pageBlocks } from "./document";
 import { displayLevels, groupParents, groupPath, sectionGroup } from "./outline";
 import { compareOrdered, pagesInSection, QUICK_NOTES, sortedSections, type Group, type Section } from "./pages";
 import type { ZipEntry } from "./zip";
@@ -175,7 +175,9 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
       let converted = true;
       let text: string;
       try {
-        text = pageMarkdown(pageBlocks(page.body), input.toMarkdown, attachmentPaths, path).trim();
+        // A legacy plain-text body is already Markdown: kept as written, never re-serialised (which escapes it)
+        // or trimmed. Only line endings change, and HTML stays visible text as it always was.
+        text = page.body && !isStructuredNoteBody(page.body) ? legacyMarkdown(page.body) : pageMarkdown(pageBlocks(page.body), input.toMarkdown, attachmentPaths, path).trim();
       } catch {
         converted = false;
         unreadable += 1;
@@ -210,6 +212,17 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
   entries.unshift({ path: join(root, "manifest.json"), data: encoder.encode(`${JSON.stringify(manifest, null, 2)}\n`) });
   return { entries, pages: manifestPages.length, unreadable };
 }
+
+/** A legacy body as Markdown: LF line ends, and every `<` that could open an HTML tag, comment or
+ * declaration escaped, inside code too (no second Markdown parser to fool), so it shows as text.
+ * An odd run of backslashes before it already escapes it; an even run (zero too) gets one more. */
+export const legacyMarkdown = (body: string): string =>
+  // Count the run back from each candidate `<` instead of matching it, so a long run with no tag stays linear.
+  body.replace(/\r\n?/g, "\n").replace(/<(?=[A-Za-z/!?])/g, (tag: string, at: number, all: string) => {
+    let start = at;
+    while (start > 0 && all[start - 1] === "\\") start--;
+    return (at - start) % 2 ? tag : "\\<";
+  });
 
 /** BlockNote's own Markdown serializer, loaded only when an export runs. Needs a DOM, not a mounted editor. */
 export async function blockNoteMarkdown(): Promise<(blocks: PartialBlock[]) => string> {

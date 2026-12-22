@@ -137,3 +137,57 @@ describe("notebook export of a malformed page", () => {
     expect(JSON.parse(files.get("My Notebook/manifest.json")!).unreadable).toBe(2);
   });
 });
+
+describe("notebook export of a legacy Markdown page", () => {
+  // Escapes like BlockNote 0.58's serializer does for paragraph text.
+  const escaping = (blocks: PartialBlock[]) => blocks.map((block) => JSON.stringify(block.content ?? "")).join("\n").replace(/[\\`*_#[\]()-]/g, "\\$&").replace(/\\n/g, "<br>");
+  // Leading spaces and trailing blank lines are part of the text and survive.
+  const LEGACY = ["   indented first line", "# Legacy heading", "", "Some *italic*, **bold** and snake_case_words with [a link](https://example.com/a_b).", "", "- First item", "- Second item", "", "a < b, <3 and x<5 stay as written.", "", "```js", "const x = 1;", "```", "", "  ", ""].join("\r\n");
+  const exported = async (body: string) => {
+    const base = input({ toMarkdown: escaping });
+    const legacy = page("6", "Legacy", body, { section: SEC_A, order: "a2" });
+    const result = await buildNotebookExport({ ...base, notes: [...base.notes, legacy] });
+    expect(result.entries.some((entry) => entry.path.endsWith("003 Legacy.json"))).toBe(false);
+    return decode(result.entries.find((entry) => entry.path.endsWith("003 Legacy.md"))!.data);
+  };
+
+  it("exports a legacy plain-text body as written, with LF line ends", async () => {
+    const markdown = await exported(LEGACY);
+    expect(markdown).toBe(`# Legacy\n\n${LEGACY.replace(/\r\n/g, "\n")}\n`);
+    expect(markdown).toContain("\n\n   indented first line\n");
+    expect(markdown.endsWith("```\n\n  \n\n")).toBe(true);
+    expect(markdown).not.toMatch(/\\|<br>|\r/);
+  });
+
+  it("keeps HTML in a legacy body visible as text, as the serializer always did", async () => {
+    const markdown = await exported(["Before", "<script>alert(1)</script>", "", "[click me](javascript:alert(1))", "", "<img src=x onerror=alert(2)>", "<!-- note --> <!DOCTYPE html> <?xml?>", "```html", "<b>in code</b>", "```", "After"].join("\n"));
+    expect(markdown).toBe([
+      "# Legacy", "", "Before", "\\<script>alert(1)\\</script>", "", "[click me](javascript:alert(1))", "",
+      "\\<img src=x onerror=alert(2)>", "\\<!-- note --> \\<!DOCTYPE html> \\<?xml?>", "```html", "\\<b>in code\\</b>", "```", "After", "",
+    ].join("\n"));
+  });
+
+  it("never lets a backslash already in the note cancel the escape", async () => {
+    // A tag is live in Markdown only after an even run of backslashes (zero too); the result's run is odd.
+    for (const [slashes, want] of [[0, 1], [1, 1], [2, 3], [3, 3]]) {
+      const markdown = await exported(`${"\\".repeat(slashes)}<script>alert(1)</script>`);
+      const run = /\\*$/.exec(markdown.slice(0, markdown.indexOf("<script>")))![0].length;
+      expect([slashes, run]).toEqual([slashes, want]);
+      expect(run % 2).toBe(1);
+      expect(markdown).toContain("\\</script>");
+    }
+  });
+
+  it("exports a very long run of backslashes with no tag unchanged", async () => {
+    // A million: a pattern that rescans the run from every backslash would not finish in the test's time.
+    const body = `${"\\".repeat(1_000_000)} < x`;
+    expect(await exported(body)).toBe(`# Legacy\n\n${body}\n`);
+  });
+
+  it("still serialises blocks and canvas pages", async () => {
+    const result = await buildNotebookExport(input());
+    const files = new Map(result.entries.map((entry) => [entry.path, decode(entry.data)]));
+    expect(files.get("My Notebook/Ideas/002 Second.md")).toContain(`# Second\n\n${JSON.stringify(text("two"))}\n\n## Attachments\n`);
+    expect(files.get("My Notebook/Work/Plans/001 Board.md")).toContain(JSON.stringify(text("on canvas")));
+  });
+});
