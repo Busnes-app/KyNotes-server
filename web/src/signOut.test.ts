@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearDeviceKey, clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, noMarkExpiry, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -115,46 +115,35 @@ describe("a sign-out the server has not confirmed", () => {
     expect(written).toEqual([]);
     jar.set("__Host-kynotes_sign_out_usr_0123456789abcdefghjkmnpqrs", "1");
     jar.set("__Host-kynotes_sign_out", markA);
-    jar.set("__Host-kynotes_sign_out_none", "soon");
     expect(signOutsPending()).toEqual([]);
   });
 
-  it("keeps a sign-out whose page had no mark under one fixed name, with the session's hard expiry", () => {
+  it("keeps a sign-out whose page had no mark under one fixed name", () => {
     browser("https:");
     markSignOutPending("", hard, now); // an older server gave no mark
-    const seconds = Date.parse(hard) / 1000;
-    expect(written).toEqual([`__Host-kynotes_sign_out_none=${seconds}; Path=/; Max-Age=43200; SameSite=Strict; Secure`]);
+    expect(written).toEqual(["__Host-kynotes_sign_out_none=1; Path=/; Max-Age=43200; SameSite=Strict; Secure"]);
     expect(signOutsPending()).toEqual([NO_MARK]);
-    expect(noMarkExpiry()).toBe(seconds);
     markSignOutPending(markA, hard, now);
     clearSignOutPending(markA); // another sign-out's end leaves it
     expect(signOutsPending()).toEqual([NO_MARK]);
     clearSignOutPending("");
     expect(signOutsPending()).toEqual([]);
-    expect(noMarkExpiry()).toBeUndefined();
     markSignOutPending("", hard, now);
     clearSignOutPending(); // a deliberate sign-in
     expect(signOutsPending()).toEqual([]);
   });
 
-  it("tells a session that had no mark by its hard expiry, marked by now or not", () => {
-    const seconds = Date.parse(hard) / 1000;
-    const step = (answer: Parameters<typeof pendingSignOutStep>[1], flags = [NO_MARK]) => pendingSignOutStep(flags, answer, seconds);
-    const later = "2026-12-22T22:00:01Z";
-    expect(step({ user: { id: me }, hardExpiresAt: hard })).toBe("finish"); // still an older server
-    expect(step({ user: { id: me }, sessionMark: markA, hardExpiresAt: hard })).toBe("finish"); // a newer one names the same session
-    // Another session, by the same person or someone else, is a later sign-in: never closed or ended.
-    expect(step({ user: { id: me }, sessionMark: markA, hardExpiresAt: later })).toBe("open");
-    expect(step({ user: { id: other }, sessionMark: markB, hardExpiresAt: later })).toBe("open");
-    expect(step({ user: { id: me }, hardExpiresAt: later })).toBe("open");
-    // Can't tell: closed. A 401 confirms the sign-out.
-    expect(step({ user: { id: me }, sessionMark: markA })).toBe("closed");
-    expect(step({ user: { id: me } })).toBe("closed");
-    expect(step("no-answer")).toBe("closed");
-    expect(step("signed-out")).toBe("signed-out");
-    // Beside a marked sign-out, an answer without a mark still can't rule that one out.
-    expect(step({ user: { id: me }, hardExpiresAt: later }, [NO_MARK, markA])).toBe("closed");
-    expect(step({ user: { id: me }, sessionMark: markA, hardExpiresAt: later }, [NO_MARK, markA])).toBe("finish");
+  it("only keeps the notes closed for a sign-out without a mark: it ends and opens no session by itself", () => {
+    for (const user of [{ id: me }, { id: other }]) {
+      expect(pendingSignOutStep([NO_MARK], { user })).toBe("closed");
+      expect(pendingSignOutStep([NO_MARK], { user, sessionMark: markA })).toBe("closed");
+    }
+    expect(pendingSignOutStep([NO_MARK], "no-answer")).toBe("closed");
+    expect(pendingSignOutStep([NO_MARK], "signed-out")).toBe("signed-out");
+    // Beside a marked sign-out: that one still finishes its own session, and any other stays closed.
+    expect(pendingSignOutStep([NO_MARK, markA], { user: { id: me }, sessionMark: markA })).toBe("finish");
+    expect(pendingSignOutStep([NO_MARK, markA], { user: { id: me }, sessionMark: markB })).toBe("closed");
+    expect(pendingSignOutStep([NO_MARK, markA], { user: { id: me } })).toBe("closed");
   });
 
   it("finishes only a session a flag was set for, by the server's mark, never by the account", () => {

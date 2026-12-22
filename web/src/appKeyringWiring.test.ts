@@ -33,15 +33,15 @@ describe("hosted keyring wiring", () => {
     // Only the server's answer clears the flag, and only this sign-out's (a later sign-out's stays). A confirmation
     // loads a fresh page after the key wipe (leaveSignedOut), which checks the session before it says "You signed
     // out"; another sign-in the server kept reloads as that account; a failure says so. The push clean-up is capped.
-    expect(finish).toContain("const finishSignOut = (mark: string, wipe = forgetKeyring()) => {");
-    expect(finish).toContain("void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark)).then((ended) => {\n      clearSignOutPending(mark);\n      // The browser now holds another sign-in, which the server kept: show that account, never \"You signed out\".\n      if (ended === \"changed\") return recheck();\n      return leaveSignedOut(wipe, (url) => location.replace(url));\n    }, () => setEnding(\"failed\"));");
+    expect(finish).toContain("const finishSignOut = (mark: string, wipe = forgetKeyring(), flag = mark) => {");
+    expect(finish).toContain("void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark)).then((ended) => {\n      clearSignOutPending(mark);\n      // The browser now holds another sign-in, which the server kept: show that account, never \"You signed out\".\n      if (ended === \"changed\") return recheck();\n      clearSignOutPending(flag);\n      return leaveSignedOut(wipe, (url) => location.replace(url));\n    }, () => setEnding(\"failed\"));");
     expect(finish).not.toContain("setSignedOut(true)");
     expect(finish).toContain("const recheck = () => {\n    setEnding(null);\n    setSignedOut(false);\n    setChecking(true);\n    location.reload();\n  };");
     // A reload while it is pending finishes it, but only for the session it was set for (pendingSignOutStep, by the
     // server's mark, never the account): a later sign-in drops the flag and opens. A strange 200 or no answer keeps
     // the notes closed; Try again checks the session again before ending anything.
     const start = main.slice(main.indexOf("applyStoredTheme();"), main.indexOf("}, [attempt]);"));
-    expect(start).toContain("openSession()\n      .then(async (res) => {\n        early.current?.close();\n        if (pending.length) {\n          const step = pendingSignOutStep(pending, res, noMarkExpiry());\n          if (step === \"closed\") return void setEnding(\"failed\");\n          const finishing = step === \"finish\" ? (res.sessionMark ?? \"\") : null;\n          // A session that had no mark when its sign-out began waits under the one it has now.\n          if (finishing) markSignOutPending(finishing, res.hardExpiresAt);\n          // Every other flag names a session this browser no longer holds.\n          for (const mark of pending) if (finishing === null || mark !== (finishing || NO_MARK)) clearSignOutPending(mark);\n          if (finishing !== null) return void finishSignOut(finishing);\n          setEnding(null);\n        }\n        if (!res.user?.username) return;");
+    expect(start).toContain("openSession()\n      .then(async (res) => {\n        early.current?.close();\n        if (pending.length) {\n          const step = pendingSignOutStep(pending, res);\n          if (step === \"closed\") return void setEnding(\"failed\");\n          const finishing = step === \"finish\" ? (res.sessionMark as string) : \"\";\n          // Every other flag names a session this browser no longer holds.\n          for (const mark of pending) if (mark !== finishing) clearSignOutPending(mark);\n          if (finishing) return void finishSignOut(finishing);\n          setEnding(null);\n        }\n        if (!res.user?.username) return;");
     // The fresh page a sign-out loaded listens before its session check and says "You signed out" only on a 401;
     // a session it finds opens. Its address (anyone can send it) wipes nothing: only a 401 does, which also
     // finishes a wipe the sign-out's page left running, and a sign-in found meanwhile keeps its key.
@@ -50,10 +50,10 @@ describe("hosted keyring wiring", () => {
     expect(main).toContain("const signedOutPage = new URLSearchParams(location.search).has(SIGNED_OUT_PARAM);");
     expect((start.match(/forgetKeyring\(\)/g) ?? []).length).toBe(1);
     expect(start).toContain("if (pending.length || signedOutPage) setSignedOut(true);\n          // Also what finishes a sign-out's wipe that its page left running. On the page a sign-out\n          // loaded, a wipe that fails again is said: the key is still in this browser.\n          if (!pending.length && !signedOutPage) return void forgetKeyring();\n          return void removed(wipeKeyring).then((ok) => {\n            if (!ok) keepKey({ kind: \"hosted\" });\n            else if (keyKept()?.kind === \"hosted\") keepKey(null);\n          });");
-    // Only the start-up check names the page's session (a later read only fills in a missing mark, api.test.ts).
+    // Only the start-up check names the page's session (a later read never does, api.test.ts).
     expect((main.match(/openSession\b/g) ?? []).length).toBe(2); // the import and the start-up check
     expect(start).toContain("if (pending.length) return void setEnding(\"failed\");\n        // Any other failure");
-    expect(main).toContain("const retrySignOut = () => {\n    if (!signOutsPending().length) return finishSignOut(pageSessionMark());\n    setChecking(true);\n    setAttempt((n) => n + 1);\n  };");
+    expect(main).toContain("const retrySignOut = () => {\n    if (!signOutsPending().length) return finishSignOut(pageSessionMark());\n    if (signOutsPending().includes(NO_MARK)) return finishSignOut(pageSessionMark(), undefined, \"\");\n    setChecking(true);\n    setAttempt((n) => n + 1);\n  };");
     expect(main).toContain("<SignOutUnfinished pending={ending === \"pending\"} onRetry={retrySignOut} />");
     expect(main.indexOf("if (ending) return <SignOutUnfinished")).toBeLessThan(main.indexOf("if (auth?.passwordChangeRequired)"));
     // Every sign-out path goes through it; a deliberate sign-in clears the mark.
@@ -77,7 +77,7 @@ describe("hosted keyring wiring", () => {
     // It takes over from the fresh page's early listener, which would also hear the page's own next sign-in.
     expect(after).toContain("if (!afterSignOut) return;\n    // Taken over from the fresh page's early listener, which would also hear this page's own sign-in.\n    early.current?.close();\n    early.current = null;");
     expect(after).toContain("if (channel) channel.onmessage = (event) => { if (event.data) location.reload(); };");
-    expect(after).toContain("if (pendingSignOutStep(signOutsPending(), res, noMarkExpiry()) === \"open\") location.reload();");
+    expect(after).toContain("if (pendingSignOutStep(signOutsPending(), res) === \"open\") location.reload();");
     expect(after).toContain("document.addEventListener(\"visibilitychange\", onVisible);");
   });
   it("answers a start-up session check that got no answer with Try again, never the sign-in page", () => {

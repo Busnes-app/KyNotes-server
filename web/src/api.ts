@@ -33,18 +33,41 @@ export const KEY_SCHEME = "shared-v2";
 export const HEADER_SESSION_MARK = "X-Kynotes-Session";
 /**
  * The session this page opened: set by the start-up session check, a sign-in and setup, and never
- * cleared by a sign-out, so a page left open can't act under a later sign-in. A later read changes
- * it only while it has no mark (an older server answered during a rolling update): the first read
- * that names this page's own account and a mark gives it one. "" (no header) before any.
+ * cleared by a sign-out, so a page left open can't act under a later sign-in. A later read never
+ * changes it. "" (no header) before any, and when an older server answered during a rolling update:
+ * such a page remembers its user instead (checkPageSession).
  */
-let pageSession = { mark: "", hardExpiresAt: "", user: "" };
+let pageSession = { mark: "", hardExpiresAt: "", user: "", replaced: false };
 export const pageSessionMark = () => pageSession.mark;
 export const pageSessionHardExpiry = () => pageSession.hardExpiresAt;
 function belongsTo<T extends { sessionMark?: unknown; hardExpiresAt?: unknown; user?: { id?: unknown } }>(res: T): T {
   const text = (value: unknown) => (typeof value === "string" ? value : "");
-  pageSession = { mark: text(res.sessionMark), hardExpiresAt: text(res.hardExpiresAt), user: text(res.user?.id) };
+  pageSession = { mark: text(res.sessionMark), hardExpiresAt: text(res.hardExpiresAt), user: text(res.user?.id), replaced: false };
   return res;
 }
+/** The page is signing out: its last requests are for the session it ends, and never reload it. */
+export const leavePageSession = () => { pageSession.user = ""; };
+const otherSignIn = () => new APIRequestError("this page belongs to another sign-in", { error: { code: "session_changed" } }, 409);
+/**
+ * A page without a mark reads its session before every write, since the server can't refuse one that
+ * names no session: once another account signed in, or the session has a mark, nothing more is
+ * written and the page reloads as the session it finds. An answer without a user can't tell: refused too.
+ */
+export async function checkPageSession(): Promise<void> {
+  const page = pageSession;
+  if (page.mark || !page.user) return;
+  if (!page.replaced) {
+    const now = await session();
+    if (page !== pageSession || !page.user || (now.user?.id === page.user && !now.sessionMark)) return;
+    if (now.user && !page.replaced) {
+      page.replaced = true;
+      location.reload();
+    }
+  }
+  throw otherSignIn();
+}
+/** Writes that open or end a session rather than act under the page's own. */
+const SESSION_CHANGES = new Set(["/api/v1/setup", "/api/v1/auth/login-params", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/sign-in-route", "/api/v1/auth/oidc/login"]);
 
 export function csrfToken(): string {
   return document.cookie.split("; ").find((v) => v.startsWith("csrf_token="))?.slice(11) ?? "";
@@ -70,6 +93,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   headers.set("Accept", "application/json");
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    if (!SESSION_CHANGES.has(path)) await checkPageSession();
     headers.set("X-CSRF-Token", csrfToken());
     headers.set("X-Kynotes-Key-Scheme", KEY_SCHEME);
     if (pageSession.mark && !headers.has(HEADER_SESSION_MARK)) headers.set(HEADER_SESSION_MARK, pageSession.mark);
@@ -141,10 +165,7 @@ export type ExemptNetworks = { networks: string; environment: string; exempted: 
 export const adminExemptNetworks = () => request<ExemptNetworks>("/api/v1/admin/rate-limit-networks");
 export const saveAdminExemptNetworks = (networks: string) => request<ExemptNetworks>("/api/v1/admin/rate-limit-networks", { method: "PUT", body: JSON.stringify({ networks }) });
 
-export const session = () => request<Session>("/api/v1/auth/session").then((res) => {
-  if (!pageSession.mark && pageSession.user && res.user?.id === pageSession.user && typeof res.sessionMark === "string" && res.sessionMark) belongsTo(res);
-  return res;
-});
+export const session = () => request<Session>("/api/v1/auth/session");
 /** The start-up session check: the session it finds is the one this page belongs to from then on. */
 export const openSession = () => session().then(belongsTo);
 export type SuiteApp = { id: string; name: string; url: string };
@@ -181,7 +202,7 @@ export async function endServerSession(mark: string): Promise<"done" | "changed"
       throw error;
     }
     // Without a mark of its own (an older server's page) it can't tell another sign-in from its own
-    // session, now named by a newer server: not ended, and the start-up check decides (signOut.ts NO_MARK).
+    // session, now named by a newer server: not ended, and the notes stay closed (signOut.ts NO_MARK).
     if (mark && now.user && now.sessionMark && now.sessionMark !== mark) return "changed";
     throw new Error("the server refused the sign-out, but the session still works");
   };
@@ -251,12 +272,13 @@ export const putMyIdentity = (input: IdentityUpload) => request<{ deviceId: stri
  * proof, or the 60 s allowance spent) must never open the KySignOn confirmation behind the user's back.
  */
 export async function putKeyringIdentity(body: { publicKey: string; wrapAlg: string; wrappedPrivateKey: string }): Promise<{ deviceId: string; orgId?: string } | "refused" | "exists"> {
+  await checkPageSession();
   const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json", "X-CSRF-Token": csrfToken(), "X-Kynotes-Key-Scheme": KEY_SCHEME };
   if (pageSession.mark) headers[HEADER_SESSION_MARK] = pageSession.mark;
   const res = await fetch("/api/v1/me/identity", { method: "PUT", credentials: "include", body: JSON.stringify(body), headers });
   if (res.status === 403) return "refused";
   // Another sign-in's 409 is not this account's identity existing: the write was refused, nothing changed.
-  if (res.status === 409 && (await res.clone().json().catch(() => null))?.error?.code === "session_changed") throw new APIRequestError("this page belongs to another sign-in", { error: { code: "session_changed" } }, 409);
+  if (res.status === 409 && (await res.clone().json().catch(() => null))?.error?.code === "session_changed") throw otherSignIn();
   if (res.status === 409) return "exists";
   if (!res.ok) throw new APIRequestError(`Request failed (${res.status})`, {}, res.status);
   return res.json();

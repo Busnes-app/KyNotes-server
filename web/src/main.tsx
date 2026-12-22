@@ -33,6 +33,8 @@ import {
   loginParams,
   upgradeLoginIterations,
   endServerSession,
+  checkPageSession,
+  leavePageSession,
   openSession,
   pageSessionHardExpiry,
   pageSessionMark,
@@ -87,7 +89,7 @@ import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
 import { names, profile } from "./brand";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, noMarkExpiry, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -401,12 +403,15 @@ function App() {
   // A browser's push subscription belongs to the signed-in account: it ends with the session, but a slow
   // clean-up never holds the sign-out open longer than PUSH_CLEANUP_MS. mark: the session being ended.
   // Ended, the page is replaced by a fresh one that checks the session before saying "You signed out".
-  const finishSignOut = (mark: string, wipe = forgetKeyring()) => {
+  // flag: the waiting sign-out this one settles, when that is not the session's own mark (NO_MARK).
+  const finishSignOut = (mark: string, wipe = forgetKeyring(), flag = mark) => {
+    leavePageSession();
     setEnding("pending");
     void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark)).then((ended) => {
       clearSignOutPending(mark);
       // The browser now holds another sign-in, which the server kept: show that account, never "You signed out".
       if (ended === "changed") return recheck();
+      clearSignOutPending(flag);
       return leaveSignedOut(wipe, (url) => location.replace(url));
     }, () => setEnding("failed"));
   };
@@ -437,14 +442,12 @@ function App() {
       .then(async (res) => {
         early.current?.close();
         if (pending.length) {
-          const step = pendingSignOutStep(pending, res, noMarkExpiry());
+          const step = pendingSignOutStep(pending, res);
           if (step === "closed") return void setEnding("failed");
-          const finishing = step === "finish" ? (res.sessionMark ?? "") : null;
-          // A session that had no mark when its sign-out began waits under the one it has now.
-          if (finishing) markSignOutPending(finishing, res.hardExpiresAt);
+          const finishing = step === "finish" ? (res.sessionMark as string) : "";
           // Every other flag names a session this browser no longer holds.
-          for (const mark of pending) if (finishing === null || mark !== (finishing || NO_MARK)) clearSignOutPending(mark);
-          if (finishing !== null) return void finishSignOut(finishing);
+          for (const mark of pending) if (mark !== finishing) clearSignOutPending(mark);
+          if (finishing) return void finishSignOut(finishing);
           setEnding(null);
         }
         if (!res.user?.username) return;
@@ -511,11 +514,12 @@ function App() {
     return () => { account.current = null; channel.close(); };
   }, [signedIn]);
   // A page that opened without a mark (an older server answered its start-up check during a rolling
-  // update) reads its session again when it comes back into view and every minute, until a read of its
-  // own account names one (api.ts session); its writes carry it from then on.
+  // update) can't tell by its writes that another account signed in, so it reads its session before each
+  // write (api.ts checkPageSession), when it comes back into view and every minute, and reloads once
+  // that is another account's or has a mark.
   useEffect(() => {
     if (!signedIn || pageSessionMark()) return;
-    const check = () => { if (!pageSessionMark()) void session().catch(() => undefined); };
+    const check = () => void checkPageSession().catch(() => undefined);
     const onVisible = () => { if (document.visibilityState === "visible") check(); };
     const timer = setInterval(check, 60_000);
     document.addEventListener("visibilitychange", onVisible);
@@ -534,17 +538,19 @@ function App() {
     if (channel) channel.onmessage = (event) => { if (event.data) location.reload(); };
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
-      void session().then((res) => { if (pendingSignOutStep(signOutsPending(), res, noMarkExpiry()) === "open") location.reload(); }, () => undefined);
+      void session().then((res) => { if (pendingSignOutStep(signOutsPending(), res) === "open") location.reload(); }, () => undefined);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => { channel?.close(); document.removeEventListener("visibilitychange", onVisible); };
   }, [afterSignOut]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
-  // While the flag is set, Try again checks which session this is first; without it (a browser that
-  // keeps no cookie) this page's session is the one.
+  // While a flag is set, Try again checks which session this is first; without one (a browser that
+  // keeps no cookie) this page's session is the one. A sign-out without a mark names none: this click
+  // signs out the session the page last found.
   const retrySignOut = () => {
     if (!signOutsPending().length) return finishSignOut(pageSessionMark());
+    if (signOutsPending().includes(NO_MARK)) return finishSignOut(pageSessionMark(), undefined, "");
     setChecking(true);
     setAttempt((n) => n + 1);
   };
