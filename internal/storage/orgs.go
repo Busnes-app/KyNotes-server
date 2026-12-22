@@ -196,8 +196,8 @@ func orgPending(col, admits string) string {
 // the one row, and a failed or cut-short read leaves it, so it ages only by the database's clock.
 const OrgFeedReadKey = "org_feed_read_at"
 
-// OrgFeedMaxAge is how long customer orgs serve on the last complete feed read.
-// ponytail: one constant for every org, as KyMessages has; the owner decides the final value.
+// OrgFeedMaxAge is how long customer orgs serve on the last complete feed read: 24 hours in every
+// suite app (owner decision, 2026-12-22).
 const OrgFeedMaxAge = 24 * time.Hour
 
 // OrgFeedCurrent is SQL true while the last complete feed read is at most OrgFeedMaxAge old by
