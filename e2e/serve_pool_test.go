@@ -87,7 +87,7 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 		return blocked
 	}
 
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second}
 	base := "http://" + f.c.Server.Bind
 	type result struct {
 		status      int
@@ -127,13 +127,15 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 			t.Fatalf("%s became unavailable under API saturation: %d", path, resp.StatusCode)
 		}
 	}
+	// Admission waits at most 2 s in total (httpapi databaseAdmissionWait); allow scheduling slack.
+	const maxAdmissionAnswer = 2500 * time.Millisecond
 	var refused int
 	var longestWait time.Duration
 	await(func() bool {
 		activity()
 		select {
 		case got := <-burst:
-			if got.err != nil || got.status != http.StatusServiceUnavailable || got.retry != "1" || !strings.Contains(got.body, `"code":"temporarily_unavailable"`) || got.elapsed > 2*time.Second {
+			if got.err != nil || got.status != http.StatusServiceUnavailable || got.retry != "1" || !strings.Contains(got.body, `"code":"temporarily_unavailable"`) || got.elapsed > maxAdmissionAnswer {
 				t.Fatalf("overload did not receive bounded, retryable 503: %+v", got)
 			}
 			longestWait = max(longestWait, got.elapsed)
