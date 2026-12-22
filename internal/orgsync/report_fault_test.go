@@ -161,3 +161,76 @@ func TestAReportLostWithItsProcessIsSentAgainAtOnceAfterARestart(t *testing.T) {
 		t.Fatal("and granted")
 	}
 }
+
+// Whether the last prepared report was answered is stored (org_pool.answered_seq), so a process
+// that dies between prepare and its answer leaves the org due although its grant is still valid
+// and its usage reads as reported. A new process sends it in its first round; the same process
+// after its retry minute. An answered report is never repeated by a restart.
+func TestAnUnansweredReportOutlivesItsProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// lose leaves org_a a valid grant and a change to report; undo makes its usage read as
+		// last answered again once the report is prepared.
+		lose func(t *testing.T, r *Reporter)
+		undo func(t *testing.T, r *Reporter)
+		want float64 // want_bytes of the report sent again
+	}{
+		{"usage back at the reported figure", func(t *testing.T, r *Reporter) { reserve(t, r, "ups_gone", 64) }, func(t *testing.T, r *Reporter) {
+			if _, err := r.DB.Exec(`DELETE FROM upload_sessions WHERE id='ups_gone'`); err != nil {
+				t.Fatal(err)
+			}
+		}, 2 << 30},
+		{"a stopped org's release", func(t *testing.T, r *Reporter) {
+			if _, err := r.DB.Exec(`UPDATE orgs SET status='suspended' WHERE id='org_a'`); err != nil {
+				t.Fatal(err)
+			}
+		}, func(*testing.T, *Reporter) {}, 0},
+	} {
+		for _, restart := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/restart=%v", tc.name, restart), func(t *testing.T) {
+				r := poolStore(t)
+				pool := &fakePool{answer: okAnswer}
+				r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+				now := time.Unix(1_800_000_000, 0)
+				r.now = func() time.Time { return now }
+				ctx := context.Background()
+				round := func(r *Reporter, want int, what string) {
+					t.Helper()
+					if err := r.Report(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if len(pool.requests) != want {
+						t.Fatalf("%s: %d requests, want %d", what, len(pool.requests), want)
+					}
+				}
+				round(r, 1, "first grant")
+				tc.lose(t, r)
+				now = now.Add(61 * time.Second)
+				if due, busy, err := r.prepare(ctx, []string{"org_a"}, 0); err != nil || len(due) != 1 || len(busy) != 0 {
+					t.Fatalf("prepared %v, busy %v, %v", due, busy, err)
+				}
+				tc.undo(t, r)
+				if until := now.Add(450 * time.Second); !grantedAfter(t, r, "org_a", until) {
+					t.Fatal("the grant should still be valid, and not yet up for renewal")
+				}
+				now = now.Add(time.Second) // and the process is gone, or its answer is
+				next := &Reporter{DB: r.DB, Dir: r.Dir, now: r.now}
+				if !restart {
+					next = r
+					round(r, 1, "inside the retry minute")
+					now = now.Add(time.Minute)
+				}
+				round(next, 2, "the unanswered report again")
+				if rep := pool.requests[1][0]; rep["org_id"] != "org_a" || rep["want_bytes"] != tc.want {
+					t.Fatalf("sent %v", rep)
+				}
+				if tc.want == 0 {
+					return
+				}
+				now = now.Add(time.Second)
+				reserve(t, r, "ups_new", 64) // growth that waits out the minute since the answered report
+				round(&Reporter{DB: r.DB, Dir: r.Dir, now: r.now}, 2, "an answered report after a restart")
+			})
+		}
+	}
+}

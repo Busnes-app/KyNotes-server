@@ -313,16 +313,21 @@
   still busy is logged `org_busy` (nothing written, stays due) or `grant_busy` (its answer is not
   installed; it keeps its reserved cap and reports again with a higher seq). Each transaction has one
   deadline over locks, statements and commit (`batchTxLimit` 1 s, or the org's wait); with a deadline,
-  `lock_timeout` and `statement_timeout` follow what is left of it. An answer that takes headroom away
-  (`takesAway`) is never dropped: kept in `Reporter.owed` (`revocation_busy`) and installed first each
-  round. A report attempted before this process started is due at once (`Reporter.since`). Verify
+  `lock_timeout` and `statement_timeout` follow what is left of it, and on PostgreSQL 17+ the server ends
+  the whole transaction, COMMIT included, 500 ms past it (`transaction_timeout`). An answer that takes
+  headroom away (`takesAway`) is never dropped: kept in `Reporter.owed` (`revocation_busy`) and installed
+  first each round. `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
+  whose `seq` differs has an unanswered report, takes none of `nextReportAfter`'s shortcuts and, when
+  attempted before this process started (`Reporter.since`), is due at once. Verify
   `TestReport*Busy*`, `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`,
   `TestBatchLockHold`, `TestReportLetsGoOfEveryKeyWhenTheTableIsHeld`, `TestReportEndsASlow*`,
   `TestAnAnswerThatTakesAGrantAwayIsInstalledAtTheNextRound`,
-  `TestAReportLostWithItsProcessIsSentAgainAtOnceAfterARestart`,
+  `TestAReportLostWithItsProcessIsSentAgainAtOnceAfterARestart`, `TestAnUnansweredReportOutlivesItsProcess`,
+  `TestTheServerEndsACommitPastItsDeadline`,
   `TestReportLeavesOutAnOrgWhoseChargeOverflows` (a charge past int64 is clamped per org in SQL and
   left out alone). `RunObjectMaintenance` deletes expired uploads and spent share links per org under
-  its key (`TestObjectMaintenanceDeletesSpentRowsUnderEachOrgsKey`). Keep the next upload/share expiry
+  its key, only trying it: a busy org is left for the next pass and a busy gate ends the deletes
+  (`TestObjectMaintenanceDeletesSpentRowsUnderEachOrgsKey`, `TestObjectMaintenanceWaitsOnceForALockedInstall`). Keep the next upload/share expiry
   in the schedule even without a write; the worker reconciles on startup and every ten minutes.
   The hint only selects work, never admits growth. Verify `TestOrgUsage*`, `TestPool*`, `TestReport*`,
   `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.

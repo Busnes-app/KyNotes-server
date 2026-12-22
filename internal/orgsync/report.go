@@ -46,8 +46,8 @@ type Reporter struct {
 	Log         *logging.Logger // optional; names an org left out of a round by its opaque ID only
 	now         func() time.Time
 	reconcileAt time.Time
-	// since is when this process first reported: a report attempted before it was never answered
-	// here, so its retry minute does not hold the org (prepareHeld).
+	// since is when this process first reported. An unanswered report (poolState.unanswered) from
+	// before it does not wait out its retry minute: its answer may have died with its process.
 	since time.Time
 	// owed holds answers that take headroom away but found their org's key busy (send); each
 	// round installs them first, until they are in.
@@ -253,6 +253,7 @@ func (r *Reporter) beginOrgs(ctx context.Context, orgs []string, wait time.Durat
 type poolState struct {
 	fresh                   bool // no org_pool row yet
 	serving                 bool
+	unanswered              bool // the last prepared report's answer was never installed
 	reported, ceiling, pool int64
 	expires, attempted      string
 	used                    int64 // OrgChargedBytesAt
@@ -267,7 +268,7 @@ func (r *Reporter) readPoolStates(ctx context.Context, tx *sql.Tx, orgs []string
 	for _, org := range orgs {
 		args = append(args, org)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT o.id, o.status='active' AND o.enabled=1, p.org_id IS NULL,
+	rows, err := tx.QueryContext(ctx, `SELECT o.id, o.status='active' AND o.enabled=1, p.org_id IS NULL, COALESCE(p.seq<>p.answered_seq,FALSE),
  COALESCE(p.reported_bytes,0), COALESCE(p.ceiling_bytes,0), COALESCE(p.pool_bytes,0), COALESCE(p.expires_at,''), COALESCE(p.attempted_at,''),
  COALESCE((SELECT MIN(expires_at) FROM upload_sessions WHERE org_id=o.id AND status='pending' AND expires_at>?1),''),
  COALESCE((SELECT MIN(expires_at) FROM sealed_share_links WHERE org_id=o.id AND revoked_at='' AND expires_at>?1),'')
@@ -280,7 +281,7 @@ func (r *Reporter) readPoolStates(ctx context.Context, tx *sql.Tx, orgs []string
 	for rows.Next() {
 		var org, upload, link string
 		var st poolState
-		if err := rows.Scan(&org, &st.serving, &st.fresh, &st.reported, &st.ceiling, &st.pool, &st.expires, &st.attempted, &upload, &link); err != nil {
+		if err := rows.Scan(&org, &st.serving, &st.fresh, &st.unanswered, &st.reported, &st.ceiling, &st.pool, &st.expires, &st.attempted, &upload, &link); err != nil {
 			return nil, err
 		}
 		for _, at := range []string{upload, link} {
@@ -374,12 +375,12 @@ func (r *Reporter) prepareHeld(ctx context.Context, tx *sql.Tx, orgs []string) (
 		}
 		until, _ := time.Parse(time.RFC3339Nano, st.expires)
 		tried, _ := time.Parse(time.RFC3339Nano, st.attempted)
-		if tried.Before(r.since) {
-			tried = time.Time{} // an earlier process's report, whose answer may have been lost with it
+		if st.unanswered && tried.Before(r.since) {
+			tried = time.Time{} // an earlier process's report: send it again now
 		}
 		var next int64
 		if !st.fresh {
-			next = nextReportAfter(st.serving, st.used, st.reported, st.ceiling, until, tried, now)
+			next = nextReportAfter(st.serving, st.unanswered, st.used, st.reported, st.ceiling, until, tried, now)
 		}
 		if next != 0 {
 			if pg {
@@ -469,14 +470,16 @@ func allocateSeqs(ctx context.Context, tx *sql.Tx, pg bool, n int) ([]int64, err
 	return seqs, nil
 }
 
-func nextReportAfter(serving bool, used, reported, ceiling int64, until, tried, now time.Time) int64 {
+// nextReportAfter is when an org reports next, 0 for now. An unanswered report keeps none of the
+// shortcuts below: the answer it lost may have changed or ended the grant.
+func nextReportAfter(serving, unanswered bool, used, reported, ceiling int64, until, tried, now time.Time) int64 {
 	retryAt, renewAt := tried.Add(time.Minute), until.Add(-450*time.Second)
 	halfSpent := ceiling > reported && used > reported && used-reported >= (ceiling-reported+1)/2
 	switch {
-	case !serving && used == reported && ceiling == 0:
+	case !unanswered && !serving && used == reported && ceiling == 0:
 		return math.MaxInt64
 	// Only usable headroom earns the unchanged-usage shortcut.
-	case serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
+	case !unanswered && serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
 		return max(retryAt.UnixMicro(), renewAt.UnixMicro())
 	// Retry failures and zero grants once per minute. A lower figure is reported immediately.
 	case used >= reported && now.Before(retryAt) && !halfSpent:
@@ -700,7 +703,7 @@ func (r *Reporter) installHeld(ctx context.Context, tx *sql.Tx, reports []storag
 		values[i] = "SELECT CAST(? AS TEXT) AS rorg,CAST(? AS BIGINT) AS rold,CAST(? AS BIGINT) AS rseq,CAST(? AS BIGINT) AS rused,CAST(? AS BIGINT) AS rceiling,CAST(? AS TEXT) AS rexpires,CAST(? AS BIGINT) AS rpool,CAST(? AS BIGINT) AS rorgused,CAST(? AS BIGINT) AS rover"
 		args = append(args, res.OrgID, reports[i].Seq, seq, used, ceiling, expiry, pool, orgUsed, res.OverSince)
 	}
-	rows, err := tx.QueryContext(ctx, `UPDATE org_pool SET seq=v.rseq,reported_bytes=v.rused,ceiling_bytes=v.rceiling,expires_at=v.rexpires,pool_bytes=v.rpool,org_used_bytes=v.rorgused,over_since=v.rover
+	rows, err := tx.QueryContext(ctx, `UPDATE org_pool SET seq=v.rseq,answered_seq=v.rseq,reported_bytes=v.rused,ceiling_bytes=v.rceiling,expires_at=v.rexpires,pool_bytes=v.rpool,org_used_bytes=v.rorgused,over_since=v.rover
  FROM (`+strings.Join(values, " UNION ALL ")+`) v WHERE org_id=v.rorg AND seq=v.rold RETURNING org_id`, args...)
 	if err != nil {
 		return err
@@ -740,7 +743,7 @@ func (r *Reporter) installHeld(ctx context.Context, tx *sql.Tx, reports []storag
 			continue // removed meanwhile: nothing left to schedule
 		}
 		rep := byOrg[org]
-		if next := nextReportAfter(st.serving, st.used, rep.charged, st.ceiling, untils[org], rep.attempted, now); next != 0 {
+		if next := nextReportAfter(st.serving, false, st.used, rep.charged, st.ceiling, untils[org], rep.attempted, now); next != 0 {
 			later = append(later, reportAfter{org, next, st.nextExpiry})
 		}
 	}

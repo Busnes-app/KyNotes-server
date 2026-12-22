@@ -72,13 +72,20 @@ func orgLockKeys(schemaKey int64, orgs []string) []int64 {
 	return slices.Compact(keys)
 }
 
+// txGrace is how far past a transaction's deadline the server ends it by itself
+// (transaction_timeout): the client's own deadline, which its caller relies on, comes first.
+const txGrace = 500 * time.Millisecond
+
 // setLockTimeout sets lock_timeout to wait for the rest of the transaction. When ctx has a
-// deadline, lock_timeout and statement_timeout are also at most what is left of it: a client
-// that gives up at the deadline closes its connection (pgx also sends a cancel, asynchronously),
-// and a server that missed both, which notices a closed connection only between statements,
-// still ends the running one and so releases the transaction's keys. statement_timeout counts
-// from each statement's start, so that is at most what was left at the start after it began,
-// not a full lock_timeout or the statement's own length.
+// deadline, the server keeps it too, for when the client's cancel (asynchronous) never arrives: a
+// backend notices a closed connection only between statements, and holds its keys until then.
+//   - lock_timeout and statement_timeout are at most what is left. statement_timeout counts from
+//     each statement's start, so several statements can outlast the deadline together.
+//   - On PostgreSQL 17 and later, transaction_timeout ends the whole transaction, COMMIT and its
+//     deferred triggers included, txGrace after the deadline: the session ends and every key goes.
+//
+// All are local to the transaction (set_config's is_local), so none reaches another client of a
+// pooler. A commit whose record is written is not undone by any of them.
 func (c *conn) setLockTimeout(ctx context.Context, wait time.Duration) error {
 	ms := func(d time.Duration) string { return fmt.Sprintf("%dms", max(d.Milliseconds(), 1)) }
 	query, args := "SELECT set_config('lock_timeout',$1,true)", []driver.NamedValue{{Ordinal: 1, Value: ms(wait)}}
@@ -86,6 +93,10 @@ func (c *conn) setLockTimeout(ctx context.Context, wait time.Duration) error {
 		left := time.Until(at)
 		query += ",set_config('statement_timeout',$2,true)"
 		args = []driver.NamedValue{{Ordinal: 1, Value: ms(min(wait, left))}, {Ordinal: 2, Value: ms(left)}}
+		if c.txTimeout {
+			query += ",set_config('transaction_timeout',$3,true)"
+			args = append(args, driver.NamedValue{Ordinal: 3, Value: ms(max(left, 0) + txGrace)})
+		}
 	}
 	_, err := c.inner.ExecContext(ctx, query, args)
 	return err
@@ -143,6 +154,11 @@ func (c *conn) tryLock(ctx context.Context, held *Held, orgs []string) error {
 		key := orgLockKeys(c.lockKey, []string{org})[0]
 		byKey[key] = append(byKey[key], org)
 	}
+	if at, ok := ctx.Deadline(); ok { // before the first lock: the server bounds the gate's wait too
+		if err := c.setLockTimeout(ctx, time.Until(at)); err != nil {
+			return err
+		}
+	}
 	if _, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared($1)", []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}}); err != nil {
 		return err
 	}
@@ -181,11 +197,11 @@ func (c *conn) tryLock(ctx context.Context, held *Held, orgs []string) error {
 }
 
 // Busy reports a write that gave up waiting rather than failed: PostgreSQL's lock_timeout
-// (55P03), a cancelled statement (57014) or the caller's deadline. Retrying shortly may succeed.
+// (55P03), a cancelled statement (57014), transaction_timeout (25P04) or the caller's deadline. Retrying shortly may succeed.
 func Busy(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014")
+	return errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014" || pgErr.Code == "25P04")
 }

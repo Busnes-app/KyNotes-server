@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -129,16 +130,30 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &conn{inner: inner.(*stdlib.Conn), readOnly: c.readOnly, lockKey: c.lockKey}, nil
+	std := inner.(*stdlib.Conn)
+	return &conn{inner: std, readOnly: c.readOnly, lockKey: c.lockKey, txTimeout: hasTxTimeout(std.Conn().PgConn().ParameterStatus("server_version"))}, nil
+}
+
+// hasTxTimeout reports a server with transaction_timeout: PostgreSQL 17 or later. version is what
+// the server sends as a connection starts ("18.1 (Debian ...)", "17beta1"), so it costs no query;
+// one that cannot be read counts as older.
+func hasTxTimeout(version string) bool {
+	end := strings.IndexFunc(version, func(r rune) bool { return r < '0' || r > '9' })
+	if end < 0 {
+		end = len(version)
+	}
+	major, err := strconv.Atoi(version[:end])
+	return err == nil && major >= 17
 }
 
 func (c *connector) Driver() driver.Driver { return Driver{} }
 
 type conn struct {
-	inner    *stdlib.Conn
-	readOnly bool
-	lockKey  int64
-	inTx     bool
+	inner     *stdlib.Conn
+	readOnly  bool
+	lockKey   int64
+	inTx      bool
+	txTimeout bool // the server has transaction_timeout (setLockTimeout)
 }
 
 func (c *conn) Prepare(query string) (driver.Stmt, error) {
