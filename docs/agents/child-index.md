@@ -545,7 +545,13 @@
   account as `editor`, `commenter` or `viewer` only. `POST /admin/users` takes `accountKind`; `PATCH` refuses
   the grant on an everyday account (`409 account_kind_mismatch`); disabling an account revokes its sessions,
   paired devices and their envelopes in the same transaction, so re-enabling revives none
-  (`TestDisablingAnAccountEndsItsSessions`). Verify `TestAdminUserRoutesKeepKindsApart`,
+  (`TestDisablingAnAccountEndsItsSessions`). Any role change (raise or lower; only an administrator
+  account's role can change, never one's own) calls `revokeForRoleChange` in the same transaction: its
+  sessions and paired devices end, and a single sign-on account's earlier login proofs are cut off
+  (`sso_login_cutoffs`; a local account has none to cut). Envelopes are left alone: an administrator
+  account holds no devices or keys. An edit that keeps the role keeps the sessions
+  (`TestLoweringAndRaisingARoleEndsTheOldSession`, `TestRaisingARoleEndsTheOldSessionAndCutsOffSSOProofs`,
+  `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`). Verify `TestAdminUserRoutesKeepKindsApart`,
   `TestAdminTeamAccessNeedsStepUpAndListsNoNames`.
 - Steward approval: administrator-added members have `memberships.approved=0` and the `viewer` role, the requested
   role in `pending_role` (`0027_pending_viewer.sql` triggers keep the three consistent), so no write or delete reaches

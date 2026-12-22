@@ -298,8 +298,22 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 				return errActorRevoked
 			}
 			now := time.Now().UTC().Format(time.RFC3339)
+			var role, issuer, subject string
+			if err := tx.QueryRow(`SELECT role,sso_issuer,sso_subject FROM users WHERE id=?`, id).Scan(&role, &issuer, &subject); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(`UPDATE users SET role=?,status=?,quota_bytes=?,updated_at=? WHERE id=?`, in.Role, in.Status, *in.QuotaBytes, now, id); err != nil {
 				return err
+			}
+			// A role granted or withdrawn needs fresh sessions, as a directory or setup grant does
+			// (revokeForRoleChange): a session that outlived a demotion must not regain the grant
+			// when it is restored. Only an administrator account's role can change, and it holds no
+			// devices or keys, so nothing it can read is lost. Its own session is never this one:
+			// an administrator cannot change their own role (checked above).
+			if role != in.Role {
+				if err := revokeForRoleChange(tx, issuer, subject, id, now); err != nil {
+					return err
+				}
 			}
 			if in.Status != "disabled" {
 				return nil
