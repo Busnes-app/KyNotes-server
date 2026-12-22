@@ -9,8 +9,8 @@ describe("hosted keyring wiring", () => {
   it("unlocks a hosted member before any workspace mounts, and locks every surface without a key", () => {
     expect(main.indexOf("res.sso && res.keyringScope")).toBeGreaterThan(-1);
     expect(main.indexOf("res.sso && res.keyringScope")).toBeLessThan(main.indexOf("if (res.sso) {"));
-    expect(main).toContain("if (auth?.keyringLocked) return shown(<KeyringLocked");
-    expect(main.indexOf("if (auth?.keyringLocked)")).toBeLessThan(main.indexOf("return shown(auth ? ("));
+    expect(main).toContain("if (auth?.keyringLocked) return <KeyringLocked");
+    expect(main.indexOf("if (auth?.keyringLocked)")).toBeLessThan(main.indexOf("return auth ? ("));
   });
   it("shows the code-not-verified notice boxed under the legal footer on the locked screen and the signed-in hosted shell", () => {
     const locked = main.slice(main.indexOf("function KeyringLocked"), main.indexOf("type PlainComment"));
@@ -19,16 +19,29 @@ describe("hosted keyring wiring", () => {
     expect(main).not.toContain("{CODE_NOTICE}");
   });
   it("wipes the cached app key on sign-out and on a 401, never on a network error", () => {
-    expect(main).toContain(".then(endServerSession).then(() => forgetKeyring())");
+    expect(main).toContain("    await forgetKeyring();\n    clearFloors();\n    setAuth(null);");
     expect(main).toContain("error instanceof APIRequestError && error.status === 401) return void forgetKeyring();");
   });
-  it("keeps the key and the screen when the server did not end the session, and offers the same step again", () => {
-    const app = main.slice(main.indexOf("const endSession ="), main.indexOf("function SignOutUnfinished"));
-    expect(app).toContain("void step().then(done, () => setUnfinished(() => run));");
-    expect(app).not.toMatch(/endSession\(\)\.finally|\.then\(logout\)/);
-    for (const screen of ["<ChoosePassword", "<AdminConsole", "<KeyringLocked", "auth ? ("]) expect(app).toContain(`shown(${screen}`);
-    expect(app).toContain("{unfinished && <SignOutUnfinished onRetry={unfinished} />}");
-    expect((app.match(/ending\(/g) ?? []).length).toBe(4); // sign-out, forget device (twice), clear session
+  it("signs out keys first, asks before leaving waiting changes, and never reports a sign-out the server did not finish", () => {
+    const out = main.slice(main.indexOf("const signOut = async"), main.indexOf("const signOutHere"));
+    const step = (text: string) => { const at = out.indexOf(text); expect(at, text).toBeGreaterThan(-1); return at; };
+    // Ask (an unknown count still asks), mark the sign-out pending, tell the other tabs, then drop the key and the view, then the server.
+    const order = ["signOutQuestion(owner ? await waitingChanges(owner) : 0)", "if (question && !confirm(question)) return;", "markSignOutPending(true);", 'account.current?.postMessage("");', "await forgetKeyring();", "setAuth(null);", "finishSignOut();"].map(step);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    const finish = main.slice(main.indexOf("const finishSignOut"), main.indexOf("useEffect(() => {\n    applyStoredTheme();"));
+    // Only the server's confirmation clears the pending mark and shows the signed-out screen; a failure says so.
+    expect(finish).toContain(".then(endServerSession).then(() => {\n      markSignOutPending(false);\n      setEnding(null);\n      setSignedOut(true);\n    }, () => setEnding(\"failed\"));");
+    // A reload while it is pending finishes it instead of opening the still-live session.
+    const start = main.slice(main.indexOf("applyStoredTheme();"), main.indexOf("session()\n      .then("));
+    expect(start).toContain("if (signOutPending()) {\n      void forgetKeyring();\n      setChecking(false);\n      finishSignOut();\n      return;\n    }");
+    expect(main.indexOf("if (ending) return <SignOutUnfinished")).toBeLessThan(main.indexOf("if (auth?.passwordChangeRequired)"));
+    // Every sign-out path goes through it; a deliberate sign-in clears the mark.
+    expect(main).not.toMatch(/\.then\(logout\)|endServerSession\)\.then\(\(\) => forgetKeyring/);
+    expect((main.match(/onLogout=\{signOutHere\}/g) ?? []).length).toBe(4);
+    expect(main).toContain("onForgetDevice={() => void signOut(auth.user.id, () => clearDeviceKey(auth.username))}");
+    expect(main).toContain("onLogin={(next) => { markSignOutPending(false); setAuth(next); }}");
+    // Other tabs reload on the empty message and finish the sign-out there.
+    expect(main).toContain("channel.onmessage = (event) => { if (event.data !== signedIn) location.reload(); };");
   });
   it("answers a start-up session check that got no answer with Try again, never the sign-in page", () => {
     const check = main.slice(main.indexOf("session()\n      .then("), main.indexOf("}, [attempt]);"));

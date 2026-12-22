@@ -84,6 +84,7 @@ import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
 import { names, profile } from "./brand";
+import { markSignOutPending, signOutPending, signOutQuestion, waitingChanges } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -378,10 +379,27 @@ function App() {
   // The session check could not get an answer (503, offline): not a sign-out. Bumping attempt retries in place.
   const [unreachable, setUnreachable] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  // A sign-out the server did not finish (503, offline): the session still works, so say so and offer the same step again.
-  const [unfinished, setUnfinished] = useState<(() => void) | null>(null);
+  // A sign-out whose server step is running ("pending") or could not finish ("failed", 503 or offline):
+  // the keys and the signed-in view are already gone, but the session still works, so the page says so.
+  const [ending, setEnding] = useState<"pending" | "failed" | null>(null);
+  // A browser's push subscription belongs to the signed-in account: it ends with the session.
+  const finishSignOut = () => {
+    setEnding("pending");
+    void dropPushSubscription().catch(() => undefined).then(endServerSession).then(() => {
+      markSignOutPending(false);
+      setEnding(null);
+      setSignedOut(true);
+    }, () => setEnding("failed"));
+  };
   useEffect(() => {
     applyStoredTheme();
+    // A sign-out this browser started and the server has not confirmed: finish it, never reopen the session.
+    if (signOutPending()) {
+      void forgetKeyring();
+      setChecking(false);
+      finishSignOut();
+      return;
+    }
 
     session()
       .then(async (res) => {
@@ -420,72 +438,72 @@ function App() {
   }, [attempt]);
   // Every tab shares the session cookie: once another tab signs in as someone else, this tab's
   // requests would act as that account under this one's name and keys. It reloads as the account now signed in.
+  // A sign-out posts "" here, so every other tab drops its notes too (it reloads and finishes the sign-out).
   const signedIn = auth?.user.id;
+  const account = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
     if (!signedIn || typeof BroadcastChannel === "undefined") return;
     const channel = new BroadcastChannel("kynotes-account");
     channel.onmessage = (event) => { if (event.data !== signedIn) location.reload(); };
     channel.postMessage(signedIn);
-    return () => channel.close();
+    account.current = channel;
+    return () => { account.current = null; channel.close(); };
   }, [signedIn]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
+  if (ending) return <SignOutUnfinished pending={ending === "pending"} onRetry={finishSignOut} />;
   if (unreachable) return <Unreachable onRetry={() => { setUnreachable(false); setChecking(true); setAttempt((n) => n + 1); }} />;
-  // A browser's push subscription belongs to the signed-in account: it ends with the session.
-  // The cached app key goes only once the server ended the session; until then nothing is signed out.
-  const endSession = () => dropPushSubscription().catch(() => undefined).then(endServerSession).then(() => forgetKeyring());
-  const ending = (step: () => Promise<unknown>, done: () => void) => {
-    const run = () => {
-      setUnfinished(null);
-      void step().then(done, () => setUnfinished(() => run));
-    };
-    run();
-  };
-  const leave = () => {
+  // Keys first: someone leaving a shared computer loses the cached key, the open notes and every other
+  // tab's view at once, even when the server can't be reached. Waiting changes are never dropped
+  // silently: they stay sealed in this browser, and sign-out says so first.
+  const signOut = async (owner: string | undefined, first?: () => Promise<void>) => {
+    const question = signOutQuestion(owner ? await waitingChanges(owner) : 0);
+    if (question && !confirm(question)) return;
+    markSignOutPending(true);
+    account.current?.postMessage("");
+    await first?.().catch(() => undefined);
+    await forgetKeyring();
     clearFloors();
-    setSignedOut(true);
     setAuth(null);
     setSessionUser(null);
+    finishSignOut();
   };
-  const signOut = () => ending(endSession, leave);
-  const shown = (screen: React.ReactNode) => (
-    <>
-      {screen}
-      {unfinished && <SignOutUnfinished onRetry={unfinished} />}
-    </>
-  );
+  const signOutHere = () => void signOut(auth?.user.id);
   if (auth?.passwordChangeRequired)
-    return shown(<ChoosePassword auth={auth} onChanged={(authSecret) => setAuth({ ...auth, authSecret: auth.user.accountKind === "admin" ? "" : authSecret, passwordChangeRequired: false })} onLogout={signOut} />);
+    return <ChoosePassword auth={auth} onChanged={(authSecret) => setAuth({ ...auth, authSecret: auth.user.accountKind === "admin" ? "" : authSecret, passwordChangeRequired: false })} onLogout={signOutHere} />;
   if (auth?.user.accountKind === "admin")
-    return shown(<AdminConsole deployment={auth.user.tenancy === "multi" ? "multi" : "single"} username={auth.username} sso={auth.sso === true} onLogout={signOut} password={<PasswordSettings username={auth.username} userID={auth.user.id} everyday={false} onAuthSecret={() => {}} onIdentityCreated={() => {}} />} />);
-  if (auth?.keyringLocked) return shown(<KeyringLocked reason={auth.keyringLocked} onLogout={signOut} />);
-  return shown(auth ? (
+    return <AdminConsole deployment={auth.user.tenancy === "multi" ? "multi" : "single"} username={auth.username} sso={auth.sso === true} onLogout={signOutHere} password={<PasswordSettings username={auth.username} userID={auth.user.id} everyday={false} onAuthSecret={() => {}} onIdentityCreated={() => {}} />} />;
+  if (auth?.keyringLocked) return <KeyringLocked reason={auth.keyringLocked} onLogout={signOutHere} />;
+  return auth ? (
     <Workspace
       auth={auth}
       onAuthSecret={(authSecret) => setAuth((value) => value && { ...value, authSecret })}
-      onLogout={signOut}
-      onForgetDevice={() => ending(() => clearDeviceKey(auth.username).then(endSession), leave)}
+      onLogout={signOutHere}
+      onForgetDevice={() => void signOut(auth.user.id, () => clearDeviceKey(auth.username))}
     />
   ) : (
     <Login
       signedOut={signedOut}
       sessionUser={sessionUser}
-      onClearSession={() => ending(endSession, () => setSessionUser(null))}
-      onForgetDevice={(username) => ending(() => clearDeviceKey(username).then(endSession), () => setSessionUser(null))}
-      onLogin={setAuth}
+      onClearSession={() => void signOut(sessionUser?.id)}
+      onForgetDevice={(username) => void signOut(sessionUser?.id, () => clearDeviceKey(username))}
+      onLogin={(next) => { markSignOutPending(false); setAuth(next); }}
     />
-  ));
+  );
 }
 
-/** The server did not end the session (503, offline): it still works here, so this is not a sign-out. */
-function SignOutUnfinished({ onRetry }: { onRetry: () => void }) {
+/** The keys are gone but the server has not ended the session yet (still asking, or 503 and offline). */
+function SignOutUnfinished({ pending, onRetry }: { pending: boolean; onRetry: () => void }) {
+  if (pending) return <main className="center" role="status">Signing out of {names.notes}…</main>;
   return (
-    <div className="conflict-banner sign-out-unfinished" role="alert">
-      Not signed out yet: {names.notes} can’t be reached right now.{" "}
-      <button type="button" className="secondary" onClick={onRetry}>
-        Try again
-      </button>
-    </div>
+    <AuthScreen tagline="Not signed out yet.">
+      <div className="ky-auth-card">
+        <p role="alert">{names.notes} can’t be reached right now, so this browser’s session is still open. The key and your notes are already closed here.</p>
+        <button type="button" className="ky-auth-submit" onClick={onRetry}>
+          Try again
+        </button>
+      </div>
+    </AuthScreen>
   );
 }
 
