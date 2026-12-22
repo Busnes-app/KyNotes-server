@@ -192,6 +192,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			"everyday":      map[string]string{"id": accountIDs[1], "username": in.Everyday.Username},
 			"expiresAt":     s.ExpiresAt.UTC().Format(time.RFC3339),
 			"hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339),
+			"sessionMark":   auth.SessionMark(s.ID),
 		})
 	}
 	mux.Handle("POST /api/v1/setup", singleModeOnly(db, http.HandlerFunc(handleSetupInit)))
@@ -294,7 +295,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		if hostedClient(tenancy) {
 			user["tenancy"] = "multi"
 		}
-		out := map[string]any{"user": user, "passwordChangeRequired": known != 0, "expiresAt": s.ExpiresAt.UTC().Format(time.RFC3339), "hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339)}
+		out := map[string]any{"user": user, "passwordChangeRequired": known != 0, "expiresAt": s.ExpiresAt.UTC().Format(time.RFC3339), "hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339), "sessionMark": auth.SessionMark(s.ID)}
 		if identity != nil {
 			out["identity"] = identity
 		}
@@ -307,10 +308,17 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 	handleSession := auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
 		var username string
-		_ = db.QueryRow(`SELECT username FROM users WHERE id=?`, s.UserID).Scan(&username)
+		if err := db.QueryRow(`SELECT username FROM users WHERE id=?`, s.UserID).Scan(&username); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			auth.SessionUnavailable(w)
+			return
+		}
 		role, err := auth.SessionRole(db, s)
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			WriteError(w, r, 401, "unauthenticated", "session no longer active")
+			return
+		}
+		if err != nil {
+			auth.SessionUnavailable(w)
 			return
 		}
 		tenancy, err := storage.TenancyOfContext(r.Context(), db)
@@ -325,7 +333,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		auth.RefreshSessionCookies(w, r, s, cfg.Server.DevInsecureCookies, multi, time.Now().UTC())
 		// The About window's version badge: signed-in callers only.
-		out := map[string]any{"version": appversion.String(), "sso": s.SSOIssuer != "", "user": user, "passwordChangeRequired": s.PasswordChangeRequired, "expiresAt": s.ExpiresAt.UTC().Format(time.RFC3339), "hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339)}
+		out := map[string]any{"version": appversion.String(), "sso": s.SSOIssuer != "", "user": user, "passwordChangeRequired": s.PasswordChangeRequired, "expiresAt": s.ExpiresAt.UTC().Format(time.RFC3339), "hardExpiresAt": s.HardExpiresAt.UTC().Format(time.RFC3339), "sessionMark": auth.SessionMark(s.ID)}
 		// Hosted member: the coordinates a cached app key is scoped to. A wrong answer only drops the cache.
 		var org string
 		if hostedClient(tenancy) && s.SSOIssuer != "" && !s.ExportOnly && s.AccountKind == auth.KindEveryday && db.QueryRow(`SELECT org_id FROM users WHERE id=?`, s.UserID).Scan(&org) == nil {
@@ -341,9 +349,16 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
+		// A device credential presented with the cookie would outlive this sign-out: refuse rather
+		// than report success. Devices end through DELETE /devices/{id} or their own sign-in's logout.
+		if r.Header.Get("X-Kynotes-Device-Id") != "" || r.Header.Get("X-Kynotes-Device-Secret") != "" {
+			WriteError(w, r, 400, "invalid_request", "a device credential cannot be signed out here; nothing was signed out")
+			return
+		}
 		s, _ := auth.SessionFromContext(r)
 		if err := auth.RevokeSession(db, s); err != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			// The session is still live: keep the cookies so a retry really ends it.
+			signOutUnfinished(w, r)
 			return
 		}
 		secure := !cfg.Server.DevInsecureCookies
@@ -643,7 +658,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		if _, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			signOutUnfinished(w, r)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -804,8 +819,8 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			if _, e := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity'`, now, uid); e != nil {
 				return e
 			}
-			_, e = tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (SELECT id FROM devices WHERE user_id=? AND platform<>'identity')`, uid)
-			if e != nil {
+			// Their envelopes go with them, except the last copy of a notebook key.
+			if _, e := deleteEnvelopesKeepingLastTx(tx, pairedDevices(uid), pairedDevices(uid)); e != nil {
 				return e
 			}
 			_, e = tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,`+storage.AuditOrgSQL+`)`, auditID, uid, "account.recovery", "", "", now, now, "success", uid, RequestID(r), "", uid)
@@ -823,6 +838,13 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		recoveryLockout.Success(key)
 		writeJSON(w, map[string]string{"recoveryCode": nextCode})
 	})
+}
+
+// signOutUnfinished answers a sign-out whose revocation did not commit: every session it was to end
+// still works, so it is not reported done and no cookie is cleared; trying again finishes it.
+func signOutUnfinished(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "5")
+	WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "not signed out yet; try again")
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

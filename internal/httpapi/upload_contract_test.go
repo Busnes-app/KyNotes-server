@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -452,5 +453,46 @@ func TestTeamQuotaIsEnforced(t *testing.T) {
 	code, body = status(t, u.do(t, http.MethodPost, "/api/v1/containers/"+team.ID+"/uploads", []byte(`{"declaredBytes":4,"kind":"attachment"}`), true))
 	if code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "quota_exceeded") {
 		t.Fatalf("upload past team quota=%d %s", code, body)
+	}
+}
+
+// An upload whose temporary file can't be made is not recorded: the client got no ID to finish or
+// cancel it, so its declared bytes would hold quota until it expired.
+func TestAnUploadThatCannotStartHoldsNoQuota(t *testing.T) {
+	const size = 100
+	u := newUploadClient(t)
+	root := t.TempDir()
+	blobs, err := blobstore.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	cfg.Server.DevInsecureCookies = true
+	cfg.DataDir = root
+	cfg.Limits.AttachmentMaxBytes = size
+	cfg.Limits.UserQuotaBytes = size + size/2 // room for one
+	srv := httptest.NewServer(NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, u.db, blobs, cfg))
+	defer srv.Close()
+	u.url = srv.URL
+	start := func() int {
+		res := u.do(t, http.MethodPost, "/api/v1/containers/"+u.container+"/uploads", []byte(`{"declaredBytes":100,"kind":"attachment"}`), true)
+		res.Body.Close()
+		return res.StatusCode
+	}
+	tmp := filepath.Join(root, "tmp")
+	if err := os.Rename(tmp, tmp+"-away"); err != nil {
+		t.Fatal(err)
+	}
+	if code := start(); code != http.StatusInternalServerError {
+		t.Fatalf("upload without a temporary folder: %d, want 500", code)
+	}
+	if err := os.Rename(tmp+"-away", tmp); err != nil {
+		t.Fatal(err)
+	}
+	if code := start(); code != http.StatusOK {
+		t.Fatalf("the same upload again: %d, want 200", code)
+	}
+	if code := start(); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("a second upload: %d, want 413", code)
 	}
 }

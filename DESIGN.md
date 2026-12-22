@@ -195,7 +195,7 @@ it in one transaction for a new one with a new recovery copy (and, for a passwor
 account, a new password copy, as on a first identity; an account linked to KySignOn
 never gets one, from any session), deletes the old envelopes,
 copies and link requests, and revokes the account's other sessions and paired
-device credentials with their envelopes. It refuses the old identity's own key. Like a member
+device credentials with their envelopes (except a last copy of a key, which stays). It refuses the old identity's own key. Like a member
 removal, it advances the key generation of every keyed container the user belongs to, so a stolen
 browser holding the old identity opens nothing written afterwards: the new generation has no
 envelopes and takes no writes until a steward mints it. A steward's browser mints on its next
@@ -390,10 +390,15 @@ only encrypted device-wrapped key envelopes.
 The server derives device identity and fingerprints from the registered public
 key rather than trusting client-provided identity fields.
 
-Revoking a device deletes its server-side key envelopes and marks the device
-revoked. The client must delete local key material and wipe local encrypted
-storage on the next successful connection. Local memory and browser storage
-wiping are best effort.
+Revoking a device marks it revoked and deletes its server-side key envelopes,
+except the last copy of a notebook key: an envelope whose container and key
+generation keep no other envelope on a live device. That copy stays, so no change
+of access destroys a key; only erasing the account, or a rotation that replaces
+the key, removes it. Removing such a device answers 204 as any removal does, with
+`X-Kynotes-Kept-Keys`: the notebooks with some content that only the kept key opens. Disabling an account revokes
+its devices and sessions and deletes no envelope. The client must delete local key
+material and wipe local encrypted storage on the next successful connection. Local
+memory and browser storage wiping are best effort.
 
 Recovery uses an exported recovery code. Using recovery revokes all device
 keys and all active web sessions, and removes the password copy of the user's identity key; the
@@ -850,6 +855,25 @@ refused at the next request: its sessions and device credentials answer 401, its
 identities and envelopes are kept, so a resume needs no re-linking. When the org mirror sees an
 org stop serving, the same transaction deletes its sessions and records a platform audit row.
 Single mode is unchanged.
+
+### The org feed's age
+
+The org mirror is only as current as its last complete read. `server_settings` key
+`org_feed_read_at` holds the database time of the last poll that read the feed to its end (an
+empty listing counts; a failed poll or a page cut short does not move it). It is one row shared by
+every replica and read on the database clock, so a replica's clock step changes nothing. Open seeds
+it once, so an upgrade does not lock anyone out before the first poll. Past
+`storage.OrgFeedMaxAge` (24 h), with a stamp more than 5 minutes ahead of the database's clock (it
+would stretch the 24 h; the next complete read lowers it), and during a restore replay, a customer org whose last answer
+serves is pending, not stopped: its sessions, devices and share links answer 503 `unavailable` and
+are kept, along with its keys, and work again after the next complete read. A confirmed stop
+(suspended, disabled, another region) is still refused at once, however old the feed, and during a
+replay too. A restore marks every customer org `stale`: until the replay reads such an org it is
+pending as well, unless it is disabled or in another region. A blob route
+of the replicated profile checks the org again after its session check; an org that turned pending
+in between gets the same 503 there, and an upload stays live for the retry. Sign-in to
+such an org, and a cold-start sign-in whose poll fails, answers 503, not `org_not_active`. The
+staff org and single mode never age.
 
 ## Tenancy amendment, PR 4c (export during deletion)
 

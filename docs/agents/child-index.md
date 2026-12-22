@@ -52,6 +52,28 @@
   routes are listed there. Verify `TestEveryServedRouteIsClassified`, `TestEveryRouteRefusesTheOtherKind`,
   `TestEveryAccountRouteServesBothKindsUnfenced`, `TestPasswordChangeIsForcedAtFirstSignIn`,
   `TestAdminAccountsCannotPairDevices`, `TestKindGatesHoldWithoutTheTriggers`, `TestRefuseSessionKeepsKindsApart`.
+- Session failures in `internal/auth`: only `auth.ErrSignedOut` (no cookie, a malformed or unknown
+  token, a revoked, expired or disabled session; test with `auth.SignedOut`) is 401. Any other session or
+  role lookup error is the store failing: every wrapper, `GET /auth/session` and admin intake answer
+  `503 unavailable` with `Retry-After` (`auth.SessionUnavailable`) and never run the handler, so a browser
+  keeps its key and queued edits. A step-up callback that hits it restarts sign-in. Logout and logout-all
+  whose revocation does not commit answer 503 "not signed out yet" and leave the cookies alone; logout
+  refuses (400, nothing ended) a request that also carries a device credential it would not end. Logout
+  keeps its CSRF check: a page that lost `csrf_token` reads `GET /auth/session`, which re-issues it. Verify
+  `TestSessionWrappersAnswer503WhenTheStoreFails`, `TestSessionWrappersKeep401WhenSignedOut`,
+  `TestRequireAdminAnswers503WhenTheRoleLookupFails`, `TestSessionRouteAnswers503WhenTheRoleLookupFails`,
+  `TestAdminIntakeAnswers503WhenTheStoreFails`, `TestSignOutDuringAnOutageKeepsTheSessionAndItsCookies`,
+  `TestSSOStepUpCallbackRestartsWhenTheSessionLookupFails`, `TestSignOutRefusesADeviceCredentialItWouldNotEnd`,
+  `TestSessionReadReissuesALostCSRFCookie`.
+- Session mark in `internal/auth`: `SessionMark(id)` (SHA-256 of `kynotes/session-mark/v1\x00` + the
+  stored session ID, first 16 bytes as hex) names a session for its whole life, independent of the pairing
+  secret; login, setup and `GET /auth/session` answer it as `sessionMark`. `refuseChangedSession` runs in
+  `RequireAccount` (so every cookie wrapper and logout) and `RequireEither`: a non-GET/HEAD/OPTIONS request
+  whose `X-Kynotes-Session` names another session gets `409 session_changed` before the handler; no
+  header is checked as before. The mark is never logged or audited. Verify
+  `TestEveryWrapperRefusesAWriteFromAnotherSessionsPage`, `TestEveryCookieWriteRefusesAnotherSessionsMark`
+  (walks every unsafe cookie route), `TestSessionMarkSurvivesAPairingSecretChange`,
+  `TestSignOutEndsOnlyTheSessionThePageNames`, `TestSetupAndSignInNameTheirSession`.
 - Tenancy PR 1 (`docs/superpowers/specs/2026-11-23-tenancy-design.md`, DESIGN.md "Tenancy amendment"):
   migration `0032_orgs.sql` and `storage.ensureOrgs` (run by `Open` after migrating). Every org-owned
   table has `org_id`, defaulting to `storage.DefaultOrgID`; `audit_events.org_id` is nullable with no
@@ -162,6 +184,23 @@
   `orgsync` deletes an org's sessions and audits `org.sessions_ended` (platform row) when a poll stops it.
   Verify `TestStoppedOrgIsRefusedOnEveryCredential`, `TestStoppedOrgsRemindersWait`,
   `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsTheSessionsOfAnOrgThatStops`.
+- The org feed's age: `OrgServes` also needs `storage.OrgFeedCurrent()` (`org_feed_read_at`, the DB
+  time of the last complete `orgsync` read, within `OrgFeedMaxAge` and at most 5 minutes ahead of the
+  DB clock, and no restore replay) for a
+  customer org. `OrgPending`/`OrgExportPending` are the orgs that would serve but for that, and during
+  a replay the enabled `stale` ones in a served cell (a restore marks every customer org `stale`); a
+  stop stays a refusal during a replay (`TestARestoreReplayKeepsStopsRefused`). A session
+  (`auth.ErrOrgUnknown`), device (`codeUnavailable`) or share link of one answers 503 and is kept;
+  `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
+  for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one
+  standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once and never
+  refreshes it. Workers keep `OrgServes`, so they wait. The replica blob backend (`replica_blobs.go`)
+  rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
+  with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
+  upload failed; a stop stays that route's refusal. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
+  `TestReplicasShareTheFeedStamp`, `TestAnOldFeedMakesServingOrgsPendingNotStopped`,
+  `TestACompleteReadLowersAStampFromTheFuture`, `TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest` (PostgreSQL),
+  `TestAnOldOrgFeedWaitsAndKeepsEveryCredential`, `TestSignInWaitsWhileTheOrgCannotBeChecked`.
 - Tenancy PR 4c, `export_only`: `auth.ExportRoutes` (patterns, matched on `r.Pattern`) is the whole
   surface an export-only session reaches; `refuseExportOnly` runs in `RequireAccount` and `RequireEither`,
   before any kind or handler check. Adding a route the browser export needs means adding it there;
@@ -571,9 +610,9 @@
   `admin.team.create` (object = owner). It takes no name; the owner's browser seals one after the first
   key. `GET /admin/teams` carries no name ciphertext. The admin member add (step-up) takes an active everyday
   account as `editor`, `commenter` or `viewer` only. `POST /admin/users` takes `accountKind`; `PATCH` refuses
-  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account calls `revokeForRoleChange` and deletes
-  its paired devices' envelopes in the same transaction, so re-enabling revives no session, device or
-  earlier single sign-on proof, even with the same role (`TestDisablingAnAccountEndsItsSessions`,
+  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account calls
+  `revokeForRoleChange` in the same transaction, so re-enabling revives no session, device or earlier
+  single sign-on proof, even with the same role (`TestDisablingAnAccountEndsItsSessions`,
   `TestReEnablingAnSSOAccountRefusesAProofFromBeforeItWasDisabled`). Any role change (raise or lower; only
   an administrator account's role can change, never one's own) calls `revokeForRoleChange` in the same
   transaction: its sessions and paired devices end, and a single sign-on account's earlier login proofs are
@@ -582,7 +621,22 @@
   (`admin.user.update`) commits in the same transaction, or nothing does
   (`TestAnAccountEditRollsBackWhenItsAuditCannotBeWritten`). An edit that keeps the role keeps the sessions
   (`TestLoweringAndRaisingARoleEndsTheOldSession`, `TestRaisingARoleEndsTheOldSessionAndCutsOffSSOProofs`,
-  `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`). Verify `TestAdminUserRoutesKeepKindsApart`,
+  `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`).
+  Disabling takes access, not keys, and deletes no envelope
+  (`TestDisablingAnAccountKeepsItsNotebookKeys`). Removing a device, an administrator password
+  reset, account recovery and an identity reset delete the revoked devices' envelopes through
+  `deleteEnvelopesKeepingLastTx` (`internal/httpapi/key_copies.go`), which keeps any that is the last
+  copy of its container's key generation on a live device outside those the change takes away (for
+  the identity reset, the old identity too). Removing a device always answers 204 (installed clients
+  expect it); one that kept a copy adds `X-Kynotes-Kept-Keys: N`, the notebooks with some content
+  that only the kept key opens (a newer key generation may still open elsewhere), audited
+  `keys_kept=N`. Every caller holds a writer lock from its transaction's start, before the check
+  reads: device removal and the identity reset `requestOrgTx` (the account's org lock), the
+  administrator password reset and account recovery `dbTx` (the exclusive install lock). A
+  notebook, its members and the devices its keys are wrapped to are all in one org (migration 0033), so
+  two removals, by two members too, never both see the other's copy as live (`TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo`,
+  `TestTwoRemovalsAtOnceKeepTheLastCopy`, `TestResetAndRecoveryKeepTheLastCopyOfAKey`,
+  `TestIdentityResetReplacesTheIdentityAndEveryKeyItHeld`). Verify `TestAdminUserRoutesKeepKindsApart`,
   `TestAdminTeamAccessNeedsStepUpAndListsNoNames`.
 - Steward approval: administrator-added members have `memberships.approved=0` and the `viewer` role, the requested
   role in `pending_role` (`0027_pending_viewer.sql` triggers keep the three consistent), so no write or delete reaches

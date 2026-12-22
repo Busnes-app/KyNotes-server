@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"time"
@@ -105,6 +106,18 @@ func sessionExpired(now, expires, hard time.Time, multi bool) bool {
 		return !now.Before(expires) || !now.Before(hard)
 	}
 	return now.After(expires) || now.After(hard)
+}
+
+// HeaderSessionMark carries the mark of the session a page believes it is using (SessionMark).
+const HeaderSessionMark = "X-Kynotes-Session"
+
+// SessionMark names a session to its own web page without being a credential or needing a secret:
+// SHA-256 over a fixed prefix and the session row's random ID (never the token). It is the same for
+// the session's whole life (renewal keeps the row), differs for every sign-in, survives a change
+// of the pairing secret, and cannot be turned back into anything that signs in. Never logged.
+func SessionMark(sessionID string) string {
+	sum := sha256.Sum256([]byte("kynotes/session-mark/v1\x00" + sessionID))
+	return hex.EncodeToString(sum[:16])
 }
 
 type Session struct {
@@ -231,6 +244,20 @@ func MintPasswordSession(db *sql.DB, w http.ResponseWriter, userID, passwordHash
 // exportOrg: the account's org admits an export_only session (storage.OrgExports).
 var exportOrg = storage.OrgExports("u.org_id")
 
+// sessionOrgAdmits is SQL over s and u: the account's org admits the session now. sessionOrgKnown
+// also keeps a session whose org is pending (storage.OrgPending): it is read, and refused with
+// ErrOrgUnknown, never deleted or answered as signed out.
+var (
+	sessionOrgAdmits = `(` + storage.OrgServes("u.org_id") + ` OR s.export_only=1 AND ` + exportOrg + `)`
+	sessionOrgKnown  = `(` + sessionOrgAdmits + ` OR ` + storage.OrgPending("u.org_id") + ` OR s.export_only=1 AND ` + storage.OrgExportPending("u.org_id") + `)`
+	sessionOrgFlag   = `CASE WHEN ` + sessionOrgAdmits + ` THEN 0 ELSE 1 END`
+)
+
+// ErrOrgUnknown: the account's org is pending (storage.OrgPending): KyIdentity's org feed was
+// last read completely too long ago, or a restore's replay is running. Not SignedOut: the session,
+// devices and keys stay, and the caller answers 503 until a feed read decides.
+var ErrOrgUnknown = errors.New("org state unknown until the org feed is read")
+
 func HasSessionCookie(r *http.Request) bool {
 	_, err := r.Cookie(sessionCookie)
 	return err == nil
@@ -314,32 +341,55 @@ func ResolveSessionCached(db *sql.DB, r *http.Request, now time.Time) (Session, 
 	return s, context.WithValue(r.Context(), cachedSessionKey{}, cs), nil
 }
 
+// ErrSignedOut is the one session failure that means signed out: no cookie, a malformed token,
+// or a session that is missing, revoked, expired or whose account is no longer active. Any other
+// error from a session lookup is the store failing; callers answer it with 503, never 401, so a
+// passing outage cannot make a browser drop its key or show the sign-in page.
+var ErrSignedOut = errors.New("unauthenticated")
+
+// SignedOut reports whether err from a session lookup means the caller is signed out.
+func SignedOut(err error) bool { return errors.Is(err, ErrSignedOut) }
+
+// sessionRowErr maps a session row lookup error: no row is signed out, anything else is the store.
+func sessionRowErr(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSignedOut
+	}
+	return fmt.Errorf("session lookup: %w", err)
+}
+
 // beforeSessionRenew is a test hook invoked in resolveSession right before the renewal UPDATE.
 var beforeSessionRenew func()
 
 func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Session, *cachedSession, error) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
-		return Session{}, nil, errors.New("unauthenticated")
+		return Session{}, nil, ErrSignedOut
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(c.Value)
 	if err != nil || len(raw) != 32 {
-		return Session{}, nil, errors.New("unauthenticated")
+		return Session{}, nil, ErrSignedOut
 	}
 	h := sha256.Sum256(raw)
 	var s Session
 	var created, expires, hard, revoked, status, stepup, mode string
-	var adminKnown, exportOnly int
-	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single') FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly, &s.OrgID, &mode)
-	if err != nil || revoked != "" || status != "active" {
-		return Session{}, nil, errors.New("unauthenticated")
+	var adminKnown, exportOnly, pending int
+	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),`+sessionOrgFlag+` FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND `+sessionOrgKnown, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly, &s.OrgID, &mode, &pending)
+	if err != nil {
+		return Session{}, nil, sessionRowErr(err)
+	}
+	if revoked != "" || status != "active" {
+		return Session{}, nil, ErrSignedOut
 	}
 	s.PasswordChangeRequired = adminKnown != 0 && s.SSOIssuer == ""
 	s.ExportOnly = exportOnly == 1
 	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
 	createdAt, effectiveExpires, effectiveHard, ok := sessionBounds(created, expires, hard, s.ExportOnly, multi)
 	if !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
-		return Session{}, nil, errors.New("unauthenticated")
+		return Session{}, nil, ErrSignedOut
+	}
+	if pending == 1 {
+		return Session{}, nil, ErrOrgUnknown
 	}
 	s.CreatedAt = createdAt
 	s.ExpiresAt = effectiveExpires
@@ -373,19 +423,26 @@ func renewSession(db *sql.DB, s Session, createdRaw, expiresRaw, hardRaw string,
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			var revoked, status string
+			var pending int
 			err := db.QueryRow(
-				`SELECT s.expires_at,s.hard_expires_at,s.revoked_at,u.status FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`,
+				`SELECT s.expires_at,s.hard_expires_at,s.revoked_at,u.status,`+sessionOrgFlag+` FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND `+sessionOrgKnown,
 				s.ID,
-			).Scan(&expiresRaw, &hardRaw, &revoked, &status)
-			if err != nil || revoked != "" || status != "active" {
-				return Session{}, errors.New("unauthenticated")
+			).Scan(&expiresRaw, &hardRaw, &revoked, &status, &pending)
+			if err != nil {
+				return Session{}, sessionRowErr(err)
+			}
+			if revoked != "" || status != "active" {
+				return Session{}, ErrSignedOut
+			}
+			if pending == 1 {
+				return Session{}, ErrOrgUnknown
 			}
 		}
 		storedExpires, err1 := time.Parse(time.RFC3339, expiresRaw)
 		storedHard, err2 := time.Parse(time.RFC3339, hardRaw)
 		_, effectiveExpires, effectiveHard, ok := sessionBounds(createdRaw, expiresRaw, hardRaw, s.ExportOnly, multi)
 		if err1 != nil || err2 != nil || !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
-			return Session{}, errors.New("unauthenticated")
+			return Session{}, ErrSignedOut
 		}
 		s.ExpiresAt = effectiveExpires
 		s.HardExpiresAt = effectiveHard

@@ -173,7 +173,9 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		tmp, e := blobs.NewTemp(id)
 		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			releaseBlobs() // its connection may be the pool's only one
+			dropUnannouncedUpload(r, db, id)
+			writeBlobError(w, r, e)
 			return
 		}
 		_ = tmp.Close()
@@ -268,7 +270,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			}
 			tmp, openErr := blobs.Reopen(id)
 			if openErr != nil {
-				WriteError(w, r, 500, "internal", "internal server error")
+				writeBlobError(w, r, openErr)
 				return
 			}
 			previous := make([]byte, expected)
@@ -295,7 +297,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		tmp, e := blobs.Reopen(id)
 		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		// A chunk written before a counter update that never committed is still in the file: drop it,
@@ -310,6 +312,10 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		n, e := io.Copy(tmp, bytes.NewReader(body))
 		_ = tmp.Close()
+		if errors.Is(e, auth.ErrOrgUnknown) { // nothing was written: the same chunk may be sent again
+			writeBlobError(w, r, e)
+			return
+		}
 		if e != nil || n > chunk || received+n > declared || (received+n < declared && n != chunk) {
 			_, _ = exec(`UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
 			if doomed, openErr := blobs.Reopen(id); openErr == nil {
@@ -416,7 +422,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		tmp, e := blobs.Reopen(id)
 		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		// Reopen pins the upload connection in object mode. Failure updates and the
@@ -441,6 +447,10 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		digest, size, e := tmp.Finalize(expected)
+		if errors.Is(e, auth.ErrOrgUnknown) { // the upload stays live: finalize may be sent again
+			writeBlobError(w, r, e)
+			return
+		}
 		if e != nil {
 			_, _ = exec(`UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
 			WriteError(w, r, 422, "digest_mismatch", "ciphertext digest mismatch")
@@ -545,7 +555,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if e := prepareBlobOpen(blobs); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		releaseTransfer, ok := acquireBlobTransfer(w, r, blobs, s.UserID)
@@ -576,7 +586,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if e := prepareBlobOpen(blobs); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		releaseTransfer, ok := acquireBlobTransfer(w, r, blobs, s.UserID)
@@ -713,6 +723,14 @@ func checkUploader(q rowQuerier, cid, userID, scheme string) error {
 func uploadLive(status, created, expires string) bool {
 	now := time.Now()
 	return status == "pending" && !now.After(parseTime(expires)) && !now.After(parseTime(created).Add(uploadMaxLifetime))
+}
+
+// dropUnannouncedUpload deletes an upload whose ID the client never got, so its declared bytes don't
+// hold quota that a retry needs. It outlives the request; if it fails, the upload expires as usual.
+func dropUnannouncedUpload(r *http.Request, db *sql.DB, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	_, _ = db.ExecContext(storage.OrgWrite(ctx, credentialOrg(r)), `DELETE FROM upload_sessions WHERE id=? AND status='pending'`, id)
 }
 
 // quotaExceeded reports whether n more bytes in cid would exceed its owner's quota or, in a team,

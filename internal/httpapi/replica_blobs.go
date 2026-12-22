@@ -29,6 +29,7 @@ type replicaBlobs struct {
 }
 
 var errAdmissionBusy = errors.New("database admission busy")
+var errOrgStopped = errors.New("org no longer serves")
 
 // onAfterBlobPublishReserve is a test-only synchronization hook invoked right after
 // storage.ReserveBlobPublish commits a durable publish lease and before PutVerified.
@@ -58,6 +59,40 @@ func prepareBlobOpen(backend blobstore.Backend) error {
 		return b.resolve()
 	}
 	return nil
+}
+
+// orgState is SQL for what an org column's org may do: 1 it is served, 2 it is pending
+// (storage.OrgPending), 0 it is stopped.
+func orgState(col string) string {
+	return `CASE WHEN ` + storage.OrgServes(col) + ` THEN 1 WHEN ` + storage.OrgPending(col) + ` THEN 2 ELSE 0 END`
+}
+
+// orgAdmits reads one row of an orgState and then dest. A pending org is auth.ErrOrgUnknown, which
+// writeBlobError answers 503; a stopped one, or no row, is refused.
+func orgAdmits(row *sql.Row, refused error, dest ...any) error {
+	var state int
+	err := row.Scan(append([]any{&state}, dest...)...)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return refused
+	case err != nil:
+		return err
+	case state == 2:
+		return auth.ErrOrgUnknown
+	case state != 1:
+		return refused
+	}
+	return nil
+}
+
+// writeBlobError answers a failed blob step: 503 with Retry-After while the org is pending, as the
+// session check answers it, so nothing is lost and the request can be repeated; otherwise 500.
+func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, auth.ErrOrgUnknown) {
+		auth.SessionUnavailable(w)
+		return
+	}
+	WriteError(w, r, 500, "internal", "internal server error")
 }
 
 func requestBlobs(r *http.Request, backend blobstore.Backend) (blobstore.Backend, func()) {
@@ -103,13 +138,13 @@ func (b *requestObjects) resolve() error {
 	if !ok {
 		return auth.ErrSessionInvalid
 	}
-	serves := storage.OrgServes("u.org_id")
+	state := orgState("u.org_id")
 	// An export_only session reaches only the export reads (auth.ExportRoutes), and its
 	// deletion_scheduled org still serves them (spec N11).
 	if s, ok := auth.SessionFromContext(b.r); ok && s.ExportOnly {
-		serves = "(" + serves + " OR " + storage.OrgExports("u.org_id") + ")"
+		state = `CASE WHEN ` + storage.OrgExports("u.org_id") + ` THEN 1 WHEN ` + storage.OrgExportPending("u.org_id") + ` THEN 2 ELSE ` + state + ` END`
 	}
-	if err := b.db.QueryRowContext(b.r.Context(), `SELECT u.org_id FROM users u WHERE u.id=? AND `+serves, uid).Scan(&b.org); err != nil {
+	if err := orgAdmits(b.db.QueryRowContext(b.r.Context(), `SELECT `+state+`,u.org_id FROM users u WHERE u.id=?`, uid), sql.ErrNoRows, &b.org); err != nil {
 		return err
 	}
 	var err error
@@ -198,15 +233,13 @@ func (b *requestObjects) begin() (*sql.Tx, error) {
 	}
 	return b.db.BeginTx(storage.OrgWrite(b.r.Context(), credentialOrg(b.r)), nil)
 }
+
+// serves rechecks the bound org outside a transaction.
+func (b *requestObjects) serves(q rowQuerier) error {
+	return orgAdmits(q.QueryRow(`SELECT `+orgState("o.id")+` FROM orgs o WHERE o.id=?`, b.org), errOrgStopped)
+}
 func (b *requestObjects) checkServes(tx *sql.Tx, cid string) error {
-	var serves int
-	if err := tx.QueryRow(`SELECT count(*) FROM containers c JOIN orgs o ON o.id=c.org_id WHERE c.id=? AND o.id=? AND `+storage.OrgServes("o.id"), cid, b.org).Scan(&serves); err != nil {
-		return err
-	}
-	if serves != 1 {
-		return errors.New("org no longer serves")
-	}
-	return nil
+	return orgAdmits(tx.QueryRow(`SELECT `+orgState("o.id")+` FROM containers c JOIN orgs o ON o.id=c.org_id WHERE c.id=? AND o.id=?`, cid, b.org), errOrgStopped)
 }
 func (b *requestObjects) exec(q string, args ...any) (sql.Result, error) {
 	if b.blob != nil {
@@ -284,15 +317,7 @@ func (t *objectTemp) Write(raw []byte) (int, error) {
 	return len(raw), nil
 }
 func (t *objectTemp) admit() error {
-	var count int
-	err := t.b.upload.QueryRow(`SELECT count(*) FROM upload_sessions us WHERE us.id=? AND us.org_id=? AND us.status='pending' AND `+storage.OrgServes("us.org_id"), t.id, t.b.org).Scan(&count)
-	if err != nil {
-		return err
-	}
-	if count != 1 {
-		return errors.New("upload no longer admitted")
-	}
-	return nil
+	return orgAdmits(t.b.upload.QueryRow(`SELECT `+orgState("us.org_id")+` FROM upload_sessions us WHERE us.id=? AND us.org_id=? AND us.status='pending'`, t.id, t.b.org), errors.New("upload no longer admitted"))
 }
 func (t *objectTemp) ReadAt(raw []byte, offset int64) (int, error) {
 	if t.file != nil {
@@ -386,7 +411,11 @@ func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 			return "", 0, err
 		}
 		if !serves {
-			return "", 0, errors.New("org no longer serves")
+			// Served again since, it is still a refused reservation: the client repeats the save.
+			if err := t.b.serves(t.b.db); err != nil {
+				return "", 0, err
+			}
+			return "", 0, auth.ErrOrgUnknown
 		}
 		if leaseID != "" {
 			t.b.publishLeaseID, t.b.publishDigest = leaseID, t.digest
@@ -422,12 +451,8 @@ func (t *objectTemp) Finalize(expected string) (string, int64, error) {
 		return "", 0, err
 	}
 	t.b.blob = lease
-	var serves int
-	if err := lease.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id=? AND `+storage.OrgServes("o.id"), t.b.org).Scan(&serves); err != nil {
+	if err := t.b.serves(lease); err != nil {
 		return "", 0, err
-	}
-	if serves != 1 {
-		return "", 0, errors.New("org no longer serves")
 	}
 	if _, err := t.b.objects.PutVerified(lease.Context, t.digest, body, t.size, false); err != nil {
 		return "", 0, err

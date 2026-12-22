@@ -210,12 +210,12 @@ func RestorePostgres(ctx context.Context, db *sql.DB, r io.Reader, fence func(*s
 }
 
 // clearFreshTarget refuses any target but a just-created one: only the rows the migrations and
-// ensureOrgs write (the default theme, the single-mode record, the default org and its usage
-// row). It deletes those,
+// ensureOrgs write (the default theme, the single-mode record, the org feed's seeded stamp, the
+// default org and its usage row). It deletes those,
 // so the archive's own rows replace them.
 func clearFreshTarget(ctx context.Context, pc *pgx.Conn, tables []archiveTable) error {
 	seeded := map[string]string{
-		"server_settings": `SELECT count(*)=count(*) FILTER (WHERE key='tenancy_mode' AND value='single' OR key='default_theme') FROM server_settings`,
+		"server_settings": `SELECT count(*)=count(*) FILTER (WHERE key='tenancy_mode' AND value='single' OR key='default_theme' OR key='` + OrgFeedReadKey + `') FROM server_settings`,
 		"orgs":            `SELECT count(*)=count(*) FILTER (WHERE id='` + DefaultOrgID + `') FROM orgs`,
 		"org_usage":       `SELECT count(*)=count(*) FILTER (WHERE org_id='` + DefaultOrgID + `' AND bytes=0) FROM org_usage`,
 	}

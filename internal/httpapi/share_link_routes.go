@@ -176,8 +176,13 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 		sum := sha256.Sum256([]byte(token))
 		var sealedExpires string
 		var sealed []byte
-		if err := db.QueryRow(`SELECT ciphertext,expires_at FROM sealed_share_links WHERE token_hash=? AND revoked_at='' AND `+storage.OrgServes("org_id"), hex.EncodeToString(sum[:])).Scan(&sealed, &sealedExpires); err != nil {
+		var pending int
+		if err := db.QueryRow(`SELECT ciphertext,expires_at,CASE WHEN `+storage.OrgServes("org_id")+` THEN 0 ELSE 1 END FROM sealed_share_links WHERE token_hash=? AND revoked_at='' AND (`+storage.OrgServes("org_id")+` OR `+storage.OrgPending("org_id")+`)`, hex.EncodeToString(sum[:])).Scan(&sealed, &sealedExpires, &pending); err != nil {
 			WriteError(w, r, 404, "not_found", "not found")
+			return
+		}
+		if pending == 1 { // the org's state is unknown: the link waits, it is not gone
+			writeOrgUnknown(w, r)
 			return
 		}
 		expiresAt, err := time.Parse(time.RFC3339, sealedExpires)
