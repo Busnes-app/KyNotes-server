@@ -6,7 +6,7 @@ import type { LoginUpgrade } from "./loginUpgrade";
 import type { Legacy } from "./pages";
 export type AccountKind = "user" | "admin";
 export type User = { id: string; role: string; username?: string; accountKind: AccountKind } & ({ tenancy: "multi" } | { tenancy?: never });
-export type Session = { version?: string; sso?: boolean; /** Hosted member: [issuer, org_id, user_id, client_id], the scope of a cached app key. */ keyringScope?: string[]; user: User; passwordChangeRequired?: boolean; expiresAt: string; hardExpiresAt: string };
+export type Session = { version?: string; sso?: boolean; /** The server's mark of this session (auth.SessionMark): stable for its life, another for every sign-in. */ sessionMark?: string; /** Hosted member: [issuer, org_id, user_id, client_id], the scope of a cached app key. */ keyringScope?: string[]; user: User; passwordChangeRequired?: boolean; expiresAt: string; hardExpiresAt: string };
 export type Container = { id: string; kind: string; teamId?: string; metaCiphertext: string; metaVersion: number; changeSeq: number; keyGeneration: number; sharedGeneration: number };
 export type Comment = { id: string; authorUserId: string; username: string; bodyCiphertext: string; keyGeneration?: number; createdAt: string };
 export type Invitation = { id: string; token: string; expiresAt: string };
@@ -28,6 +28,21 @@ export class APIRequestError extends Error { code?: string; challenge?: string; 
 
 /** Marks writes from a bundle that seals shared containers with their container key; the server refuses shared-container writes without it. */
 export const KEY_SCHEME = "shared-v2";
+
+/** Names the session a page belongs to on every write; the server refuses a mismatch with 409 session_changed and changes nothing. */
+export const HEADER_SESSION_MARK = "X-Kynotes-Session";
+/**
+ * The session this page opened: set only by the start-up session check, a sign-in and setup, never
+ * by a later read (another tab may have signed in meanwhile) and never cleared by a sign-out, so a
+ * page left open can't act under a later sign-in. "" (no header) before any, or from an older server.
+ */
+let pageSession = { mark: "", hardExpiresAt: "" };
+export const pageSessionMark = () => pageSession.mark;
+export const pageSessionHardExpiry = () => pageSession.hardExpiresAt;
+function belongsTo<T extends { sessionMark?: unknown; hardExpiresAt?: unknown }>(res: T): T {
+  pageSession = { mark: typeof res.sessionMark === "string" ? res.sessionMark : "", hardExpiresAt: typeof res.hardExpiresAt === "string" ? res.hardExpiresAt : "" };
+  return res;
+}
 
 export function csrfToken(): string {
   return document.cookie.split("; ").find((v) => v.startsWith("csrf_token="))?.slice(11) ?? "";
@@ -55,6 +70,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
     headers.set("X-CSRF-Token", csrfToken());
     headers.set("X-Kynotes-Key-Scheme", KEY_SCHEME);
+    if (pageSession.mark && !headers.has(HEADER_SESSION_MARK)) headers.set(HEADER_SESSION_MARK, pageSession.mark);
   }
   const response = await actionFetch(path, { ...init, headers, credentials: "include" });
   if (!response.ok) {
@@ -73,10 +89,10 @@ export async function checkSetup() {
 export type SetupAccount = { username: string; authSecret: string; loginSalt: string; iterations: number };
 
 export function setupInit(admin: SetupAccount, everyday: SetupAccount, setupToken: string) {
-  return request<{ ok: boolean; user: User; expiresAt: string; hardExpiresAt: string }>("/api/v1/setup", {
+  return request<{ ok: boolean; user: User; expiresAt: string; hardExpiresAt: string; sessionMark?: string }>("/api/v1/setup", {
     method: "POST",
     body: JSON.stringify({ admin, everyday, setupToken: setupToken.trim() }),
-  });
+  }).then(belongsTo);
 }
 
 export async function loginParams(username: string) {
@@ -88,7 +104,7 @@ export async function loginParams(username: string) {
 export async function login(username: string, authSecret: string) {
   return request<Session & { identity?: IdentityRecord }>("/api/v1/auth/login", {
     method: "POST", body: JSON.stringify({ username, authSecret }),
-  });
+  }).then(belongsTo);
 }
 
 /** Secrets are write-only: the server reports only whether each is set. An empty field keeps it for the
@@ -124,31 +140,56 @@ export const adminExemptNetworks = () => request<ExemptNetworks>("/api/v1/admin/
 export const saveAdminExemptNetworks = (networks: string) => request<ExemptNetworks>("/api/v1/admin/rate-limit-networks", { method: "PUT", body: JSON.stringify({ networks }) });
 
 export const session = () => request<Session>("/api/v1/auth/session");
+/** The start-up session check: the session it finds is the one this page belongs to from then on. */
+export const openSession = () => session().then(belongsTo);
 export type SuiteApp = { id: string; name: string; url: string };
 export const suiteApps = () => request<{ apps: SuiteApp[] }>("/api/v1/suite/apps");
 export const serverTheme = () => request<{ defaultTheme: string }>("/api/v1/theme");
-export const logout = () => request<void>("/api/v1/auth/logout", { method: "POST" });
+/** mark: the session this sign-out is for; the server ends no other (409 session_changed). */
+export const logout = (mark: string) => request<void>("/api/v1/auth/logout", { method: "POST", headers: mark ? { [HEADER_SESSION_MARK]: mark } : {} });
 
-const alreadySignedOut = (error: unknown) => error instanceof APIRequestError && error.status === 401;
+const answered = (error: unknown, status: number, code?: string) => error instanceof APIRequestError && error.status === status && (code === undefined || error.code === code);
 
 /**
- * Ends this browser's session and resolves only once the server ended it (or it had already ended):
- * a 503 or a network error rejects, because the session still works. Sign-out keeps its CSRF check;
- * a page that lost its csrf_token cookie reads the session once, which re-issues it, and tries again.
+ * Ends the session a sign-out was started for and resolves only once the server ended it:
+ * "done", or "changed" when the browser now holds another sign-in (the server refused with 409
+ * session_changed and ended nothing, or a 401's session read found that sign-in). Anything else rejects, because the session may still work:
+ * a 503, a network error, and a 401 the session read does not confirm. Sign-out keeps its CSRF
+ * check; a page that lost its csrf_token cookie reads the session once, which re-issues it, and tries again.
  */
-export async function endServerSession(): Promise<void> {
+export async function endServerSession(mark: string): Promise<"done" | "changed"> {
+  const end = async (): Promise<"done" | "changed"> => {
+    try {
+      await logout(mark);
+      return "done";
+    } catch (error) {
+      if (answered(error, 409, "session_changed")) return "changed";
+      if (!answered(error, 401)) throw error;
+    }
+    // A 401 is a sign-out only once the session read says so too; a read that finds another sign-in
+    // (it replaced the cookie meanwhile) leaves that one alone.
+    let now: Session;
+    try {
+      now = await session();
+    } catch (error) {
+      if (answered(error, 401)) return "done";
+      throw error;
+    }
+    if (now.user && now.sessionMark && now.sessionMark !== mark) return "changed";
+    throw new Error("the server refused the sign-out, but the session still works");
+  };
   try {
-    return await logout();
+    return await end();
   } catch (error) {
-    if (alreadySignedOut(error)) return;
-    if (!(error instanceof APIRequestError && error.code === "csrf_failed")) throw error;
+    if (!answered(error, 403, "csrf_failed")) throw error;
   }
   try {
     await session();
-    await logout();
   } catch (error) {
-    if (!alreadySignedOut(error)) throw error;
+    if (answered(error, 401)) return "done";
+    throw error;
   }
+  return end();
 }
 export const containers = () => request<Container[]>("/api/v1/containers");
 
@@ -203,8 +244,12 @@ export const putMyIdentity = (input: IdentityUpload) => request<{ deviceId: stri
  * proof, or the 60 s allowance spent) must never open the KySignOn confirmation behind the user's back.
  */
 export async function putKeyringIdentity(body: { publicKey: string; wrapAlg: string; wrappedPrivateKey: string }): Promise<{ deviceId: string; orgId?: string } | "refused" | "exists"> {
-  const res = await fetch("/api/v1/me/identity", { method: "PUT", credentials: "include", body: JSON.stringify(body), headers: { "Content-Type": "application/json", Accept: "application/json", "X-CSRF-Token": csrfToken(), "X-Kynotes-Key-Scheme": KEY_SCHEME } });
+  const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json", "X-CSRF-Token": csrfToken(), "X-Kynotes-Key-Scheme": KEY_SCHEME };
+  if (pageSession.mark) headers[HEADER_SESSION_MARK] = pageSession.mark;
+  const res = await fetch("/api/v1/me/identity", { method: "PUT", credentials: "include", body: JSON.stringify(body), headers });
   if (res.status === 403) return "refused";
+  // Another sign-in's 409 is not this account's identity existing: the write was refused, nothing changed.
+  if (res.status === 409 && (await res.clone().json().catch(() => null))?.error?.code === "session_changed") throw new APIRequestError("this page belongs to another sign-in", { error: { code: "session_changed" } }, 409);
   if (res.status === 409) return "exists";
   if (!res.ok) throw new APIRequestError(`Request failed (${res.status})`, {}, res.status);
   return res.json();

@@ -40,11 +40,27 @@ func RequireAccount(db *sql.DB, next http.Handler) http.Handler {
 			sessionFailure(w, err)
 			return
 		}
-		if refuseExportOnly(w, r, s) {
+		if refuseExportOnly(w, r, s) || refuseChangedSession(w, r, s) {
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionKey{}, s)))
 	})
+}
+
+// refuseChangedSession answers 409 session_changed, before any handler runs, for a write whose
+// page names another session than the one its cookie presents: a tab that signed out, or whose
+// account another tab replaced, can then never act under the new sign-in. A request without the
+// header (other clients, older pages) is checked as before. Reads are not refused.
+func refuseChangedSession(w http.ResponseWriter, r *http.Request, s Session) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return false
+	}
+	mark := r.Header.Get(HeaderSessionMark)
+	if mark == "" || subtle.ConstantTimeCompare([]byte(mark), []byte(SessionMark(s.ID))) == 1 {
+		return false
+	}
+	WriteAuthError(w, "session_changed", "this page belongs to another sign-in; nothing was changed")
+	return true
 }
 
 // RequireSession admits an everyday session on its own password: every content route.
@@ -259,7 +275,7 @@ func RequireEither(db *sql.DB, next http.Handler) http.Handler {
 			sessionFailure(w, err)
 			return
 		}
-		if refuseExportOnly(w, r, s) || refuseSession(w, s, KindEveryday) {
+		if refuseExportOnly(w, r, s) || refuseChangedSession(w, r, s) || refuseSession(w, s, KindEveryday) {
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionKey{}, s)))
@@ -318,7 +334,7 @@ func WriteAuthError(w http.ResponseWriter, code, message string) {
 	switch code {
 	case "forbidden", "step_up_required", "admin_account", "export_only":
 		status = http.StatusForbidden
-	case "password_change_required":
+	case "password_change_required", "session_changed":
 		status = http.StatusConflict
 	case "rate_limited":
 		status = http.StatusTooManyRequests

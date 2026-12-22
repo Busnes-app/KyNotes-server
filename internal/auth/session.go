@@ -108,6 +108,18 @@ func sessionExpired(now, expires, hard time.Time, multi bool) bool {
 	return now.After(expires) || now.After(hard)
 }
 
+// HeaderSessionMark carries the mark of the session a page believes it is using (SessionMark).
+const HeaderSessionMark = "X-Kynotes-Session"
+
+// SessionMark names a session to its own web page without being a credential or needing a secret:
+// SHA-256 over a fixed prefix and the session row's random ID (never the token). It is the same for
+// the session's whole life (renewal keeps the row), differs for every sign-in, survives a change
+// of the pairing secret, and cannot be turned back into anything that signs in. Never logged.
+func SessionMark(sessionID string) string {
+	sum := sha256.Sum256([]byte("kynotes/session-mark/v1\x00" + sessionID))
+	return hex.EncodeToString(sum[:16])
+}
+
 type Session struct {
 	ID, UserID, OrgID, CSRF             string
 	SSOIssuer, SSOClientID, SSOSubject  string

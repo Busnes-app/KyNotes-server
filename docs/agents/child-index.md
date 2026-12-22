@@ -65,6 +65,15 @@
   `TestAdminIntakeAnswers503WhenTheStoreFails`, `TestSignOutDuringAnOutageKeepsTheSessionAndItsCookies`,
   `TestSSOStepUpCallbackRestartsWhenTheSessionLookupFails`, `TestSignOutRefusesADeviceCredentialItWouldNotEnd`,
   `TestSessionReadReissuesALostCSRFCookie`.
+- Session mark in `internal/auth`: `SessionMark(id)` (SHA-256 of `kynotes/session-mark/v1\x00` + the
+  stored session ID, first 16 bytes as hex) names a session for its whole life, independent of the pairing
+  secret; login, setup and `GET /auth/session` answer it as `sessionMark`. `refuseChangedSession` runs in
+  `RequireAccount` (so every cookie wrapper and logout) and `RequireEither`: a non-GET/HEAD/OPTIONS request
+  whose `X-Kynotes-Session` names another session gets `409 session_changed` before the handler; no
+  header is checked as before. The mark is never logged or audited. Verify
+  `TestEveryWrapperRefusesAWriteFromAnotherSessionsPage`, `TestEveryCookieWriteRefusesAnotherSessionsMark`
+  (walks every unsafe cookie route), `TestSessionMarkSurvivesAPairingSecretChange`,
+  `TestSignOutEndsOnlyTheSessionThePageNames`, `TestSetupAndSignInNameTheirSession`.
 - Tenancy PR 1 (`docs/superpowers/specs/2026-11-23-tenancy-design.md`, DESIGN.md "Tenancy amendment"):
   migration `0032_orgs.sql` and `storage.ensureOrgs` (run by `Open` after migrating). Every org-owned
   table has `org_id`, defaulting to `storage.DefaultOrgID`; `audit_events.org_id` is nullable with no

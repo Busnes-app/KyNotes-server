@@ -1,4 +1,3 @@
-import { csrfToken } from "./api";
 import { pendingSaves, pendingUploads } from "./storage";
 
 /**
@@ -25,64 +24,48 @@ export function signOutQuestion(waiting: number | undefined): string | undefined
   return `${waiting} changes haven’t been saved to the server yet. They stay encrypted in this browser and are sent ${later}`;
 }
 
-const PENDING = "kynotes-sign-out-pending";
-
-/** The sign-out a browser started and the server has not confirmed: the account, and a mark of its session. */
-export type PendingSignOut = { user: string; session: string };
-
-/**
- * A mark of this browser's current session: a hash of its csrf_token cookie, which the server derives
- * from the session cookie (the same value whenever it is re-issued, a different one for every new
- * session). Only a hash is stored. "" when the cookie is missing or the browser cannot hash.
- */
-async function sessionMark(): Promise<string> {
-  const token = csrfToken();
-  if (!token) return "";
-  try {
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
-    return Array.from(digest.subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  } catch {
-    return "";
-  }
-}
+const FLAG = "kynotes_sign_out";
 
 /**
  * Set from the moment a sign-out starts until the server confirms the session ended, so a reload
- * (this tab or another) finishes that sign-out instead of opening the still-live session. It names
- * the session it was set for, so it never ends a later sign-in.
+ * (this tab or another) finishes that sign-out instead of opening the still-live session. A cookie,
+ * so a browser that keeps the session also keeps the flag: SameSite=Strict, Secure on https, no longer
+ * than the session lives, and holding only the server's mark of the session it was set for, never a
+ * later sign-in's. No mark (an older server): nothing is set, and only this page knows.
  */
-export async function markSignOutPending(user: string): Promise<void> {
-  const value: PendingSignOut = { user, session: await sessionMark() };
-  try {
-    localStorage.setItem(PENDING, JSON.stringify(value));
-  } catch {
-    /* storage refused: the sign-out still runs in this page, but a reload cannot know about it */
-  }
+export function markSignOutPending(mark: string, hardExpiresAt: string, now = Date.now()): void {
+  const seconds = Math.floor((Date.parse(hardExpiresAt) - now) / 1000);
+  if (!/^[0-9a-f]{32}$/.test(mark) || !(seconds > 0)) return;
+  document.cookie = `${FLAG}=${mark}; Path=/; Max-Age=${seconds}; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
 }
 
 export function clearSignOutPending(): void {
-  try {
-    localStorage.removeItem(PENDING);
-  } catch {
-    /* nothing was stored */
-  }
+  document.cookie = `${FLAG}=; Path=/; Max-Age=0; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
 }
 
-export function signOutPending(): PendingSignOut | undefined {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(PENDING) ?? "null");
-    if (typeof value === "object" && value !== null && "user" in value && "session" in value && typeof value.user === "string" && typeof value.session === "string") return { user: value.user, session: value.session };
-  } catch {
-    /* unreadable: no sign-out to finish */
-  }
-  return undefined;
+/** The mark of the session a sign-out was started for, or "" when none is waiting. */
+export function signOutPending(): string {
+  const value = document.cookie.split("; ").find((v) => v.startsWith(`${FLAG}=`))?.slice(FLAG.length + 1) ?? "";
+  return /^[0-9a-f]{32}$/.test(value) ? value : "";
 }
 
 /**
- * Whether the session now open (signed in as user) is the one the pending sign-out was for. With
- * no session mark (the cookie was lost at sign-out) it falls back to the account.
+ * What start-up does with a waiting sign-out, from the session check's answer: the same session is
+ * ended ("finish"); another sign-in opens and the flag goes ("open"); a 401 means it already ended
+ * ("signed-out"). A 200 without a user or a mark, or no answer at all (503, offline), can't tell which
+ * session this is, so the notes stay closed ("closed", with Try again). Never decided by the account.
  */
-export async function isPendingSession(pending: PendingSignOut, user: string): Promise<boolean> {
-  if (!pending.session) return pending.user === user;
-  return pending.session === (await sessionMark());
+export function pendingSignOutStep(flag: string, answer: { user?: unknown; sessionMark?: unknown } | "signed-out" | "no-answer"): "finish" | "open" | "signed-out" | "closed" {
+  if (answer === "signed-out") return "signed-out";
+  if (answer === "no-answer" || !answer.user || typeof answer.sessionMark !== "string" || !answer.sessionMark) return "closed";
+  return answer.sessionMark === flag ? "finish" : "open";
+}
+
+/** A slow push clean-up never holds a sign-out longer than this: the subscription lapses with the session anyway. */
+export const PUSH_CLEANUP_MS = 3000;
+export function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    work.then(resolve, () => resolve(undefined)).finally(() => clearTimeout(timer));
+  });
 }
