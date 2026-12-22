@@ -33,6 +33,10 @@ type SSOIdentity struct {
 	AppAdmin                             bool
 	FixedConfiguration                   bool // server-owned immutable deployment snapshot, never a token claim
 	ExportOnly                           bool // the token's export_only claim (tenancy N11)
+	// Started is when this server began the sign-in, on its own clock (zero: unknown, a flow an
+	// older replica began). A cutoff refuses a proof whose sign-in began at or before it, whatever
+	// the issuer's clock puts in IssuedAt.
+	Started time.Time
 }
 
 // MintSSOSession serializes login with logout and account disablement. Cookies are
@@ -85,7 +89,14 @@ func MintSSOSession(ctx context.Context, db *sql.DB, w http.ResponseWriter, user
 }
 
 // checkSSOIdentityTx rechecks the issuer configuration and revocation fences under the writer lock.
+// The cutoffs (directory and role change, both on this server's clock) refuse a proof issued at or
+// before them, and one whose sign-in this server began at or before them (Started): an issuer
+// whose clock runs ahead cannot carry a proof from before a cutoff past it.
 func checkSSOIdentityTx(tx *sql.Tx, userID string, identity SSOIdentity, now time.Time) error {
+	fence := identity.IssuedAt.Unix()
+	if !identity.Started.IsZero() && identity.Started.Unix() < fence {
+		fence = identity.Started.Unix()
+	}
 	var allowed int
 	err := tx.QueryRow(`SELECT count(*) FROM users u WHERE id=? AND status='active' AND sso_issuer=? AND sso_subject=?
  AND (`+storage.OrgServes("u.org_id")+` OR (?=1 AND `+exportOrg+`))
@@ -99,7 +110,7 @@ func checkSSOIdentityTx(tx *sql.Tx, userID string, identity SSOIdentity, now tim
  AND ((sid<>'' AND sid=? AND (subject='' OR subject=?))
  OR (?='' AND subject<>'' AND subject=? AND issued_at>=?)
  OR (sid='' AND subject=? AND issued_at>=?)))`,
-		userID, identity.Issuer, identity.Subject, identity.ExportOnly, identity.Subject, identity.Issuer, identity.Subject, identity.IssuedAt.Unix(), identity.Issuer, identity.Subject, identity.IssuedAt.Unix(), identity.FixedConfiguration, identity.Issuer, identity.ClientID, identity.Issuer, identity.ClientID, now.Unix(), identity.SessionID, identity.Subject, identity.SessionID, identity.Subject, identity.IssuedAt.Unix(), identity.Subject, identity.IssuedAt.Unix()).Scan(&allowed)
+		userID, identity.Issuer, identity.Subject, identity.ExportOnly, identity.Subject, identity.Issuer, identity.Subject, fence, identity.Issuer, identity.Subject, fence, identity.FixedConfiguration, identity.Issuer, identity.ClientID, identity.Issuer, identity.ClientID, now.Unix(), identity.SessionID, identity.Subject, identity.SessionID, identity.Subject, identity.IssuedAt.Unix(), identity.Subject, identity.IssuedAt.Unix()).Scan(&allowed)
 	if err != nil {
 		return err
 	}

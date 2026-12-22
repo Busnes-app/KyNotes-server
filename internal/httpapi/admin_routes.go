@@ -314,10 +314,12 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			// when it is restored. Disabling ends the account's sessions and paired device
 			// credentials the same way, so re-enabling it revives none of them. Both also write the
 			// sign-in cutoff of an SSO account, so a single sign-on proof from before cannot open a
-			// session afterwards, even when the account is re-enabled with the same role. They delete
-			// no key envelope (old ones of revoked devices may remain), so a role change takes nobody's
-			// access to notes. Its own session is never this one: an administrator cannot change their
-			// own role or status (checked above).
+			// session afterwards, even when the account is re-enabled with the same role. A role
+			// change deletes no key envelope, so it takes nobody's access to notes. Disabling also
+			// deletes the key envelopes of the account's paired devices (below): a re-enabled
+			// account's devices are paired and given keys again; the identity's own envelopes stay.
+			// Its own session is never this one: an administrator cannot change their own role or
+			// status (checked above).
 			if role != in.Role || in.Status == "disabled" {
 				if err := revokeForRoleChange(tx, issuer, subject, id, now); err != nil {
 					return err

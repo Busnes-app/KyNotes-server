@@ -89,6 +89,7 @@ func TestSSOAppRolesRequireExplicitTokenAndAccountPermission(t *testing.T) {
 	if res := roleCallback(f, "alice", []string{}, "admin"); res.Code != 403 || errorCode(t, res.Body.String()) != "admin_role_required" {
 		t.Fatal("account role bypassed token ceiling")
 	}
+	pastCutoff() // the promotion cut off sign-ins this server began up to its second
 	elevated := roleCallback(f, "alice", []string{sso.AdminAppRole}, "user")
 	if elevated.Code != 302 || admin(elevated.Result().Cookies()) != 204 {
 		t.Fatalf("app role not granted: %d", elevated.Code)
@@ -138,6 +139,7 @@ func TestSSOAppRolesRequireExplicitTokenAndAccountPermission(t *testing.T) {
 	}
 
 	// A signed old ID token can finish login, but cannot override the newer directory role.
+	pastCutoff() // the role removal cut off sign-ins this server began up to its second
 	old := roleCallback(f, "alice", []string{sso.AdminAppRole}, "admin")
 	if old.Code != 302 || admin(old.Result().Cookies()) != 403 {
 		t.Fatal("old roles overrode directory")

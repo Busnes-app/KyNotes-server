@@ -843,7 +843,13 @@
   Changes revoke sessions/devices and advance the callback cutoff atomically with
   audit. `revokeForRoleChange` (directory and apply-setup grants) upserts the cutoff into
   `sso_login_cutoffs` (migration 0020), independent of directory state, so auto-provisioned
-  subjects are fenced too; `checkSSOIdentityTx` enforces it with the directory cutoff.
+  subjects are fenced too; `checkSSOIdentityTx` enforces it with the directory cutoff. Both cutoffs
+  are on this server's clock, so they refuse a proof whose sign-in this server began at or before
+  them (`SSOIdentity.Started`: the browser transaction's `Opened`, the native flow's `created_at`,
+  the step-up row's `created_at`) as well as one the issuer stamped at or before them: an issuer
+  clock running ahead carries no earlier proof past a cutoff, and a sign-in begun after it works from
+  the cutoff's next second (cutoffs are whole seconds; one begun in the same second is refused). A flow an older replica began has no start time and is fenced by the token's `iat` only.
+  Verify `TestACutoffRefusesASignInBegunBeforeItWhateverTheIssuersClock`.
   Readback includes the local role. Verify `TestSSOAppRoles*`,
   `TestDirectoryAppRoleShapes`, `TestDirectoryDeactivationIgnoresRoles`,
   `TestDirectoryRetainsLastActiveAdminGrant`, `TestSSOAppRoleUpgradeDoesNotPreserveGlobalAdmin`

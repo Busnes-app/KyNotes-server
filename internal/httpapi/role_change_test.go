@@ -186,3 +186,69 @@ func TestAnAccountEditRollsBackWhenItsAuditCannotBeWritten(t *testing.T) {
 		t.Fatalf("audit rows=%d %v, want 1", rows, err)
 	}
 }
+
+// disableAndEnable is the administrator disabling an SSO account and enabling it again
+// (admin_routes.go): its sign-in cutoff on this server's clock and its credentials revoked. It
+// returns once this server's clock is past the cutoff's second.
+func disableAndEnable(t *testing.T, f *logoutFixture, subject string) {
+	t.Helper()
+	var id string
+	if err := f.db.QueryRow(`SELECT id FROM users WHERE sso_subject=?`, subject).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := revokeForRoleChange(tx, f.issuer.URL, subject, id, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	pastCutoff()
+}
+
+// pastCutoff waits until this server's clock has left the current second. A cutoff (on this
+// server's clock, in whole seconds) refuses a sign-in begun in its own second, so a test that
+// signs in right after one waits out that second, as a real later sign-in would.
+func pastCutoff() { time.Sleep(time.Until(time.Unix(time.Now().Unix()+1, 0))) }
+
+// The cutoff is on this server's clock, and an issuer's clock may run ahead of it. A sign-in this
+// server began before the account was disabled is refused after it is enabled again, though the
+// issuer stamps its proof 30 s later than the cutoff; a sign-in begun afterwards works at once.
+// Both the browser callback and the app's exchange.
+func TestACutoffRefusesASignInBegunBeforeItWhateverTheIssuersClock(t *testing.T) {
+	f := nativeFixture(t)
+	ahead := func() time.Time { return time.Now().Add(30 * time.Second) }
+	begin := func(sid string) *http.Request {
+		req := f.beginLogin("dana", sid, ahead())
+		f.mu.Lock()
+		f.proofs[req.URL.Query().Get("state")]["org_id"] = "org_a"
+		f.mu.Unlock()
+		return req
+	}
+	f.nativeLogin(t, "dana", nil) // the account exists
+	browser := begin("sid-browser")
+	native := f.nativeBegin(t, "")
+	if native.start.Code != 200 {
+		t.Fatalf("native start: %d %s", native.start.Code, native.start.Body)
+	}
+	disableAndEnable(t, f, "dana")
+	if res := f.send(browser); res.Code != http.StatusForbidden || errorCode(t, res.Body.String()) != "sso_login_rejected" {
+		t.Fatalf("browser sign-in begun before the cutoff: %d %s", res.Code, res.Body.String())
+	}
+	at := func(proof, _ map[string]any) { proof["iat"] = ahead().Unix() }
+	if res := f.nativeFinish(t, native, "dana", nil, at); res.Code != http.StatusForbidden || errorCode(t, res.Body.String()) != "sso_login_rejected" {
+		t.Fatalf("app sign-in begun before the cutoff: %d %s", res.Code, res.Body.String())
+	}
+
+	if res := f.send(begin("sid-browser-2")); res.Code != http.StatusFound {
+		t.Fatalf("browser sign-in begun after the cutoff: %d %s", res.Code, res.Body.String())
+	}
+	later := f.nativeBegin(t, "")
+	if res := f.nativeFinish(t, later, "dana", nil, at); res.Code != http.StatusOK {
+		t.Fatalf("app sign-in begun after the cutoff: %d %s", res.Code, res.Body.String())
+	}
+}
