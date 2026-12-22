@@ -375,7 +375,7 @@ func TestDeletedOrgsWaitForARecentDirectoryRead(t *testing.T) {
 	purge := func(want string) {
 		t.Helper()
 		purged = nil
-		if err := storage.PurgeDeletedOrgs(t.Context(), db, func(_ context.Context, org string) error {
+		if err := storage.PurgeDeletedOrgs(t.Context(), db, func(_ context.Context, org string, _ func(context.Context) error) error {
 			purged = append(purged, org)
 			during()
 			return nil
@@ -409,4 +409,43 @@ func TestDeletedOrgsWaitForARecentDirectoryRead(t *testing.T) {
 	exec(`UPDATE orgs SET status='active' WHERE id='org_b'`) // the next listing takes its deletion back
 	feedReadAge(t, db, 0)
 	purge("[org_a] [usr_b]") // org_a again, for the late-PUT window
+}
+
+// The purge of a deleted org's stored files asks again before each one.
+func TestPurgeStopsBetweenStoredFiles(t *testing.T) {
+	db := runtimeDatabase(t)
+	fixture, client := newObjectFixture(t)
+	st := stores(t, db, client)
+	for _, body := range []string{"one", "two", "three"} {
+		putBlob(t, db, client, "org_b", []byte(body), time.Now())
+	}
+	if _, err := db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	purge := func(ctx context.Context, org string, may func(context.Context) error) error {
+		s, err := st(ctx, org)
+		if err != nil {
+			return err
+		}
+		return s.Purge(ctx, func(ctx context.Context) error {
+			if asked++; asked == 2 {
+				feedReadAge(t, db, storage.OrgDeleteFeedMaxAge+time.Minute)
+			}
+			return may(ctx)
+		})
+	}
+	if err := storage.PurgeDeletedOrgs(t.Context(), db, purge); err != nil {
+		t.Fatal(err)
+	}
+	if left := orgKeys(fixture, "org_b"); asked != 2 || len(left) != 2 {
+		t.Fatalf("asked %d times, %d files left, want 2 and 2", asked, len(left))
+	}
+	feedReadAge(t, db, 0)
+	if err := storage.PurgeDeletedOrgs(t.Context(), db, purge); err != nil {
+		t.Fatal(err)
+	}
+	if left := orgKeys(fixture, "org_b"); len(left) != 0 {
+		t.Fatalf("%d files left after the next complete read", len(left))
+	}
 }

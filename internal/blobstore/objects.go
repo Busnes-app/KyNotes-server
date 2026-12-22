@@ -203,9 +203,10 @@ func (s *Objects) Delete(ctx context.Context, digest string) error {
 
 // Purge deletes only this org's namespace after its audited deletion has fenced all writers.
 // Provider retention/replica refusals remain errors; no success is inferred from a partial purge.
-func (s *Objects) Purge(ctx context.Context) error {
+// may is asked before each object; its error stops the purge there, for a rerun to resume.
+func (s *Objects) Purge(ctx context.Context, may func(context.Context) error) error {
 	prefix, _ := OrgPrefix(s.app, s.cell, s.org) // validated at construction
-	return s.erasePrefix(ctx, prefix)
+	return s.erasePrefix(ctx, prefix, may)
 }
 
 // erase removes every version and marker of key, or, under MarkerErasure, writes a delete
@@ -221,31 +222,44 @@ func (s *Objects) erase(ctx context.Context, key string) error {
 	return err
 }
 
-// errStillListed is a provider that keeps listing an object it accepted a delete marker for.
-var errStillListed = errors.New("blobstore: provider still lists a hidden object")
+// errStillListed is a provider that keeps listing an object whose deletion it accepted.
+var errStillListed = errors.New("blobstore: provider still lists a deleted object")
 
-// erasePrefix erases everything under a slash-terminated prefix. Under MarkerErasure it hides
-// each current object until a listing from the start shows none, so a rerun resumes and the
-// step is done once nothing under the prefix is readable.
-func (s *Objects) erasePrefix(ctx context.Context, prefix string) error {
-	if !s.markers {
-		return s.client.DeletePrefix(ctx, prefix)
-	}
-	seen := map[string]int{}
+// erasePrefix erases everything under a slash-terminated prefix: every version and marker, or, under
+// MarkerErasure, each current object behind a delete marker. It lists from the start until nothing is
+// left, so a rerun resumes. may, if any, is asked before each deletion.
+func (s *Objects) erasePrefix(ctx context.Context, prefix string, may func(context.Context) error) error {
+	seen := map[[2]string]int{}
 	for {
-		page, err := s.client.ListObjects(ctx, prefix, "")
-		if err != nil {
-			return err
+		var objects []shareds3.Object
+		if s.markers {
+			page, err := s.client.ListObjects(ctx, prefix, "")
+			if err != nil {
+				return err
+			}
+			objects = page.Objects
+		} else {
+			page, err := s.client.ListObjectVersions(ctx, prefix, shareds3.VersionCursor{})
+			if err != nil {
+				return err
+			}
+			objects = page.Objects
 		}
-		if len(page.Objects) == 0 {
+		if len(objects) == 0 {
 			return nil
 		}
-		for _, o := range page.Objects {
-			// A late PUT may legitimately return a key once; a provider that ignores markers must not spin.
-			if seen[o.Key]++; seen[o.Key] > 3 {
+		for _, o := range objects {
+			// A late PUT may legitimately return a key once; a provider that ignores deletes must not spin.
+			ref := [2]string{o.Key, o.VersionID}
+			if seen[ref]++; seen[ref] > 3 {
 				return errStillListed
 			}
-			if err := s.erase(ctx, o.Key); err != nil {
+			if may != nil {
+				if err := may(ctx); err != nil {
+					return err
+				}
+			}
+			if _, err := s.client.Delete(ctx, o.Key, o.VersionID); err != nil && !errors.Is(err, shareds3.ErrNotFound) {
 				return err
 			}
 		}

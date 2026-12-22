@@ -230,12 +230,12 @@ func TestPurgeDeletesOnlyTheDeletedOrgsPrefix(t *testing.T) {
 }
 
 func purgeWith(stores storage.ObjectStores) storage.PurgeObjects {
-	return func(ctx context.Context, org string) error {
+	return func(ctx context.Context, org string, may func(context.Context) error) error {
 		s, err := stores(ctx, org)
 		if err != nil {
 			return err
 		}
-		return s.Purge(ctx)
+		return s.Purge(ctx, may)
 	}
 }
 

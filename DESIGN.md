@@ -862,10 +862,13 @@ The org mirror is only as current as its last complete read. `server_settings` k
 `org_feed_read_at` holds the database time of the last poll that read the feed to its end (an
 empty listing counts; a failed poll or a page cut short does not move it). It is one row shared by
 every replica and read on the database clock, so a replica's clock step changes nothing. Open seeds
-it once, so an upgrade does not lock anyone out before the first poll. Object GC
-and the purge of a deleted organisation, which delete content for good, need a read within the last hour
-(`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects, and a later listing can take
-a deletion back. Known limit:
+it once, so an upgrade does not lock anyone out before the first poll. The jobs
+that clean up or purge content for good, object GC and the purge of a deleted organisation, need a read within
+the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects, and a later
+listing can take a deletion back. The purge checks both in every transaction and before each stored file, and a
+stopped one goes on after the next complete read. GC checks in the transaction that removes a file's record;
+the file itself then goes without another check, since nothing can reach it any more and keeping it would only
+leave an orphan. A deletion that is part of serving, such as a delivered reminder's, keeps the 24 hours. Known limit:
 if the database's clock is set back, a read looks younger by as much, for both limits, until the next
 complete one. Past
 `storage.OrgFeedMaxAge` (24 h), with a stamp more than 5 minutes ahead of the database's clock (it
