@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -36,23 +37,30 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Plain pgx, outside the writer locks: the changes below land while a request holds them.
-	side, err := sql.Open("pgx", os.Getenv("KYNOTES_TEST_DATABASE_URL"))
+	dsn, err := url.Parse(os.Getenv("KYNOTES_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := dsn.Query()
+	q.Set("search_path", schema)
+	dsn.RawQuery = q.Encode()
+	side, err := sql.Open("pgx", dsn.String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { side.Close() })
 	must := func(q string, args ...any) {
 		t.Helper()
-		if _, err := side.Exec(strings.ReplaceAll(q, "SCHEMA", schema), args...); err != nil {
+		if _, err := side.Exec(q, args...); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	must(`INSERT INTO SCHEMA.org_pool(org_id,ceiling_bytes,expires_at,seq) VALUES($1,100000000,'2099-01-01T00:00:00Z',1)`, storage.DefaultOrgID)
+	must(`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at,seq) VALUES($1,100000000,'2099-01-01T00:00:00Z',1)`, storage.DefaultOrgID)
 	feedAge := func(age time.Duration) {
-		must(`UPDATE SCHEMA.server_settings SET value=CAST(floor(extract(epoch FROM clock_timestamp()))::bigint-$1::bigint AS TEXT) WHERE key=$2`, int64(age.Seconds()), storage.OrgFeedReadKey)
+		must(`UPDATE server_settings SET value=CAST(floor(extract(epoch FROM clock_timestamp()))::bigint-$1::bigint AS TEXT) WHERE key=$2`, int64(age.Seconds()), storage.OrgFeedReadKey)
 	}
 	setStatus := func(status string) {
-		must(`UPDATE SCHEMA.orgs SET status=$1 WHERE id=$2`, status, storage.DefaultOrgID)
+		must(`UPDATE orgs SET status=$1 WHERE id=$2`, status, storage.DefaultOrgID)
 	}
 	pending := func() { feedAge(storage.OrgFeedMaxAge + time.Minute) }
 	stopped := func() { setStatus("suspended") }
@@ -180,7 +188,7 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(`LOCK TABLE ` + schema + `.` + table + ` IN ACCESS EXCLUSIVE MODE`); err != nil {
+		if _, err := tx.Exec(`LOCK TABLE ` + table + ` IN ACCESS EXCLUSIVE MODE`); err != nil {
 			t.Fatal(err)
 		}
 		release := sync.OnceFunc(func() { _ = tx.Rollback() })
@@ -191,7 +199,7 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		t.Helper()
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 			var n int
-			if err := side.QueryRow(`SELECT count(*) FROM pg_locks WHERE NOT granted AND relation=CAST('` + schema + `.` + table + `' AS regclass)`).Scan(&n); err != nil {
+			if err := side.QueryRow(`SELECT count(*) FROM pg_locks WHERE NOT granted AND relation=CAST('` + table + `' AS regclass)`).Scan(&n); err != nil {
 				t.Fatal(err)
 			}
 			if n > 0 {
@@ -279,6 +287,10 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		serving()
 		waits("a save not stored", during("replica_blob_publishes", pending, save2))
 		serving()
+		if a := during("replica_blob_publishes", stopped, save2); a.code != 500 || a.header.Get("Retry-After") != "" {
+			t.Errorf("a save of an org stopped meanwhile: %d %q", a.code, a.body)
+		}
+		serving()
 		hook := func() { pending() }
 		onAfterObjectFinalize.Store(&hook)
 		waits("a save not committed", save2())
@@ -287,7 +299,7 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		onAfterObjectFinalize.Store(nil)
 		serving()
 		var versions, conflicts int
-		if err := side.QueryRow(`SELECT (SELECT count(*) FROM `+schema+`.object_versions WHERE object_id=$1),(SELECT count(*) FROM `+schema+`.conflicts WHERE object_id=$1)`, page).Scan(&versions, &conflicts); err != nil || versions != 1 || conflicts != 1 {
+		if err := side.QueryRow(`SELECT (SELECT count(*) FROM object_versions WHERE object_id=$1),(SELECT count(*) FROM conflicts WHERE object_id=$1)`, page).Scan(&versions, &conflicts); err != nil || versions != 1 || conflicts != 1 {
 			t.Fatalf("waiting saves left %d versions and %d conflicts (%v), want 1 and 1", versions, conflicts, err)
 		}
 		ok("the same save once the feed is read", save2())
@@ -299,7 +311,7 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 			t.Helper()
 			var status string
 			var got int
-			if err := side.QueryRow(`SELECT status,received_bytes FROM `+schema+`.upload_sessions WHERE id=$1`, id).Scan(&status, &got); err != nil || status != "pending" || got != received {
+			if err := side.QueryRow(`SELECT status,received_bytes FROM upload_sessions WHERE id=$1`, id).Scan(&status, &got); err != nil || status != "pending" || got != received {
 				t.Fatalf("%s: upload %s with %d bytes (%v), want pending with %d", what, status, got, err, received)
 			}
 		}
