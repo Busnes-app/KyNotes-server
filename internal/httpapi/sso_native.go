@@ -390,7 +390,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 		if claims.ValidUntil.Before(deadline) {
 			deadline = claims.ValidUntil
 		}
-		identity := auth.SSOIdentity{FixedConfiguration: ssoStore.Fixed(), Issuer: settings.IssuerURL, ClientID: settings.ClientID, Subject: claims.Subject, SessionID: claims.SessionID, IssuedAt: claims.IssuedAt, LoginExpires: deadline}
+		identity := auth.SSOIdentity{FixedConfiguration: ssoStore.Fixed(), Issuer: settings.IssuerURL, ClientID: settings.ClientID, Subject: claims.Subject, SessionID: claims.SessionID, IssuedAt: claims.IssuedAt, LoginExpires: deadline, Started: time.Unix(flow.CreatedAt, 0)}
 		fp := sha256.Sum256(pub)
 		device := auth.NativeDevice{PublicKey: in.DevicePublicKey, Fingerprint: hex.EncodeToString(fp[:]), Platform: "android", Label: label}
 		// handoff_expected is this server's reading of the signed token, never the app's: only an

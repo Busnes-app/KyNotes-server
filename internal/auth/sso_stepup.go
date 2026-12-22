@@ -235,8 +235,8 @@ func consumeSSOStepUp(ctx context.Context, db *sql.DB, s Session, id, action, sc
 	defer tx.Rollback()
 	now := time.Now().UTC()
 	var sid string
-	var issued int64
-	err = tx.QueryRow(`DELETE FROM sso_stepup WHERE id=? AND session_id=? AND action=? AND scope=? AND verified=1 AND expires_at>? RETURNING proof_sid,proof_iat`, id, s.ID, action, scope, now.Unix()).Scan(&sid, &issued)
+	var issued, created int64
+	err = tx.QueryRow(`DELETE FROM sso_stepup WHERE id=? AND session_id=? AND action=? AND scope=? AND verified=1 AND expires_at>? RETURNING proof_sid,proof_iat,created_at`, id, s.ID, action, scope, now.Unix()).Scan(&sid, &issued, &created)
 	if err != nil {
 		return err
 	}
@@ -245,7 +245,7 @@ func consumeSSOStepUp(ctx context.Context, db *sql.DB, s Session, id, action, sc
 	}
 	// verified=1 means CompleteSSOStepUp passed with the server's own store marker, so consume keeps
 	// it; the SQL still requires recorded multi mode. ExportOnly is the session row's, never a claim.
-	identity := SSOIdentity{Issuer: s.SSOIssuer, ClientID: s.SSOClientID, Subject: s.SSOSubject, SessionID: sid, IssuedAt: time.Unix(issued, 0), FixedConfiguration: true, ExportOnly: s.ExportOnly}
+	identity := SSOIdentity{Issuer: s.SSOIssuer, ClientID: s.SSOClientID, Subject: s.SSOSubject, SessionID: sid, IssuedAt: time.Unix(issued, 0), FixedConfiguration: true, ExportOnly: s.ExportOnly, Started: time.Unix(created, 0)}
 	if err = checkSSOIdentityTx(tx, s.UserID, identity, now); err != nil {
 		return err
 	}
