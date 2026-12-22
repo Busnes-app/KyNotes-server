@@ -197,8 +197,9 @@
   refreshes it. Workers keep `OrgServes`, so they wait. Object GC and the orphan sweep, which
   delete content for good, carry `storage.OrgDeletes` instead, in the list and again in each delete's
   transaction: the same on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
-  org since (`TestObjectGCWaitsForARecentDirectoryRead`, `TestObjectGCChecksTheReadAgainAtTheDelete`). The
-  deleted-org purge does not: `deleted` is final in KyIdentity, and a restore marks every org `stale` first. The replica blob backend (`replica_blobs.go`)
+  org since (`TestObjectGCWaitsForARecentDirectoryRead`, `TestObjectGCChecksTheReadAgainAtTheDelete`). `PurgeDeletedOrgs`
+  needs that read too, checked again before each org, since a later listing can take a deletion back
+  (`TestDeletedOrgsWaitForARecentDirectoryRead`). The replica blob backend (`replica_blobs.go`)
   rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
   with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
   upload failed; a stop stays that route's refusal. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,

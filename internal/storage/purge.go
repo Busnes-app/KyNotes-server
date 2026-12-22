@@ -74,7 +74,10 @@ var purgeSteps = []purgeStep{
 // PurgeObjects deletes one org's whole object-storage prefix (spec, Deleted, step 4).
 type PurgeObjects func(ctx context.Context, org string) error
 
-// PurgeDeletedOrgs purges every deleted org not yet purged. It runs on the elected worker in
+var orgPurgeDue = `status='deleted' AND purged_at='' AND ` + orgFeedReadWithin(OrgDeleteFeedMaxAge)
+
+// PurgeDeletedOrgs purges every deleted org not yet purged, each only on a feed read within
+// OrgDeleteFeedMaxAge (orgPurgeDue): a later listing can still take the deletion back. It runs on the elected worker in
 // multi mode only; single mode has no deleted org and does nothing here.
 func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) error {
 	tenancy, err := TenancyOfContext(ctx, db)
@@ -84,7 +87,7 @@ func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) err
 	if tenancy.StaffOrg == "" {
 		return errors.New("purge: staff org is not configured")
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id FROM orgs WHERE status='deleted' AND purged_at=''`)
+	rows, err := db.QueryContext(ctx, `SELECT id FROM orgs WHERE `+orgPurgeDue)
 	if err != nil {
 		return err
 	}
@@ -105,6 +108,14 @@ func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) err
 	for _, org := range orgs {
 		if org == DefaultOrgID || org == tenancy.StaffOrg {
 			errs = append(errs, fmt.Errorf("purge: refusing to purge protected org %s", org))
+			continue
+		}
+		// Again right before each: the orgs purged before it may have taken long.
+		var due int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM orgs WHERE id=? AND `+orgPurgeDue, org).Scan(&due); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if due == 0 {
 			continue
 		}
 		if err := PurgeOrg(ctx, db, objects, org); err != nil {

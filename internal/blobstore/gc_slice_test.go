@@ -358,3 +358,55 @@ func TestObjectGCChecksTheReadAgainAtTheDelete(t *testing.T) {
 		t.Error("an object went although the read was too old by then")
 	}
 }
+
+// A later listing can take an org's deletion back, so its purge waits for a read within the hour,
+// checked before each org, and for the end of a restore replay.
+func TestDeletedOrgsWaitForARecentDirectoryRead(t *testing.T) {
+	db := runtimeDatabase(t)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE orgs SET status='deleted' WHERE id IN ('org_a','org_b')`)
+	var purged []string
+	during := func() {}
+	purge := func(want string) {
+		t.Helper()
+		purged = nil
+		if err := storage.PurgeDeletedOrgs(t.Context(), db, func(_ context.Context, org string) error {
+			purged = append(purged, org)
+			during()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var users []string
+		for _, id := range []string{"usr_a", "usr_b"} {
+			var n int
+			if err := db.QueryRow(`SELECT count(*) FROM users WHERE id=?`, id).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n == 1 {
+				users = append(users, id)
+			}
+		}
+		if got := fmt.Sprint(purged, users); got != want {
+			t.Errorf("purged and people left: %s, want %s", got, want)
+		}
+	}
+	feedReadAge(t, db, storage.OrgDeleteFeedMaxAge+time.Minute)
+	purge("[] [usr_a usr_b]")
+	feedReadAge(t, db, 0)
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'pending','t')`, storage.RestoreReplayKey)
+	purge("[] [usr_a usr_b]")
+	exec(`DELETE FROM server_settings WHERE key=?`, storage.RestoreReplayKey)
+	// The read becomes too old while the first org is purged: the second waits.
+	during = func() { feedReadAge(t, db, storage.OrgDeleteFeedMaxAge+time.Minute) }
+	purge("[org_a] [usr_b]")
+	during = func() {}
+	exec(`UPDATE orgs SET status='active' WHERE id='org_b'`) // the next listing takes its deletion back
+	feedReadAge(t, db, 0)
+	purge("[org_a] [usr_b]") // org_a again, for the late-PUT window
+}
