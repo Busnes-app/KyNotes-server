@@ -23,8 +23,12 @@ import (
 // DatabaseRequestSlots enables bounded admission for a budgeted PostgreSQL replica.
 type DatabaseRequestSlots int
 
+// A burst of cheap reads (session, notebook list: about 40 ms of server time each when loaded,
+// 82 ms at p90) of about 75 requests per replica needs 68 places behind 7 slots and drains in
+// about 0.45 s, 0.9 s at p90: 10 waiters per slot and a 1 s wait absorb it. A flood still gets
+// 503 with Retry-After once the queue is full or the wait runs out.
 const (
-	databaseAdmissionWait     = 650 * time.Millisecond
+	databaseAdmissionWait     = time.Second
 	minDatabaseRequestSlots   = 2
 	maxPerUserBlobTransfers   = 4
 	defaultBlobTransferSlots  = 64
@@ -104,7 +108,7 @@ const (
 // cap (perUserAdmissionCap) is unchanged, and a user's own queue sits in front of the
 // replica-wide one, so one account still occupies at most its cap there.
 func admissionQueueSizes(n int) (apiWait, bodySlots, userWait int) {
-	return min(max(n*4, minAPIWaiters), 256), min(n*2, 128), min(max(n*2, minPerUserWaiters), 64)
+	return min(max(n*10, minAPIWaiters), 256), min(n*2, 128), min(max(n*2, minPerUserWaiters), 64)
 }
 
 // perUserAdmissionCap keeps every single account strictly below the replica's total slots.
