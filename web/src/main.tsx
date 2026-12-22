@@ -278,6 +278,13 @@ const LOCKED_TEXT: Record<LockReason, string> = {
   unavailable: "Your encryption key is not available right now. Retry sign-in.",
 };
 
+/** One page's attachment list; ready settles once it has loaded or the page has closed. */
+function attachmentList(noteID: string) {
+  let loaded!: () => void;
+  const ready = new Promise<void>((resolve) => { loaded = resolve; });
+  return { noteID, list: [] as PlainAttachment[], ready, loaded };
+}
+
 function KeyringLocked({ reason, onLogout }: { reason: LockReason; onLogout: () => void }) {
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -874,6 +881,9 @@ function Workspace({
   }, [selectedNote?.id]);
   const [commentsForNote, setCommentsForNote] = useState<PlainComment[]>([]);
   const [attachmentsForNote, setAttachmentsForNote] = useState<PlainAttachment[]>([]);
+  // The open page's attachments for resolveFileUrl. BlockNote asks once per image, on opening before
+  // the list has arrived and straight after an inline upload, before React re-renders.
+  const pageAttachments = useRef(attachmentList(""));
   // The page's comment and attachment panels open when they hold something and fold away when empty.
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [recoveryDismissed, setRecoveryDismissed] = useState(auth.hosted === true); // a keyring/1 key needs no code
@@ -1776,6 +1786,7 @@ function Workspace({
     setGroupID(undefined);
     setCommentsForNote([]);
     setAttachmentsForNote([]);
+    openPageAttachments("");
     loadCarried.current.clear();
     setKeyNotice("");
     setKeyDeferred(false);
@@ -1876,6 +1887,7 @@ function Workspace({
     // Search and resurfacing rows hold deferred copies; open the live entry.
     const note = previous?.id === selection.id ? previous : notesRef.current.find((entry) => entry.id === selection.id) ?? selection;
     selectedNoteRef.current = note;
+    if (pageAttachments.current.noteID !== note.id) openPageAttachments(note.id);
     setSelectedNote(note);
     if (previous?.id !== note.id) {
       markDirty(false);
@@ -1924,9 +1936,9 @@ function Workspace({
           decoded.push({ id: item.id, ...metadata, keyGeneration: item.keyGeneration, page: note.id });
         } catch { /* Ignore metadata encrypted for another key. */ }
       }
-      if (current()) setAttachmentsForNote(decoded);
+      if (current()) setPageAttachments(note.id, decoded);
     } catch {
-      if (current()) setAttachmentsForNote([]);
+      if (current()) setPageAttachments(note.id, []);
     }
     return true;
   }
@@ -2130,6 +2142,7 @@ function Workspace({
       };
       patchNotes((value) => [note, ...value]);
       selectedNoteRef.current = note;
+      openPageAttachments(note.id, true);
       setSelectedNote(note);
       markDirty(true);
       persistDraft(note);
@@ -2946,8 +2959,7 @@ function Workspace({
     if (!selected || !selectedNote || readOnly()) return;
     setBusy(true);
     try {
-      const attachment = await uploadAttachment(file);
-      setAttachmentsForNote((value) => [...value, attachment]);
+      addPageAttachment(await uploadAttachment(file));
       setError("Attachment uploaded and encrypted.");
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to upload attachment");
@@ -2957,15 +2969,36 @@ function Workspace({
   }
   async function uploadInlineFile(file: File): Promise<string> {
     const attachment = await uploadAttachment(file);
-    setAttachmentsForNote((value) => [...value, attachment]);
+    addPageAttachment(attachment);
     return `attachment://${attachment.id}`;
+  }
+  /** Starts the open page's attachment list; a new page has none to wait for. */
+  function openPageAttachments(noteID: string, empty = false) {
+    pageAttachments.current.loaded();
+    pageAttachments.current = attachmentList(noteID);
+    if (empty) pageAttachments.current.loaded();
+  }
+  function setPageAttachments(noteID: string, list: PlainAttachment[]) {
+    setAttachmentsForNote(list);
+    if (pageAttachments.current.noteID !== noteID) return;
+    pageAttachments.current.list = list;
+    pageAttachments.current.loaded();
+  }
+  function addPageAttachment(attachment: PlainAttachment) {
+    setAttachmentsForNote((value) => [...value, attachment]);
+    const page = pageAttachments.current;
+    if (page.noteID === attachment.page) page.list = [...page.list, attachment];
   }
   async function resolveFileUrl(url: string): Promise<string> {
     if (!url.startsWith("attachment://") || !selected) return url;
     const attachmentID = url.slice("attachment://".length);
     const existing = attachmentSources[attachmentID];
     if (existing) return existing;
-    const attachment = attachmentsForNote.find((value) => value.id === attachmentID);
+    const page = pageAttachments.current;
+    const find = () => page.list.find((value) => value.id === attachmentID);
+    // Wait for the list instead of handing BlockNote a URL it would keep; a page switch ends the wait.
+    if (!find() && page.noteID === selectedNoteRef.current?.id) await page.ready;
+    const attachment = find();
     if (!attachment) return url;
     const encrypted = await downloadAttachment(attachment.id);
     const containerID = selected.id;
