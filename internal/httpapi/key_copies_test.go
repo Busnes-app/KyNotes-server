@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -181,28 +180,22 @@ func TestResetAndRecoveryKeepTheLastCopyOfAKey(t *testing.T) {
 	}
 }
 
-// Two devices that hold the only two copies of a notebook key, removed at the same moment: each
-// removal checks for a copy on another live device, so without a shared lock both could see the
-// other's copy as live and both delete theirs. Every caller of deleteEnvelopesKeepingLastTx takes
-// the account's org writer lock (requestOrgTx) or the exclusive install lock (dbTx) when its
+// Two devices that hold the only two copies of a notebook key, one person's or the last devices of
+// two members of a shared notebook, removed at the same moment: each removal checks for a copy on
+// another live device, so without a shared lock both could see the other's copy as live and both
+// delete theirs. Every caller of deleteEnvelopesKeepingLastTx takes the account's org writer lock
+// (requestOrgTx), one for all members of a notebook, or the exclusive install lock (dbTx) when its
 // transaction begins, before that check reads, so the removals run one after the other: the first
 // deletes its copy, the second keeps the last one and says so. On PostgreSQL that is the advisory
 // lock; on SQLite, the immediate transaction.
 func TestTwoRemovalsAtOnceKeepTheLastCopy(t *testing.T) {
-	p, _ := pairedOnly(t)
-	base, err := url.Parse(p.url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookies := p.hc.Jar.Cookies(base)
-	remove := func(device string) (int, string, error) {
+	remove := func(p *pairClient, device string) (int, string, error) {
 		req, err := http.NewRequest(http.MethodDelete, p.url+"/api/v1/devices/"+device, nil)
 		if err != nil {
 			return 0, "", err
 		}
 		req.Header.Set(keySchemeHeader, keySchemeShared)
-		for _, c := range cookies {
-			req.AddCookie(c)
+		for _, c := range p.hc.Jar.Cookies(req.URL) {
 			if c.Name == "csrf_token" {
 				req.Header.Set("X-CSRF-Token", c.Value)
 			}
@@ -214,44 +207,61 @@ func TestTwoRemovalsAtOnceKeepTheLastCopy(t *testing.T) {
 		res.Body.Close()
 		return res.StatusCode, res.Header.Get("X-Kynotes-Kept-Keys"), nil
 	}
-	for round := range 5 {
-		a, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{byte(10 + 2*round)}, 32))
+	p := newPairClient(t, strings.Repeat("p", 32))
+	colleague := p.addUser(t, "colleague")
+	key := byte(10) // a new device each time: the same key would register the same device again
+	register := func(t *testing.T, p *pairClient) string {
+		t.Helper()
+		key++
+		id, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{key}, 32))
 		if code != http.StatusOK {
 			t.Fatalf("register=%d", code)
 		}
-		b, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{byte(11 + 2*round)}, 32))
-		if code != http.StatusOK {
-			t.Fatalf("register=%d", code)
-		}
-		notebook := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
-		wrapTo(t, p, notebook, a)
-		wrapTo(t, p, notebook, b)
-		type answer struct {
-			code int
-			kept string
-			err  error
-		}
-		answers := make(chan answer, 2)
-		start := make(chan struct{})
-		for _, device := range []string{a, b} {
-			go func() {
-				<-start
-				code, kept, err := remove(device)
-				answers <- answer{code, kept, err}
-			}()
-		}
-		close(start)
-		var said []string
-		for range 2 {
-			got := <-answers
-			if got.err != nil || got.code != http.StatusNoContent {
-				t.Fatalf("round %d: remove=%d %v", round, got.code, got.err)
+		return id
+	}
+	for _, c := range []struct {
+		name  string
+		kind  string
+		other *pairClient
+		roles map[string]string
+	}{
+		{"one person", "workbook", p, map[string]string{pairUser: "owner"}},
+		{"two members", "team", colleague.pairClient, map[string]string{pairUser: "owner", colleague.id: "editor"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for round := range 5 {
+				a, b := register(t, p), register(t, c.other)
+				notebook := seedContainer(t, p, c.kind, "", c.roles)
+				wrapTo(t, p, notebook, a)
+				wrapTo(t, p, notebook, b)
+				type answer struct {
+					code int
+					kept string
+					err  error
+				}
+				answers := make(chan answer, 2)
+				start := make(chan struct{})
+				for device, by := range map[string]*pairClient{a: p, b: c.other} {
+					go func() {
+						<-start
+						code, kept, err := remove(by, device)
+						answers <- answer{code, kept, err}
+					}()
+				}
+				close(start)
+				var said []string
+				for range 2 {
+					got := <-answers
+					if got.err != nil || got.code != http.StatusNoContent {
+						t.Fatalf("round %d: remove=%d %v", round, got.code, got.err)
+					}
+					said = append(said, got.kept)
+				}
+				left := envelopes(t, p, a, notebook) + envelopes(t, p, b, notebook)
+				if left != 1 || !slices.Contains(said, "1") || !slices.Contains(said, "") {
+					t.Fatalf("round %d: %d copies left, kept headers %q; want one copy, said once", round, left, said)
+				}
 			}
-			said = append(said, got.kept)
-		}
-		left := envelopes(t, p, a, notebook) + envelopes(t, p, b, notebook)
-		if left != 1 || !slices.Contains(said, "1") || !slices.Contains(said, "") {
-			t.Fatalf("round %d: %d copies left, kept headers %q; want one copy, said once", round, left, said)
-		}
+		})
 	}
 }

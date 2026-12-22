@@ -212,6 +212,9 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		auditID, _ := ids.Mint("aud")
 		var kept int
+		// The org's writer lock makes every removal that could count the same copies take turns, two
+		// members of one shared notebook included: a notebook, its members and every device its keys
+		// are wrapped to belong to one org (the *_org_match triggers of migration 0033).
 		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			var n int
 			if e := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE id=? AND user_id=? AND platform<>'identity'`, id, s.UserID).Scan(&n); e != nil || n == 0 {
