@@ -168,9 +168,9 @@ func TenancyOf(q interface {
 // the next request and its reminders and blobs wait.
 func OrgServes(col string) string { return orgServes(col, orgFeedCurrent()) }
 
-// OrgDeletes is SQL true when content of the org col names may be deleted for good: OrgServes on a
-// feed read within OrgDeleteFeedMaxAge. KyIdentity may have stopped a customer org since an older
-// read, and a stopped org keeps everything it holds. Every job that deletes content carries it.
+// OrgDeletes is SQL true when object GC may delete content of the org col names for good: OrgServes
+// on a feed read within OrgDeleteFeedMaxAge. KyIdentity may have stopped a customer org since an
+// older read, and a stopped org keeps its objects. The list and the delete itself both check it.
 func OrgDeletes(col string) string { return orgServes(col, orgFeedReadWithin(OrgDeleteFeedMaxAge)) }
 
 func orgServes(col, feed string) string {

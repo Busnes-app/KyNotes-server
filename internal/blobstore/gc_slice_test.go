@@ -276,56 +276,85 @@ func TestObjectGCReturnsASliceError(t *testing.T) {
 	}
 }
 
-// KyIdentity may have stopped an org since the last read: what the jobs delete for good (a blob past
-// its retention, an object no row claims, a spent share link, a deleted org) waits for a read within
-// the hour, while the org still serves. The staff org's does not wait.
-func TestDeletionsForGoodWaitForARecentDirectoryRead(t *testing.T) {
+// feedReadAge makes the last complete org feed read age old, by the database's clock.
+func feedReadAge(t *testing.T, db *sql.DB, age time.Duration) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()-? AS TEXT) WHERE key=?`, int64(age.Seconds()), storage.OrgFeedReadKey); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two hours into an outage an org still serves, but GC deletes nothing of it: KyIdentity may have
+// stopped it since. The next complete read lets GC run, and an org it reports suspended keeps its
+// objects. The staff org's do not wait.
+func TestObjectGCWaitsForARecentDirectoryRead(t *testing.T) {
 	db := runtimeDatabase(t)
 	fixture, client := newObjectFixture(t)
-	now := time.Now()
-	exec := func(q string, args ...any) {
-		t.Helper()
-		if _, err := db.Exec(q, args...); err != nil {
-			t.Fatalf("%.60s: %v", q, err)
-		}
+	now, st := time.Now(), stores(t, db, client)
+	if _, err := db.Exec(`INSERT INTO orgs(id,status,home_region) VALUES('org_staff','active','eu')`); err != nil {
+		t.Fatal(err)
 	}
-	exec(`INSERT INTO orgs(id,status,home_region) VALUES('org_staff','active','eu'),('org_gone','deleted','eu')`)
-	exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_gone','gone','x','x',1,'t','t','org_gone')`)
-	exec(`INSERT INTO sealed_share_links(id,token_hash,ciphertext,expires_at,created_at,org_id) VALUES('shl_a','h',X'00','2000-01-01T00:00:00Z','t','org_a')`)
-	due, orphan := putBlob(t, db, client, "org_a", []byte("due"), now), putOrphan(t, fixture, client, "org_a", "orphan")
-	staff := putBlob(t, db, client, "org_staff", []byte("staff"), now)
-	st := stores(t, db, client)
-	purge := func(ctx context.Context, org string) error { return nil }
-	left := func() string {
-		t.Helper()
-		var links, gone, serves int
-		if err := db.QueryRow(`SELECT (SELECT count(*) FROM sealed_share_links),(SELECT count(*) FROM users WHERE id='usr_gone'),(SELECT count(*) FROM orgs o WHERE o.id='org_a' AND `+storage.OrgServes("o.id")+`)`).Scan(&links, &gone, &serves); err != nil {
-			t.Fatal(err)
-		}
-		return fmt.Sprintf("blob %v orphan %v link %d deleted org %d staff %v serves %d", objectExists(t, client, "org_a", due), objectExists(t, client, "org_a", orphan), links, gone, objectExists(t, client, "org_staff", staff), serves)
+	type object struct{ org, digest string }
+	objects := []object{
+		{"org_a", putBlob(t, db, client, "org_a", []byte("due a"), now)}, {"org_a", putOrphan(t, fixture, client, "org_a", "orphan a")},
+		{"org_b", putBlob(t, db, client, "org_b", []byte("due b"), now)}, {"org_b", putOrphan(t, fixture, client, "org_b", "orphan b")},
+		{"org_staff", putBlob(t, db, client, "org_staff", []byte("due staff"), now)}, {"org_staff", putOrphan(t, fixture, client, "org_staff", "orphan staff")},
 	}
-	for _, c := range []struct {
-		age  time.Duration
-		want string
-	}{
-		{storage.OrgDeleteFeedMaxAge + time.Minute, "blob true orphan true link 1 deleted org 1 staff false serves 1"},
-		{storage.OrgDeleteFeedMaxAge - time.Minute, "blob false orphan false link 0 deleted org 0 staff false serves 1"},
-	} {
-		exec(`UPDATE server_settings SET value=CAST(unixepoch()-? AS TEXT) WHERE key=?`, int64(c.age.Seconds()), storage.OrgFeedReadKey)
-		if err := storage.RunObjectMaintenance(t.Context(), db, st, now); err != nil {
-			t.Fatal(err)
-		}
+	pass := func(when, want string) {
+		t.Helper()
 		if _, err := storage.RunObjectGC(t.Context(), db, st, now, time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := storage.SweepOrphanObjects(t.Context(), db, st); err != nil {
 			t.Fatal(err)
 		}
-		if err := storage.PurgeDeletedOrgs(t.Context(), db, purge); err != nil {
-			t.Fatal(err)
+		var left []string
+		for _, o := range objects {
+			if objectExists(t, client, o.org, o.digest) {
+				left = append(left, o.org)
+			}
 		}
-		if got := left(); got != c.want {
-			t.Errorf("a read %v old:\n got %s\nwant %s", c.age, got, c.want)
+		if got := strings.Join(left, " "); got != want {
+			t.Errorf("%s: objects left %q, want %q", when, got, want)
 		}
+	}
+	feedReadAge(t, db, 2*time.Hour)
+	var serves int
+	if err := db.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id IN ('org_a','org_b') AND ` + storage.OrgServes("o.id")).Scan(&serves); err != nil || serves != 2 {
+		t.Fatalf("two hours into an outage %d of 2 orgs serve (%v)", serves, err)
+	}
+	pass("two hours into an outage", "org_a org_a org_b org_b")
+	if _, err := db.Exec(`UPDATE orgs SET status='suspended' WHERE id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	feedReadAge(t, db, 0)
+	pass("after the next complete read", "org_b org_b")
+}
+
+// The read can become too old between the list and a delete, so each delete checks it again.
+func TestObjectGCChecksTheReadAgainAtTheDelete(t *testing.T) {
+	db := runtimeDatabase(t)
+	fixture, client := newObjectFixture(t)
+	now, st := time.Now(), stores(t, db, client)
+	due, orphan := putBlob(t, db, client, "org_a", []byte("due"), now), putOrphan(t, fixture, client, "org_a", "orphan")
+	// The store is opened after the list was made, before the delete is admitted.
+	opened := 0
+	ageing := func(ctx context.Context, org string) (*blobstore.Objects, error) {
+		opened++
+		feedReadAge(t, db, storage.OrgDeleteFeedMaxAge+time.Minute)
+		return st(ctx, org)
+	}
+	for _, job := range []func() (int, error){
+		func() (int, error) { return storage.RunObjectGC(t.Context(), db, ageing, now, time.Hour) },
+		func() (int, error) { return storage.SweepOrphanObjects(t.Context(), db, ageing) },
+	} {
+		feedReadAge(t, db, 0)
+		before := opened
+		if n, err := job(); err != nil || n != 0 || opened == before {
+			t.Errorf("deleted %d (%v) with %d stores opened, want none deleted after a list", n, err, opened-before)
+		}
+	}
+	if !objectExists(t, client, "org_a", due) || !blobRow(t, db, "org_a", due) || !objectExists(t, client, "org_a", orphan) {
+		t.Error("an object went although the read was too old by then")
 	}
 }

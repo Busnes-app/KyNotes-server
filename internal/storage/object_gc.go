@@ -260,8 +260,8 @@ func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (i
 // sweepOrgOrphans deletes one org's objects that no row claims: a blob whose delete failed after
 // its commit, or one a late PUT wrote after GC or an erasure deleted it, and the parts of an
 // upload with no pending session. One query per kind reads the org's claims; only objects
-// unclaimed there are candidates. Each deletion is admitted under its session lock (the org
-// still serves, no claim), so a writer that holds the lock claims first and an org stopped after
+// unclaimed there are candidates. Each deletion is admitted under its session lock (OrgDeletes
+// again, no claim), so a writer that holds the lock claims first and an org stopped after
 // the listing keeps its objects. Unknown provider age never deletes. It tries at most budget
 // candidates, with no soft deadline: one listing serves up to budget deletions, and the caller's
 // hard limit still bounds it. done is false if any candidate is left.
@@ -341,7 +341,7 @@ func dropOrphan(ctx context.Context, db *sql.DB, org, lock, claimed, id string, 
 	}
 	defer lease.Release()
 	// Admit under the lock, in a short transaction (N3) that serialises with the org poll's
-	// status write: the org still serves and nothing claims the object. No I/O holds N3.
+	// status write: the org's content may still go (OrgDeletes) and nothing claims the object. No I/O holds N3.
 	tx, err := lease.Begin(org)
 	if err != nil {
 		return false, err
@@ -478,7 +478,7 @@ const spentBatch = 500
 // of each kind. It never waits for a busy org: its key is only tried, and the org is left for the
 // next pass. When the whole install is locked, every org is.
 func deleteSpentPerOrg(ctx context.Context, db *sql.DB, cut, at string) error {
-	orgs, err := idList(ctx, db, `SELECT org_id FROM upload_sessions WHERE status='expired' AND updated_at<? UNION SELECT org_id FROM sealed_share_links WHERE (expires_at<=? OR revoked_at<>'') AND `+OrgDeletes("org_id")+` ORDER BY 1`, cut, at)
+	orgs, err := idList(ctx, db, `SELECT org_id FROM upload_sessions WHERE status='expired' AND updated_at<? UNION SELECT org_id FROM sealed_share_links WHERE expires_at<=? OR revoked_at<>'' ORDER BY 1`, cut, at)
 	if err != nil {
 		return err
 	}
@@ -518,7 +518,7 @@ func deleteSpent(ctx context.Context, tx *sql.Tx, org, cut, at string) (bool, er
 		args []any
 	}{
 		{`DELETE FROM upload_sessions WHERE id IN (SELECT id FROM upload_sessions WHERE org_id=? AND status='expired' AND updated_at<? LIMIT ?)`, []any{org, cut, spentBatch}},
-		{`DELETE FROM sealed_share_links WHERE id IN (SELECT id FROM sealed_share_links WHERE org_id=? AND (expires_at<=? OR revoked_at<>'') AND ` + OrgDeletes("org_id") + ` LIMIT ?)`, []any{org, at, spentBatch}},
+		{`DELETE FROM sealed_share_links WHERE id IN (SELECT id FROM sealed_share_links WHERE org_id=? AND (expires_at<=? OR revoked_at<>'') LIMIT ?)`, []any{org, at, spentBatch}},
 	} {
 		res, err := tx.ExecContext(ctx, stmt.q, stmt.args...)
 		if err != nil {
