@@ -24,41 +24,53 @@ export function signOutQuestion(waiting: number | undefined): string | undefined
   return `${waiting} changes haven’t been saved to the server yet. They stay encrypted in this browser and are sent ${later}`;
 }
 
-const FLAG = "kynotes_sign_out";
+/**
+ * One cookie per waiting sign-out, named by its session's mark, so tabs signing out different sessions
+ * never overwrite or drop each other's. On https the name is `__Host-` prefixed (Secure, Path=/, no
+ * Domain), so no neighbouring subdomain can set one that passes for ours; plain http keeps the bare prefix.
+ */
+const flagPrefix = () => (location.protocol === "https:" ? "__Host-kynotes_sign_out_" : "kynotes_sign_out_");
+const flagCookie = (mark: string, maxAge: number) => `${flagPrefix()}${mark}=${maxAge > 0 ? "1" : ""}; Path=/; Max-Age=${maxAge}; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
+const isMark = (value: string) => /^[0-9a-f]{32}$/.test(value);
 
 /**
  * Set from the moment a sign-out starts until the server confirms the session ended, so a reload
  * (this tab or another) finishes that sign-out instead of opening the still-live session. A cookie,
  * so a browser that keeps the session also keeps the flag: SameSite=Strict, Secure on https, no longer
- * than the session lives, and holding only the server's mark of the session it was set for, never a
+ * than the session lives, and naming only the server's mark of the session it was set for, never a
  * later sign-in's. No mark (an older server): nothing is set, and only this page knows.
  */
 export function markSignOutPending(mark: string, hardExpiresAt: string, now = Date.now()): void {
   const seconds = Math.floor((Date.parse(hardExpiresAt) - now) / 1000);
-  if (!/^[0-9a-f]{32}$/.test(mark) || !(seconds > 0)) return;
-  document.cookie = `${FLAG}=${mark}; Path=/; Max-Age=${seconds}; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
-}
-
-export function clearSignOutPending(): void {
-  document.cookie = `${FLAG}=; Path=/; Max-Age=0; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
-}
-
-/** The mark of the session a sign-out was started for, or "" when none is waiting. */
-export function signOutPending(): string {
-  const value = document.cookie.split("; ").find((v) => v.startsWith(`${FLAG}=`))?.slice(FLAG.length + 1) ?? "";
-  return /^[0-9a-f]{32}$/.test(value) ? value : "";
+  if (!isMark(mark) || !(seconds > 0)) return;
+  document.cookie = flagCookie(mark, seconds);
 }
 
 /**
- * What start-up does with a waiting sign-out, from the session check's answer: the same session is
- * ended ("finish"); another sign-in opens and the flag goes ("open"); a 401 means it already ended
- * ("signed-out"). A 200 without a user or a mark, or no answer at all (503, offline), can't tell which
- * session this is, so the notes stay closed ("closed", with Try again). Never decided by the account.
+ * Drops the flag of mark's sign-out, and no other: a sign-out that finishes late never drops a later
+ * one still waiting (another tab signed in and began signing out meanwhile). No mark: every waiting
+ * sign-out's flag goes (a deliberate sign-in replaced the sessions they named).
  */
-export function pendingSignOutStep(flag: string, answer: { user?: unknown; sessionMark?: unknown } | "signed-out" | "no-answer"): "finish" | "open" | "signed-out" | "closed" {
+export function clearSignOutPending(mark?: string): void {
+  for (const each of mark === undefined ? signOutsPending() : [mark]) if (isMark(each)) document.cookie = flagCookie(each, 0);
+}
+
+/** The marks of the sessions whose sign-outs are waiting, none when nothing is. */
+export function signOutsPending(): string[] {
+  const prefix = flagPrefix();
+  return document.cookie.split("; ").map((pair) => pair.slice(0, pair.indexOf("="))).filter((name) => name.startsWith(prefix)).map((name) => name.slice(prefix.length)).filter(isMark);
+}
+
+/**
+ * What start-up does with waiting sign-outs, from the session check's answer: a session one of them
+ * names is ended ("finish"); another sign-in opens and the flags go ("open"); a 401 means it already
+ * ended ("signed-out"). A 200 without a user or a mark, or no answer at all (503, offline), can't tell
+ * which session this is, so the notes stay closed ("closed", with Try again). Never decided by the account.
+ */
+export function pendingSignOutStep(flags: string[], answer: { user?: unknown; sessionMark?: unknown } | "signed-out" | "no-answer"): "finish" | "open" | "signed-out" | "closed" {
   if (answer === "signed-out") return "signed-out";
   if (answer === "no-answer" || !answer.user || typeof answer.sessionMark !== "string" || !answer.sessionMark) return "closed";
-  return answer.sessionMark === flag ? "finish" : "open";
+  return flags.includes(answer.sessionMark) ? "finish" : "open";
 }
 
 /** A slow push clean-up never holds a sign-out longer than this: the subscription lapses with the session anyway. */
@@ -68,4 +80,20 @@ export function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> 
     const timer = setTimeout(() => resolve(undefined), ms);
     work.then(resolve, () => resolve(undefined)).finally(() => clearTimeout(timer));
   });
+}
+
+/** The key wipe holds a confirmed sign-out at most this long; the fresh page it loads wipes again. */
+export const KEY_WIPE_MS = 3000;
+/** The fresh page a confirmed sign-out loads: `?signedOut`, or `?signedOut=wipe` when the wipe didn't finish. */
+export const SIGNED_OUT_PARAM = "signedOut";
+
+/**
+ * After a confirmed sign-out: waits for the key wipe (at most KEY_WIPE_MS), then loads a fresh page,
+ * which checks the session before it says "You signed out", so nothing of the old account stays in
+ * memory and a sign-in made meanwhile in another tab is opened, never covered. The fresh page wipes
+ * the key again before that check when this wipe didn't finish.
+ */
+export async function leaveSignedOut(wipe: Promise<unknown>, go: (url: string) => void, path = location.pathname): Promise<void> {
+  const wiped = await within(wipe.then(() => true), KEY_WIPE_MS);
+  go(`${path}?${SIGNED_OUT_PARAM}${wiped ? "" : "=wipe"}`);
 }

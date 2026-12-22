@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { answerStepUp, ensureSetup, OWNER, openNotebooks, person, signIn, withDialog } from "./people";
+import { ADMIN, adminConsole, answerStepUp, ensureSetup, OWNER, openNotebooks, person, signIn, withDialog } from "./people";
 
 // One edit is waiting; the exact wording per count is pinned in src/signOut.test.ts.
 const WAITING = /^\d+ changes? (?:hasn’t|haven’t) been saved to the server yet\. (?:It stays|They stay) encrypted in this browser and (?:is|are) sent the next time you sign in here\. Sign out anyway\?$/;
@@ -59,8 +59,14 @@ test("sign-out during an outage keeps a waiting edit and sends it after the next
   }
 });
 
-const FLAG = "kynotes_sign_out";
-const flagOf = async (page: Page) => (await page.context().cookies()).find((c) => c.name === FLAG);
+// One cookie per waiting sign-out, named by its session's mark (plain http here, so no __Host- prefix).
+const FLAG = "kynotes_sign_out_";
+const flagsOf = async (page: Page) => (await page.context().cookies()).filter((c) => c.name.startsWith(FLAG));
+const flagOf = async (page: Page) => {
+  const flags = await flagsOf(page);
+  expect(flags.length).toBeLessThanOrEqual(1);
+  return flags[0];
+};
 const sessionOf = (page: Page) => page.evaluate(async () => {
   const res = await fetch("/api/v1/auth/session");
   return { status: res.status, mark: res.ok ? ((await res.json()) as { sessionMark?: string }).sessionMark ?? "" : "" };
@@ -83,7 +89,7 @@ test("sign-out after a network error finishes on a confirmed 401, and an old fla
     await expect(page.locator("#notebook-navigation")).toHaveCount(0);
     expect(await sessionOf(page)).toEqual({ status: 200, mark: first.mark });
     // The flag is a Strict cookie holding only the session's mark, gone when the session would be.
-    expect(await flagOf(page)).toMatchObject({ value: first.mark, path: "/", sameSite: "Strict", httpOnly: false });
+    expect(await flagOf(page)).toMatchObject({ name: FLAG + first.mark, value: "1", path: "/", sameSite: "Strict", httpOnly: false });
     expect((await flagOf(page))!.expires).toBeGreaterThan(Date.now() / 1000);
 
     // A session answer that can't say which session this is keeps the notes closed, reload or not.
@@ -113,7 +119,7 @@ test("sign-out after a network error finishes on a confirmed 401, and an old fla
 
     // A flag naming another session (left behind when a sign-out was cut short) is dropped, not acted on.
     await signIn(page, OWNER.username, OWNER.password);
-    await context.addCookies([{ name: FLAG, value: "0".repeat(32), url: page.url(), sameSite: "Strict" }]);
+    await context.addCookies([{ name: FLAG + "0".repeat(32), value: "1", url: page.url(), sameSite: "Strict" }]);
     await page.reload();
     await expect(page.locator("#notebook-navigation")).toBeAttached();
     expect(await flagOf(page)).toBeUndefined();
@@ -171,6 +177,33 @@ test("a sign-in in another tab during a slow sign-out is kept and shown", async 
   }
 });
 
+// The page a sign-out loads listens on the account channel from before its session check; signing in
+// again there must not hear its own announcement and reload.
+test("signing in again on the signed-out page keeps that page", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    const fresh = page.waitForRequest((request) => request.isNavigationRequest() && new URL(request.url()).searchParams.has("signedOut"));
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await fresh;
+    await expect(page.getByLabel("Username")).toBeVisible();
+    await page.evaluate(() => { (window as unknown as { kept: boolean }).kept = true; });
+    const listed = page.waitForResponse((response) => response.url().endsWith("/api/v1/containers") && response.ok());
+    await page.getByLabel("Username").fill(OWNER.username);
+    await page.getByLabel("Password", { exact: true }).fill(OWNER.password);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(page.locator("#notebook-navigation")).toBeAttached();
+    await listed;
+    expect(await page.evaluate(() => (window as unknown as { kept?: boolean }).kept)).toBe(true);
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
 // After a finished sign-out the tab keeps listening: a sign-in in another tab opens that account here too.
 test("a signed-out tab shows the account another tab signs in", async ({ browser }) => {
   const owner = await person(browser);
@@ -188,6 +221,175 @@ test("a signed-out tab shows the account another tab signs in", async ({ browser
     await answerStepUp(page, OWNER.password);
     expect(await sessionOf(page)).toEqual(await sessionOf(other));
     await other.close();
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+const ADMIN_NAV = (page: Page) => page.getByRole("navigation", { name: "Administration sections" });
+
+// Tab A's sign-out answers late, after another tab signed in as someone else and began signing that
+// session out (the server down for it). A's answer drops only A's flag: the later sign-out stays waiting,
+// so A's tab finishes it rather than opening the other account's console.
+test("a sign-out that answers late leaves a later sign-out's flag alone", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    const first = await sessionOf(page);
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const held = new Promise<void>((resolve) => {
+      void page.route("**/api/v1/auth/logout", async (route) => { resolve(); await released; await route.continue(); });
+    });
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await held;
+
+    // The other tab finishes A's sign-out on load, signs in as the administrator, and starts signing that out.
+    const other = await context.newPage();
+    await other.goto("/");
+    await expect(other.getByLabel("Username")).toBeVisible();
+    await adminConsole(other);
+    const second = await sessionOf(other);
+    expect(second.mark).not.toBe(first.mark);
+    await other.route("**/api/v1/auth/logout", (route) => route.fulfill({ status: 503, headers: { "Retry-After": "5" }, json: { error: "unavailable", code: "unavailable" } }));
+    await other.getByRole("button", { name: "Sign out", exact: true }).click();
+    await expect(other.getByText("Not signed out yet.")).toBeVisible();
+    expect((await flagOf(other))?.name).toBe(FLAG + second.mark);
+
+    // A's request now names A's session under the administrator's cookie: "changed", and A's tab reloads.
+    release();
+    await expect(page.getByLabel("Username")).toBeVisible();
+    await expect(ADMIN_NAV(page)).toHaveCount(0);
+    expect((await sessionOf(page)).status).toBe(401);
+    expect(await flagOf(page)).toBeUndefined();
+    await other.close();
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// The server ends A's session, but the answer arrives only after another tab signed in as someone else
+// (whose broadcast this tab, mid sign-out, can't hear). The confirmed sign-out loads a fresh page that
+// checks the session first, so it opens that account instead of the sign-in page.
+test("a confirmed sign-out opens the account another tab signed in meanwhile", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const ended = new Promise<void>((resolve) => {
+      void page.route("**/api/v1/auth/logout", async (route) => {
+        // The browser applied the logout's cookie before the other tab signed in; only this page's
+        // handling of the answer is late, so the held answer must not clear the newer cookie again.
+        const response = await route.fetch();
+        const headers = Object.fromEntries(Object.entries(response.headers()).filter(([name]) => name !== "set-cookie"));
+        await context.clearCookies({ name: "kynotes_session" });
+        resolve();
+        await released;
+        await route.fulfill({ status: response.status(), headers, body: await response.body() });
+      });
+    });
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await ended;
+    expect((await sessionOf(page)).status).toBe(401);
+
+    const other = await context.newPage();
+    await adminConsole(other);
+    const fresh = page.waitForRequest((request) => request.isNavigationRequest() && new URL(request.url()).searchParams.has("signedOut"));
+    release();
+    await fresh;
+    await expect(ADMIN_NAV(page)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+    expect(new URL(page.url()).searchParams.has("signedOut")).toBe(false);
+    expect(await sessionOf(page)).toEqual(await sessionOf(other));
+    await other.close();
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// The cached app key's wipe never finishes in the signing-out page: the sign-out goes on after
+// KEY_WIPE_MS, and the fresh page it loads (?signedOut=wipe) wipes the key before anything opens.
+test("a stalled key wipe holds a sign-out only briefly and the fresh page wipes again", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await context.addInitScript(() => {
+      if (new URLSearchParams(location.search).has("signedOut")) return;
+      const remove = IDBObjectStore.prototype.delete;
+      IDBObjectStore.prototype.delete = function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+        if (this.name !== "kek" || !sessionStorage.getItem("stall-kek-wipe")) return remove.call(this, key);
+        const spin = () => { this.get("current").onsuccess = spin; }; // keeps the transaction open
+        spin();
+        return this.get("current");
+      };
+    });
+    await signIn(page, OWNER.username, OWNER.password);
+    const kek = (action: "put" | "get") => page.evaluate((action) => new Promise<unknown>((resolve, reject) => {
+      const open = indexedDB.open("ky-kynotes-keyring", 1);
+      open.onupgradeneeded = () => { open.result.createObjectStore("seed", { keyPath: "keyring_pk" }); open.result.createObjectStore("kek"); };
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const tx = open.result.transaction("kek", action === "put" ? "readwrite" : "readonly");
+        const req = action === "put" ? tx.objectStore("kek").put({ cached: true }, "current") : tx.objectStore("kek").get("current");
+        tx.oncomplete = () => { open.result.close(); resolve(req.result); };
+        tx.onerror = () => reject(tx.error);
+      };
+    }), action);
+    await kek("put");
+    await page.evaluate(() => sessionStorage.setItem("stall-kek-wipe", "1"));
+    const fresh = page.waitForRequest((request) => request.isNavigationRequest() && new URL(request.url()).searchParams.get("signedOut") === "wipe");
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await fresh;
+    await expect(page.getByLabel("Username")).toBeVisible();
+    expect((await sessionOf(page)).status).toBe(401);
+    expect(await kek("get")).toBeUndefined();
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// A page whose start-up check reached an older server (no mark, as during a rolling update) reads its
+// session again when it comes back into view (and each minute), takes the mark, and its writes name it.
+test("a page that opened without a mark takes one from its next session read", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    const { mark } = await sessionOf(page);
+    let first = true;
+    await page.route("**/api/v1/auth/session", async (route) => {
+      if (!first) return route.fallback();
+      first = false;
+      const response = await route.fetch();
+      const { sessionMark: _, ...older } = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({ response, json: older });
+    });
+    await page.reload();
+    await answerStepUp(page, OWNER.password);
+    await openNotebooks(page);
+    expect(first).toBe(false);
+    // Back into view: the page reads its session again and takes the mark.
+    const reread = page.waitForResponse((response) => response.url().endsWith("/api/v1/auth/session") && response.ok());
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await reread;
+    const write = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/v1/containers"));
+    await withDialog(owner, { type: "prompt", text: "Notebook name", answer: "Marked later" }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
+    expect((await write).headers()["x-kynotes-session"]).toBe(mark);
     expect(owner.unexpected).toEqual([]);
   } finally {
     await context.close();

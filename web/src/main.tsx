@@ -87,7 +87,7 @@ import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
 import { names, profile } from "./brand";
-import { clearSignOutPending, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, signOutPending, signOutQuestion, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, leaveSignedOut, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -374,6 +374,9 @@ async function unlockHosted(username: string, userID: string, scope: string[]): 
   return null;
 }
 
+// The fresh page a confirmed sign-out loaded (leaveSignedOut): "" or "wipe", null on any other page.
+const signedOutPage = new URLSearchParams(location.search).get(SIGNED_OUT_PARAM);
+
 function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [sessionUser, setSessionUser] = useState<Session["user"] | null>(null);
@@ -387,16 +390,18 @@ function App() {
   const [ending, setEnding] = useState<"pending" | "failed" | null>(null);
   // A browser's push subscription belongs to the signed-in account: it ends with the session, but a slow
   // clean-up never holds the sign-out open longer than PUSH_CLEANUP_MS. mark: the session being ended.
-  const finishSignOut = (mark: string) => {
+  // Ended, the page is replaced by a fresh one that checks the session before saying "You signed out".
+  const finishSignOut = (mark: string, wipe = forgetKeyring()) => {
     setEnding("pending");
     void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark)).then((ended) => {
-      clearSignOutPending();
+      clearSignOutPending(mark);
       // The browser now holds another sign-in, which the server kept: show that account, never "You signed out".
       if (ended === "changed") return recheck();
-      setEnding(null);
-      setSignedOut(true);
+      return leaveSignedOut(wipe, (url) => location.replace(url));
     }, () => setEnding("failed"));
   };
+  // The fresh page's listener from before its session check, until the usual one takes over.
+  const early = useRef<BroadcastChannel | null>(null);
   const recheck = () => {
     setEnding(null);
     setSignedOut(false);
@@ -406,19 +411,30 @@ function App() {
   useEffect(() => {
     applyStoredTheme();
     // A sign-out this browser started and the server has not confirmed: finish it, never reopen that
-    // session. Another sign-in is opened and the flag dropped; an answer that can't tell keeps the notes closed.
-    const pending = signOutPending();
-    openSession()
+    // session. Another sign-in is opened and the flags dropped; an answer that can't tell keeps the notes closed.
+    const pending = signOutsPending();
+    // The page a sign-out loaded listens before it checks the session, so a sign-in in another tab
+    // meanwhile is never covered by "You signed out"; a session it opens hands over to the usual listener.
+    early.current?.close();
+    early.current = signedOutPage !== null && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kynotes-account") : null;
+    if (early.current) early.current.onmessage = (event) => { if (event.data) location.reload(); };
+    if (signedOutPage !== null) {
+      const url = new URL(location.href);
+      url.searchParams.delete(SIGNED_OUT_PARAM);
+      history.replaceState(history.state, "", url);
+    }
+    // The sign-out's own key wipe didn't finish: wipe before anything opens.
+    (signedOutPage === "wipe" ? within(forgetKeyring(), KEY_WIPE_MS) : Promise.resolve())
+      .then(openSession)
       .then(async (res) => {
-        if (pending) {
+        early.current?.close();
+        if (pending.length) {
           const step = pendingSignOutStep(pending, res);
-          if (step === "finish") {
-            void forgetKeyring();
-            finishSignOut(pending);
-            return;
-          }
           if (step === "closed") return void setEnding("failed");
-          clearSignOutPending();
+          const finishing = step === "finish" ? (res.sessionMark as string) : "";
+          // Every other flag names a session this browser no longer holds.
+          for (const mark of pending) if (mark !== finishing) clearSignOutPending(mark);
+          if (finishing) return void finishSignOut(finishing);
           setEnding(null);
         }
         if (!res.user?.username) return;
@@ -448,15 +464,16 @@ function App() {
       }, (error) => {
         // Signed out here (back-channel logout, expiry): the cached app key goes with the session.
         if (error instanceof APIRequestError && error.status === 401) {
-          if (pending) {
-            clearSignOutPending();
+          if (pending.length) {
+            for (const mark of pending) clearSignOutPending(mark);
             setEnding(null);
-            setSignedOut(true);
           }
+          if (pending.length || signedOutPage !== null) setSignedOut(true);
           return void forgetKeyring();
         }
+        early.current?.close();
         // A sign-out may still be open, and which session this is can't be told: keep the notes closed.
-        if (pending) return void setEnding("failed");
+        if (pending.length) return void setEnding("failed");
         // Any other failure (503, offline) keeps the key and shows no sign-in page, so nothing starts a sign-in.
         setUnreachable(true);
       })
@@ -476,17 +493,31 @@ function App() {
     account.current = channel;
     return () => { account.current = null; channel.close(); };
   }, [signedIn]);
+  // A page that opened without a mark (an older server answered its start-up check during a rolling
+  // update) reads its session again when it comes back into view and every minute, until a read of its
+  // own account names one (api.ts session); its writes carry it from then on.
+  useEffect(() => {
+    if (!signedIn || pageSessionMark()) return;
+    const check = () => { if (!pageSessionMark()) void session().catch(() => undefined); };
+    const onVisible = () => { if (document.visibilityState === "visible") check(); };
+    const timer = setInterval(check, 60_000);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
+  }, [signedIn]);
   // After a sign-out (finished or not), this page still listens: another tab's sign-in, or a session
   // found signed in when the tab comes back into view, reloads it as the account now signed in. A
   // waiting sign-out is left to Try again, and a page whose session is the one signing out stays put.
   const afterSignOut = !signedIn && (signedOut || ending === "failed");
   useEffect(() => {
     if (!afterSignOut) return;
+    // Taken over from the fresh page's early listener, which would also hear this page's own sign-in.
+    early.current?.close();
+    early.current = null;
     const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("kynotes-account");
     if (channel) channel.onmessage = (event) => { if (event.data) location.reload(); };
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
-      void session().then((res) => { if (res.user && res.sessionMark && res.sessionMark !== signOutPending()) location.reload(); }, () => undefined);
+      void session().then((res) => { if (res.user && res.sessionMark && !signOutsPending().includes(res.sessionMark)) location.reload(); }, () => undefined);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => { channel?.close(); document.removeEventListener("visibilitychange", onVisible); };
@@ -496,7 +527,7 @@ function App() {
   // While the flag is set, Try again checks which session this is first; without it (an older server
   // gave no mark) this page's session is the one.
   const retrySignOut = () => {
-    if (!signOutPending()) return finishSignOut(pageSessionMark());
+    if (!signOutsPending().length) return finishSignOut(pageSessionMark());
     setChecking(true);
     setAttempt((n) => n + 1);
   };
@@ -512,11 +543,12 @@ function App() {
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
     await first?.().catch(() => undefined);
-    await forgetKeyring();
+    const wipe = forgetKeyring();
+    await within(wipe, KEY_WIPE_MS);
     clearFloors();
     setAuth(null);
     setSessionUser(null);
-    finishSignOut(mark);
+    finishSignOut(mark, wipe);
   };
   const signOutHere = () => void signOut(auth?.user.id);
   if (auth?.passwordChangeRequired)

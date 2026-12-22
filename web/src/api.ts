@@ -32,15 +32,17 @@ export const KEY_SCHEME = "shared-v2";
 /** Names the session a page belongs to on every write; the server refuses a mismatch with 409 session_changed and changes nothing. */
 export const HEADER_SESSION_MARK = "X-Kynotes-Session";
 /**
- * The session this page opened: set only by the start-up session check, a sign-in and setup, never
- * by a later read (another tab may have signed in meanwhile) and never cleared by a sign-out, so a
- * page left open can't act under a later sign-in. "" (no header) before any, or from an older server.
+ * The session this page opened: set by the start-up session check, a sign-in and setup, and never
+ * cleared by a sign-out, so a page left open can't act under a later sign-in. A later read changes
+ * it only while it has no mark (an older server answered during a rolling update): the first read
+ * that names this page's own account and a mark gives it one. "" (no header) before any.
  */
-let pageSession = { mark: "", hardExpiresAt: "" };
+let pageSession = { mark: "", hardExpiresAt: "", user: "" };
 export const pageSessionMark = () => pageSession.mark;
 export const pageSessionHardExpiry = () => pageSession.hardExpiresAt;
-function belongsTo<T extends { sessionMark?: unknown; hardExpiresAt?: unknown }>(res: T): T {
-  pageSession = { mark: typeof res.sessionMark === "string" ? res.sessionMark : "", hardExpiresAt: typeof res.hardExpiresAt === "string" ? res.hardExpiresAt : "" };
+function belongsTo<T extends { sessionMark?: unknown; hardExpiresAt?: unknown; user?: { id?: unknown } }>(res: T): T {
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  pageSession = { mark: text(res.sessionMark), hardExpiresAt: text(res.hardExpiresAt), user: text(res.user?.id) };
   return res;
 }
 
@@ -139,7 +141,10 @@ export type ExemptNetworks = { networks: string; environment: string; exempted: 
 export const adminExemptNetworks = () => request<ExemptNetworks>("/api/v1/admin/rate-limit-networks");
 export const saveAdminExemptNetworks = (networks: string) => request<ExemptNetworks>("/api/v1/admin/rate-limit-networks", { method: "PUT", body: JSON.stringify({ networks }) });
 
-export const session = () => request<Session>("/api/v1/auth/session");
+export const session = () => request<Session>("/api/v1/auth/session").then((res) => {
+  if (!pageSession.mark && pageSession.user && res.user?.id === pageSession.user && typeof res.sessionMark === "string" && res.sessionMark) belongsTo(res);
+  return res;
+});
 /** The start-up session check: the session it finds is the one this page belongs to from then on. */
 export const openSession = () => session().then(belongsTo);
 export type SuiteApp = { id: string; name: string; url: string };

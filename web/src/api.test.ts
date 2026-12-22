@@ -260,7 +260,7 @@ describe("the session a page belongs to", () => {
     }));
   };
 
-  it("is named on every write, by the start-up check or a sign-in, and never by a later read", async () => {
+  it("is named on every write, by the start-up check or a sign-in, and never moved by a later read", async () => {
     serveAll((path) => path === "/api/v1/auth/session" ? json(200, { user: { id: "usr_a" }, sessionMark: markA, hardExpiresAt: "2026-12-23T00:00:00Z" }) : path.endsWith("/members") ? json(200, []) : json(200, {}));
     await openSession();
     expect(pageSessionMark()).toBe(markA);
@@ -280,6 +280,28 @@ describe("the session a page belongs to", () => {
     await openSession();
     await createContainer();
     expect(sent[1]).toMatchObject({ method: "POST", mark: null });
+  });
+
+  it("gives a page that opened without a mark the first one a read of its own account's session names", async () => {
+    // The start-up check reached an older server during a rolling update: no mark, no header.
+    serveAll(() => json(200, { user: { id: "usr_a" } }));
+    await openSession();
+    expect(pageSessionMark()).toBe("");
+    // Another account's session (another tab signed in) never gives this page a mark.
+    serveAll(() => json(200, { user: { id: "usr_b" }, sessionMark: markB }));
+    await session();
+    expect(pageSessionMark()).toBe("");
+    // The next read of this account's session does, and every write names it from then on.
+    serveAll((path) => path === "/api/v1/auth/session" ? json(200, { user: { id: "usr_a" }, sessionMark: markA, hardExpiresAt: "2026-12-23T00:00:00Z" }) : json(200, {}));
+    await session();
+    expect(pageSessionMark()).toBe(markA);
+    expect(pageSessionHardExpiry()).toBe("2026-12-23T00:00:00Z");
+    await createContainer();
+    expect(sent[1]).toMatchObject({ method: "POST", mark: markA });
+    // Once it has one, a later read never moves it.
+    serveAll(() => json(200, { user: { id: "usr_a" }, sessionMark: markB }));
+    await session();
+    expect(pageSessionMark()).toBe(markA);
   });
 
   it("keeps an edit whose write the server refused as another sign-in's", async () => {

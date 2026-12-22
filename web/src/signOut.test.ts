@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { clearSignOutPending, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, signOutPending, signOutQuestion, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, leaveSignedOut, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -69,43 +69,88 @@ describe("a sign-out the server has not confirmed", () => {
   };
   afterEach(() => vi.unstubAllGlobals());
 
-  it("is a cookie holding only the session's mark, Strict, Secure on https, living no longer than the session", () => {
+  it("is one cookie per waiting sign-out, named by its mark, __Host- and Secure on https, Strict, living no longer than the session", () => {
     browser("https:");
-    expect(signOutPending()).toBe("");
+    expect(signOutsPending()).toEqual([]);
     markSignOutPending(markA, hard, now);
-    expect(signOutPending()).toBe(markA);
-    expect(written).toEqual([`kynotes_sign_out=${markA}; Path=/; Max-Age=43200; SameSite=Strict; Secure`]);
-    clearSignOutPending();
-    expect(signOutPending()).toBe("");
-    expect(written[1]).toBe("kynotes_sign_out=; Path=/; Max-Age=0; SameSite=Strict; Secure");
-    browser("http:"); // the dev server: the other cookies aren't Secure there either
+    expect(signOutsPending()).toEqual([markA]);
+    expect(written).toEqual([`__Host-kynotes_sign_out_${markA}=1; Path=/; Max-Age=43200; SameSite=Strict; Secure`]);
+    clearSignOutPending(markA);
+    expect(signOutsPending()).toEqual([]);
+    expect(written[1]).toBe(`__Host-kynotes_sign_out_${markA}=; Path=/; Max-Age=0; SameSite=Strict; Secure`);
+    // A neighbouring subdomain can set the bare name for the parent domain: on https it is not ours.
+    jar.set(`kynotes_sign_out_${markB}`, "1");
+    expect(signOutsPending()).toEqual([]);
+    browser("http:"); // the dev server: the other cookies aren't Secure there either, and __Host- needs Secure
     markSignOutPending(markA, hard, now);
-    expect(written).toEqual([`kynotes_sign_out=${markA}; Path=/; Max-Age=43200; SameSite=Strict`]);
+    expect(written).toEqual([`kynotes_sign_out_${markA}=1; Path=/; Max-Age=43200; SameSite=Strict`]);
+    expect(signOutsPending()).toEqual([markA]);
+    jar.set(`__Host-kynotes_sign_out_${markB}`, "1");
+    expect(signOutsPending()).toEqual([markA]);
   });
 
-  it("sets nothing without a mark or a live session, and ignores a value that is not a mark", () => {
+  it("keeps two tabs' sign-outs apart, whatever order their writes come in", () => {
+    browser("https:"); // one cookie jar, shared by every tab
+    markSignOutPending(markA, hard, now); // tab A signs out session A
+    markSignOutPending(markB, hard, now); // tab B, now signed in as B, signs that out too
+    expect(signOutsPending()).toEqual([markA, markB]);
+    clearSignOutPending(markA); // A's late answer drops only A's flag
+    expect(signOutsPending()).toEqual([markB]);
+    markSignOutPending(markA, hard, now); // and a late write of A's never replaces B's
+    expect(signOutsPending()).toEqual([markB, markA]);
+    clearSignOutPending(markB);
+    expect(signOutsPending()).toEqual([markA]);
+    markSignOutPending(markB, hard, now);
+    clearSignOutPending(); // a deliberate sign-in replaced every session they named
+    expect(signOutsPending()).toEqual([]);
+  });
+
+  it("sets nothing without a mark or a live session, and ignores a name that is not a mark", () => {
     browser("https:");
     markSignOutPending("", hard, now); // an older server gave no mark
     markSignOutPending(markA, "2026-12-22T09:00:00Z", now); // the session already expired
     markSignOutPending(markA, "", now);
     markSignOutPending("not-a-mark; Domain=evil", hard, now);
     expect(written).toEqual([]);
-    jar.set("kynotes_sign_out", "usr_0123456789abcdefghjkmnpqrs");
-    expect(signOutPending()).toBe("");
+    jar.set("__Host-kynotes_sign_out_usr_0123456789abcdefghjkmnpqrs", "1");
+    jar.set("__Host-kynotes_sign_out", markA);
+    expect(signOutsPending()).toEqual([]);
   });
 
-  it("finishes only the session it was set for, by the server's mark, never by the account", () => {
-    expect(pendingSignOutStep(markA, { user: { id: me }, sessionMark: markA })).toBe("finish");
+  it("finishes only a session a flag was set for, by the server's mark, never by the account", () => {
+    expect(pendingSignOutStep([markA], { user: { id: me }, sessionMark: markA })).toBe("finish");
+    // Two tabs signing out two sessions: whichever the browser holds now finishes.
+    expect(pendingSignOutStep([markA, markB], { user: { id: me }, sessionMark: markA })).toBe("finish");
+    expect(pendingSignOutStep([markA, markB], { user: { id: other }, sessionMark: markB })).toBe("finish");
     // A later sign-in, by the same person or someone else, opens.
-    expect(pendingSignOutStep(markA, { user: { id: me }, sessionMark: markB })).toBe("open");
-    expect(pendingSignOutStep(markA, { user: { id: other }, sessionMark: markB })).toBe("open");
-    expect(pendingSignOutStep(markA, "signed-out")).toBe("signed-out");
+    expect(pendingSignOutStep([markA], { user: { id: me }, sessionMark: markB })).toBe("open");
+    expect(pendingSignOutStep([markA], { user: { id: other }, sessionMark: markB })).toBe("open");
+    expect(pendingSignOutStep([markA], "signed-out")).toBe("signed-out");
     // Which session this is can't be told: stay closed, with Try again.
-    expect(pendingSignOutStep(markA, "no-answer")).toBe("closed");
-    expect(pendingSignOutStep(markA, { user: { id: me } })).toBe("closed");
-    expect(pendingSignOutStep(markA, { user: { id: me }, sessionMark: "" })).toBe("closed");
-    expect(pendingSignOutStep(markA, { sessionMark: markA })).toBe("closed");
-    expect(pendingSignOutStep(markA, {})).toBe("closed");
+    expect(pendingSignOutStep([markA], "no-answer")).toBe("closed");
+    expect(pendingSignOutStep([markA], { user: { id: me } })).toBe("closed");
+    expect(pendingSignOutStep([markA], { user: { id: me }, sessionMark: "" })).toBe("closed");
+    expect(pendingSignOutStep([markA], { sessionMark: markA })).toBe("closed");
+    expect(pendingSignOutStep([markA], {})).toBe("closed");
+  });
+
+  it("loads a fresh page once the key wipe is done, waiting at most KEY_WIPE_MS, and asks it to wipe again if not", async () => {
+    vi.useFakeTimers();
+    try {
+      const went: string[] = [];
+      await leaveSignedOut(Promise.resolve(), (url) => went.push(url), "/");
+      expect(went).toEqual(["/?signedOut"]);
+      const stalled = leaveSignedOut(new Promise(() => undefined), (url) => went.push(url), "/notes");
+      await vi.advanceTimersByTimeAsync(KEY_WIPE_MS - 1);
+      expect(went).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await stalled;
+      expect(went).toEqual(["/?signedOut", "/notes?signedOut=wipe"]);
+      await leaveSignedOut(Promise.reject(new Error("idb")), (url) => went.push(url), "/"); // a failed wipe is tried again too
+      expect(went[2]).toBe("/?signedOut=wipe");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("never lets a slow push clean-up hold the sign-out", async () => {
