@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Opening a finished Single Sign-On callback again (the Back button, a bookmark or a restored tab) no longer shows raw JSON. A browser that is still signed in goes to the app; otherwise it sees the "couldn't complete sign-in" screen with a button to start again. This now holds however the sign-in started. API callers still get 400 `invalid_state`; no second session is created and the existing one is untouched.
+
 - The hosted (Krotri) build shows the "Code not verified" notice under the legal footer on every page, as the other hosted apps do, not only where keys are handled: sign-in, shared notes and the app frame of every install. The self-hosted build is unchanged. UI only; no API, schema or configuration change.
 
 - Fewer "service busy" refusals on small database budgets: with `KYNOTES_DB_MAX_OPEN_CONNS=5` (two request slots) a replica queued at most two requests, so a brief slowdown answered 503 at once while PostgreSQL had room (seen at 300 active users in UAT). The wait queue now holds at least 16 requests across the replica and 8 per account, each waiting at most 650 ms as before; a flood past the queue is still refused immediately, and the per-account cap on running requests is unchanged. Replicas with four or more slots keep their queue sizes. `docs/DEPLOYMENT.md` now states the queue sizes and the 650 ms wait (it still said 250 ms and one waiter per slot).

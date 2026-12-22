@@ -339,3 +339,81 @@ func beginBrowserSSO(t *testing.T, f *logoutFixture, returnTo string) *http.Requ
 	}
 	return callback
 }
+
+// A finished callback replayed by the browser (Back, a bookmark, a restored tab) must not show
+// raw JSON, also for a sign-in started without return_to, whose state has no browser marker.
+func TestReplayedCallbackSendsBrowserToAppOrRetryScreen(t *testing.T) {
+	f := newLogoutFixture(t)
+	start := httptest.NewRequest(http.MethodGet, oidcLoginPath, nil)
+	res := f.send(start)
+	dest, err := url.Parse(res.Header().Get("Location"))
+	if res.Code != 302 || err != nil {
+		t.Fatalf("start: %d %s", res.Code, res.Body)
+	}
+	state := dest.Query().Get("state")
+	if strings.HasPrefix(state, browserSSOState) {
+		t.Fatalf("a start without return_to unexpectedly marked the state as a browser sign-in")
+	}
+	now := time.Now()
+	f.proofs[state] = map[string]any{
+		"iss": f.issuer.URL, "aud": "kynotes", "sub": "sso-user", "sid": "sess", "preferred_username": "sso-user",
+		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "nonce": dest.Query().Get("nonce"),
+	}
+	callbackURL := oidcCallbackPath + "?code=" + state + "&state=" + state
+	callback := httptest.NewRequest(http.MethodGet, callbackURL, nil)
+	for _, c := range res.Result().Cookies() {
+		callback.AddCookie(c)
+	}
+	first := f.send(callback)
+	var session *http.Cookie
+	for _, c := range first.Result().Cookies() {
+		if c.Name == "kynotes_session" && c.Value != "" {
+			session = c
+		}
+	}
+	if first.Code != 302 || session == nil {
+		t.Fatalf("first callback: %d, session cookie %v", first.Code, session)
+	}
+	replay := func(cookies []*http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, callbackURL, nil)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		return f.send(req)
+	}
+	navigate := map[string]string{"Sec-Fetch-Mode": "navigate", "Accept": "text/html,application/xhtml+xml"}
+	for _, tc := range []struct {
+		name    string
+		cookies []*http.Cookie
+		headers map[string]string
+		want    string
+	}{
+		{"same browser, still signed in", []*http.Cookie{session}, navigate, "/"},
+		{"fresh browser", nil, navigate, "/?sso_failed=1"},
+		{"browser without fetch metadata", nil, map[string]string{"Accept": "text/html"}, "/?sso_failed=1"},
+		{"revoked or unknown session", []*http.Cookie{{Name: "kynotes_session", Value: "not-a-session"}}, navigate, "/?sso_failed=1"},
+	} {
+		for range 2 { // replaying again answers the same: no state is created, so nothing can loop
+			got := replay(tc.cookies, tc.headers)
+			loc := got.Header().Get("Location")
+			if got.Code != http.StatusSeeOther || loc != tc.want || got.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("%s: %d Location %q Cache-Control %q, want 303 to %q, no-store", tc.name, got.Code, loc, got.Header().Get("Cache-Control"), tc.want)
+			}
+			if strings.Contains(got.Body.String(), state) || len(got.Result().Cookies()) != 0 || strings.Contains(loc, "/auth/") || strings.Contains(loc, "/api/") {
+				t.Fatalf("%s: echoed the query or set cookies: %s", tc.name, got.Body)
+			}
+		}
+	}
+	// Both targets are app pages, never a sign-in route; the retry screen starts nothing by itself
+	// (web/e2e/sso-signin.e2e.ts), so a replay cannot loop.
+	// API and native callers keep the machine-readable error.
+	for _, headers := range []map[string]string{{"Sec-Fetch-Mode": "cors", "Accept": "application/json"}, {"Accept": "application/json"}, {"Sec-Fetch-Mode": "cors", "Accept": "text/html"}} {
+		got := replay([]*http.Cookie{session}, headers)
+		if got.Code != http.StatusBadRequest || !strings.Contains(got.Body.String(), `"invalid_state"`) || got.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("API replay %v: %d %s", headers, got.Code, got.Body)
+		}
+	}
+}
