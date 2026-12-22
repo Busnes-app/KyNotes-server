@@ -171,7 +171,7 @@ describe("notebook export of a legacy Markdown page", () => {
     // A tag is live in Markdown only after an even run of backslashes (zero too); the result's run is odd.
     for (const [slashes, want] of [[0, 1], [1, 1], [2, 3], [3, 3]]) {
       const markdown = await exported(`${"\\".repeat(slashes)}<script>alert(1)</script>`);
-      const run = /(\\*)<script>/.exec(markdown)![1].length;
+      const run = /\\*$/.exec(markdown.slice(0, markdown.indexOf("<script>")))![0].length;
       expect([slashes, run]).toEqual([slashes, want]);
       expect(run % 2).toBe(1);
       expect(markdown).toContain("\\</script>");
