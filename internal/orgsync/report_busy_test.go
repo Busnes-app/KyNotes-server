@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
+	"github.com/Busnes-app/kynotes-server/internal/storage/pgdialect"
 )
 
 // busyStore is poolStore on PostgreSQL only (SQLite has no per-org keys), with a log and a clock.
@@ -77,6 +78,17 @@ func hasGrant(t *testing.T, r *Reporter, org string) bool {
 		t.Fatal(err)
 	}
 	return expires != ""
+}
+
+// lapsedGrants gives orgs a grant that has just expired: they are due, and a busy round tries them
+// alone after an org with no grant (earliestExpiry).
+func lapsedGrants(t *testing.T, r *Reporter, now time.Time, orgs ...string) {
+	t.Helper()
+	for _, org := range orgs {
+		if _, err := r.DB.Exec(`INSERT INTO org_pool(org_id,expires_at) VALUES(?,?)`, org, now.Add(-time.Second).UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func reported(pool *fakePool) []string {
@@ -318,5 +330,253 @@ func TestReportInstallsAroundARowHeldOutsideTheProtocol(t *testing.T) {
 	}
 	if got := skipped(t, logs); len(got) != 1 || got["org_b"] != "grant_busy" {
 		t.Fatalf("skipped %v", got)
+	}
+}
+
+// KyIdentity takes org_b's grant away (unknown_org) while a save holds org_b's key. The answer is
+// not dropped like one that gives headroom: it is kept, and the next round (a second later, not
+// after the retry minute) installs it, so growth is refused from then on. Until then org_b can grow
+// only within the cap its report reserved, inside the old grant.
+func TestAnAnswerThatTakesAGrantAwayIsInstalledAtTheNextRound(t *testing.T) {
+	r, logs, pool, now := busyStore(t, "org_b")
+	ctx := context.Background()
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	refuses := func() bool {
+		t.Helper()
+		refused, err := storage.PoolRefuses(r.DB, r.DB, "org_b", "", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return refused
+	}
+	if !hasGrant(t, r, "org_b") || refuses() {
+		t.Fatal("org_b holds a grant with headroom")
+	}
+	// The grant is due for renewal; KyIdentity no longer knows org_b, and a save holds its key.
+	*now = now.Add(451 * time.Second)
+	var release func()
+	pool.answer = func(rep map[string]any) map[string]any {
+		if rep["org_id"] != "org_b" {
+			return okAnswer(rep)
+		}
+		if release == nil {
+			release = holdOrgs(t, r.DB, "org_b")
+		}
+		return map[string]any{"org_id": "org_b", "result": "unknown_org"}
+	}
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := skipped(t, logs); got["org_b"] != "revocation_busy" {
+		t.Fatalf("skipped %v", got)
+	}
+	_, ceiling, _ := storedGrant(t, r, "org_b")
+	t.Logf("until the answer is in, org_b may grow to its prepared cap of %d bytes", ceiling)
+	release()
+	*now = now.Add(time.Second)
+	requests := len(reported(pool))
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(reported(pool)) != requests {
+		t.Fatal("the kept answer is installed without a new report")
+	}
+	if hasGrant(t, r, "org_b") || !refuses() {
+		t.Fatal("one round after the key is free, org_b's growth is refused")
+	}
+}
+
+// gateHolders counts the backends other than skip holding this schema's writer gate (pg_locks).
+// Every writer transaction takes it before any org key and keeps it to its end, so none left means
+// no org key is held either.
+func gateHolders(t *testing.T, db *sql.DB, skip int) int {
+	t.Helper()
+	var schema string
+	if err := db.QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := pgdialect.LockKeys(schema)
+	var n int
+	if err := db.QueryRow(`SELECT count(DISTINCT pid) FROM pg_locks WHERE locktype='advisory' AND objsubid=1 AND granted AND classid::bigint=? AND objid::bigint=? AND pid<>?`,
+		int64(uint32(uint64(key)>>32)), int64(uint32(key)), skip).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// gateFreed waits, within a bound, until no backend but skip holds the writer gate. A backend
+// whose client gave up at its deadline lets go when its statement ends, a moment later.
+func gateFreed(t *testing.T, db *sql.DB, skip int) {
+	t.Helper()
+	for range 100 {
+		if gateHolders(t, db, skip) == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%d backends still hold the writer gate", gateHolders(t, db, skip))
+}
+
+// A writer outside the protocol holds org_pool in EXCLUSIVE mode (reads still pass) and org_b's
+// org_usage row. Every org is busy: the round gives up on each within its limits, and once it
+// returns no transaction of the round holds a key (pg_locks); the holder's is the only one. When
+// it lets go, the same pool reports every org.
+func TestReportLetsGoOfEveryKeyWhenTheTableIsHeld(t *testing.T) {
+	r, logs, pool, now := busyStore(t, "org_b", "org_c")
+	ctx := context.Background()
+	holder, err := r.DB.BeginTx(storage.OrgWrite(ctx, "org_staff"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback()
+	var pid int
+	for _, q := range []string{`LOCK TABLE org_pool IN EXCLUSIVE MODE`, `SELECT org_id FROM org_usage WHERE org_id='org_b' FOR UPDATE`} {
+		if _, err := holder.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := holder.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	if gateHolders(t, r.DB, 0) != 1 {
+		t.Fatal("the holder's own transaction holds the gate")
+	}
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := reported(pool); len(got) != 0 {
+		t.Fatalf("reported %v while org_pool was held", got)
+	}
+	for _, org := range []string{"org_a", "org_b", "org_c"} {
+		if got := skipped(t, logs)[org]; got != "org_busy" {
+			t.Fatalf("%s: %q", org, got)
+		}
+	}
+	gateFreed(t, r.DB, pid)
+	if err := holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(time.Second)
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := reported(pool); !slices.Equal(got, []string{"org_a", "org_b", "org_c"}) {
+		t.Fatalf("reported %v once free", got)
+	}
+}
+
+// slowOrgB makes every org_pool write for org_b sleep 10 s on the server (a trigger), a statement
+// slow without waiting for any lock, which lock_timeout cannot end.
+func slowOrgB(r *Reporter, on string) {
+	for _, q := range []string{
+		`CREATE FUNCTION slow_org_pool() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.org_id='org_b' THEN PERFORM pg_sleep(10); END IF; RETURN NEW; END $$`,
+		`CREATE TRIGGER slow_org_pool BEFORE ` + on + ` ON org_pool FOR EACH ROW EXECUTE FUNCTION slow_org_pool()`,
+	} {
+		if _, err := r.DB.ExecContext(storage.AtomicWrite(context.Background()), q); err != nil {
+			panic(err) // also called from the fake directory's handler
+		}
+	}
+}
+
+// slowRound runs a round with org_b slow and checks it ends at its transactions' deadlines, not
+// org_b's 10 s, with org_b left out for reason. org_b has no grant, so it is tried alone first
+// (earliestExpiry); org_a and org_c are then normally free. But the batch's keys go only when the
+// server takes pgx's cancel, which is asynchronous, so an org tried before that is left out busy
+// for reason too and reports when next due. It returns the orgs left out besides org_b.
+func slowRound(t *testing.T, r *Reporter, logs *bytes.Buffer, reason string) (late []string) {
+	t.Helper()
+	started := time.Now()
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatalf("round took %v: a slow statement outlived its transaction's deadline", took)
+	}
+	left := skipped(t, logs)
+	if left["org_b"] != reason || len(left) > 3 {
+		t.Fatalf("left out %v", left)
+	}
+	for _, org := range []string{"org_a", "org_c"} {
+		switch left[org] {
+		case "":
+		case reason:
+			t.Logf("%s was tried before the server took the cancelled batch's keys", org)
+			late = append(late, org)
+		default:
+			t.Fatalf("left out %v", left)
+		}
+	}
+	gateFreed(t, r.DB, 0)
+	if _, err := r.DB.ExecContext(storage.AtomicWrite(context.Background()), `DROP TRIGGER slow_org_pool ON org_pool`); err != nil {
+		t.Fatal(err)
+	}
+	return late
+}
+
+// grantedAfter reports whether org holds a grant that expires after at.
+func grantedAfter(t *testing.T, r *Reporter, org string, at time.Time) bool {
+	t.Helper()
+	var expires string
+	if err := r.DB.QueryRow(`SELECT COALESCE(expires_at,'') FROM org_pool WHERE org_id=?`, org).Scan(&expires); err != nil && err != sql.ErrNoRows {
+		t.Fatal(err)
+	}
+	until, _ := time.Parse(time.RFC3339Nano, expires)
+	return until.After(at)
+}
+
+// A slow statement while preparing: the batch gives up after batchTxLimit and org_b alone after its
+// wait; org_a and org_c report (slowRound). Once the round returns no transaction of it holds a
+// key, its pooled connections still work, and org_b reports once the slowness is gone.
+func TestReportEndsASlowStatementAtItsTransactionsDeadline(t *testing.T) {
+	r, logs, pool, now := busyStore(t, "org_b", "org_c")
+	lapsedGrants(t, r, *now, "org_a", "org_c")
+	slowOrgB(r, "INSERT OR UPDATE")
+	late := slowRound(t, r, logs, "org_busy")
+	var want []string
+	for _, org := range []string{"org_a", "org_c"} {
+		if !slices.Contains(late, org) {
+			want = append(want, org)
+		}
+	}
+	if got := reported(pool); !slices.Equal(got, want) {
+		t.Fatalf("reported %v, want %v", got, want)
+	}
+	*now = now.Add(time.Second) // a busy org is still due
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, org := range []string{"org_a", "org_b", "org_c"} {
+		if !grantedAfter(t, r, org, *now) {
+			t.Fatalf("%s has no grant once its writes are quick again", org)
+		}
+	}
+}
+
+// The same at install: the slowness starts while KyIdentity answers. The batch install gives up at
+// batchTxLimit, org_b's answer alone after its wait, and org_a and org_c's answers are installed.
+func TestReportEndsASlowInstallAtItsTransactionsDeadline(t *testing.T) {
+	r, logs, pool, now := busyStore(t, "org_b", "org_c")
+	lapsedGrants(t, r, *now, "org_a", "org_c")
+	slow := sync.OnceFunc(func() { slowOrgB(r, "UPDATE") })
+	pool.answer = func(rep map[string]any) map[string]any {
+		slow()
+		return okAnswer(rep)
+	}
+	late := slowRound(t, r, logs, "grant_busy")
+	for _, org := range []string{"org_a", "org_b", "org_c"} {
+		if got, want := grantedAfter(t, r, org, *now), org != "org_b" && !slices.Contains(late, org); got != want {
+			t.Fatalf("%s granted %v, want %v", org, got, want)
+		}
+	}
+	*now = now.Add(time.Minute + time.Second) // an answer left out gives headroom: it waits for the retry minute
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, org := range []string{"org_a", "org_b", "org_c"} {
+		if !grantedAfter(t, r, org, *now) {
+			t.Fatalf("%s has no grant once its writes are quick again", org)
+		}
 	}
 }

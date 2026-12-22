@@ -103,7 +103,6 @@
   `TestPostgresSchemaMatchesSQLite`, `TestPostgresWritersAreSerialised`,
   `TestTranslate*`, `TestObjectReadSelectsTheVersion`, and the `postgres` CI job.
 - PostgreSQL connection budget (`docs/DEPLOYMENT.md`): keep a single pool (`postgres_pool.go`).
-  Idle connections default to the open limit (`TestPostgresPoolEnvironment`).
   Budgeted API work, including database-backed rate limiting, borrows at most one connection
   per admitted request; pinned paths reuse their lease and step-up spends its token in its
   existing write transaction. Reserve three slots for worker election, serial jobs and probes,
@@ -312,8 +311,18 @@
   their later locks give up after 100 ms. Each busy org is tried alone (`storage.OrgWriteWithin`, 250 ms),
   earliest grant expiry first, within `busyBudget` (2 s) a round shared by prepare and install; one
   still busy is logged `org_busy` (nothing written, stays due) or `grant_busy` (its answer is not
-  installed; it keeps its reserved cap and reports again with a higher seq). Verify `TestReport*Busy*`,
-  `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`, `TestBatchLockHold`. Keep the next upload/share expiry
+  installed; it keeps its reserved cap and reports again with a higher seq). Each transaction has one
+  deadline over locks, statements and commit (`batchTxLimit` 1 s, or the org's wait); with a deadline,
+  `lock_timeout` and `statement_timeout` follow what is left of it. An answer that takes headroom away
+  (`takesAway`) is never dropped: kept in `Reporter.owed` (`revocation_busy`) and installed first each
+  round. A report attempted before this process started is due at once (`Reporter.since`). Verify
+  `TestReport*Busy*`, `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`,
+  `TestBatchLockHold`, `TestReportLetsGoOfEveryKeyWhenTheTableIsHeld`, `TestReportEndsASlow*`,
+  `TestAnAnswerThatTakesAGrantAwayIsInstalledAtTheNextRound`,
+  `TestAReportLostWithItsProcessIsSentAgainAtOnceAfterARestart`,
+  `TestReportLeavesOutAnOrgWhoseChargeOverflows` (a charge past int64 is clamped per org in SQL and
+  left out alone). `RunObjectMaintenance` deletes expired uploads and spent share links per org under
+  its key (`TestObjectMaintenanceDeletesSpentRowsUnderEachOrgsKey`). Keep the next upload/share expiry
   in the schedule even without a write; the worker reconciles on startup and every ten minutes.
   The hint only selects work, never admits growth. Verify `TestOrgUsage*`, `TestPool*`, `TestReport*`,
   `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.

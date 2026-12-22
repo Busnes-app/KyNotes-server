@@ -77,7 +77,7 @@ func OrgsChargedBytesAt(ctx context.Context, db *sql.DB, q interface {
 	for _, org := range orgs {
 		args = append(args, org)
 	}
-	rows, err := q.QueryContext(ctx, `SELECT charged_org.id,`+orgChargedSQL(IsPostgres(db), "charged_org.id", "?1", "''")+
+	rows, err := q.QueryContext(ctx, `SELECT charged_org.id,`+clampedCharge(IsPostgres(db), orgChargedSQL(IsPostgres(db), "charged_org.id", "?1", "''"))+
 		` FROM orgs charged_org WHERE charged_org.id IN (?`+strings.Repeat(",?", len(orgs)-1)+`)`, args...)
 	if err != nil {
 		return nil, err
@@ -93,6 +93,19 @@ func OrgsChargedBytesAt(ctx context.Context, db *sql.DB, q interface {
 		used[org] = n
 	}
 	return used, rows.Err()
+}
+
+// clampedCharge reads one org's charge as at most math.MaxInt64, decided per org in SQL, so a sum
+// past int64 (corrupt or hostile reservations) leaves only that org outside every limit instead of
+// failing the whole statement. PostgreSQL sums bigints as numeric and clamps it. SQLite's SUM
+// raises on overflow, so TOTAL (a float that never overflows) decides first, and the exact
+// integer sum runs only when it cannot overflow.
+func clampedCharge(pg bool, expr string) string {
+	const maxInt64 = "9223372036854775807"
+	if pg {
+		return `LEAST(` + expr + `,` + maxInt64 + `)`
+	}
+	return `CASE WHEN ` + strings.ReplaceAll(expr, "SUM(", "TOTAL(") + ` >= 4611686018427387904.0 THEN ` + maxInt64 + ` ELSE ` + expr + ` END`
 }
 
 // PoolRefuses reports whether n more bytes would leave the org's pool grant (tenancy N10, owner

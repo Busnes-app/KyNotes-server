@@ -98,3 +98,66 @@ func TestReportLeavesOutABrokenOrgAndKeepsFinishedChunks(t *testing.T) {
 		t.Fatal("the next pass reports the rest and still leaves out the broken org")
 	}
 }
+
+// Two reservations whose sum passes int64 (5×10^18 bytes each) leave only their org out, as past
+// the wire limit; the read of the batch's charges does not fail. Both backends.
+func TestReportLeavesOutAnOrgWhoseChargeOverflows(t *testing.T) {
+	r := poolStore(t)
+	for _, q := range []string{
+		`INSERT INTO orgs(id,status,home_region) VALUES('org_huge','active','eu'),('org_z','active','eu')`,
+		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_h','h','x','x',1,'t','t','org_huge')`,
+		`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at,org_id) VALUES('cnt_h','workbook','usr_h','t','t','org_huge')`,
+		`INSERT INTO upload_sessions(id,user_id,container_id,declared_bytes,chunk_bytes,created_at,updated_at,expires_at,org_id) VALUES('upl_h1','usr_h','cnt_h',5000000000000000000,1,'t','t','2099-01-01T00:00:00Z','org_huge'),('upl_h2','usr_h','cnt_h',5000000000000000000,1,'t','t','2099-01-01T00:00:00Z','org_huge')`,
+	} {
+		if _, err := r.DB.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	pool := &fakePool{answer: okAnswer}
+	r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	var logs bytes.Buffer
+	r.Log = logging.New(&logs, "info", "json")
+	r.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(pool.requests) != 1 || len(pool.requests[0]) != 2 || pool.requests[0][0]["org_id"] != "org_a" || pool.requests[0][1]["org_id"] != "org_z" {
+		t.Fatalf("reported %v", pool.requests)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &line); err != nil || line["org_id"] != "org_huge" || line["reason_code"] != "usage_outside_wire_limit" {
+		t.Fatalf("log %q", logs.String())
+	}
+}
+
+// A report whose process stopped before the answer was installed: prepare committed (a new seq and
+// the lowered cap) and nothing else. The same process holds the org for its retry minute, but a new
+// process reports it at once rather than a minute later.
+func TestAReportLostWithItsProcessIsSentAgainAtOnceAfterARestart(t *testing.T) {
+	r := poolStore(t)
+	pool := &fakePool{answer: func(rep map[string]any) map[string]any {
+		return map[string]any{"org_id": rep["org_id"], "result": "lost"}
+	}}
+	r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	now := time.Unix(1_800_000_000, 0)
+	r.now = func() time.Time { return now }
+	ctx := context.Background()
+	if err := r.Report(ctx); err == nil {
+		t.Fatal("an answer that cannot be read fails the round")
+	}
+	pool.answer = okAnswer
+	now = now.Add(time.Second)
+	if err := r.Report(ctx); err != nil || len(pool.requests) != 1 {
+		t.Fatalf("the same process waits out its retry minute: %d requests, %v", len(pool.requests), err)
+	}
+	restarted := &Reporter{DB: r.DB, Dir: r.Dir, now: r.now}
+	if err := restarted.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(pool.requests) != 2 || pool.requests[1][0]["org_id"] != "org_a" {
+		t.Fatalf("after a restart org_a is reported at once: %v", pool.requests)
+	}
+	if _, _, expires := storedGrant(t, r, "org_a"); expires == "" {
+		t.Fatal("and granted")
+	}
+}

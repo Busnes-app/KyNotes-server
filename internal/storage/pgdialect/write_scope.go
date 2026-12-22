@@ -72,9 +72,22 @@ func orgLockKeys(schemaKey int64, orgs []string) []int64 {
 	return slices.Compact(keys)
 }
 
-// setLockTimeout sets lock_timeout for the rest of the transaction.
-func (c *conn) setLockTimeout(ctx context.Context, d time.Duration) error {
-	_, err := c.inner.ExecContext(ctx, "SELECT set_config('lock_timeout',$1,true)", []driver.NamedValue{{Ordinal: 1, Value: fmt.Sprintf("%dms", max(d.Milliseconds(), 1))}})
+// setLockTimeout sets lock_timeout to wait for the rest of the transaction. When ctx has a
+// deadline, lock_timeout and statement_timeout are also at most what is left of it: a client
+// that gives up at the deadline closes its connection (pgx also sends a cancel, asynchronously),
+// and a server that missed both, which notices a closed connection only between statements,
+// still ends the running one and so releases the transaction's keys. statement_timeout counts
+// from each statement's start, so that is at most what was left at the start after it began,
+// not a full lock_timeout or the statement's own length.
+func (c *conn) setLockTimeout(ctx context.Context, wait time.Duration) error {
+	ms := func(d time.Duration) string { return fmt.Sprintf("%dms", max(d.Milliseconds(), 1)) }
+	query, args := "SELECT set_config('lock_timeout',$1,true)", []driver.NamedValue{{Ordinal: 1, Value: ms(wait)}}
+	if at, ok := ctx.Deadline(); ok {
+		left := time.Until(at)
+		query += ",set_config('statement_timeout',$2,true)"
+		args = []driver.NamedValue{{Ordinal: 1, Value: ms(min(wait, left))}, {Ordinal: 2, Value: ms(left)}}
+	}
+	_, err := c.inner.ExecContext(ctx, query, args)
 	return err
 }
 

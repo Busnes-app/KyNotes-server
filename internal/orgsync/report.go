@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -32,6 +33,9 @@ const (
 	// An org still busy stays due and is tried again at the next call (each second).
 	busyWait   = 250 * time.Millisecond
 	busyBudget = 2 * time.Second
+	// batchTxLimit bounds a batch's writer transaction as a whole, lock waits, statements and
+	// commit included; a single org's transaction gets its wait (at most busyWait) the same way.
+	batchTxLimit = time.Second
 )
 
 // Reporter renews org grants on the elected worker. Call each second: ordinary changes report
@@ -42,6 +46,19 @@ type Reporter struct {
 	Log         *logging.Logger // optional; names an org left out of a round by its opaque ID only
 	now         func() time.Time
 	reconcileAt time.Time
+	// since is when this process first reported: a report attempted before it was never answered
+	// here, so its retry minute does not hold the org (prepareHeld).
+	since time.Time
+	// owed holds answers that take headroom away but found their org's key busy (send); each
+	// round installs them first, until they are in.
+	owed map[string]owedAnswer
+}
+
+// owedAnswer is an answer that takes headroom away (takesAway) and could not be installed yet.
+type owedAnswer struct {
+	report storageReport
+	result storageResult
+	sent   time.Time
 }
 
 type storageReport struct {
@@ -50,6 +67,7 @@ type storageReport struct {
 	Seq       int64  `json:"seq"`
 	WantBytes int64  `json:"want_bytes"`
 	charged   int64  // UsedBytes less the flight reservation
+	ceiling   int64  // the cap prepare stored while the report is out
 	attempted time.Time
 }
 
@@ -74,6 +92,12 @@ func (r *Reporter) clock() time.Time {
 func (r *Reporter) Report(ctx context.Context) error {
 	tenancy, err := storage.TenancyOfContext(ctx, r.DB)
 	if err != nil || !tenancy.Multi() {
+		return err
+	}
+	if r.since.IsZero() {
+		r.since = r.clock()
+	}
+	if err := r.payOwed(ctx); err != nil {
 		return err
 	}
 	// Keep stopped orgs with an old grant so their next report releases it.
@@ -304,6 +328,8 @@ func (r *Reporter) leaveOut(org, reason string) {
 // It never waits for a busy org (beginOrgs): orgs whose writer key another transaction holds are
 // returned as busy, untouched and still due, for Report to try alone.
 func (r *Reporter) prepare(ctx context.Context, all []string, wait time.Duration) ([]storageReport, []string, error) {
+	ctx, cancel := context.WithTimeout(ctx, txLimit(wait))
+	defer cancel()
 	tx, orgs, busy, err := r.beginOrgs(ctx, all, wait)
 	if err != nil || len(orgs) == 0 {
 		return nil, busy, err
@@ -348,6 +374,9 @@ func (r *Reporter) prepareHeld(ctx context.Context, tx *sql.Tx, orgs []string) (
 		}
 		until, _ := time.Parse(time.RFC3339Nano, st.expires)
 		tried, _ := time.Parse(time.RFC3339Nano, st.attempted)
+		if tried.Before(r.since) {
+			tried = time.Time{} // an earlier process's report, whose answer may have been lost with it
+		}
 		var next int64
 		if !st.fresh {
 			next = nextReportAfter(st.serving, st.used, st.reported, st.ceiling, until, tried, now)
@@ -362,12 +391,12 @@ func (r *Reporter) prepareHeld(ctx context.Context, tx *sql.Tx, orgs []string) (
 		if st.serving && st.ceiling > st.used && now.Before(until) {
 			flight = min(st.ceiling-st.used, flightBytes)
 		}
-		rep := storageReport{OrgID: org, UsedBytes: st.used + flight, charged: st.used, attempted: now}
+		rep := storageReport{OrgID: org, UsedBytes: st.used + flight, charged: st.used, ceiling: min(st.ceiling, st.used+flight), attempted: now}
 		if st.serving {
 			rep.WantBytes = max(minWant, st.pool/10)
 		}
 		due = append(due, rep)
-		caps = append(caps, min(st.ceiling, rep.UsedBytes))
+		caps = append(caps, rep.ceiling)
 	}
 	if err := setReportAfter(ctx, tx, later); err != nil {
 		return nil, err
@@ -572,14 +601,63 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport, round *bus
 				continue
 			}
 		}
+		// An answer that gives headroom can wait for the next report: the prepared cap covers it.
+		// One that takes headroom away is kept and installed at the start of every round.
+		if takesAway(byOrg[org], answers[org]) {
+			r.owe(byOrg[org], answers[org], sent)
+			r.leaveOut(org, "revocation_busy")
+			continue
+		}
 		r.leaveOut(org, "grant_busy")
 	}
 	return nil
 }
 
+// takesAway reports an answer that leaves the org less than the cap prepare stored: no grant
+// (unknown_org), a resync (stale, installed as no grant), or a lower ceiling.
+func takesAway(report storageReport, result storageResult) bool {
+	return result.Result != "ok" || *result.CeilingBytes < report.ceiling
+}
+
+func (r *Reporter) owe(report storageReport, result storageResult, sent time.Time) {
+	if r.owed == nil {
+		r.owed = map[string]owedAnswer{}
+	}
+	r.owed[report.OrgID] = owedAnswer{report, result, sent}
+}
+
+// payOwed installs the answers owed from earlier rounds, each in its own transaction and without
+// waiting for a busy key. One whose org reported again since is stale there, and the seq predicate
+// leaves it out; either way it is no longer owed. One still busy stays owed for the next round.
+func (r *Reporter) payOwed(ctx context.Context) error {
+	for _, org := range slices.Sorted(maps.Keys(r.owed)) {
+		owed := r.owed[org]
+		busy, err := r.install(ctx, []string{org}, map[string]storageReport{org: owed.report}, map[string]storageResult{org: owed.result}, owed.sent, 0)
+		if err != nil {
+			return err
+		}
+		if len(busy) > 0 {
+			r.leaveOut(org, "revocation_busy")
+			continue
+		}
+		delete(r.owed, org)
+	}
+	return nil
+}
+
+// txLimit is the whole life of one writer transaction: a single org's wait, or batchTxLimit.
+func txLimit(wait time.Duration) time.Duration {
+	if wait > 0 {
+		return wait
+	}
+	return batchTxLimit
+}
+
 // install stores KyIdentity's answers for the orgs it can lock (beginOrgs) in one transaction and
 // returns the busy ones.
 func (r *Reporter) install(ctx context.Context, all []string, byOrg map[string]storageReport, answers map[string]storageResult, sent time.Time, wait time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, txLimit(wait))
+	defer cancel()
 	tx, orgs, busy, err := r.beginOrgs(ctx, all, wait)
 	if err != nil || len(orgs) == 0 {
 		return busy, err

@@ -225,3 +225,114 @@ func BenchmarkPostgresOrgWriter(b *testing.B) {
 		})
 	}
 }
+
+// Expired uploads and spent share links change an org's charge (migration 0037 marks it for a
+// report), so maintenance deletes each org's under that org's writer key, like every other change
+// to the charge. While a save holds org_b's key, org_a's rows go, the delete waits for org_b's key
+// (an ungranted advisory lock in pg_locks), and org_b's go once the save ends.
+func TestObjectMaintenanceDeletesSpentRowsUnderEachOrgsKey(t *testing.T) {
+	a, b := sharedReplicas(t)
+	ctx := t.Context()
+	for _, org := range []string{"org_a", "org_b"} {
+		for _, q := range []string{
+			`INSERT INTO orgs(id,status,home_region) VALUES(?1,'active','local')`,
+			`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_'||?1,?1,'x','x',1,'t','t',?1)`,
+			`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at,org_id) VALUES('cnt_'||?1,'workbook','usr_'||?1,'t','t',?1)`,
+			`INSERT INTO upload_sessions(id,user_id,container_id,declared_bytes,chunk_bytes,status,created_at,updated_at,expires_at,org_id) VALUES('upl_'||?1,'usr_'||?1,'cnt_'||?1,4,4,'expired','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z',?1)`,
+			`INSERT INTO sealed_share_links(id,token_hash,ciphertext,expires_at,created_at,revoked_at,org_id) VALUES('shl_'||?1,'hash_'||?1,X'00','2099-01-01T00:00:00Z','2000-01-01T00:00:00Z','2000-01-02T00:00:00Z',?1)`,
+		} {
+			if _, err := a.Exec(q, org); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+	}
+	spent := func(org string) int {
+		t.Helper()
+		var n int
+		if err := a.QueryRow(`SELECT (SELECT count(*) FROM upload_sessions WHERE org_id=?1)+(SELECT count(*) FROM sealed_share_links WHERE org_id=?1)`, org).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	hold, err := a.BeginTx(OrgWrite(ctx, "org_b"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Rollback()
+	var holder int
+	if err := hold.QueryRow(`SELECT pg_backend_pid()`).Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- RunObjectMaintenance(ctx, b, nil, time.Now().UTC()) }()
+	waiting := func() bool {
+		var n int
+		if err := a.QueryRow(`SELECT count(*) FROM pg_locks l JOIN pg_locks h ON h.locktype='advisory' AND h.pid=? AND h.granted AND h.classid=l.classid AND h.objid=l.objid AND h.objsubid=l.objsubid WHERE l.locktype='advisory' AND NOT l.granted AND l.pid<>?`, holder, holder).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+	for i := 0; !waiting(); i++ {
+		select {
+		case err := <-done:
+			t.Fatalf("maintenance finished without waiting for org_b's key: %v", err)
+		default:
+		}
+		if i == 200 {
+			t.Fatal("maintenance never asked for org_b's key")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if spent("org_a") != 0 || spent("org_b") != 2 {
+		t.Fatalf("while org_b's key is held: org_a has %d spent rows, org_b %d", spent("org_a"), spent("org_b"))
+	}
+	if err := hold.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if spent("org_b") != 0 {
+		t.Fatalf("org_b keeps %d spent rows", spent("org_b"))
+	}
+}
+
+// A writer transaction whose context has a deadline bounds its lock waits and its statements on
+// the server too, by what is left of that deadline: a backend whose client gave up and could not
+// cancel it still ends its statement, and so lets go of its keys (statement_timeout counts from
+// that statement's start).
+func TestADeadlineBoundsAWritersStatementsOnTheServer(t *testing.T) {
+	a, _ := sharedReplicas(t)
+	ms := func(setting string) int {
+		t.Helper()
+		var v int
+		if _, err := fmt.Sscanf(setting, "%dms", &v); err != nil {
+			t.Fatalf("setting %q: %v", setting, err)
+		}
+		return v
+	}
+	for name, begin := range map[string]func(context.Context) context.Context{
+		"try":    func(ctx context.Context) context.Context { c, _ := OrgTryWrite(ctx, "org-a"); return c },
+		"within": func(ctx context.Context) context.Context { return OrgWriteWithin(ctx, 5*time.Second, "org-a") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			tx, err := a.BeginTx(begin(ctx), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var lock, stmt string
+			if err := tx.QueryRowContext(ctx, `SELECT current_setting('lock_timeout'), current_setting('statement_timeout')`).Scan(&lock, &stmt); err != nil {
+				t.Fatal(err)
+			}
+			if s := ms(stmt); s <= 0 || s > 3000 {
+				t.Fatalf("statement_timeout %q, want what is left of 3s", stmt)
+			}
+			if l := ms(lock); l <= 0 || l > 3000 {
+				t.Fatalf("lock_timeout %q, want at most what is left of 3s", lock)
+			}
+		})
+	}
+}
