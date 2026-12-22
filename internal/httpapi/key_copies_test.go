@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -126,6 +127,99 @@ func TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo(t *testing.T) {
 	}
 }
 
+// Deselecting a notebook on a device deletes that device's envelopes of it except the last copy of a
+// key, and says so as a removal does. The kept copy is out of the device's reach until the notebook is
+// selected again, and then opens it. A copy on a revoked device counts for nothing, and a device that
+// was removed with a last copy keeps it when its selection is cleared.
+func TestDeselectingANotebookKeepsTheLastKeyAndSaysSo(t *testing.T) {
+	p, only := pairedOnly(t)
+	phone := p.deviceID
+	tablet, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{2}, 32))
+	if code != http.StatusOK {
+		t.Fatalf("register=%d", code)
+	}
+	lost, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{3}, 32))
+	if code != http.StatusOK {
+		t.Fatalf("register=%d", code)
+	}
+	if _, err := p.db.Exec(`UPDATE devices SET revoked_at='2026-12-21T00:00:00Z' WHERE id=?`, lost); err != nil {
+		t.Fatal(err)
+	}
+	both := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapTo(t, p, both, phone)
+	wrapTo(t, p, both, tablet)
+	rotated := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapGeneration(t, p, rotated, phone, 1)
+	wrapGeneration(t, p, rotated, phone, 2)
+	wrapGeneration(t, p, rotated, tablet, 2)
+	stale := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapTo(t, p, stale, phone)
+	wrapTo(t, p, stale, lost)
+	stays := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapTo(t, p, stays, phone)
+	choose := func(device string, notebooks ...string) string {
+		t.Helper()
+		body, err := json.Marshal(append([]string{}, notebooks...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := p.do(t, http.MethodPut, "/api/v1/devices/"+device+"/containers", body, true, false)
+		kept := res.Header.Get("X-Kynotes-Kept-Keys")
+		if code, out := status(t, res); code != http.StatusNoContent || out != "" {
+			t.Fatalf("select %v=%d %q", notebooks, code, out)
+		}
+		return kept
+	}
+	fetch := func(notebook string) (int, string) {
+		t.Helper()
+		return status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/containers/"+notebook+"/envelopes", nil))
+	}
+	if kept := choose(phone, only, both, rotated, stale, stays); kept != "" {
+		t.Fatalf("selecting says kept=%q", kept)
+	}
+
+	if kept := choose(phone, stays); kept != "3" {
+		t.Fatalf("deselect kept=%q, want 3 (only, rotated, stale)", kept)
+	}
+	for notebook, want := range map[string]int{only: 1, both: 0, rotated: 1, stale: 1, stays: 1} {
+		if n := envelopes(t, p, phone, notebook); n != want {
+			t.Errorf("%s: %d copies on the phone, want %d", map[string]string{only: "only", both: "both", rotated: "rotated", stale: "stale", stays: "stays"}[notebook], n, want)
+		}
+	}
+	if n := envelopes(t, p, tablet, both); n != 1 {
+		t.Errorf("the tablet's copy: %d", n)
+	}
+	if code, out := fetch(only); code != http.StatusNotFound {
+		t.Errorf("a deselected notebook's kept key=%d %s, want 404", code, out)
+	}
+	if kept := choose(phone, stays, only); kept != "2" {
+		t.Errorf("select one again: kept=%q, want 2 (rotated, stale)", kept)
+	}
+	if code, out := fetch(only); code != http.StatusOK || !strings.Contains(out, phone) {
+		t.Errorf("the kept key after selecting again=%d %s", code, out)
+	}
+
+	if kept := choose(tablet); kept != "2" {
+		t.Errorf("deselect on the tablet: kept=%q, want 2 (both, and rotated's newer key)", kept)
+	}
+	// Nothing of its own to keep: 204 as before, without the header.
+	spare, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{4}, 32))
+	if code != http.StatusOK {
+		t.Fatalf("register=%d", code)
+	}
+	wrapTo(t, p, both, spare)
+	if kept := choose(spare); kept != "" || envelopes(t, p, spare, both) != 0 {
+		t.Errorf("a device with no last copy: kept=%q, %d copies", kept, envelopes(t, p, spare, both))
+	}
+
+	if code, out := status(t, p.do(t, http.MethodDelete, "/api/v1/devices/"+phone, nil, true, false)); code != http.StatusNoContent {
+		t.Fatalf("remove the phone=%d %s", code, out)
+	}
+	if choose(phone); envelopes(t, p, phone, only) != 1 {
+		t.Error("clearing a removed device's selection deleted the key it had kept")
+	}
+}
+
 // An administrator password reset and an account recovery revoke every paired device; each keeps a
 // device's envelope that is the last copy of a key, and deletes one another member's live device
 // still holds. A copy on a revoked device (the editor's old tablet) counts for nothing: nobody can
@@ -189,8 +283,18 @@ func TestResetAndRecoveryKeepTheLastCopyOfAKey(t *testing.T) {
 // deletes its copy, the second keeps the last one and says so. On PostgreSQL that is the advisory
 // lock; on SQLite, the immediate transaction.
 func TestTwoRemovalsAtOnceKeepTheLastCopy(t *testing.T) {
+	twoAtOnceKeepTheLastCopy(t, http.MethodDelete, "", "")
+}
+
+// The same for two devices that deselect the notebook at the same moment.
+func TestTwoDeselectionsAtOnceKeepTheLastCopy(t *testing.T) {
+	twoAtOnceKeepTheLastCopy(t, http.MethodPut, "/containers", "[]")
+}
+
+func twoAtOnceKeepTheLastCopy(t *testing.T, method, path, body string) {
+	t.Helper()
 	remove := func(p *pairClient, device string) (int, string, error) {
-		req, err := http.NewRequest(http.MethodDelete, p.url+"/api/v1/devices/"+device, nil)
+		req, err := http.NewRequest(method, p.url+"/api/v1/devices/"+device+path, strings.NewReader(body))
 		if err != nil {
 			return 0, "", err
 		}

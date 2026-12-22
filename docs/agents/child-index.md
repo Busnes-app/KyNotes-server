@@ -597,9 +597,12 @@
   is copied from the parent team and membership changes propagate to children.
 - Device notebook selection (`PUT /api/v1/devices/{id}/containers`) requires a user session with CSRF
   (device credentials get 401) and atomically removes `key_envelopes` for containers no longer selected
-  by that device. Device reads of containers, changes, objects, envelopes (`GET /api/v1/containers/{id}/envelopes`),
+  by that device, except the last copy of a notebook key, which it keeps and counts in
+  `X-Kynotes-Kept-Keys` as a device removal does (`deleteDeselectedKeepingLastTx`; under `requestOrgTx`; not audited).
+  Selecting the notebook again makes the kept copy readable. Device reads of containers, changes, objects, envelopes (`GET /api/v1/containers/{id}/envelopes`),
   and conflicts (`GET /api/v1/objects/{id}/conflicts`, `GET /api/v1/conflicts/{id}`) enforce `device_containers`
-  and answer 404 outside the device's selection. Verify `TestDeviceContainerSelectionIsEnforced`.
+  and answer 404 outside the device's selection. Verify `TestDeviceContainerSelectionIsEnforced`,
+  `TestDeselectingANotebookKeepsTheLastKeyAndSaysSo`, `TestTwoDeselectionsAtOnceKeepTheLastCopy`.
 - `internal/storage/migrations/0011_sealed_share_links.sql` stores browser-sealed
   share-link ciphertext (only sealed share links are created and served; `POST /api/v1/share-links`
   and public `GET /api/v1/share-links/{token}`). `0029_share_link_owner.sql` gives each an

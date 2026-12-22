@@ -73,6 +73,9 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
+		var kept int
+		// The org's writer lock makes this take turns with every other change that counts key copies,
+		// as for DELETE below.
 		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			if _, e := tx.Exec(`DELETE FROM device_containers WHERE device_id=?`, id); e != nil {
 				return e
@@ -89,15 +92,16 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 					return e
 				}
 			}
-			if _, e := tx.Exec(`DELETE FROM key_envelopes WHERE device_id=? AND NOT EXISTS (SELECT 1 FROM device_containers dc WHERE dc.device_id=key_envelopes.device_id AND dc.container_id=key_envelopes.container_id)`, id); e != nil {
-				return e
-			}
-			return nil
+			// The deselected notebooks' envelopes go, except the last copy of a notebook key.
+			var e error
+			kept, e = deleteDeselectedKeepingLastTx(tx, id)
+			return e
 		})
 		if e != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
+		sayKeptKeys(w, kept)
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	mux.Handle("GET /api/v1/containers/{id}/envelopes", auth.RequireEither(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -246,11 +250,7 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		if kept > 0 {
-			// Still removed, and 204 as before (installed clients expect it): the header counts the
-			// notebooks with some content that only the kept key opens. No body.
-			w.Header().Set("X-Kynotes-Kept-Keys", strconv.Itoa(kept))
-		}
+		sayKeptKeys(w, kept)
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	mux.Handle("POST /api/v1/devices/pairing-token", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

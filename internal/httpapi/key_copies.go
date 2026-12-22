@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"database/sql"
+	"net/http"
 	"slices"
+	"strconv"
 )
 
 // deviceSet selects device IDs in SQL: q is a subquery or placeholder list, args its arguments.
@@ -32,12 +34,32 @@ func allDevices(userID string) deviceSet {
 // content of each (that key generation's) can only be opened with the kept key, while a newer
 // generation may still open on another device.
 func deleteEnvelopesKeepingLastTx(tx *sql.Tx, deleting, going deviceSet) (int, error) {
+	return deleteRowsKeepingLastTx(tx, `device_id IN (`+deleting.q+`)`, deleting.args, going)
+}
+
+// deleteDeselectedKeepingLastTx is deleteEnvelopesKeepingLastTx for the notebooks a device has just
+// deselected (device_containers). A kept copy stays out of that device's reach until its owner
+// selects the notebook again.
+func deleteDeselectedKeepingLastTx(tx *sql.Tx, device string) (int, error) {
+	return deleteRowsKeepingLastTx(tx, `device_id=? AND NOT EXISTS (SELECT 1 FROM device_containers dc WHERE dc.device_id=key_envelopes.device_id AND dc.container_id=key_envelopes.container_id)`, []any{device}, oneDevice(device))
+}
+
+// deleteRowsKeepingLastTx is deleteEnvelopesKeepingLastTx for the key_envelopes rows that match where.
+func deleteRowsKeepingLastTx(tx *sql.Tx, where string, whereArgs []any, going deviceSet) (int, error) {
 	other := `EXISTS (SELECT 1 FROM key_envelopes o JOIN devices d ON d.id=o.device_id WHERE o.container_id=key_envelopes.container_id AND o.key_generation=key_envelopes.key_generation AND d.revoked_at='' AND o.device_id NOT IN (` + going.q + `))`
-	args := slices.Concat(deleting.args, going.args)
+	args := slices.Concat(whereArgs, going.args)
 	var kept int
-	if err := tx.QueryRow(`SELECT COUNT(DISTINCT container_id) FROM key_envelopes WHERE device_id IN (`+deleting.q+`) AND NOT `+other, args...).Scan(&kept); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(DISTINCT container_id) FROM key_envelopes WHERE `+where+` AND NOT `+other, args...).Scan(&kept); err != nil {
 		return 0, err
 	}
-	_, err := tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (`+deleting.q+`) AND `+other, args...)
+	_, err := tx.Exec(`DELETE FROM key_envelopes WHERE `+where+` AND `+other, args...)
 	return kept, err
+}
+
+// sayKeptKeys adds to a 204 how many notebooks kept a copy (above). The change itself was made, and
+// installed clients expect the 204 with no body.
+func sayKeptKeys(w http.ResponseWriter, kept int) {
+	if kept > 0 {
+		w.Header().Set("X-Kynotes-Kept-Keys", strconv.Itoa(kept))
+	}
 }
