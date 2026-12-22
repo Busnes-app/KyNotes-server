@@ -1206,14 +1206,21 @@ func TestLinkCollectIsRateLimitedPerAccount(t *testing.T) {
 	if limit != 60 {
 		t.Fatal("default link_poll_per_minute", limit)
 	}
-	for i := 0; i < limit; i++ {
-		if code, _ := status(t, trusted.do(t, http.MethodPost, linkPath(mint(t, "lnk"), "/collect"), nil, true, false)); code != http.StatusNotFound {
-			t.Fatal(i, code)
+	// The bucket refills one collect a second, so a slow machine is allowed one more for each second
+	// the test has taken, and not another.
+	start := time.Now()
+	for sent := 1; ; sent++ {
+		res := trusted.do(t, http.MethodPost, linkPath(mint(t, "lnk"), "/collect"), nil, true, false)
+		code, _ := status(t, res)
+		if code == http.StatusTooManyRequests && sent > limit {
+			if res.Header.Get("Retry-After") != "1" {
+				t.Fatal("collect past the account's bucket", res.Header.Get("Retry-After"))
+			}
+			break
 		}
-	}
-	res := trusted.do(t, http.MethodPost, linkPath(mint(t, "lnk"), "/collect"), nil, true, false)
-	if code, _ := status(t, res); code != http.StatusTooManyRequests || res.Header.Get("Retry-After") != "1" {
-		t.Fatal("collect past the account's bucket", code, res.Header.Get("Retry-After"))
+		if code != http.StatusNotFound || sent > limit+int(time.Since(start).Seconds()) || sent > 5*limit {
+			t.Fatal("collect", sent, code, time.Since(start))
+		}
 	}
 	// Steps keep their own budget.
 	if code, _ := status(t, trusted.do(t, http.MethodDelete, linkPath(mint(t, "lnk"), ""), nil, true, false)); code != http.StatusNotFound {
