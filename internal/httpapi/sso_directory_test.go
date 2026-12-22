@@ -213,6 +213,7 @@ func TestDirectoryDisablePreservesDataAndRevokesSessionDeviceCredentials(t *test
 			t.Fatalf("ciphertext lost %x %v", data, err)
 		}
 	}
+	pastCutoff() // a sign-in begun in the cutoff's own second is refused
 	fresh := f.send(f.beginLogin("alice", "fresh", time.Now().Add(time.Second)))
 	if fresh.Code != 302 || f.protected(fresh.Result().Cookies()) != 204 {
 		t.Fatal("fresh login denied")

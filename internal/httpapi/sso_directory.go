@@ -351,11 +351,19 @@ func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUs
 }
 
 // revokeForRoleChange: promotion and demotion both require fresh sessions, device pairing
-// and login proofs.
+// and login proofs. An account with no single sign-on subject (a local password account) has
+// no login proof to cut off.
 func revokeForRoleChange(tx *sql.Tx, issuer, subject, userID, now string) error {
+	if issuer == "" || subject == "" {
+		return revokeCredentials(tx, userID, now)
+	}
 	if _, err := tx.Exec(`INSERT INTO sso_login_cutoffs(issuer,subject,revoked_before) VALUES(?,?,?) ON CONFLICT(issuer,subject) DO UPDATE SET revoked_before=CASE WHEN sso_login_cutoffs.revoked_before>excluded.revoked_before THEN sso_login_cutoffs.revoked_before ELSE excluded.revoked_before END`, issuer, subject, time.Now().Unix()); err != nil {
 		return err
 	}
+	return revokeCredentials(tx, userID, now)
+}
+
+func revokeCredentials(tx *sql.Tx, userID, now string) error {
 	for _, q := range []string{`UPDATE sessions SET revoked_at=? WHERE`, `UPDATE devices SET revoked_at=? WHERE platform<>'identity' AND`} {
 		if _, err := tx.Exec(q+` user_id=? AND revoked_at=''`, now, userID); err != nil {
 			return err
