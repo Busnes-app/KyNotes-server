@@ -714,39 +714,27 @@ func TestNativeStartRateLimit(t *testing.T) {
 	f := nativeFixture(t)
 	f.cfg.RateLimit.SSOStartPerMinute = 20 // the default 300 is sized for an office NAT
 	f.restartRouter()
-	for i := 0; i < 20; i++ {
-		if fl := f.nativeBegin(t, fmt.Sprintf("198.51.100.7:%d", 1000+i)); fl.start.Code != 200 {
-			t.Fatalf("start %d: %d %s", i, fl.start.Code, fl.start.Body)
+	begin := func(addr string) func(int) (int, http.Header) {
+		return func(i int) (int, http.Header) {
+			res := f.nativeBegin(t, fmt.Sprintf(addr, i+1)).start
+			return res.Code, res.Header()
 		}
 	}
-	res := f.nativeBegin(t, "198.51.100.7:2000").start
-	if res.Code != 429 || res.Header().Get("Retry-After") == "" {
-		t.Fatalf("21st start from one /32: %d %v", res.Code, res.Header())
-	}
+	untilLimited(t, 20, 200, "60", begin("198.51.100.7:%d"))
 	// Another host in the same /24 has its own /32 budget.
 	if res := f.nativeBegin(t, "198.51.100.8:1").start; res.Code != 200 {
 		t.Fatalf("another /32: %d", res.Code)
 	}
 	// IPv6: one /64 shares a budget however the host bits rotate.
-	for i := 0; i < 20; i++ {
-		if fl := f.nativeBegin(t, fmt.Sprintf("[2001:db8:1:2::%x]:1", i+1)); fl.start.Code != 200 {
-			t.Fatalf("v6 start %d: %d %s", i, fl.start.Code, fl.start.Body)
-		}
-	}
-	if res := f.nativeBegin(t, "[2001:db8:1:2:ffff::9]:1").start; res.Code != 429 || res.Header().Get("Retry-After") == "" {
-		t.Fatalf("21st start from one /64: %d", res.Code)
-	}
+	untilLimited(t, 20, 200, "60", begin("[2001:db8:1:2:%x::9]:1"))
 	if res := f.nativeBegin(t, "[2001:db8:1:3::1]:1").start; res.Code != 200 {
 		t.Fatalf("another /64: %d", res.Code)
 	}
 	// The exchange registers a device: its own tight per-prefix limit (20), whatever the start's.
-	var last int
-	for i := 0; i < 21; i++ {
-		last = f.nativePost(nativeExchangePath, "203.0.113.9:1", map[string]string{"state": "x"}).Code
-	}
-	if last != 429 {
-		t.Fatalf("21st exchange: %d", last)
-	}
+	untilLimited(t, 20, 400, "60", func(int) (int, http.Header) {
+		res := f.nativePost(nativeExchangePath, "203.0.113.9:1", map[string]string{"state": "x"})
+		return res.Code, res.Header()
+	})
 }
 
 func nativeFlowRow(t *testing.T, f *logoutFixture, ip string, at time.Time) storage.NativeFlow {
