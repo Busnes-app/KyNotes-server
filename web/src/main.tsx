@@ -404,10 +404,11 @@ function App() {
   // clean-up never holds the sign-out open longer than PUSH_CLEANUP_MS. mark: the session being ended.
   // Ended, the page is replaced by a fresh one that checks the session before saying "You signed out".
   // flag: the waiting sign-out this one settles, when that is not the session's own mark (NO_MARK).
-  const finishSignOut = (mark: string, wipe = forgetKeyring(), flag = mark) => {
+  // again: the person's Try again, which ends this account's session even when the page can't tell it is its own.
+  const finishSignOut = (mark: string, wipe = forgetKeyring(), flag = mark, again = false) => {
     leavePageSession();
     setEnding("pending");
-    void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark)).then((ended) => {
+    void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark, again)).then((ended) => {
       clearSignOutPending(mark);
       // The browser now holds another sign-in, which the server kept: show that account, never "You signed out".
       if (ended === "changed") return recheck();
@@ -547,10 +548,10 @@ function App() {
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
   // While a flag is set, Try again checks which session this is first; without one (a browser that
   // keeps no cookie) this page's session is the one. A sign-out without a mark names none: this click
-  // signs out the session the page last found.
+  // signs out the session the browser holds, unless that is another account's.
   const retrySignOut = () => {
-    if (!signOutsPending().length) return finishSignOut(pageSessionMark());
-    if (signOutsPending().includes(NO_MARK)) return finishSignOut(pageSessionMark(), undefined, "");
+    if (!signOutsPending().length) return finishSignOut(pageSessionMark(), undefined, undefined, true);
+    if (signOutsPending().includes(NO_MARK)) return finishSignOut(pageSessionMark(), undefined, "", true);
     setChecking(true);
     setAttempt((n) => n + 1);
   };
@@ -572,6 +573,7 @@ function App() {
       setStuck(null);
     }
     const mark = pageSessionMark();
+    leavePageSession(); // from here on no write of this page reloads it
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
     const wipe = forgetKeyring();

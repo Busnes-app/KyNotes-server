@@ -839,6 +839,7 @@ async function p3c(editor: Person, second: Person, cid: string, senders: Map<str
   // 9. Forget this device asks first, names what it removes and keeps, then deletes the sealed key and its device key together.
   await openSettings(newcomer);
   await withDialog(second, { type: "confirm", text: FORGET }, () => newcomer.getByRole("button", { name: "Forget this device & sign out" }).click());
+  await expect(newcomer.getByLabel("Username")).toBeVisible(); // the fresh page a sign-out loads
   await expect.poll(() => vaultOf(newcomer)).toBeNull();
 }
 

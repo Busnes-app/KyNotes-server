@@ -27,14 +27,14 @@ describe("hosted keyring wiring", () => {
     const out = main.slice(main.indexOf("const signOut = async"), main.indexOf("const signOutHere"));
     const step = (text: string) => { const at = out.indexOf(text); expect(at, text).toBeGreaterThan(-1); return at; };
     // Ask (an unknown count still asks), mark the sign-out pending, tell the other tabs, then drop the key and the view, then the server.
-    const order = ["signOutQuestion(owner ? await waitingChanges(owner) : 0)", "if (question && !confirm(question)) return;", "const mark = pageSessionMark();", "markSignOutPending(mark, pageSessionHardExpiry());", 'account.current?.postMessage("");', "await within(wipe, KEY_WIPE_MS);", "setAuth(null);", "finishSignOut(mark, wipe);"].map(step);
+    const order = ["signOutQuestion(owner ? await waitingChanges(owner) : 0)", "if (question && !confirm(question)) return;", "const mark = pageSessionMark();", "leavePageSession();", "markSignOutPending(mark, pageSessionHardExpiry());", 'account.current?.postMessage("");', "await within(wipe, KEY_WIPE_MS);", "setAuth(null);", "finishSignOut(mark, wipe);"].map(step);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     const finish = main.slice(main.indexOf("const finishSignOut"), main.indexOf("useEffect(() => {\n    applyStoredTheme();"));
     // Only the server's answer clears the flag, and only this sign-out's (a later sign-out's stays). A confirmation
     // loads a fresh page after the key wipe (leaveSignedOut), which checks the session before it says "You signed
     // out"; another sign-in the server kept reloads as that account; a failure says so. The push clean-up is capped.
-    expect(finish).toContain("const finishSignOut = (mark: string, wipe = forgetKeyring(), flag = mark) => {");
-    expect(finish).toContain("void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark)).then((ended) => {\n      clearSignOutPending(mark);\n      // The browser now holds another sign-in, which the server kept: show that account, never \"You signed out\".\n      if (ended === \"changed\") return recheck();\n      clearSignOutPending(flag);\n      return leaveSignedOut(wipe, (url) => location.replace(url));\n    }, () => setEnding(\"failed\"));");
+    expect(finish).toContain("const finishSignOut = (mark: string, wipe = forgetKeyring(), flag = mark, again = false) => {");
+    expect(finish).toContain("void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark, again)).then((ended) => {\n      clearSignOutPending(mark);\n      // The browser now holds another sign-in, which the server kept: show that account, never \"You signed out\".\n      if (ended === \"changed\") return recheck();\n      clearSignOutPending(flag);\n      return leaveSignedOut(wipe, (url) => location.replace(url));\n    }, () => setEnding(\"failed\"));");
     expect(finish).not.toContain("setSignedOut(true)");
     expect(finish).toContain("const recheck = () => {\n    setEnding(null);\n    setSignedOut(false);\n    setChecking(true);\n    location.reload();\n  };");
     // A reload while it is pending finishes it, but only for the session it was set for (pendingSignOutStep, by the
@@ -53,7 +53,7 @@ describe("hosted keyring wiring", () => {
     // Only the start-up check names the page's session (a later read never does, api.test.ts).
     expect((main.match(/openSession\b/g) ?? []).length).toBe(2); // the import and the start-up check
     expect(start).toContain("if (pending.length) return void setEnding(\"failed\");\n        // Any other failure");
-    expect(main).toContain("const retrySignOut = () => {\n    if (!signOutsPending().length) return finishSignOut(pageSessionMark());\n    if (signOutsPending().includes(NO_MARK)) return finishSignOut(pageSessionMark(), undefined, \"\");\n    setChecking(true);\n    setAttempt((n) => n + 1);\n  };");
+    expect(main).toContain("const retrySignOut = () => {\n    if (!signOutsPending().length) return finishSignOut(pageSessionMark(), undefined, undefined, true);\n    if (signOutsPending().includes(NO_MARK)) return finishSignOut(pageSessionMark(), undefined, \"\", true);\n    setChecking(true);\n    setAttempt((n) => n + 1);\n  };");
     expect(main).toContain("<SignOutUnfinished pending={ending === \"pending\"} onRetry={retrySignOut} />");
     expect(main.indexOf("if (ending) return <SignOutUnfinished")).toBeLessThan(main.indexOf("if (auth?.passwordChangeRequired)"));
     // Every sign-out path goes through it; a deliberate sign-in clears the mark.

@@ -203,10 +203,47 @@ describe("endServerSession", () => {
     answers(reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_b" }, sessionMark: "fedcba9876543210fedcba9876543210" }));
     await expect(endServerSession(markA)).resolves.toBe("changed");
     // A page without a mark can't tell that session from its own, now named by a newer server: not ended, never "changed".
-    answers(reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_a" }, sessionMark: markA }));
+    // (its own read, before the sign-out, still found the session it opened)
+    answers(reply(200, undefined, { user: { id: "usr_a" } }));
+    await openSession();
+    answers(reply(200, undefined, { user: { id: "usr_a" } }), reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_a" }, sessionMark: markA }));
     await expect(endServerSession("")).rejects.toThrow("still works");
     answers(reply(401, "unauthenticated"), reply(503, "unavailable"));
     await expect(endServerSession(markA)).rejects.toMatchObject({ status: 503 });
+  });
+
+  it("reads the session before signing out a page without a mark, and ends no other sign-in", async () => {
+    const own = { user: { id: "usr_a" }, hardExpiresAt: "2026-12-23T00:00:00Z" };
+    const opened = async () => { answers(reply(200, undefined, own)); await openSession(); leavePageSession(); };
+    const [read, out] = ["/api/v1/auth/session", "/api/v1/auth/logout"];
+    const markSent = (fetch: ReturnType<typeof answers>) => new Headers(fetch.mock.calls.at(-1)![1]?.headers).get(HEADER_SESSION_MARK);
+    await opened();
+    let fetch = answers(reply(200, undefined, own), reply(204));
+    await expect(endServerSession("")).resolves.toBe("done");
+    expect(paths(fetch)).toEqual([read, out]);
+    // Another account signed in meanwhile: kept, whoever asks.
+    for (const again of [false, true]) {
+      fetch = answers(reply(200, undefined, { ...own, user: { id: "usr_b" }, sessionMark: markA }));
+      await expect(endServerSession("", again)).resolves.toBe("changed");
+      expect(paths(fetch)).toEqual([read]);
+    }
+    // This account's, but named now, or with another expiry: perhaps a later sign-in. Kept until the person's Try again.
+    for (const [later, mark] of [[{ ...own, sessionMark: markA }, markA], [{ ...own, hardExpiresAt: "2026-12-23T00:00:01Z" }, null]] as const) {
+      fetch = answers(reply(200, undefined, later));
+      await expect(endServerSession("")).rejects.toThrow("can't tell");
+      expect(paths(fetch)).toEqual([read]);
+      fetch = answers(reply(200, undefined, later), reply(204));
+      await expect(endServerSession("", true)).resolves.toBe("done");
+      expect(markSent(fetch)).toBe(mark);
+    }
+    // No user, or no answer, can't tell either; a 401 is a sign-out.
+    fetch = answers(reply(200));
+    await expect(endServerSession("", true)).rejects.toThrow("can't tell");
+    fetch = answers(reply(503, "unavailable"));
+    await expect(endServerSession("")).rejects.toMatchObject({ status: 503 });
+    fetch = answers(reply(401, "unauthenticated"));
+    await expect(endServerSession("")).resolves.toBe("done");
+    expect(paths(fetch)).toEqual([read]);
   });
 
   it("ends nothing when the browser now holds another sign-in", async () => {
@@ -315,17 +352,40 @@ describe("the session a page belongs to", () => {
       await expect(createContainer()).rejects.toMatchObject(error);
       expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session"]);
     }
-    // A page that is signing out is not checked: its clean-up and its sign-out go straight out.
+    // A page that is signing out checks its clean-up too, and never reloads: its sign-out goes on.
     await opened();
     leavePageSession();
-    sessionIs({ user: { id: "usr_a" }, sessionMark: markA });
+    sessionIs({ user: { id: "usr_a" } });
     await createContainer();
-    expect(sent.map((r) => r.path)).toEqual(["/api/v1/containers"]);
+    expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session", "/api/v1/containers"]);
+    sessionIs({ user: { id: "usr_b" }, sessionMark: markB });
+    await expect(createContainer()).rejects.toMatchObject(refused);
+    expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session"]);
     // Nor is a sign-in, which opens another session on purpose.
     await opened();
     await login("b", "secret");
     expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/login"]);
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("sends no write whose page signed out, or in, while its session check was out", async () => {
+    for (const leave of [async () => leavePageSession(), async () => { await login("b", "secret"); }]) {
+      serveAll(() => json(200, { user: { id: "usr_a" } }));
+      await openSession();
+      let answer!: () => void;
+      const held = new Promise<void>((resolve) => { answer = resolve; });
+      sent.length = 0;
+      vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+        sent.push({ path, method: init?.method ?? "GET", mark: null });
+        if (path === "/api/v1/auth/session") await held;
+        return json(200, { user: { id: "usr_a" } });
+      }));
+      const writes = [createContainer(), putKeyringIdentity({ publicKey: "pk", wrapAlg: "a", wrappedPrivateKey: "w" })];
+      await leave();
+      answer();
+      for (const write of await Promise.allSettled(writes)) expect(write).toMatchObject({ status: "rejected", reason: { status: 409, code: "session_changed" } });
+      expect(sent.filter((r) => r.path === "/api/v1/containers" || r.path === "/api/v1/me/identity")).toEqual([]);
+    }
   });
 
   it("keeps an edit whose write the server refused as another sign-in's", async () => {
