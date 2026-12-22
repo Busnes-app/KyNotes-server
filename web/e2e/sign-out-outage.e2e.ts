@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { ADMIN, adminConsole, answerStepUp, ensureSetup, OWNER, openNotebooks, person, signIn, withDialog } from "./people";
+import { ADMIN, adminConsole, answerStepUp, ensureSetup, OWNER, openNotebooks, openSettings, person, signIn, withDialog } from "./people";
 
 // One edit is waiting; the exact wording per count is pinned in src/signOut.test.ts.
 const WAITING = /^\d+ changes? (?:hasn’t|haven’t) been saved to the server yet\. (?:It stays|They stay) encrypted in this browser and (?:is|are) sent the next time you sign in here\. Sign out anyway\?$/;
@@ -463,6 +463,143 @@ test("a page that opened without a mark takes one from its next session read", a
     const write = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/v1/containers"));
     await withDialog(owner, { type: "prompt", text: "Notebook name", answer: "Marked later" }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
     expect((await write).headers()["x-kynotes-session"]).toBe(mark);
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// This browser's device key for an account (storage.ts, store "keys"), read directly.
+const deviceKey = (page: Page, username: string) => page.evaluate((username) => new Promise<unknown>((resolve, reject) => {
+  const open = indexedDB.open("kynotes-web");
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const req = open.result.transaction("keys").objectStore("keys").get(username);
+    req.onsuccess = () => { open.result.close(); resolve(req.result); };
+    req.onerror = () => reject(req.error);
+  };
+}), username);
+// A key deletion that fails, per this tab's sessionStorage "fail-delete-<store>": "once" throws once,
+// "always" throws every time, "block" never finishes (its transaction stays open until the page goes).
+const failDeletes = (page: Page) => page.context().addInitScript(() => {
+  const remove = IDBObjectStore.prototype.delete;
+  IDBObjectStore.prototype.delete = function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+    const flag = `fail-delete-${this.name}`;
+    const mode = sessionStorage.getItem(flag);
+    if (mode === "once" || mode === "always") {
+      if (mode === "once") sessionStorage.removeItem(flag);
+      throw new DOMException("The key store refused the deletion.", "UnknownError");
+    }
+    if (mode !== "block") return remove.call(this, key);
+    const spin = () => { this.count().onsuccess = spin; }; // keeps the transaction open
+    spin();
+    return this.count();
+  };
+});
+const FORGET = /^Forget this device and sign out\? /;
+const NOT_REMOVED = "This browser’s copy of your key could not be removed.";
+const STILL_HERE = `${NOT_REMOVED} It is still stored in this browser.`;
+const forgetDevice = async (owner: Awaited<ReturnType<typeof person>>) => {
+  await openSettings(owner.page);
+  await withDialog(owner, { type: "confirm", text: FORGET }, () => owner.page.getByRole("button", { name: "Forget this device & sign out" }).click());
+};
+
+// Forget this device deletes the key first and signs out only once that finished. A deletion that
+// fails signs nothing out and says so; Try again removes the key and signs out.
+test("forget this device whose key deletion fails once keeps the session, and Try again finishes it", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await failDeletes(page);
+    await signIn(page, OWNER.username, OWNER.password);
+    expect(await deviceKey(page, OWNER.username)).toBeDefined();
+    await page.evaluate(() => sessionStorage.setItem("fail-delete-keys", "once"));
+    await forgetDevice(owner);
+    await expect(page.getByText(NOT_REMOVED)).toBeVisible();
+    await expect(page.getByText(NEITHER)).toHaveCount(0);
+    expect((await sessionOf(page)).status).toBe(200);
+    expect(await flagsOf(page)).toEqual([]);
+    expect(await deviceKey(page, OWNER.username)).toBeDefined();
+
+    const fresh = page.waitForRequest((request) => request.isNavigationRequest() && new URL(request.url()).searchParams.has("signedOut"));
+    await page.getByRole("button", { name: "Try again" }).click();
+    await fresh;
+    await expect(page.getByLabel("Username")).toBeVisible();
+    expect((await sessionOf(page)).status).toBe(401);
+    expect(await deviceKey(page, OWNER.username)).toBeUndefined();
+    await expect(page.getByText(NOT_REMOVED)).toHaveCount(0);
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// A deletion that never finishes (a blocked key store) is a failure after a few seconds, never a
+// sign-out. Sign out anyway signs out, and the signed-out page keeps saying the key is still here
+// until its Try again removes it.
+test("a blocked key deletion is not a sign-out, and after Sign out anyway the signed-out page says the key is still here", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await failDeletes(page);
+    await signIn(page, OWNER.username, OWNER.password);
+    await page.evaluate(() => sessionStorage.setItem("fail-delete-keys", "block"));
+    await forgetDevice(owner);
+    await expect(page.getByText(NOT_REMOVED)).toBeVisible({ timeout: 10_000 });
+    expect((await sessionOf(page)).status).toBe(200);
+    expect(await flagsOf(page)).toEqual([]);
+
+    await page.evaluate(() => sessionStorage.setItem("fail-delete-keys", "always"));
+    const fresh = page.waitForRequest((request) => request.isNavigationRequest() && new URL(request.url()).searchParams.has("signedOut"));
+    await page.getByRole("button", { name: "Sign out anyway" }).click();
+    await fresh;
+    await expect(page.getByLabel("Username")).toBeVisible();
+    expect((await sessionOf(page)).status).toBe(401);
+    await expect(page.getByText(STILL_HERE)).toBeVisible();
+    expect(await deviceKey(page, OWNER.username)).toBeDefined();
+    await page.reload();
+    await expect(page.getByText(STILL_HERE)).toBeVisible();
+    const again = page.getByRole("button", { name: "Try again" });
+    await again.click();
+    await expect(again).toBeEnabled(); // that attempt finished, and was refused again
+    await expect(page.getByText(STILL_HERE)).toBeVisible();
+    await page.evaluate(() => sessionStorage.removeItem("fail-delete-keys"));
+    await again.click();
+    await expect(page.getByText(STILL_HERE)).toHaveCount(0);
+    expect(await deviceKey(page, OWNER.username)).toBeUndefined();
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// The cached app key's wipe fails on the signing-out page and again on the fresh page's 401: the
+// signed-out page says the key is still here instead of staying silent, and Try again wipes it.
+test("a cached app key the signed-out page cannot wipe is said, and Try again wipes it", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await failDeletes(page);
+    await signIn(page, OWNER.username, OWNER.password);
+    await kek(page, "put");
+    await page.evaluate(() => sessionStorage.setItem("fail-delete-kek", "always"));
+    const fresh = page.waitForRequest((request) => request.isNavigationRequest() && new URL(request.url()).searchParams.has("signedOut"));
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await fresh;
+    await expect(page.getByLabel("Username")).toBeVisible();
+    expect((await sessionOf(page)).status).toBe(401);
+    await expect(page.getByText(STILL_HERE)).toBeVisible();
+    expect(await kek(page, "get")).toBeDefined();
+    await page.evaluate(() => sessionStorage.removeItem("fail-delete-kek"));
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page.getByText(STILL_HERE)).toHaveCount(0);
+    expect(await kek(page, "get")).toBeUndefined();
     expect(owner.unexpected).toEqual([]);
   } finally {
     await context.close();

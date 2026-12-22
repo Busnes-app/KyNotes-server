@@ -87,7 +87,7 @@ import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
 import { names, profile } from "./brand";
-import { clearSignOutPending, KEY_WIPE_MS, leaveSignedOut, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -128,7 +128,7 @@ import { readChoice, saveChoice } from "./ky-ui/theme";
 import { watchForUpdate } from "./ky-ui/update";
 import { stepUpAsking } from "./stepup";
 import { clearSignInPath, currentSignInPath, lastSignInPath, rememberSignInPath, signInFailed, startSignIn } from "./signIn";
-import { beginKeyringSignIn, forgetKeyring, keyringIdentity, restartAfterRefusal, takeKeyringFragment, unlockKek, type LockReason, type StartDeps } from "./appKeyring";
+import { beginKeyringSignIn, forgetKeyring, keyringIdentity, restartAfterRefusal, takeKeyringFragment, unlockKek, wipeKeyring, type LockReason, type StartDeps } from "./appKeyring";
 import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
   clearDeviceKey,
@@ -389,6 +389,15 @@ function App() {
   // A sign-out whose server step is running ("pending") or could not finish ("failed", 503 or offline):
   // the keys and the signed-in view are already gone, but the session still works, so the page says so.
   const [ending, setEnding] = useState<"pending" | "failed" | null>(null);
+  // A key this browser could not remove (Forget this device, or the wipe the signed-out page retries):
+  // stuck, while still signed in, is the Try again / Sign out anyway choice; kept is said on the
+  // signed-out page until a removal succeeds or someone signs in.
+  const [stuck, setStuck] = useState<{ owner?: string; username: string } | null>(null);
+  const [kept, setKept] = useState<KeyKept | null>(keyKept);
+  const keepKey = (next: KeyKept | null) => {
+    rememberKeyKept(next);
+    setKept(next);
+  };
   // A browser's push subscription belongs to the signed-in account: it ends with the session, but a slow
   // clean-up never holds the sign-out open longer than PUSH_CLEANUP_MS. mark: the session being ended.
   // Ended, the page is replaced by a fresh one that checks the session before saying "You signed out".
@@ -437,6 +446,7 @@ function App() {
           setEnding(null);
         }
         if (!res.user?.username) return;
+        keepKey(null);
         clearSignInPath();
         // An administrator browser keeps no vault record, and a password someone else set unlocks nothing.
         if (res.user.accountKind === "admin" || res.passwordChangeRequired) {
@@ -468,8 +478,13 @@ function App() {
             setEnding(null);
           }
           if (pending.length || signedOutPage) setSignedOut(true);
-          // Also what finishes a sign-out's wipe that its page left running.
-          return void forgetKeyring();
+          // Also what finishes a sign-out's wipe that its page left running. On the page a sign-out
+          // loaded, a wipe that fails again is said: the key is still in this browser.
+          if (!pending.length && !signedOutPage) return void forgetKeyring();
+          return void removed(wipeKeyring).then((ok) => {
+            if (!ok) keepKey({ kind: "hosted" });
+            else if (keyKept()?.kind === "hosted") keepKey(null);
+          });
         }
         early.current?.close();
         // A sign-out may still be open, and which session this is can't be told: keep the notes closed.
@@ -536,13 +551,21 @@ function App() {
   // Keys first: someone leaving a shared computer loses the cached key, the open notes and every other
   // tab's view at once, even when the server can't be reached. Waiting changes are never dropped
   // silently: they stay sealed in this browser, and sign-out says so first.
-  const signOut = async (owner: string | undefined, first?: () => Promise<void>) => {
-    const question = signOutQuestion(owner ? await waitingChanges(owner) : 0);
-    if (question && !confirm(question)) return;
+  // Forget this device (forget: the username whose device key goes) deletes that key first, and only
+  // a deletion that finished within KEY_WIPE_MS signs out. A failed or blocked one signs nothing out:
+  // the page says so and offers Try again and Sign out anyway.
+  const signOut = async (owner: string | undefined, forget?: string, asked = false) => {
+    if (!asked) {
+      const question = signOutQuestion(owner ? await waitingChanges(owner) : 0);
+      if (question && !confirm(question)) return;
+    }
+    if (forget !== undefined) {
+      if (!(await removed(() => clearDeviceKey(forget)))) return void setStuck({ owner, username: forget });
+      setStuck(null);
+    }
     const mark = pageSessionMark();
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
-    await first?.().catch(() => undefined);
     const wipe = forgetKeyring();
     await within(wipe, KEY_WIPE_MS);
     clearFloors();
@@ -551,6 +574,26 @@ function App() {
     finishSignOut(mark, wipe);
   };
   const signOutHere = () => void signOut(auth?.user.id);
+  if (stuck)
+    return (
+      <KeyNotRemoved
+        onRetry={() => signOut(stuck.owner, stuck.username, true)}
+        onSignOut={() => {
+          keepKey({ kind: "device", username: stuck.username });
+          setStuck(null);
+          void signOut(stuck.owner, undefined, true);
+        }}
+      />
+    );
+  // The signed-out page's notice while a key could not be removed; Try again removes it.
+  const keptNotice = kept && (
+    <KeyStillHere
+      onRetry={async () => {
+        const ok = await removed(kept.kind === "device" ? () => clearDeviceKey(kept.username) : wipeKeyring);
+        if (ok) keepKey(null);
+      }}
+    />
+  );
   if (auth?.passwordChangeRequired)
     return <ChoosePassword auth={auth} onChanged={(authSecret) => setAuth({ ...auth, authSecret: auth.user.accountKind === "admin" ? "" : authSecret, passwordChangeRequired: false })} onLogout={signOutHere} />;
   if (auth?.user.accountKind === "admin")
@@ -561,16 +604,50 @@ function App() {
       auth={auth}
       onAuthSecret={(authSecret) => setAuth((value) => value && { ...value, authSecret })}
       onLogout={signOutHere}
-      onForgetDevice={() => void signOut(auth.user.id, () => clearDeviceKey(auth.username))}
+      onForgetDevice={() => void signOut(auth.user.id, auth.username)}
     />
   ) : (
     <Login
       signedOut={signedOut}
       sessionUser={sessionUser}
       onClearSession={() => void signOut(sessionUser?.id)}
-      onForgetDevice={(username) => void signOut(sessionUser?.id, () => clearDeviceKey(username))}
-      onLogin={(next) => { clearSignOutPending(); setAuth(next); }}
+      onForgetDevice={(username) => void signOut(sessionUser?.id, username)}
+      onLogin={(next) => { clearSignOutPending(); keepKey(null); setAuth(next); }}
+      notice={keptNotice}
     />
+  );
+}
+
+const KEY_NOT_REMOVED = "This browser’s copy of your key could not be removed.";
+
+/** Forget this device could not delete the key (failed, or blocked past KEY_WIPE_MS): still signed in. */
+function KeyNotRemoved({ onRetry, onSignOut }: { onRetry: () => Promise<void>; onSignOut: () => void }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <AuthScreen tagline="Not signed out.">
+      <div className="ky-auth-card">
+        <p role="alert">{KEY_NOT_REMOVED} You are still signed in. If you sign out anyway, the key stays in this browser.</p>
+        <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => { setBusy(true); void onRetry().finally(() => setBusy(false)); }}>
+          Try again
+        </button>
+        <button type="button" className="ky-auth-link" disabled={busy} onClick={onSignOut}>
+          Sign out anyway
+        </button>
+      </div>
+    </AuthScreen>
+  );
+}
+
+/** On the signed-out page: a key this browser could not remove is still here, until Try again removes it. */
+function KeyStillHere({ onRetry }: { onRetry: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="conflict-banner" role="alert">
+      {KEY_NOT_REMOVED} It is still stored in this browser.{" "}
+      <button type="button" className="secondary" disabled={busy} onClick={() => { setBusy(true); void onRetry().finally(() => setBusy(false)); }}>
+        Try again
+      </button>
+    </div>
   );
 }
 
@@ -651,7 +728,7 @@ function Unreachable({ onRetry }: { onRetry: () => void }) {
   );
 }
 
-function HostedSignIn({ signedOut }: { signedOut: boolean }) {
+function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: React.ReactNode }) {
   const [autoFailed, setAutoFailed] = useState(false);
   const stopped = signedOut || signInFailed() || autoFailed;
   const [busy, setBusy] = useState(false);
@@ -678,6 +755,7 @@ function HostedSignIn({ signedOut }: { signedOut: boolean }) {
   if (!stopped) return profile !== "ky" ? <LoginLoader /> : <main className="center">Opening {names.account}…</main>;
   return (
     <AuthScreen tagline={`Sign in with your ${names.account}.`}>
+      {notice}
       <div className="ky-auth-card">
         <p role={signedOut && !retryFailed ? "status" : "alert"}>{signedOut && !retryFailed ? `You signed out of ${names.notes}.` : `${names.notes} couldn’t complete sign-in.`}</p>
         <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void retry()}>
@@ -694,12 +772,14 @@ function Login({
   sessionUser,
   onClearSession,
   onForgetDevice,
+  notice,
 }: {
   signedOut: boolean;
   onLogin: (auth: AuthState) => void;
   sessionUser?: Session["user"] | null;
   onClearSession?: () => void;
   onForgetDevice?: (username: string) => void;
+  notice?: React.ReactNode;
 }) {
   const [mode, setMode] = useState<"loading" | "error" | "setup" | "hosted" | "email" | "manual-sso" | "password">("loading");
   const [step, setStep] = useState<{ kind: "email" } | { kind: "sso"; email: string } | { kind: "password" }>(() => signInFailed() ? { kind: "password" } : { kind: "email" });
@@ -802,7 +882,7 @@ function Login({
   }
 
   if (mode === "loading") return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
-  if (mode === "hosted") return <HostedSignIn signedOut={signedOut} />;
+  if (mode === "hosted") return <HostedSignIn signedOut={signedOut} notice={notice} />;
   if (mode === "error") {
     return (
       <AuthScreen tagline={`Sign in to ${names.notes}.`}>
@@ -816,6 +896,7 @@ function Login({
   if (mode === "email" && !sessionUser && step.kind !== "password") {
     return (
       <AuthScreen tagline="Private notes on your own server.">
+        {notice}
         {step.kind === "email" ? (
           <form className="ky-auth-card" onSubmit={submitEmail}>
             <div className="ky-auth-field">
@@ -886,6 +967,7 @@ function Login({
   }
   return (
     <AuthScreen tagline="Private notes on your own server." help="Your notes are encrypted in this browser before they leave it, and your password never leaves it.">
+      {notice}
       <div className="ky-auth-card">
         {sessionUser && (
           <p className="auth-session" role="status">

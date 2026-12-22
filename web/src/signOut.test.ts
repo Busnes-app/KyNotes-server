@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { clearSignOutPending, KEY_WIPE_MS, leaveSignedOut, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { clearDeviceKey, clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
+import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -168,6 +168,52 @@ describe("a sign-out the server has not confirmed", () => {
       await expect(within(Promise.resolve(7), PUSH_CLEANUP_MS)).resolves.toBe(7);
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe("Forget this device's key removal", () => {
+  it("is done only when the deletion finished: a rejection or a deletion still waiting is not", async () => {
+    let calls = 0;
+    const flaky = () => (++calls === 1 ? Promise.reject(new Error("idb")) : clearDeviceKey("alice"));
+    expect(await removed(flaky)).toBe(false); // the first attempt fails: not done
+    expect(await removed(flaky)).toBe(true); // Try again works (storage.test.ts: the deletion itself)
+    vi.useFakeTimers();
+    try {
+      let answer: boolean | undefined;
+      const blocked = removed(() => new Promise<void>(() => undefined)).then((ok) => { answer = ok; });
+      await vi.advanceTimersByTimeAsync(KEY_WIPE_MS - 1);
+      expect(answer).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await blocked;
+      expect(answer).toBe(false); // blocked past KEY_WIPE_MS: a failure, never "signed out"
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("remembers a key left in this browser for the signed-out page, and forgets it on request", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
+    try {
+      expect(keyKept()).toBeNull();
+      rememberKeyKept({ kind: "device", username: "alice" });
+      expect(keyKept()).toEqual({ kind: "device", username: "alice" });
+      rememberKeyKept({ kind: "hosted" });
+      expect(keyKept()).toEqual({ kind: "hosted" });
+      rememberKeyKept(null);
+      expect(keyKept()).toBeNull();
+      store.set("kynotes-key-kept", "{\"kind\":\"device\"}"); // malformed: nothing is claimed
+      expect(keyKept()).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    vi.stubGlobal("sessionStorage", { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); }, removeItem: () => { throw new Error("blocked"); } });
+    try {
+      rememberKeyKept({ kind: "hosted" }); // storage blocked: no throw, and nothing read back
+      expect(keyKept()).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });
