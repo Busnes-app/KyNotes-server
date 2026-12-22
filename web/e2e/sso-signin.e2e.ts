@@ -88,6 +88,18 @@ test("hosted stops after a cancelled callback and resumes only on Try again", as
   expect(seen[1].keyringPk).not.toBe(seen[0].keyringPk); // every attempt has its own X-Wing key
 });
 
+test("a replayed callback's retry screen starts no sign-in by itself, so it cannot loop", async ({ page }) => {
+  await signInMode(page, "hosted");
+  let launches = 0;
+  await page.route("**/api/v1/auth/oidc/login*", (route) => { launches++; return route.fulfill({ json: { authorizeUrl: provider } }); });
+  await page.goto("/?sso_failed=1");
+  await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("couldn’t complete sign-in");
+  await page.waitForTimeout(500);
+  expect(launches).toBe(0);
+  expect(new URL(page.url()).search).toBe("?sso_failed=1");
+});
+
 test("hosted shows retry when the keyring start fails and never falls back to a GET start", async ({ page }) => {
   await signInMode(page, "hosted");
   let launches = 0;

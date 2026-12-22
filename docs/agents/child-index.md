@@ -113,10 +113,10 @@
   at `server.read_timeout`, and cleared once the body is read), release body slots before handler
   execution, cap each authenticated user strictly below total slots (`max(1, slots/2)`) across
   both body intake and API execution, size wait queues with `admissionQueueSizes` (replica-wide
-  `4×slots` floored at `minAPIWaiters = 16`, per-user `2×slots` floored at `minPerUserWaiters = 8`,
+  `10×slots` floored at `minAPIWaiters = 16`, per-user `2×slots` floored at `minPerUserWaiters = 8`,
   both capped) so 2-slot replicas queue a short burst instead of answering 503
   (`TestDatabaseAdmissionTwoSlotBurstWaitsAndFloodIsRefused`,
-  `TestDatabaseAdmissionTwoSlotPerUserQueueBounded`), and yield on streamed uploads before pinning a lease. SSO login, callback, blob/object reads (`GET /objects/{id}`, `/conflicts/{id}`, `/attachments/{id}`, `/attachments/{id}/preview`), and brand-new note saves (`PUT /objects/{id}`) give their slots back across external/S3 I/O and WAN streaming (`yieldAdmission`) and retake them through the bounded queue when further DB work remains; replica object-store (`*requestObjects`) blob downloads also hold a separate bounded per-user (`maxPerUserBlobTransfers = 4`) and replica-wide transfer permit (`acquireBlobTransfer`) from `blobs.Open` through response completion so staged scratch copies stay bounded per user, while local-volume backends apply no transfer cap (`TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`, `TestBlobReadYieldsDatabaseAdmission`, `TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit`, `TestLocalVolumeConcurrentDownloadsNoTransferCap`, `TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put`).
+  `TestDatabaseAdmissionTwoSlotPerUserQueueBounded`, `TestDatabaseAdmissionBurstOfCheapReadsWaits`, `TestDatabaseAdmissionSustainedOverloadStillRefuses`), and yield on streamed uploads before pinning a lease. SSO login, callback, blob/object reads (`GET /objects/{id}`, `/conflicts/{id}`, `/attachments/{id}`, `/attachments/{id}/preview`), and brand-new note saves (`PUT /objects/{id}`) give their slots back across external/S3 I/O and WAN streaming (`yieldAdmission`) and retake them through the bounded queue when further DB work remains; replica object-store (`*requestObjects`) blob downloads also hold a separate bounded per-user (`maxPerUserBlobTransfers = 4`) and replica-wide transfer permit (`acquireBlobTransfer`) from `blobs.Open` through response completion so staged scratch copies stay bounded per user, while local-volume backends apply no transfer cap (`TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`, `TestBlobReadYieldsDatabaseAdmission`, `TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit`, `TestLocalVolumeConcurrentDownloadsNoTransferCap`, `TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put`).
   Intake session checks are cached on the request context with a verification timestamp (`maxSessionCacheAge = 100 ms`, enforced in `ResolveSessionCached` and `CachedSessionUserID`) for safe read methods (`GET`, `HEAD`, `OPTIONS`) on non-admin routes that do not wait in admission; any request that queues in admission, any non-safe/mutating HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`), and `RequireAdmin` always drop the pre-admission snapshot and re-query live revocation/user status after admission (`TestSingleSessionLookupPerHTTPRequest`, `TestDatabaseAdmissionRechecksRevokedAndDisabledSessions`, `TestResolveSessionCachedExpiresByAge`).
   Intake priority does not replace route authorization, and intake device checks read lockout
   state without reserving failures (`Lockout.Locked`). Verify `TestDatabaseAdmission*`,
@@ -775,6 +775,14 @@
   `TestPostgresPendingLoginInstallCap`, `TestPostgresWriteBusyClassifiesLockTimeout`,
   `TestReplicaSSOSignInWhileInstallWriterHeld`, `TestReplicaSSOPendingCapIsInstallWide` and
   `TestReplicaSSOTakeFailureIsTerminal`.
+  A callback whose state is spent or not this browser's (missing state cookie, other state, no
+  pending login) is a replay: Back, a bookmark or a restored tab. A browser page load
+  (`Sec-Fetch-Mode: navigate`, else `Accept: text/html`) gets 303, no-store, to `/` when it holds a
+  valid session (`auth.CheckSession`, not extended) and to `/?sso_failed=1` otherwise
+  (`writeSpentCallback`); it never depends on the `web-` state marker and never echoes the query.
+  Neither target is a sign-in route and the retry screen starts nothing by itself, so it cannot
+  loop. Other callers keep 400 `invalid_state`. Verify
+  `TestReplayedCallbackSendsBrowserToAppOrRetryScreen` and `web/e2e/sso-signin.e2e.ts` ("cannot loop").
 - CLI server mode accepts flags only. Removed `backup` names `copy-data-dir`/`deposit`
   in its error; unknown commands and trailing positional arguments exit before loading
   configuration or starting the server. `TestUnknownSubcommandIsRejected` covers dispatch.
