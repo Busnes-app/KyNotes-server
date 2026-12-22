@@ -37,7 +37,7 @@ func RequireAccount(db *sql.DB, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, ctx, err := ResolveSessionCached(db, r, time.Now().UTC())
 		if err != nil {
-			unauthenticated(w)
+			sessionFailure(w, err)
 			return
 		}
 		if refuseExportOnly(w, r, s) {
@@ -114,7 +114,12 @@ func RequireAdmin(db *sql.DB, next http.Handler) http.Handler {
 		if refuseSession(w, s, KindAdmin) {
 			return
 		}
-		if role, err := SessionRole(db, s); err != nil || role != "admin" {
+		role, err := SessionRole(db, s)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			SessionUnavailable(w)
+			return
+		}
+		if role != "admin" {
 			WriteAuthError(w, "forbidden", "administrator access required")
 			return
 		}
@@ -249,14 +254,15 @@ func RequireEither(db *sql.DB, next http.Handler) http.Handler {
 				return
 			}
 		}
-		if s, ctx, e := ResolveSessionCached(db, r, time.Now().UTC()); e == nil {
-			if refuseExportOnly(w, r, s) || refuseSession(w, s, KindEveryday) {
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionKey{}, s)))
+		s, ctx, err := ResolveSessionCached(db, r, time.Now().UTC())
+		if err != nil {
+			sessionFailure(w, err)
 			return
 		}
-		unauthenticated(w)
+		if refuseExportOnly(w, r, s) || refuseSession(w, s, KindEveryday) {
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionKey{}, s)))
 	})
 }
 
@@ -286,6 +292,22 @@ func writeDeviceFailure(w http.ResponseWriter, code string) {
 	}
 }
 
+// sessionFailure answers a failed session lookup: 401 only when signed out, 503 when the store failed.
+func sessionFailure(w http.ResponseWriter, err error) {
+	if SignedOut(err) {
+		unauthenticated(w)
+		return
+	}
+	SessionUnavailable(w)
+}
+
+// SessionUnavailable answers a session or role lookup the store could not complete: 503, so a
+// client keeps its key and its unsent edits and retries, instead of treating the outage as a sign-out.
+func SessionUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	WriteAuthError(w, "unavailable", "temporarily unavailable, try again shortly")
+}
+
 func unauthenticated(w http.ResponseWriter) {
 	WriteAuthError(w, "unauthenticated", "authentication required")
 }
@@ -302,6 +324,8 @@ func WriteAuthError(w http.ResponseWriter, code, message string) {
 		status = http.StatusTooManyRequests
 	case "payload_too_large":
 		status = http.StatusRequestEntityTooLarge
+	case "unavailable":
+		status = http.StatusServiceUnavailable
 	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": message, "requestId": w.Header().Get("X-Request-Id")}})

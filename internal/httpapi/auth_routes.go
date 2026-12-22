@@ -307,10 +307,17 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 	handleSession := auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
 		var username string
-		_ = db.QueryRow(`SELECT username FROM users WHERE id=?`, s.UserID).Scan(&username)
+		if err := db.QueryRow(`SELECT username FROM users WHERE id=?`, s.UserID).Scan(&username); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			auth.SessionUnavailable(w)
+			return
+		}
 		role, err := auth.SessionRole(db, s)
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			WriteError(w, r, 401, "unauthenticated", "session no longer active")
+			return
+		}
+		if err != nil {
+			auth.SessionUnavailable(w)
 			return
 		}
 		tenancy, err := storage.TenancyOfContext(r.Context(), db)
@@ -341,9 +348,16 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
+		// A device credential presented with the cookie would outlive this sign-out: refuse rather
+		// than report success. Devices end through DELETE /devices/{id} or their own sign-in's logout.
+		if r.Header.Get("X-Kynotes-Device-Id") != "" || r.Header.Get("X-Kynotes-Device-Secret") != "" {
+			WriteError(w, r, 400, "invalid_request", "a device credential cannot be signed out here; nothing was signed out")
+			return
+		}
 		s, _ := auth.SessionFromContext(r)
 		if err := auth.RevokeSession(db, s); err != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			// The session is still live: keep the cookies so a retry really ends it.
+			signOutUnfinished(w, r)
 			return
 		}
 		secure := !cfg.Server.DevInsecureCookies
@@ -643,7 +657,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		if _, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			signOutUnfinished(w, r)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -823,6 +837,13 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		recoveryLockout.Success(key)
 		writeJSON(w, map[string]string{"recoveryCode": nextCode})
 	})
+}
+
+// signOutUnfinished answers a sign-out whose revocation did not commit: every session it was to end
+// still works, so it is not reported done and no cookie is cleared; trying again finishes it.
+func signOutUnfinished(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "5")
+	WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "not signed out yet; try again")
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

@@ -445,6 +445,11 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		if transaction.Challenge != "" {
 			current, err := auth.ResolveSession(db, r, time.Now())
+			if err != nil && !auth.SignedOut(err) {
+				// The state is already taken, so a replay cannot succeed: restart, never 403.
+				writeSignInRestart(w, r, cfg, "sso.reauth_session", err)
+				return
+			}
 			if err != nil || current.ID != transaction.ReauthSession.ID {
 				WriteError(w, r, 403, "session_changed", "original session is no longer available")
 				return
