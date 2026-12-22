@@ -120,6 +120,30 @@ func TestAnOldFeedMakesServingOrgsPendingNotStopped(t *testing.T) {
 	if got, want := states(), "org_staff=1000 org_a=0010 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0001 org_missing=0000 org_stale=0010 org_stale_off=0000 org_stale_far=0000"; got != want {
 		t.Fatalf("during a restore replay:\n got %s\nwant %s", got, want)
 	}
+	exec(`DELETE FROM server_settings WHERE key=?`, RestoreReplayKey)
+	// Deleting for good takes a read within the hour, for a customer org that would serve.
+	for _, c := range []struct {
+		age   time.Duration
+		wants string
+	}{
+		{0, "org_staff org_a"}, {OrgDeleteFeedMaxAge - time.Minute, "org_staff org_a"}, {OrgDeleteFeedMaxAge + time.Second, "org_staff"},
+		{-orgFeedMaxAhead - 30*time.Second, "org_staff"},
+	} {
+		exec(`UPDATE server_settings SET value=CAST(unixepoch()-? AS TEXT) WHERE key=?`, int64(c.age.Seconds()), OrgFeedReadKey)
+		var may []string
+		for _, id := range orgs {
+			var ok int
+			if err := db.QueryRow(`SELECT CASE WHEN `+OrgDeletes("?")+` THEN 1 ELSE 0 END`, id).Scan(&ok); err != nil {
+				t.Fatal(err)
+			}
+			if ok == 1 {
+				may = append(may, id)
+			}
+		}
+		if got := strings.Join(may, " "); got != c.wants {
+			t.Fatalf("a read %v old: content of %q may be deleted, want %q", c.age, got, c.wants)
+		}
+	}
 	exec(`UPDATE server_settings SET value='single' WHERE key='tenancy_mode'`)
 	exec(`DELETE FROM server_settings WHERE key IN (?,?)`, RestoreReplayKey, OrgFeedReadKey)
 	for _, id := range orgs {

@@ -166,8 +166,15 @@ func TenancyOf(q interface {
 // serves (tenancy N9, N13, Cells), and, but for the staff org, only while the org feed is current
 // (orgFeedCurrent). Credential checks and the workers carry it, so a stopped org is refused on
 // the next request and its reminders and blobs wait.
-func OrgServes(col string) string {
-	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR EXISTS(SELECT 1 FROM orgs so WHERE so.id=` + col + ` AND so.status='active' AND so.enabled=1 AND ` + InServedCell("so") + ` AND (so.id=(SELECT value FROM server_settings WHERE key='staff_org_id') OR ` + orgFeedCurrent() + `)))`
+func OrgServes(col string) string { return orgServes(col, orgFeedCurrent()) }
+
+// OrgDeletes is SQL true when content of the org col names may be deleted for good: OrgServes on a
+// feed read within OrgDeleteFeedMaxAge. KyIdentity may have stopped a customer org since an older
+// read, and a stopped org keeps everything it holds. Every job that deletes content carries it.
+func OrgDeletes(col string) string { return orgServes(col, orgFeedReadWithin(OrgDeleteFeedMaxAge)) }
+
+func orgServes(col, feed string) string {
+	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR EXISTS(SELECT 1 FROM orgs so WHERE so.id=` + col + ` AND so.status='active' AND so.enabled=1 AND ` + InServedCell("so") + ` AND (so.id=(SELECT value FROM server_settings WHERE key='staff_org_id') OR ` + feed + `)))`
 }
 
 // OrgExports is SQL true while the org col names is deletion_scheduled, enabled and in a served
@@ -203,6 +210,10 @@ const OrgFeedReadKey = "org_feed_read_at"
 // suite app (owner decision, 2026-12-22).
 const OrgFeedMaxAge = 24 * time.Hour
 
+// OrgDeleteFeedMaxAge is how old that read may be for a job that deletes an org's content for good.
+// Serving outlasts an outage; what cannot be undone waits for KyIdentity to answer.
+const OrgDeleteFeedMaxAge = time.Hour
+
 // orgFeedMaxAhead is how far ahead of the database's clock the stamp may read, for a clock that
 // stepped back a little. Further ahead it proves nothing: it would stretch OrgFeedMaxAge by as
 // much. The next complete read overwrites it.
@@ -213,8 +224,10 @@ const orgFeedMaxAhead = 5 * time.Minute
 // (RestoreReplayKey).
 func OrgFeedCurrent() string { return orgFeedCurrent() }
 
-func orgFeedCurrent() string {
-	return `(COALESCE((SELECT CAST(value AS BIGINT) FROM server_settings WHERE key='` + OrgFeedReadKey + `'),0) BETWEEN unixepoch()-` + strconv.Itoa(int(OrgFeedMaxAge.Seconds())) + ` AND unixepoch()+` + strconv.Itoa(int(orgFeedMaxAhead.Seconds())) +
+func orgFeedCurrent() string { return orgFeedReadWithin(OrgFeedMaxAge) }
+
+func orgFeedReadWithin(age time.Duration) string {
+	return `(COALESCE((SELECT CAST(value AS BIGINT) FROM server_settings WHERE key='` + OrgFeedReadKey + `'),0) BETWEEN unixepoch()-` + strconv.Itoa(int(age.Seconds())) + ` AND unixepoch()+` + strconv.Itoa(int(orgFeedMaxAhead.Seconds())) +
 		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))`
 }
 

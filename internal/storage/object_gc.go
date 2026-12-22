@@ -193,7 +193,7 @@ func idList(ctx context.Context, db *sql.DB, q string, args ...any) ([]string, e
 }
 
 func dueBlobs(ctx context.Context, db *sql.DB, cut string) ([]gcBlob, error) {
-	rows, err := db.QueryContext(ctx, `SELECT org_id,digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` ORDER BY unreferenced_since,org_id,digest LIMIT ?`, cut, objectGCBatch)
+	rows, err := db.QueryContext(ctx, `SELECT org_id,digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgDeletes("b.org_id")+` AND `+orgUnreferenced+` ORDER BY unreferenced_since,org_id,digest LIMIT ?`, cut, objectGCBatch)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +215,7 @@ func dueBlobs(ctx context.Context, db *sql.DB, cut string) ([]gcBlob, error) {
 
 // sweepOrg marks one org's newly unreferenced blobs and clears marks of referenced ones, under
 // the org's write lock only (the install-wide lock would stall every org's writes), then sweeps
-// its orphans if it serves. done is false when the budget stopped it early.
+// its orphans if they may go (OrgDeletes). done is false when the budget stopped it early.
 func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark string, cutoff time.Time, budget int) (int, bool, error) {
 	scoped := OrgWrite(ctx, org)
 	if _, err := db.ExecContext(scoped, `UPDATE blobs AS b SET unreferenced_since='' WHERE b.org_id=? AND unreferenced_since!='' AND NOT (`+orgUnreferenced+`)`, org); err != nil {
@@ -225,7 +225,7 @@ func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark st
 		return 0, true, err
 	}
 	var serving int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgServes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgDeletes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
 		return 0, true, err
 	}
 	return sweepOrgOrphans(ctx, db, stores, org, cutoff, budget)
@@ -236,14 +236,14 @@ func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark st
 // publish-to-claim window (plus MaxProviderSkew), so no admitted PUT or pending claim is swept.
 const OrphanAge = time.Hour
 
-// SweepOrphanObjects deletes serving orgs' objects that no row claims, at most objectGCBatch:
+// SweepOrphanObjects deletes objects that no row claims, where that may be (OrgDeletes), at most objectGCBatch:
 // see sweepOrgOrphans. The elected worker runs it org by org inside RunObjectGCSlice.
 func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (int, error) {
 	var now int64
 	if err := db.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&now); err != nil {
 		return 0, err
 	}
-	orgs, err := idList(ctx, db, `SELECT id FROM orgs o WHERE `+OrgServes("o.id")+` ORDER BY id`)
+	orgs, err := idList(ctx, db, `SELECT id FROM orgs o WHERE `+OrgDeletes("o.id")+` ORDER BY id`)
 	if err != nil {
 		return 0, err
 	}
@@ -348,7 +348,7 @@ func dropOrphan(ctx context.Context, db *sql.DB, org, lock, claimed, id string, 
 	}
 	defer tx.Rollback()
 	var serving, n int
-	if err := tx.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgServes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
+	if err := tx.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgDeletes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
 		return false, err
 	}
 	if err := tx.QueryRow(claimed, org, id).Scan(&n); err != nil || n != 0 {
@@ -376,7 +376,7 @@ func sweepObject(ctx context.Context, db *sql.DB, stores ObjectStores, org, dige
 	}
 	defer tx.Rollback()
 	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE org_id=? AND digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` AND NOT EXISTS(SELECT 1 FROM replica_blob_publishes p WHERE p.org_id=b.org_id AND p.digest=b.digest AND p.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`, org, digest, cut).Scan(&n); err != nil || n == 0 {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE org_id=? AND digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgDeletes("b.org_id")+` AND `+orgUnreferenced+` AND NOT EXISTS(SELECT 1 FROM replica_blob_publishes p WHERE p.org_id=b.org_id AND p.digest=b.digest AND p.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`, org, digest, cut).Scan(&n); err != nil || n == 0 {
 		return false, err
 	}
 	// Tombstones older than the mark still hold the blob's foreign key.
@@ -478,7 +478,7 @@ const spentBatch = 500
 // of each kind. It never waits for a busy org: its key is only tried, and the org is left for the
 // next pass. When the whole install is locked, every org is.
 func deleteSpentPerOrg(ctx context.Context, db *sql.DB, cut, at string) error {
-	orgs, err := idList(ctx, db, `SELECT org_id FROM upload_sessions WHERE status='expired' AND updated_at<? UNION SELECT org_id FROM sealed_share_links WHERE expires_at<=? OR revoked_at<>'' ORDER BY 1`, cut, at)
+	orgs, err := idList(ctx, db, `SELECT org_id FROM upload_sessions WHERE status='expired' AND updated_at<? UNION SELECT org_id FROM sealed_share_links WHERE (expires_at<=? OR revoked_at<>'') AND `+OrgDeletes("org_id")+` ORDER BY 1`, cut, at)
 	if err != nil {
 		return err
 	}
@@ -518,7 +518,7 @@ func deleteSpent(ctx context.Context, tx *sql.Tx, org, cut, at string) (bool, er
 		args []any
 	}{
 		{`DELETE FROM upload_sessions WHERE id IN (SELECT id FROM upload_sessions WHERE org_id=? AND status='expired' AND updated_at<? LIMIT ?)`, []any{org, cut, spentBatch}},
-		{`DELETE FROM sealed_share_links WHERE id IN (SELECT id FROM sealed_share_links WHERE org_id=? AND (expires_at<=? OR revoked_at<>'') LIMIT ?)`, []any{org, at, spentBatch}},
+		{`DELETE FROM sealed_share_links WHERE id IN (SELECT id FROM sealed_share_links WHERE org_id=? AND (expires_at<=? OR revoked_at<>'') AND ` + OrgDeletes("org_id") + ` LIMIT ?)`, []any{org, at, spentBatch}},
 	} {
 		res, err := tx.ExecContext(ctx, stmt.q, stmt.args...)
 		if err != nil {

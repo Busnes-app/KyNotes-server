@@ -53,12 +53,12 @@ func RunGC(db *sql.DB, blobs blobstore.Backend, now time.Time, retention time.Du
 	// An expired link request can never complete.
 	_, _ = db.Exec(`DELETE FROM link_requests WHERE expires_at<=?`, now.UTC().Format(time.RFC3339))
 	// An expired or revoked sealed share link is never served again; its ciphertext is dead weight.
-	_, _ = db.Exec(`DELETE FROM sealed_share_links WHERE expires_at<=? OR revoked_at<>''`, now.UTC().Format(time.RFC3339))
+	_, _ = db.Exec(`DELETE FROM sealed_share_links WHERE (expires_at<=? OR revoked_at<>'') AND `+OrgDeletes("org_id"), now.UTC().Format(time.RFC3339))
 	if !blobsEnabled {
 		return st, nil
 	}
 	cut := now.Add(-retention).UTC().Format(time.RFC3339)
-	rows, e = db.Query(`SELECT digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+unreferenced, cut)
+	rows, e = db.Query(`SELECT digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgDeletes("b.org_id")+` AND `+unreferenced, cut)
 	if e != nil {
 		return st, e
 	}
@@ -103,7 +103,7 @@ func sweepBlob(db *sql.DB, blobs blobstore.Backend, d, cut string) (bool, error)
 	}
 	defer tx.Rollback()
 	var n int
-	if e = tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+unreferenced, d, cut).Scan(&n); e != nil || n == 0 {
+	if e = tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgDeletes("b.org_id")+` AND `+unreferenced, d, cut).Scan(&n); e != nil || n == 0 {
 		return false, e
 	}
 	// Tombstones older than the mark still hold the blob's foreign key.

@@ -194,7 +194,11 @@
   `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
   for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one
   standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once and never
-  refreshes it. Workers keep `OrgServes`, so they wait. The replica blob backend (`replica_blobs.go`)
+  refreshes it. Workers keep `OrgServes`, so they wait. A job that deletes an org's content for good
+  (GC, the orphan sweep, spent share links) carries `storage.OrgDeletes` instead: the same on a read
+  within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the org since; the deleted-org purge
+  needs that read too (`TestDeletionsForGoodWaitForARecentDirectoryRead`). Erasing one person
+  (`EraseMembers`) and expired sessions, uploads and tokens do not wait. The replica blob backend (`replica_blobs.go`)
   rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
   with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
   upload failed; a stop stays that route's refusal. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,

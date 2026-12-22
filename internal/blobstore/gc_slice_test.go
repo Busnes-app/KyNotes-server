@@ -275,3 +275,57 @@ func TestObjectGCReturnsASliceError(t *testing.T) {
 		t.Fatalf("wrapper retried instead of returning the slice error: %v", err)
 	}
 }
+
+// KyIdentity may have stopped an org since the last read: what the jobs delete for good (a blob past
+// its retention, an object no row claims, a spent share link, a deleted org) waits for a read within
+// the hour, while the org still serves. The staff org's does not wait.
+func TestDeletionsForGoodWaitForARecentDirectoryRead(t *testing.T) {
+	db := runtimeDatabase(t)
+	fixture, client := newObjectFixture(t)
+	now := time.Now()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatalf("%.60s: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO orgs(id,status,home_region) VALUES('org_staff','active','eu'),('org_gone','deleted','eu')`)
+	exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_gone','gone','x','x',1,'t','t','org_gone')`)
+	exec(`INSERT INTO sealed_share_links(id,token_hash,ciphertext,expires_at,created_at,org_id) VALUES('shl_a','h',X'00','2000-01-01T00:00:00Z','t','org_a')`)
+	due, orphan := putBlob(t, db, client, "org_a", []byte("due"), now), putOrphan(t, fixture, client, "org_a", "orphan")
+	staff := putBlob(t, db, client, "org_staff", []byte("staff"), now)
+	st := stores(t, db, client)
+	purge := func(ctx context.Context, org string) error { return nil }
+	left := func() string {
+		t.Helper()
+		var links, gone, serves int
+		if err := db.QueryRow(`SELECT (SELECT count(*) FROM sealed_share_links),(SELECT count(*) FROM users WHERE id='usr_gone'),(SELECT count(*) FROM orgs o WHERE o.id='org_a' AND `+storage.OrgServes("o.id")+`)`).Scan(&links, &gone, &serves); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("blob %v orphan %v link %d deleted org %d staff %v serves %d", objectExists(t, client, "org_a", due), objectExists(t, client, "org_a", orphan), links, gone, objectExists(t, client, "org_staff", staff), serves)
+	}
+	for _, c := range []struct {
+		age  time.Duration
+		want string
+	}{
+		{storage.OrgDeleteFeedMaxAge + time.Minute, "blob true orphan true link 1 deleted org 1 staff false serves 1"},
+		{storage.OrgDeleteFeedMaxAge - time.Minute, "blob false orphan false link 0 deleted org 0 staff false serves 1"},
+	} {
+		exec(`UPDATE server_settings SET value=CAST(unixepoch()-? AS TEXT) WHERE key=?`, int64(c.age.Seconds()), storage.OrgFeedReadKey)
+		if err := storage.RunObjectMaintenance(t.Context(), db, st, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.RunObjectGC(t.Context(), db, st, now, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.SweepOrphanObjects(t.Context(), db, st); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.PurgeDeletedOrgs(t.Context(), db, purge); err != nil {
+			t.Fatal(err)
+		}
+		if got := left(); got != c.want {
+			t.Errorf("a read %v old:\n got %s\nwant %s", c.age, got, c.want)
+		}
+	}
+}
