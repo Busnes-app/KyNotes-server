@@ -1199,6 +1199,26 @@ func TestLinkClaimRefusesAdminKnownPassword(t *testing.T) {
 	}
 }
 
+// untilLimited sends to a full bucket of perMinute requests until the first 429, which must carry
+// retryAfter. Each earlier one must answer admitted. Exactly perMinute are admitted, plus those the
+// bucket refilled while the test ran: a slow machine is allowed them, and not another.
+func untilLimited(t *testing.T, perMinute, admitted int, retryAfter string, send func(i int) (int, http.Header)) {
+	t.Helper()
+	start := time.Now()
+	for i := 0; ; i++ {
+		code, header := send(i)
+		if code == http.StatusTooManyRequests && i >= perMinute {
+			if got := header.Get("Retry-After"); got != retryAfter {
+				t.Fatalf("Retry-After %q, want %s", got, retryAfter)
+			}
+			return
+		}
+		if refilled := int(time.Since(start).Minutes() * float64(perMinute)); code != admitted || i >= perMinute+refilled || i > 5*perMinute {
+			t.Fatalf("request %d answered %d after %v", i+1, code, time.Since(start))
+		}
+	}
+}
+
 // Collect is polled: its own per-account bucket, sized for three newcomers polling every four seconds (review M2).
 func TestLinkCollectIsRateLimitedPerAccount(t *testing.T) {
 	trusted := newPairClient(t, strings.Repeat("p", 32))
@@ -1206,22 +1226,11 @@ func TestLinkCollectIsRateLimitedPerAccount(t *testing.T) {
 	if limit != 60 {
 		t.Fatal("default link_poll_per_minute", limit)
 	}
-	// The bucket refills one collect a second, so a slow machine is allowed one more for each second
-	// the test has taken, and not another.
-	start := time.Now()
-	for sent := 1; ; sent++ {
+	untilLimited(t, limit, http.StatusNotFound, "1", func(int) (int, http.Header) {
 		res := trusted.do(t, http.MethodPost, linkPath(mint(t, "lnk"), "/collect"), nil, true, false)
 		code, _ := status(t, res)
-		if code == http.StatusTooManyRequests && sent > limit {
-			if res.Header.Get("Retry-After") != "1" {
-				t.Fatal("collect past the account's bucket", res.Header.Get("Retry-After"))
-			}
-			break
-		}
-		if code != http.StatusNotFound || sent > limit+int(time.Since(start).Seconds()) || sent > 5*limit {
-			t.Fatal("collect", sent, code, time.Since(start))
-		}
-	}
+		return code, res.Header
+	})
 	// Steps keep their own budget.
 	if code, _ := status(t, trusted.do(t, http.MethodDelete, linkPath(mint(t, "lnk"), ""), nil, true, false)); code != http.StatusNotFound {
 		t.Fatal("collect drained the step bucket", code)
