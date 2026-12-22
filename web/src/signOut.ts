@@ -82,18 +82,22 @@ export function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> 
   });
 }
 
-/** The key wipe holds a confirmed sign-out at most this long; the fresh page it loads wipes again. */
+/** The key wipe holds a confirmed sign-out at most this long; the fresh page it loads wipes again on its 401. */
 export const KEY_WIPE_MS = 3000;
-/** The fresh page a confirmed sign-out loads: `?signedOut`, or `?signedOut=wipe` when the wipe didn't finish. */
+/**
+ * The fresh page a confirmed sign-out loads: `?signedOut`, with no value. Anyone can send such a link,
+ * so it does nothing by itself: never a wipe, and "You signed out" only after the session check's 401.
+ */
 export const SIGNED_OUT_PARAM = "signedOut";
 
 /**
  * After a confirmed sign-out: waits for the key wipe (at most KEY_WIPE_MS), then loads a fresh page,
  * which checks the session before it says "You signed out", so nothing of the old account stays in
- * memory and a sign-in made meanwhile in another tab is opened, never covered. The fresh page wipes
- * the key again before that check when this wipe didn't finish.
+ * memory and a sign-in made meanwhile in another tab is opened, never covered. A wipe that didn't
+ * finish is done again there by the 401 that every signed-out start-up answers with a wipe; a page that
+ * finds a session (someone signed in again) keeps that sign-in's key.
  */
 export async function leaveSignedOut(wipe: Promise<unknown>, go: (url: string) => void, path = location.pathname): Promise<void> {
-  const wiped = await within(wipe.then(() => true), KEY_WIPE_MS);
-  go(`${path}?${SIGNED_OUT_PARAM}${wiped ? "" : "=wipe"}`);
+  await within(wipe, KEY_WIPE_MS);
+  go(`${path}?${SIGNED_OUT_PARAM}`);
 }

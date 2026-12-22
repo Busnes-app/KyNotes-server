@@ -134,7 +134,7 @@ describe("a sign-out the server has not confirmed", () => {
     expect(pendingSignOutStep([markA], {})).toBe("closed");
   });
 
-  it("loads a fresh page once the key wipe is done, waiting at most KEY_WIPE_MS, and asks it to wipe again if not", async () => {
+  it("loads a fresh page once the key wipe is done, waiting at most KEY_WIPE_MS, and never asks it in the address to wipe", async () => {
     vi.useFakeTimers();
     try {
       const went: string[] = [];
@@ -145,9 +145,10 @@ describe("a sign-out the server has not confirmed", () => {
       expect(went).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(1);
       await stalled;
-      expect(went).toEqual(["/?signedOut", "/notes?signedOut=wipe"]);
-      await leaveSignedOut(Promise.reject(new Error("idb")), (url) => went.push(url), "/"); // a failed wipe is tried again too
-      expect(went[2]).toBe("/?signedOut=wipe");
+      // Anyone can send an address, so it never carries the wipe: the fresh page's 401 wipes again (main.tsx).
+      expect(went).toEqual(["/?signedOut", "/notes?signedOut"]);
+      await leaveSignedOut(Promise.reject(new Error("idb")), (url) => went.push(url), "/");
+      expect(went[2]).toBe("/?signedOut");
     } finally {
       vi.useRealTimers();
     }

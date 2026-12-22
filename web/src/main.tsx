@@ -374,8 +374,9 @@ async function unlockHosted(username: string, userID: string, scope: string[]): 
   return null;
 }
 
-// The fresh page a confirmed sign-out loaded (leaveSignedOut): "" or "wipe", null on any other page.
-const signedOutPage = new URLSearchParams(location.search).get(SIGNED_OUT_PARAM);
+// Whether this is the fresh page a confirmed sign-out loaded (leaveSignedOut). Anyone can send that
+// address, so it only opens the early listener below and lets a 401 say "You signed out": no wipe.
+const signedOutPage = new URLSearchParams(location.search).has(SIGNED_OUT_PARAM);
 
 function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
@@ -416,16 +417,14 @@ function App() {
     // The page a sign-out loaded listens before it checks the session, so a sign-in in another tab
     // meanwhile is never covered by "You signed out"; a session it opens hands over to the usual listener.
     early.current?.close();
-    early.current = signedOutPage !== null && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kynotes-account") : null;
+    early.current = signedOutPage && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kynotes-account") : null;
     if (early.current) early.current.onmessage = (event) => { if (event.data) location.reload(); };
-    if (signedOutPage !== null) {
+    if (signedOutPage) {
       const url = new URL(location.href);
       url.searchParams.delete(SIGNED_OUT_PARAM);
       history.replaceState(history.state, "", url);
     }
-    // The sign-out's own key wipe didn't finish: wipe before anything opens.
-    (signedOutPage === "wipe" ? within(forgetKeyring(), KEY_WIPE_MS) : Promise.resolve())
-      .then(openSession)
+    openSession()
       .then(async (res) => {
         early.current?.close();
         if (pending.length) {
@@ -468,7 +467,8 @@ function App() {
             for (const mark of pending) clearSignOutPending(mark);
             setEnding(null);
           }
-          if (pending.length || signedOutPage !== null) setSignedOut(true);
+          if (pending.length || signedOutPage) setSignedOut(true);
+          // Also what finishes a sign-out's wipe that its page left running.
           return void forgetKeyring();
         }
         early.current?.close();

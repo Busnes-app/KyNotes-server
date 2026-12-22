@@ -317,44 +317,117 @@ test("a confirmed sign-out opens the account another tab signed in meanwhile", a
   }
 });
 
+// The cached app key, as a hosted sign-in caches it (appKeyring), read and written directly.
+const kek = (page: Page, action: "put" | "get") => page.evaluate((action) => new Promise<unknown>((resolve, reject) => {
+  const open = indexedDB.open("ky-kynotes-keyring", 1);
+  open.onupgradeneeded = () => { open.result.createObjectStore("seed", { keyPath: "keyring_pk" }); open.result.createObjectStore("kek"); };
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const tx = open.result.transaction("kek", action === "put" ? "readwrite" : "readonly");
+    const req = action === "put" ? tx.objectStore("kek").put({ cached: true }, "current") : tx.objectStore("kek").get("current");
+    tx.oncomplete = () => { open.result.close(); resolve(req.result); };
+    tx.onerror = () => reject(tx.error);
+  };
+}), action);
+// In a tab whose sessionStorage holds "stall-kek-wipe", the key wipe never finishes (its transaction stays
+// open until the page goes). Never on the fresh page a sign-out loads.
+const stallKekWipe = (page: Page) => page.context().addInitScript(() => {
+  if (new URLSearchParams(location.search).has("signedOut")) return;
+  const remove = IDBObjectStore.prototype.delete;
+  IDBObjectStore.prototype.delete = function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+    if (this.name !== "kek" || !sessionStorage.getItem("stall-kek-wipe")) return remove.call(this, key);
+    const spin = () => { this.get("current").onsuccess = spin; }; // keeps the transaction open
+    spin();
+    return this.get("current");
+  };
+});
+
 // The cached app key's wipe never finishes in the signing-out page: the sign-out goes on after
-// KEY_WIPE_MS, and the fresh page it loads (?signedOut=wipe) wipes the key before anything opens.
+// KEY_WIPE_MS, and the fresh page it loads (?signedOut, no value) wipes the key on its 401.
 test("a stalled key wipe holds a sign-out only briefly and the fresh page wipes again", async ({ browser }) => {
   const owner = await person(browser);
   const page = owner.page;
   const context = page.context();
   try {
     await ensureSetup(browser);
-    await context.addInitScript(() => {
-      if (new URLSearchParams(location.search).has("signedOut")) return;
-      const remove = IDBObjectStore.prototype.delete;
-      IDBObjectStore.prototype.delete = function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
-        if (this.name !== "kek" || !sessionStorage.getItem("stall-kek-wipe")) return remove.call(this, key);
-        const spin = () => { this.get("current").onsuccess = spin; }; // keeps the transaction open
-        spin();
-        return this.get("current");
-      };
-    });
+    await stallKekWipe(page);
     await signIn(page, OWNER.username, OWNER.password);
-    const kek = (action: "put" | "get") => page.evaluate((action) => new Promise<unknown>((resolve, reject) => {
-      const open = indexedDB.open("ky-kynotes-keyring", 1);
-      open.onupgradeneeded = () => { open.result.createObjectStore("seed", { keyPath: "keyring_pk" }); open.result.createObjectStore("kek"); };
-      open.onerror = () => reject(open.error);
-      open.onsuccess = () => {
-        const tx = open.result.transaction("kek", action === "put" ? "readwrite" : "readonly");
-        const req = action === "put" ? tx.objectStore("kek").put({ cached: true }, "current") : tx.objectStore("kek").get("current");
-        tx.oncomplete = () => { open.result.close(); resolve(req.result); };
-        tx.onerror = () => reject(tx.error);
-      };
-    }), action);
-    await kek("put");
+    await kek(page, "put");
     await page.evaluate(() => sessionStorage.setItem("stall-kek-wipe", "1"));
-    const fresh = page.waitForRequest((request) => request.isNavigationRequest() && new URL(request.url()).searchParams.get("signedOut") === "wipe");
+    const fresh = page.waitForRequest((request) => request.isNavigationRequest() && new URL(request.url()).searchParams.has("signedOut"));
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
-    await fresh;
+    expect(new URL((await fresh).url()).search).toBe("?signedOut");
     await expect(page.getByLabel("Username")).toBeVisible();
     expect((await sessionOf(page)).status).toBe(401);
-    expect(await kek("get")).toBeUndefined();
+    expect(await kek(page, "get")).toBeUndefined();
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// Anyone can send a link to the signed-out page. A signed-in person who opens it keeps the cached key
+// and the session: the address wipes nothing and says nothing; only a 401 does.
+test("a signed-in page opened at a signed-out address keeps its key and its session", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    const before = await sessionOf(page);
+    expect(before.status).toBe(200);
+    for (const address of ["/?signedOut=wipe", "/?signedOut"]) {
+      await kek(page, "put");
+      await page.goto(address);
+      await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+      await expect(page.getByText(NEITHER)).toHaveCount(0);
+      expect(new URL(page.url()).searchParams.has("signedOut")).toBe(false);
+      expect(await kek(page, "get"), address).toEqual({ cached: true });
+      expect(await sessionOf(page)).toEqual(before);
+    }
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// A sign-out whose wipe stalled, and another tab signs in and caches its key before the fresh page
+// loads. The fresh page finds that session and opens it: it never wipes the new sign-in's key.
+test("a sign-in in another tab before the fresh page loads keeps its key", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await stallKekWipe(page);
+    await signIn(page, OWNER.username, OWNER.password);
+    await kek(page, "put");
+    await page.evaluate(() => sessionStorage.setItem("stall-kek-wipe", "1"));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const held = new Promise<void>((resolve) => {
+      void page.route((url) => url.searchParams.has("signedOut"), async (route) => {
+        resolve();
+        await released;
+        await route.fallback();
+      });
+    });
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await held;
+    // This page is mid-navigation, so the session is read beside it.
+    expect((await context.request.get(new URL("/api/v1/auth/session", page.url()).href)).status()).toBe(401);
+    const other = await context.newPage();
+    await signIn(other, OWNER.username, OWNER.password);
+    // Its write waits behind the signing-out page's stalled wipe, which ends when that page goes.
+    const cached = kek(other, "put");
+    release();
+    await cached;
+    await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+    await expect(page.getByText(NEITHER)).toHaveCount(0);
+    expect(await sessionOf(page)).toEqual(await sessionOf(other));
+    expect(await kek(page, "get")).toEqual({ cached: true });
+    await other.close();
     expect(owner.unexpected).toEqual([]);
   } finally {
     await context.close();
