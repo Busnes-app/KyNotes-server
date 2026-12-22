@@ -543,9 +543,17 @@
   `admin.team.create` (object = owner). It takes no name; the owner's browser seals one after the first
   key. `GET /admin/teams` carries no name ciphertext. The admin member add (step-up) takes an active everyday
   account as `editor`, `commenter` or `viewer` only. `POST /admin/users` takes `accountKind`; `PATCH` refuses
-  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account revokes its sessions,
-  paired devices and their envelopes in the same transaction, so re-enabling revives none
-  (`TestDisablingAnAccountEndsItsSessions`). Verify `TestAdminUserRoutesKeepKindsApart`,
+  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account revokes its sessions
+  and paired devices in the same transaction, so re-enabling revives none
+  (`TestDisablingAnAccountEndsItsSessions`); it takes access, not keys, and deletes no envelope
+  (`TestDisablingAnAccountKeepsItsNotebookKeys`). Removing a device, an administrator password
+  reset, account recovery and an identity reset delete the revoked devices' envelopes through
+  `deleteEnvelopesKeepingLastTx` (`internal/httpapi/key_copies.go`), which keeps any that is the last
+  copy of its container's key generation on a live device outside those the change takes away (for
+  the identity reset, the old identity too). Removing a device that kept one answers 200 with
+  `keptKeyNotebooks` and a `notice`, audited `keys_kept=N`; otherwise 204 as before
+  (`TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo`, `TestResetAndRecoveryKeepTheLastCopyOfAKey`,
+  `TestIdentityResetReplacesTheIdentityAndEveryKeyItHeld`). Verify `TestAdminUserRoutesKeepKindsApart`,
   `TestAdminTeamAccessNeedsStepUpAndListsNoNames`.
 - Steward approval: administrator-added members have `memberships.approved=0` and the `viewer` role, the requested
   role in `pending_role` (`0027_pending_viewer.sql` triggers keep the three consistent), so no write or delete reaches

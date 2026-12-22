@@ -305,14 +305,13 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 				return nil
 			}
 			// Disabling ends the account's sessions and paired device credentials, so re-enabling it
-			// revives none of them (the password reset below revokes the same way).
+			// revives none of them (the password reset below revokes the same way). It takes away
+			// access, not keys: the revoked devices can no longer fetch their envelopes, and the
+			// envelopes stay, so no notebook key is lost.
 			if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at=''`, now, id); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, id); err != nil {
-				return err
-			}
-			_, err := tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (SELECT id FROM devices WHERE user_id=? AND platform<>'identity')`, id)
+			_, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, id)
 			return err
 		}); errors.Is(err, errActorRevoked) {
 			WriteError(w, r, 403, "forbidden", "administrator access required")
@@ -356,7 +355,8 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			if _, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, r.PathValue("id")); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (SELECT id FROM devices WHERE user_id=? AND platform<>'identity')`, r.PathValue("id")); err != nil {
+			// Their envelopes go with them, except the last copy of a notebook key.
+			if _, err := deleteEnvelopesKeepingLastTx(tx, pairedDevices(r.PathValue("id")), pairedDevices(r.PathValue("id"))); err != nil {
 				return err
 			}
 			return stripPasswordWrapTx(tx, r.PathValue("id"), s.UserID, RequestID(r))

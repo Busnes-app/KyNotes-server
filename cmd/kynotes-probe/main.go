@@ -405,6 +405,10 @@ func (p *client) revokeDevice() error {
 	if err != nil {
 		return err
 	}
+	// 200: revoked as well, but it held the last copy of a key, which the server keeps.
+	if res.StatusCode == http.StatusOK {
+		return requireStatus(res, http.StatusOK)
+	}
 	return requireStatus(res, http.StatusNoContent)
 }
 
