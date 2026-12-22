@@ -130,6 +130,93 @@ test("sign-out after a network error finishes on a confirmed 401, and an old fla
   }
 });
 
+// During a rolling update an older server answers without a mark. A sign-out that then fails keeps the
+// notes closed across reloads, also once a newer server names the same session. Another session is a
+// later sign-in: it opens, mark or none.
+test("a sign-out whose session had no mark keeps the notes closed until it ends or someone signs in", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  const closed = async () => {
+    await expect(page.getByText("Not signed out yet.")).toBeVisible();
+    await expect(page.locator("#notebook-navigation")).toHaveCount(0);
+  };
+  const opened = async () => {
+    await expect(page.locator("#notebook-navigation")).toBeAttached();
+    expect(await flagOf(page)).toBeUndefined();
+  };
+  const older = async () => {
+    for (const path of ["**/api/v1/auth/session", "**/api/v1/auth/login"])
+      await context.route(path, async (route) => {
+        const response = await route.fetch();
+        if (!response.ok()) return route.fulfill({ response });
+        const { sessionMark: _, ...answer } = (await response.json()) as Record<string, unknown>;
+        await route.fulfill({ response, json: answer });
+      });
+  };
+  const newer = async () => {
+    for (const path of ["**/api/v1/auth/session", "**/api/v1/auth/login"]) await context.unroute(path);
+  };
+  const down = () => context.route("**/api/v1/auth/logout", (route) => route.fulfill({ status: 503, headers: { "Retry-After": "5" }, json: { error: "unavailable", code: "unavailable" } }));
+  // A sign-in made elsewhere in this browser: another context's session, moved here.
+  const signInElsewhere = async () => {
+    const elsewhere = await person(browser);
+    await signIn(elsewhere.page, OWNER.username, OWNER.password);
+    await context.addCookies((await elsewhere.page.context().cookies()).filter((c) => c.name === "kynotes_session" || c.name === "csrf_token"));
+    await elsewhere.page.context().close();
+  };
+  try {
+    await ensureSetup(browser);
+    await older();
+    await signIn(page, OWNER.username, OWNER.password);
+    expect(await sessionOf(page)).toEqual({ status: 200, mark: "" });
+    await down();
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await closed();
+    await page.reload();
+    await closed();
+    expect((await flagOf(page))?.name).toBe(FLAG + "none");
+    await page.getByRole("button", { name: "Try again" }).click();
+    await closed();
+
+    // A newer server now names the same session: still closed, and waiting under that mark.
+    await newer();
+    const { status, mark } = await sessionOf(page);
+    expect(status).toBe(200);
+    await page.reload();
+    await closed();
+    await expect.poll(async () => (await flagOf(page))?.name).toBe(FLAG + mark);
+    await context.unroute("**/api/v1/auth/logout");
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page.getByLabel("Username")).toBeVisible();
+    expect((await sessionOf(page)).status).toBe(401);
+    expect(await flagOf(page)).toBeUndefined();
+    await signIn(page, OWNER.username, OWNER.password);
+    await opened();
+
+    // A later sign-in is never closed or ended by an older sign-out that had no mark.
+    for (const server of [newer, older]) {
+      await older();
+      await page.reload();
+      await opened();
+      await down();
+      await page.getByRole("button", { name: "Sign out", exact: true }).click();
+      await closed();
+      await newer();
+      await signInElsewhere();
+      if (server === older) await older();
+      await page.reload();
+      await opened();
+      expect((await sessionOf(page)).status).toBe(200);
+      await context.unroute("**/api/v1/auth/logout");
+      if (server === older) await newer();
+    }
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
 // Another tab signs in while this tab's sign-out is still clearing its push subscription: the server
 // refuses to end that new session, and this tab shows the account now signed in, never "You signed out"
 // or "Not signed out yet".

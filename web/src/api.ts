@@ -180,7 +180,9 @@ export async function endServerSession(mark: string): Promise<"done" | "changed"
       if (answered(error, 401)) return "done";
       throw error;
     }
-    if (now.user && now.sessionMark && now.sessionMark !== mark) return "changed";
+    // Without a mark of its own (an older server's page) it can't tell another sign-in from its own
+    // session, now named by a newer server: not ended, and the start-up check decides (signOut.ts NO_MARK).
+    if (mark && now.user && now.sessionMark && now.sessionMark !== mark) return "changed";
     throw new Error("the server refused the sign-out, but the session still works");
   };
   try {

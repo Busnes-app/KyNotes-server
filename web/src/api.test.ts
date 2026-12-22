@@ -202,6 +202,9 @@ describe("endServerSession", () => {
     // The cookie now holds another sign-in (it replaced this one while the request was out): left alone.
     answers(reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_b" }, sessionMark: "fedcba9876543210fedcba9876543210" }));
     await expect(endServerSession(markA)).resolves.toBe("changed");
+    // A page without a mark can't tell that session from its own, now named by a newer server: not ended, never "changed".
+    answers(reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_a" }, sessionMark: markA }));
+    await expect(endServerSession("")).rejects.toThrow("still works");
     answers(reply(401, "unauthenticated"), reply(503, "unavailable"));
     await expect(endServerSession(markA)).rejects.toMatchObject({ status: 503 });
   });

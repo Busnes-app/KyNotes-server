@@ -30,47 +30,67 @@ export function signOutQuestion(waiting: number | undefined): string | undefined
  * Domain), so no neighbouring subdomain can set one that passes for ours; plain http keeps the bare prefix.
  */
 const flagPrefix = () => (location.protocol === "https:" ? "__Host-kynotes_sign_out_" : "kynotes_sign_out_");
-const flagCookie = (mark: string, maxAge: number) => `${flagPrefix()}${mark}=${maxAge > 0 ? "1" : ""}; Path=/; Max-Age=${maxAge}; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
+const flagCookie = (mark: string, maxAge: number, value = "1") => `${flagPrefix()}${mark || NO_MARK}=${maxAge > 0 ? value : ""}; Path=/; Max-Age=${maxAge}; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
 const isMark = (value: string) => /^[0-9a-f]{32}$/.test(value);
+/**
+ * The flag of a sign-out whose page had no mark (an older server answered it during a rolling update).
+ * Its value is the session's hard expiry in seconds, which every server version sends and a session
+ * keeps for life: it tells that session from a later sign-in, whether or not the next answer has a mark.
+ */
+export const NO_MARK = "none";
+const hardSeconds = (hardExpiresAt: unknown) => Math.floor(Date.parse(typeof hardExpiresAt === "string" ? hardExpiresAt : "") / 1000);
 
 /**
  * Set from the moment a sign-out starts until the server confirms the session ended, so a reload
  * (this tab or another) finishes that sign-out instead of opening the still-live session. A cookie,
  * so a browser that keeps the session also keeps the flag: SameSite=Strict, Secure on https, no longer
  * than the session lives, and naming only the server's mark of the session it was set for, never a
- * later sign-in's. No mark (an older server): nothing is set, and only this page knows.
+ * later sign-in's. No mark ("", an older server): the flag is NO_MARK's.
  */
 export function markSignOutPending(mark: string, hardExpiresAt: string, now = Date.now()): void {
   const seconds = Math.floor((Date.parse(hardExpiresAt) - now) / 1000);
-  if (!isMark(mark) || !(seconds > 0)) return;
-  document.cookie = flagCookie(mark, seconds);
+  if ((mark && !isMark(mark)) || !(seconds > 0)) return;
+  document.cookie = mark ? flagCookie(mark, seconds) : flagCookie(mark, seconds, String(hardSeconds(hardExpiresAt)));
 }
 
 /**
  * Drops the flag of mark's sign-out, and no other: a sign-out that finishes late never drops a later
- * one still waiting (another tab signed in and began signing out meanwhile). No mark: every waiting
- * sign-out's flag goes (a deliberate sign-in replaced the sessions they named).
+ * one still waiting (another tab signed in and began signing out meanwhile). "" is NO_MARK's; no
+ * argument: every waiting sign-out's flag goes (a deliberate sign-in replaced the sessions they named).
  */
 export function clearSignOutPending(mark?: string): void {
-  for (const each of mark === undefined ? signOutsPending() : [mark]) if (isMark(each)) document.cookie = flagCookie(each, 0);
+  for (const each of mark === undefined ? signOutsPending() : [mark || NO_MARK]) if (isMark(each) || each === NO_MARK) document.cookie = flagCookie(each, 0);
 }
 
-/** The marks of the sessions whose sign-outs are waiting, none when nothing is. */
-export function signOutsPending(): string[] {
+function flags(): [mark: string, value: string][] {
   const prefix = flagPrefix();
-  return document.cookie.split("; ").map((pair) => pair.slice(0, pair.indexOf("="))).filter((name) => name.startsWith(prefix)).map((name) => name.slice(prefix.length)).filter(isMark);
+  return document.cookie.split("; ").filter((pair) => pair.startsWith(prefix)).map((pair): [string, string] => [pair.slice(prefix.length, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)])
+    .filter(([mark, value]) => isMark(mark) || (mark === NO_MARK && /^\d+$/.test(value)));
 }
+/** The marks of the sessions whose sign-outs are waiting (NO_MARK for one that had none), none when nothing is. */
+export const signOutsPending = (): string[] => flags().map(([mark]) => mark);
+/** The hard expiry NO_MARK's flag carries, in seconds; undefined without that flag. */
+export const noMarkExpiry = (): number | undefined => flags().filter(([mark]) => mark === NO_MARK).map(([, value]) => Number(value))[0];
 
 /**
  * What start-up does with waiting sign-outs, from the session check's answer: a session one of them
  * names is ended ("finish"); another sign-in opens and the flags go ("open"); a 401 means it already
  * ended ("signed-out"). A 200 without a user or a mark, or no answer at all (503, offline), can't tell
  * which session this is, so the notes stay closed ("closed", with Try again). Never decided by the account.
+ * NO_MARK's flag (noMark: the hard expiry it carries) names the session with that expiry, marked by now
+ * or not; one with another expiry is a later sign-in, and an answer without an expiry can't tell.
  */
-export function pendingSignOutStep(flags: string[], answer: { user?: unknown; sessionMark?: unknown } | "signed-out" | "no-answer"): "finish" | "open" | "signed-out" | "closed" {
+export function pendingSignOutStep(flags: string[], answer: { user?: unknown; sessionMark?: unknown; hardExpiresAt?: unknown } | "signed-out" | "no-answer", noMark?: number): "finish" | "open" | "signed-out" | "closed" {
   if (answer === "signed-out") return "signed-out";
-  if (answer === "no-answer" || !answer.user || typeof answer.sessionMark !== "string" || !answer.sessionMark) return "closed";
-  return flags.includes(answer.sessionMark) ? "finish" : "open";
+  if (answer === "no-answer" || !answer.user) return "closed";
+  const marked = typeof answer.sessionMark === "string" && answer.sessionMark !== "";
+  if (marked && flags.includes(answer.sessionMark as string)) return "finish";
+  if (flags.includes(NO_MARK)) {
+    const hard = hardSeconds(answer.hardExpiresAt);
+    if (Number.isNaN(hard)) return "closed";
+    if (hard === noMark) return "finish";
+  }
+  return marked || (flags.length > 0 && flags.every((flag) => flag === NO_MARK)) ? "open" : "closed";
 }
 
 /** A slow push clean-up never holds a sign-out longer than this: the subscription lapses with the session anyway. */

@@ -87,7 +87,7 @@ import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
 import { names, profile } from "./brand";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, noMarkExpiry, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -437,12 +437,14 @@ function App() {
       .then(async (res) => {
         early.current?.close();
         if (pending.length) {
-          const step = pendingSignOutStep(pending, res);
+          const step = pendingSignOutStep(pending, res, noMarkExpiry());
           if (step === "closed") return void setEnding("failed");
-          const finishing = step === "finish" ? (res.sessionMark as string) : "";
+          const finishing = step === "finish" ? (res.sessionMark ?? "") : null;
+          // A session that had no mark when its sign-out began waits under the one it has now.
+          if (finishing) markSignOutPending(finishing, res.hardExpiresAt);
           // Every other flag names a session this browser no longer holds.
-          for (const mark of pending) if (mark !== finishing) clearSignOutPending(mark);
-          if (finishing) return void finishSignOut(finishing);
+          for (const mark of pending) if (finishing === null || mark !== (finishing || NO_MARK)) clearSignOutPending(mark);
+          if (finishing !== null) return void finishSignOut(finishing);
           setEnding(null);
         }
         if (!res.user?.username) return;
@@ -532,15 +534,15 @@ function App() {
     if (channel) channel.onmessage = (event) => { if (event.data) location.reload(); };
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
-      void session().then((res) => { if (res.user && res.sessionMark && !signOutsPending().includes(res.sessionMark)) location.reload(); }, () => undefined);
+      void session().then((res) => { if (pendingSignOutStep(signOutsPending(), res, noMarkExpiry()) === "open") location.reload(); }, () => undefined);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => { channel?.close(); document.removeEventListener("visibilitychange", onVisible); };
   }, [afterSignOut]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
-  // While the flag is set, Try again checks which session this is first; without it (an older server
-  // gave no mark) this page's session is the one.
+  // While the flag is set, Try again checks which session this is first; without it (a browser that
+  // keeps no cookie) this page's session is the one.
   const retrySignOut = () => {
     if (!signOutsPending().length) return finishSignOut(pageSessionMark());
     setChecking(true);
