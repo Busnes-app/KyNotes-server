@@ -178,6 +178,12 @@ describe("notebook export of a legacy Markdown page", () => {
     }
   });
 
+  it("exports a very long run of backslashes with no tag unchanged", async () => {
+    // A million: a pattern that rescans the run from every backslash would not finish in the test's time.
+    const body = `${"\\".repeat(1_000_000)} < x`;
+    expect(await exported(body)).toBe(`# Legacy\n\n${body}\n`);
+  });
+
   it("still serialises blocks and canvas pages", async () => {
     const result = await buildNotebookExport(input());
     const files = new Map(result.entries.map((entry) => [entry.path, decode(entry.data)]));

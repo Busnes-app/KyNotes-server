@@ -217,7 +217,12 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
  * declaration escaped, inside code too (no second Markdown parser to fool), so it shows as text.
  * An odd run of backslashes before it already escapes it; an even run (zero too) gets one more. */
 export const legacyMarkdown = (body: string): string =>
-  body.replace(/\r\n?/g, "\n").replace(/(\\*)<(?=[A-Za-z/!?])/g, (match: string, slashes: string) => (slashes.length % 2 ? match : `${slashes}\\<`));
+  // Count the run back from each candidate `<` instead of matching it, so a long run with no tag stays linear.
+  body.replace(/\r\n?/g, "\n").replace(/<(?=[A-Za-z/!?])/g, (tag: string, at: number, all: string) => {
+    let start = at;
+    while (start > 0 && all[start - 1] === "\\") start--;
+    return (at - start) % 2 ? tag : "\\<";
+  });
 
 /** BlockNote's own Markdown serializer, loaded only when an export runs. Needs a DOM, not a mounted editor. */
 export async function blockNoteMarkdown(): Promise<(blocks: PartialBlock[]) => string> {
