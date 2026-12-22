@@ -543,13 +543,16 @@
   `admin.team.create` (object = owner). It takes no name; the owner's browser seals one after the first
   key. `GET /admin/teams` carries no name ciphertext. The admin member add (step-up) takes an active everyday
   account as `editor`, `commenter` or `viewer` only. `POST /admin/users` takes `accountKind`; `PATCH` refuses
-  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account revokes its sessions,
-  paired devices and their envelopes in the same transaction, so re-enabling revives none
-  (`TestDisablingAnAccountEndsItsSessions`). Any role change (raise or lower; only an administrator
-  account's role can change, never one's own) calls `revokeForRoleChange` in the same transaction: its
-  sessions and paired devices end, and a single sign-on account's earlier login proofs are cut off
-  (`sso_login_cutoffs`; a local account has none to cut). Envelopes are left alone: an administrator
-  account holds no devices or keys. An edit that keeps the role keeps the sessions
+  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account calls `revokeForRoleChange` and deletes
+  its paired devices' envelopes in the same transaction, so re-enabling revives no session, device or
+  earlier single sign-on proof, even with the same role (`TestDisablingAnAccountEndsItsSessions`,
+  `TestReEnablingAnSSOAccountRefusesAProofFromBeforeItWasDisabled`). Any role change (raise or lower; only
+  an administrator account's role can change, never one's own) calls `revokeForRoleChange` in the same
+  transaction: its sessions and paired devices end, and a single sign-on account's earlier login proofs are
+  cut off (`sso_login_cutoffs`; a local account has none to cut). It deletes no envelope (old ones of
+  revoked devices may remain), so a role change takes nobody's access to notes. The edit's audit row
+  (`admin.user.update`) commits in the same transaction, or nothing does
+  (`TestAnAccountEditRollsBackWhenItsAuditCannotBeWritten`). An edit that keeps the role keeps the sessions
   (`TestLoweringAndRaisingARoleEndsTheOldSession`, `TestRaisingARoleEndsTheOldSessionAndCutsOffSSOProofs`,
   `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`). Verify `TestAdminUserRoutesKeepKindsApart`,
   `TestAdminTeamAccessNeedsStepUpAndListsNoNames`.

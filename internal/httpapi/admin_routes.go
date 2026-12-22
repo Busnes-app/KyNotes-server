@@ -305,26 +305,26 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			if _, err := tx.Exec(`UPDATE users SET role=?,status=?,quota_bytes=?,updated_at=? WHERE id=?`, in.Role, in.Status, *in.QuotaBytes, now, id); err != nil {
 				return err
 			}
+			// The change and its audit row commit together, or neither does.
+			if err := storage.RecordAuditOutcomeTx(tx, s.UserID, "admin.user.update", "", id, "success", "", RequestID(r)); err != nil {
+				return err
+			}
 			// A role granted or withdrawn needs fresh sessions, as a directory or setup grant does
 			// (revokeForRoleChange): a session that outlived a demotion must not regain the grant
-			// when it is restored. Only an administrator account's role can change, and it holds no
-			// devices or keys, so nothing it can read is lost. Its own session is never this one:
-			// an administrator cannot change their own role (checked above).
-			if role != in.Role {
+			// when it is restored. Disabling ends the account's sessions and paired device
+			// credentials the same way, so re-enabling it revives none of them. Both also write the
+			// sign-in cutoff of an SSO account, so a single sign-on proof from before cannot open a
+			// session afterwards, even when the account is re-enabled with the same role. They delete
+			// no key envelope (old ones of revoked devices may remain), so a role change takes nobody's
+			// access to notes. Its own session is never this one: an administrator cannot change their
+			// own role or status (checked above).
+			if role != in.Role || in.Status == "disabled" {
 				if err := revokeForRoleChange(tx, issuer, subject, id, now); err != nil {
 					return err
 				}
 			}
 			if in.Status != "disabled" {
 				return nil
-			}
-			// Disabling ends the account's sessions and paired device credentials, so re-enabling it
-			// revives none of them (the password reset below revokes the same way).
-			if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at=''`, now, id); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, id); err != nil {
-				return err
 			}
 			_, err := tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (SELECT id FROM devices WHERE user_id=? AND platform<>'identity')`, id)
 			return err
@@ -335,7 +335,6 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		recordAudit(db, s.UserID, "admin.user.update", "", id, RequestID(r))
 		w.WriteHeader(http.StatusNoContent)
 	}))))
 	mux.Handle("POST /api/v1/admin/users/{id}/password", singleModeOnly(db, auth.RequireStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
