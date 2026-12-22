@@ -75,8 +75,8 @@ type dsnConnector struct {
 func (c dsnConnector) Connect(context.Context) (driver.Conn, error) { return c.d.Open(c.dsn) }
 func (c dsnConnector) Driver() driver.Driver                        { return c.d }
 
-// countedDB is a second handle on r's database whose statements are counted.
-func countedDB(t *testing.T, r *Reporter) (*sql.DB, *atomic.Int64) {
+// secondConnector opens r's database again.
+func secondConnector(t *testing.T, r *Reporter) driver.Connector {
 	t.Helper()
 	var inner driver.Connector
 	var err error
@@ -103,8 +103,14 @@ func countedDB(t *testing.T, r *Reporter) (*sql.DB, *atomic.Int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return inner
+}
+
+// countedDB is a second handle on r's database whose statements are counted.
+func countedDB(t *testing.T, r *Reporter) (*sql.DB, *atomic.Int64) {
+	t.Helper()
 	n := &atomic.Int64{}
-	db := sql.OpenDB(countingConnector{inner, n})
+	db := sql.OpenDB(countingConnector{secondConnector(t, r), n})
 	t.Cleanup(func() { db.Close() })
 	return db, n
 }

@@ -260,6 +260,16 @@ type poolState struct {
 	nextExpiry              int64 // unix micros of the next live upload or share expiry, 0 if none
 }
 
+// rowsErr closes rows and reports whether they were all read: a lock timeout or deadline while
+// reading ends the loop early and only rows.Err says so. Callers treat that one as busy
+// (storage.WriteBusy) and roll back, so no half-read batch is acted on.
+func rowsErr(rows *sql.Rows) error {
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	return rows.Err()
+}
+
 // readPoolStates reads orgs' grants, serving state, charge and next expiry in two statements,
 // whatever the number of orgs. An org no longer in the database has no entry.
 func (r *Reporter) readPoolStates(ctx context.Context, tx *sql.Tx, orgs []string, now time.Time) (map[string]poolState, error) {
@@ -291,7 +301,7 @@ func (r *Reporter) readPoolStates(ctx context.Context, tx *sql.Tx, orgs []string
 		}
 		states[org] = st
 	}
-	if err := rows.Close(); err != nil {
+	if err := rowsErr(rows); err != nil {
 		return nil, err
 	}
 	used, err := storage.OrgsChargedBytesAt(ctx, r.DB, tx, orgs, now)
@@ -447,7 +457,7 @@ func allocateSeqs(ctx context.Context, tx *sql.Tx, pg bool, n int) ([]int64, err
 			}
 			seqs = append(seqs, seq)
 		}
-		if err := rows.Close(); err != nil {
+		if err := rowsErr(rows); err != nil {
 			return nil, err
 		}
 		slices.Sort(seqs)
@@ -719,7 +729,7 @@ func (r *Reporter) installHeld(ctx context.Context, tx *sql.Tx, reports []storag
 			granted = append(granted, org)
 		}
 	}
-	if err := rows.Close(); err != nil {
+	if err := rowsErr(rows); err != nil {
 		return err
 	}
 	// UPDATE org_pool fires org_pool_report_dirty (resetting report_after=0). For each accepted
