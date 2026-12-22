@@ -49,7 +49,7 @@ func TestDatabaseAdmissionQueuesAndBoundsWaiters(t *testing.T) {
 		go func() { waiting <- a.admit(t.Context()) }()
 		synctest.Wait()
 		// A 350ms micro-burst must succeed cleanly without returning 503 while still bounding
-		// worst-case queuing at databaseAdmissionWait (650ms).
+		// worst-case queuing at databaseAdmissionWait (1s).
 		time.Sleep(350 * time.Millisecond)
 		<-a.active
 		if !<-waiting {
@@ -1094,8 +1094,10 @@ func TestDatabaseAdmissionRechecksRevokedAndDisabledSessions(t *testing.T) {
 // queue is still refused at once.
 func TestDatabaseAdmissionTwoSlotBurstWaitsAndFloodIsRefused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// 2 running and 16 queued: the size of burst the UAT stress test refused at 2 slots.
-		const slots, burst = 2, 18
+		// 2 running and a full queue.
+		const slots = 2
+		apiWait, _, _ := admissionQueueSizes(slots)
+		burst := slots + apiWait
 		hold := make(chan struct{})
 		h := limitDatabaseRequests(nil, slots, 0, config.Server{}, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			<-hold
@@ -1177,4 +1179,75 @@ func TestAdmissionQueueSizesBounded(t *testing.T) {
 			t.Fatalf("slots %d: per-user cap %d not below total", n, perUserAdmissionCap(n))
 		}
 	}
+}
+
+// KYNOTES_DB_MAX_OPEN_CONNS=10 leaves 7 request slots per replica (3 are reserved).
+const burstReplicaSlots = 7
+
+func burstServer(hold func()) http.Handler {
+	return limitDatabaseRequests(nil, burstReplicaSlots, 0, config.Server{}, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hold()
+	}))
+}
+
+func burstGet(h http.Handler) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/notebooks", nil))
+	return rec
+}
+
+// A stalled network sends everything at once: about 75 cheap reads reach one replica in the
+// same instant, each holding its slot for the measured 40 ms. All are answered.
+func TestDatabaseAdmissionBurstOfCheapReadsWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const burst = 75
+		h := burstServer(func() { time.Sleep(40 * time.Millisecond) })
+		codes := make(chan int, burst)
+		for range burst {
+			go func() { codes <- burstGet(h).Code }()
+		}
+		refused := 0
+		for range burst {
+			if <-codes != http.StatusOK {
+				refused++
+			}
+		}
+		if refused != 0 {
+			t.Fatalf("%d of %d burst reads answered busy", refused, burst)
+		}
+	})
+}
+
+// A lasting overload still answers 503 with Retry-After: past the full queue at once, and in
+// the queue when databaseAdmissionWait runs out.
+func TestDatabaseAdmissionSustainedOverloadStillRefuses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stuck := make(chan struct{})
+		defer close(stuck)
+		h := burstServer(func() { <-stuck })
+		apiWait, _, _ := admissionQueueSizes(burstReplicaSlots)
+		if apiWait != 70 {
+			t.Fatalf("7 slots queue %d, want 70", apiWait)
+		}
+		codes := make(chan int, burstReplicaSlots+apiWait)
+		for range burstReplicaSlots + apiWait {
+			go func() { codes <- burstGet(h).Code }()
+		}
+		synctest.Wait()
+		start := time.Now()
+		rec := burstGet(h)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" || time.Since(start) != 0 {
+			t.Fatalf("request past the full queue: %d Retry-After %q after %v, want an immediate 503", rec.Code, rec.Header().Get("Retry-After"), time.Since(start))
+		}
+		time.Sleep(databaseAdmissionWait)
+		synctest.Wait()
+		if got := len(codes); got != apiWait {
+			t.Fatalf("%d queued requests answered after databaseAdmissionWait, want %d", got, apiWait)
+		}
+		for range apiWait {
+			if code := <-codes; code != http.StatusServiceUnavailable {
+				t.Fatalf("queued request under lasting overload answered %d, want 503", code)
+			}
+		}
+	})
 }
