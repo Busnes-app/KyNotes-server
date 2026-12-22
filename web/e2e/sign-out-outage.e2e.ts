@@ -58,3 +58,43 @@ test("sign-out during an outage keeps a waiting edit and sends it after the next
     await context.close();
   }
 });
+
+// A network error is not a sign-out either; a 401 (the session is already gone) is. A flag left from an
+// earlier sign-out never ends a later sign-in.
+test("sign-out after a network error finishes on a 401, and an old flag leaves a new sign-in alone", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    await context.route("**/api/v1/auth/logout", (route) => route.abort("internetdisconnected"));
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await expect(page.getByText("Not signed out yet.")).toBeVisible();
+    await expect(page.locator("#notebook-navigation")).toHaveCount(0);
+    expect((await page.evaluate(async () => (await fetch("/api/v1/auth/session")).status))).toBe(200);
+
+    // The server ends the session but the answer says it was already gone: that counts as signed out.
+    await context.unroute("**/api/v1/auth/logout");
+    await context.route("**/api/v1/auth/logout", async (route) => {
+      await route.fetch();
+      await route.fulfill({ status: 401, json: { error: "unauthenticated", code: "unauthenticated" } });
+    });
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page.getByLabel("Username")).toBeVisible();
+    expect(await page.evaluate(() => localStorage.getItem("kynotes-sign-out-pending"))).toBeNull();
+    await context.unroute("**/api/v1/auth/logout");
+
+    // A flag naming another session (left behind when storage failed to clear) is dropped, not acted on.
+    await signIn(page, OWNER.username, OWNER.password);
+    const id = await page.evaluate(async () => ((await (await fetch("/api/v1/auth/session")).json()) as { user: { id: string } }).user.id);
+    await page.evaluate((user) => localStorage.setItem("kynotes-sign-out-pending", JSON.stringify({ user, session: "0".repeat(32) })), id);
+    await page.reload();
+    await expect(page.locator("#notebook-navigation")).toBeAttached();
+    expect(await page.evaluate(() => localStorage.getItem("kynotes-sign-out-pending"))).toBeNull();
+    expect((await page.evaluate(async () => (await fetch("/api/v1/auth/session")).status))).toBe(200);
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});

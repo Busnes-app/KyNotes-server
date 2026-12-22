@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { markSignOutPending, signOutPending, signOutQuestion, waitingChanges } from "./signOut";
+import { clearSignOutPending, isPendingSession, markSignOutPending, signOutPending, signOutQuestion, waitingChanges } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -49,13 +49,55 @@ describe("waiting changes at sign-out", () => {
 });
 
 describe("a sign-out the server has not confirmed", () => {
+  const cookie = (token: string) => vi.stubGlobal("document", { cookie: token ? `theme=dark; csrf_token=${token}` : "theme=dark" });
   afterEach(() => local.clear());
 
-  it("survives a reload until it is cleared", () => {
-    expect(signOutPending()).toBe(false);
-    markSignOutPending(true);
-    expect(signOutPending()).toBe(true);
-    markSignOutPending(false);
-    expect(signOutPending()).toBe(false);
+  it("survives a reload, names its session by a hash only, and is cleared", async () => {
+    cookie("csrf-of-session-one");
+    expect(signOutPending()).toBeUndefined();
+    await markSignOutPending(me);
+    const pending = signOutPending();
+    expect(pending?.user).toBe(me);
+    expect(pending?.session).toMatch(/^[0-9a-f]{32}$/);
+    expect(JSON.stringify([...local.values()])).not.toContain("csrf-of-session-one");
+    expect(await isPendingSession(pending!, me)).toBe(true);
+    clearSignOutPending();
+    expect(signOutPending()).toBeUndefined();
+  });
+
+  it("never ends a later sign-in, by the same person or someone else", async () => {
+    cookie("csrf-of-session-one");
+    await markSignOutPending(me);
+    const pending = signOutPending()!;
+    cookie("csrf-of-session-two");
+    expect(await isPendingSession(pending, me)).toBe(false);
+    expect(await isPendingSession(pending, other)).toBe(false);
+  });
+
+  it("falls back to the account when the session's cookie was lost at sign-out", async () => {
+    cookie("");
+    await markSignOutPending(me);
+    const pending = signOutPending()!;
+    expect(pending.session).toBe("");
+    cookie("csrf-reissued");
+    expect(await isPendingSession(pending, me)).toBe(true);
+    expect(await isPendingSession(pending, other)).toBe(false);
+  });
+
+  it("ignores an unreadable or old-format flag, and never throws when storage is refused", async () => {
+    local.set("kynotes-sign-out-pending", "1");
+    expect(signOutPending()).toBeUndefined();
+    local.set("kynotes-sign-out-pending", "{not json");
+    expect(signOutPending()).toBeUndefined();
+    const refuse = () => { throw new DOMException("refused", "SecurityError"); };
+    vi.stubGlobal("localStorage", { getItem: refuse, setItem: refuse, removeItem: refuse });
+    try {
+      cookie("csrf-of-session-one");
+      await expect(markSignOutPending(me)).resolves.toBeUndefined();
+      expect(signOutPending()).toBeUndefined();
+      expect(() => clearSignOutPending()).not.toThrow();
+    } finally {
+      vi.stubGlobal("localStorage", { getItem: (key: string) => local.get(key) ?? null, setItem: (key: string, value: string) => { local.set(key, value); }, removeItem: (key: string) => { local.delete(key); } });
+    }
   });
 });

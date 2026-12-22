@@ -84,7 +84,7 @@ import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
 import { names, profile } from "./brand";
-import { markSignOutPending, signOutPending, signOutQuestion, waitingChanges } from "./signOut";
+import { clearSignOutPending, isPendingSession, markSignOutPending, signOutPending, signOutQuestion, waitingChanges } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { queuedNotice, resetNotice, resetWhen, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -386,23 +386,27 @@ function App() {
   const finishSignOut = () => {
     setEnding("pending");
     void dropPushSubscription().catch(() => undefined).then(endServerSession).then(() => {
-      markSignOutPending(false);
+      clearSignOutPending();
       setEnding(null);
       setSignedOut(true);
     }, () => setEnding("failed"));
   };
   useEffect(() => {
     applyStoredTheme();
-    // A sign-out this browser started and the server has not confirmed: finish it, never reopen the session.
-    if (signOutPending()) {
-      void forgetKeyring();
-      setChecking(false);
-      finishSignOut();
-      return;
-    }
-
+    // A sign-out this browser started and the server has not confirmed: finish it, never reopen that
+    // session. A later sign-in (another session) is left alone and the old flag dropped.
+    const pending = signOutPending();
     session()
       .then(async (res) => {
+        if (pending) {
+          if (res.user && (await isPendingSession(pending, res.user.id))) {
+            void forgetKeyring();
+            finishSignOut();
+            return;
+          }
+          clearSignOutPending();
+          setEnding(null);
+        }
         if (!res.user?.username) return;
         clearSignInPath();
         // An administrator browser keeps no vault record, and a password someone else set unlocks nothing.
@@ -429,7 +433,14 @@ function App() {
         if (await vaultReady(res.user.username)) setAuth({ username: res.user.username, authSecret: "", user: res.user });
       }, (error) => {
         // Signed out here (back-channel logout, expiry): the cached app key goes with the session.
-        if (error instanceof APIRequestError && error.status === 401) return void forgetKeyring();
+        if (error instanceof APIRequestError && error.status === 401) {
+          clearSignOutPending();
+          setEnding(null);
+          if (pending) setSignedOut(true);
+          return void forgetKeyring();
+        }
+        // A sign-out may still be open, and which session this is can't be told: keep the notes closed.
+        if (pending) return void setEnding("failed");
         // Any other failure (503, offline) keeps the key and shows no sign-in page, so nothing starts a sign-in.
         setUnreachable(true);
       })
@@ -451,7 +462,13 @@ function App() {
   }, [signedIn]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
-  if (ending) return <SignOutUnfinished pending={ending === "pending"} onRetry={finishSignOut} />;
+  // While the flag is set, Try again checks which session this is first; without it (storage refused) this page's session is the one.
+  const retrySignOut = () => {
+    if (!signOutPending()) return finishSignOut();
+    setChecking(true);
+    setAttempt((n) => n + 1);
+  };
+  if (ending) return <SignOutUnfinished pending={ending === "pending"} onRetry={retrySignOut} />;
   if (unreachable) return <Unreachable onRetry={() => { setUnreachable(false); setChecking(true); setAttempt((n) => n + 1); }} />;
   // Keys first: someone leaving a shared computer loses the cached key, the open notes and every other
   // tab's view at once, even when the server can't be reached. Waiting changes are never dropped
@@ -459,7 +476,7 @@ function App() {
   const signOut = async (owner: string | undefined, first?: () => Promise<void>) => {
     const question = signOutQuestion(owner ? await waitingChanges(owner) : 0);
     if (question && !confirm(question)) return;
-    markSignOutPending(true);
+    if (owner) await markSignOutPending(owner);
     account.current?.postMessage("");
     await first?.().catch(() => undefined);
     await forgetKeyring();
@@ -487,7 +504,7 @@ function App() {
       sessionUser={sessionUser}
       onClearSession={() => void signOut(sessionUser?.id)}
       onForgetDevice={(username) => void signOut(sessionUser?.id, () => clearDeviceKey(username))}
-      onLogin={(next) => { markSignOutPending(false); setAuth(next); }}
+      onLogin={(next) => { clearSignOutPending(); setAuth(next); }}
     />
   );
 }

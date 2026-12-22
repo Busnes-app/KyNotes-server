@@ -1,3 +1,4 @@
+import { csrfToken } from "./api";
 import { pendingSaves, pendingUploads } from "./storage";
 
 /**
@@ -26,23 +27,62 @@ export function signOutQuestion(waiting: number | undefined): string | undefined
 
 const PENDING = "kynotes-sign-out-pending";
 
+/** The sign-out a browser started and the server has not confirmed: the account, and a mark of its session. */
+export type PendingSignOut = { user: string; session: string };
+
 /**
- * Set from the moment a sign-out starts until the server confirms the session ended, so a reload
- * (this tab or another) finishes the sign-out instead of opening the still-live session.
+ * A mark of this browser's current session: a hash of its csrf_token cookie, which the server derives
+ * from the session cookie (the same value whenever it is re-issued, a different one for every new
+ * session). Only a hash is stored. "" when the cookie is missing or the browser cannot hash.
  */
-export function markSignOutPending(on: boolean): void {
+async function sessionMark(): Promise<string> {
+  const token = csrfToken();
+  if (!token) return "";
   try {
-    if (on) localStorage.setItem(PENDING, "1");
-    else localStorage.removeItem(PENDING);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
+    return Array.from(digest.subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
   } catch {
-    /* storage disabled: the sign-out still runs in this page */
+    return "";
   }
 }
 
-export function signOutPending(): boolean {
+/**
+ * Set from the moment a sign-out starts until the server confirms the session ended, so a reload
+ * (this tab or another) finishes that sign-out instead of opening the still-live session. It names
+ * the session it was set for, so it never ends a later sign-in.
+ */
+export async function markSignOutPending(user: string): Promise<void> {
+  const value: PendingSignOut = { user, session: await sessionMark() };
   try {
-    return localStorage.getItem(PENDING) === "1";
+    localStorage.setItem(PENDING, JSON.stringify(value));
   } catch {
-    return false;
+    /* storage refused: the sign-out still runs in this page, but a reload cannot know about it */
   }
+}
+
+export function clearSignOutPending(): void {
+  try {
+    localStorage.removeItem(PENDING);
+  } catch {
+    /* nothing was stored */
+  }
+}
+
+export function signOutPending(): PendingSignOut | undefined {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(PENDING) ?? "null");
+    if (typeof value === "object" && value !== null && "user" in value && "session" in value && typeof value.user === "string" && typeof value.session === "string") return { user: value.user, session: value.session };
+  } catch {
+    /* unreadable: no sign-out to finish */
+  }
+  return undefined;
+}
+
+/**
+ * Whether the session now open (signed in as user) is the one the pending sign-out was for. With
+ * no session mark (the cookie was lost at sign-out) it falls back to the account.
+ */
+export async function isPendingSession(pending: PendingSignOut, user: string): Promise<boolean> {
+  if (!pending.session) return pending.user === user;
+  return pending.session === (await sessionMark());
 }
