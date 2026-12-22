@@ -237,17 +237,19 @@ func HasSessionCookie(r *http.Request) bool {
 }
 
 // CredentialKey names the unverified credential a request presents, the session cookie before
-// paired-device headers as the session check orders them, for admission queuing only. The
-// cookie is hashed so the key never holds a session token; "" means no credential.
+// paired-device headers as the session check orders them, for admission queuing only. It is a
+// hash, so the key never holds a session token or device secret; "" means no credential.
 func CredentialKey(r *http.Request) string {
+	var raw string
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		sum := sha256.Sum256([]byte(c.Value))
-		return "session:" + hex.EncodeToString(sum[:16])
+		raw = "session\x00" + c.Value
+	} else if HasDeviceHeaders(r) {
+		raw = "device\x00" + r.Header.Get("X-Kynotes-Device-Id") + "\x00" + r.Header.Get("X-Kynotes-Device-Secret")
+	} else {
+		return ""
 	}
-	if HasDeviceHeaders(r) {
-		return "device:" + r.Header.Get("X-Kynotes-Device-Id")
-	}
-	return ""
+	sum := sha256.Sum256([]byte(raw))
+	return "credential:" + hex.EncodeToString(sum[:16])
 }
 
 // maxSessionCacheAge bounds how long a request-scoped cached session stays reusable without

@@ -27,9 +27,11 @@ type DatabaseRequestSlots int
 // arrive in bursts (session, notebook list): about 40 ms of server time per request on a
 // loaded replica (mean; median 24 ms, p90 82 ms). A burst of 150 reads on 7 slots drains in
 // about 0.9 s at the mean and 1.8 s at p90, so databaseAdmissionWait lets it finish instead
-// of answering 503. It stays far below the server write timeout and the shutdown grace, so a
-// real overload still answers 503 with Retry-After quickly. Body intake, blob transfers and
-// probes keep intakeAdmissionWait: they wait before reading a body, under its read budget.
+// of answering 503. It is also the whole budget a request may spend waiting in admission, far
+// below the server write timeout and the shutdown grace, so a real overload still answers 503
+// with Retry-After quickly. The long wait is only for credentials this replica verified
+// recently; anonymous and unverified callers, body intake, blob transfers and probes wait at
+// most intakeAdmissionWait per queue, as before.
 const (
 	databaseAdmissionWait     = 2 * time.Second
 	admissionServiceTime      = 40 * time.Millisecond
@@ -48,6 +50,8 @@ const (
 type databaseAdmission struct {
 	active, waiting chan struct{}
 	wait            time.Duration
+	// parked, when set, is the replica-wide cap on waiting requests shared by every queue.
+	parked chan struct{}
 }
 
 func newDatabaseAdmission(n int) databaseAdmission {
@@ -55,20 +59,86 @@ func newDatabaseAdmission(n int) databaseAdmission {
 }
 
 func newDatabaseAdmissionWithWait(active, waiting int, wait time.Duration) databaseAdmission {
-	return databaseAdmission{make(chan struct{}, active), make(chan struct{}, max(1, waiting)), wait}
+	return databaseAdmission{active: make(chan struct{}, active), waiting: make(chan struct{}, max(1, waiting)), wait: wait}
+}
+
+// errAdmissionBudget marks a wait cut short by the request's admission budget: the request
+// still takes a free slot, it just cannot wait for one.
+var errAdmissionBudget = errors.New("admission wait budget spent")
+
+// admissionBudget is the one wait budget for a request's whole admission: every queue it waits
+// in, before or after reading its body or calling another service, draws from it.
+type admissionBudget struct{ left time.Duration }
+
+// start bounds the waits that follow by the budget left; stop charges the time since start.
+func (b *admissionBudget) start(ctx context.Context) (context.Context, func()) {
+	began := time.Now()
+	c, cancel := context.WithTimeoutCause(ctx, max(b.left, 0), errAdmissionBudget)
+	return c, sync.OnceFunc(func() { cancel(); b.left -= time.Since(began) })
+}
+
+// verifiedCredentials remembers, as hashes (auth.CredentialKey), the credentials this replica
+// verified within verifiedCredentialTTL. It is bounded: when full of live entries, new
+// credentials wait in the short queue until some expire. A restart starts it empty.
+type verifiedCredentials struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+const (
+	verifiedCredentialTTL  = 10 * time.Minute
+	maxVerifiedCredentials = 16384
+)
+
+func (v *verifiedCredentials) has(key string) bool {
+	if key == "" {
+		return false
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	until, ok := v.seen[key]
+	return ok && time.Now().Before(until)
+}
+
+func (v *verifiedCredentials) add(key string) {
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, ok := v.seen[key]; !ok && len(v.seen) >= maxVerifiedCredentials {
+		for k, until := range v.seen {
+			if !now.Before(until) {
+				delete(v.seen, k)
+			}
+		}
+		if len(v.seen) >= maxVerifiedCredentials {
+			return
+		}
+	}
+	v.seen[key] = now.Add(verifiedCredentialTTL)
 }
 
 // onAdmissionWait is an optional test hook invoked when a request enters the admission wait queue.
 var onAdmissionWait atomic.Pointer[func()]
 
 func (a databaseAdmission) admitWithWait(ctx context.Context) (admitted, waited bool) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !errors.Is(context.Cause(ctx), errAdmissionBudget) {
 		return false, false
 	}
 	select {
 	case a.active <- struct{}{}:
 		return true, false
 	default:
+	}
+	if a.parked != nil {
+		select {
+		case a.parked <- struct{}{}:
+			defer func() { <-a.parked }()
+		default:
+			return false, true
+		}
 	}
 	select {
 	case a.waiting <- struct{}{}:
@@ -117,8 +187,9 @@ func admissionQueueSizes(n int) (apiWait, bodySlots, userWait int) {
 	return min(max(n*4, minAPIWaiters), 256), min(n*2, 128), min(max(n*2, minPerUserWaiters), 64)
 }
 
-// maxRequestWaiters bounds the replica-wide request queue whatever the slot count: a waiter
-// is one parked goroutine on a connection net/http already holds, a few KiB each.
+// maxRequestWaiters bounds all waiting requests of a replica, in every lane and queue together,
+// whatever the slot count: a waiter is one parked goroutine on a connection net/http already
+// holds, a few KiB each.
 const maxRequestWaiters = 1024
 
 // requestQueueSize is how many requests n slots can serve within databaseAdmissionWait at
@@ -134,11 +205,12 @@ func perUserAdmissionCap(slots int) int {
 }
 
 type userAdmissionPool struct {
-	mu    sync.Mutex
-	cap   int
-	wait  int
-	delay time.Duration
-	users map[string]*userSlot
+	mu     sync.Mutex
+	cap    int
+	wait   int
+	delay  time.Duration
+	parked chan struct{}
+	users  map[string]*userSlot
 }
 
 type userSlot struct {
@@ -159,6 +231,7 @@ func (p *userAdmissionPool) acquire(userID string) *userSlot {
 			active:  make(chan struct{}, p.cap),
 			waiting: make(chan struct{}, p.wait),
 			wait:    p.delay,
+			parked:  p.parked,
 		}}
 		p.users[userID] = s
 	}
@@ -221,6 +294,7 @@ type requestAdmission struct {
 	userID              string
 	releaseUser         func()
 	readTimeout         time.Duration
+	budget              *admissionBudget
 	held                bool
 }
 
@@ -249,12 +323,16 @@ func readStreamedBody(w http.ResponseWriter, r *http.Request, read func(io.Reade
 		}
 	}
 	a.release()
-	releaseUserBody, ok := a.userBodies.admit(r.Context(), userID)
+	ctx, stop := a.wait(r.Context())
+	releaseUserBody, ok := a.userBodies.admit(ctx, userID)
 	if !ok {
+		stop()
 		writeAdmissionBusy(w, r)
 		return nil, false
 	}
-	if !a.bodies.admit(r.Context()) {
+	ok = a.bodies.admit(ctx)
+	stop()
+	if !ok {
 		releaseUserBody()
 		writeAdmissionBusy(w, r)
 		return nil, false
@@ -285,10 +363,18 @@ func readStreamedBody(w http.ResponseWriter, r *http.Request, read func(io.Reade
 	return err, true
 }
 
+// wait bounds a later wait by what is left of the request's admission budget.
+func (a *requestAdmission) wait(ctx context.Context) (context.Context, func()) {
+	if a.budget == nil {
+		return ctx, func() {}
+	}
+	return a.budget.start(ctx)
+}
+
 // reacquire waits, bounded like any admission, for the user and API slots release gave up.
 func (a *requestAdmission) reacquire(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(ctx, databaseAdmissionWait)
-	defer cancel()
+	ctx, stop := a.wait(ctx)
+	defer stop()
 	releaseUser, ok := a.userAPI.admit(ctx, a.userID)
 	if !ok {
 		return false
@@ -543,13 +629,24 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 		}
 		n = minDatabaseRequestSlots
 	}
-	bodyWait, bodySlots, userWait := admissionQueueSizes(n)
-	api, probe := newDatabaseAdmissionWithWait(n, requestQueueSize(n), databaseAdmissionWait), newDatabaseAdmission(1)
-	verifiedBodies := newDatabaseAdmissionWithWait(bodySlots, bodyWait, intakeAdmissionWait)
+	shortWait, bodySlots, userWait := admissionQueueSizes(n)
+	// One cap on every request waiting anywhere below, taken before any lane or queue.
+	parked := make(chan struct{}, maxRequestWaiters)
+	// Both tiers share the same slots: verified callers wait in the long queue, everyone else
+	// in the short one, sized and timed as before bursts were measured.
+	api := newDatabaseAdmissionWithWait(n, requestQueueSize(n), databaseAdmissionWait)
+	api.parked = parked
+	unverified := databaseAdmission{active: api.active, waiting: make(chan struct{}, shortWait), wait: intakeAdmissionWait, parked: parked}
+	probe := newDatabaseAdmission(1)
+	verifiedBodies := newDatabaseAdmissionWithWait(bodySlots, shortWait, intakeAdmissionWait)
+	verifiedBodies.parked = parked
 	publicBodies := newDatabaseAdmission(n)
+	publicBodies.parked = parked
 	perUser := perUserAdmissionCap(n)
 	userBodies := newUserAdmissionPool(perUser, userWait, intakeAdmissionWait)
 	userAPI := newUserAdmissionPool(perUser, userWait, databaseAdmissionWait)
+	userBodies.parked, userAPI.parked = parked, parked
+	known := &verifiedCredentials{seen: make(map[string]time.Time)}
 	var publicReaders sync.Map
 	proxies := parseTrustedProxies(server.TrustedProxies)
 	readTimeout, _ := time.ParseDuration(server.ReadTimeout)
@@ -568,6 +665,14 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 		case strings.HasPrefix(path, "/api/") || path == "/auth/oidc/login" || path == "/auth/oidc/callback" || path == nativeCallbackPath:
 			ip := rateLimitClientIP(r, server.BehindProxy, proxies)
 			checkReq := r.WithContext(auth.WithClientIP(r.Context(), ip))
+			budget := &admissionBudget{left: databaseAdmissionWait}
+			credential := auth.CredentialKey(r)
+			// Only a credential this replica verified recently earns the long queue and its own
+			// lane; a made-up or rotated one waits like an anonymous caller.
+			tier := unverified
+			if known.has(credential) {
+				tier = api
+			}
 			var userID string
 			checkedCaller := false
 			waitedAfterCheck := false
@@ -576,12 +681,15 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 				var verified bool
 				admin := strings.HasPrefix(canonicalAPIPath(path), "/api/v1/admin/")
 				if db != nil && hasAdmissionCredential(r) {
-					if !api.admit(r.Context()) {
+					ctx, stop := budget.start(r.Context())
+					ok := tier.admit(ctx)
+					stop()
+					if !ok {
 						writeAdmissionBusy(w, r)
 						return
 					}
 					func() {
-						defer api.release()
+						defer tier.release()
 						checkedCaller = true
 						var sessionCtx context.Context
 						userID, verified, sessionCtx = checkAdmissionCaller(db, checkReq, admin)
@@ -602,7 +710,10 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					}
 					ok := func() bool {
 						defer publicReaders.Delete(ip)
-						if !publicBodies.admit(r.Context()) {
+						ctx, stop := budget.start(r.Context())
+						ok := publicBodies.admit(ctx)
+						stop()
+						if !ok {
 							writeAdmissionBusy(w, r)
 							return false
 						}
@@ -614,14 +725,18 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 						return
 					}
 				} else {
+					known.add(credential)
 					ok := func() bool {
-						releaseUser, ok, waitedUserBody := userBodies.admitWithWait(r.Context(), userID)
+						ctx, stop := budget.start(r.Context())
+						releaseUser, ok, waitedUserBody := userBodies.admitWithWait(ctx, userID)
 						if !ok {
+							stop()
 							writeAdmissionBusy(w, r)
 							return false
 						}
 						defer releaseUser()
-						ok, waitedVerifiedBody := verifiedBodies.admitWithWait(r.Context())
+						ok, waitedVerifiedBody := verifiedBodies.admitWithWait(ctx)
+						stop()
 						if !ok {
 							writeAdmissionBusy(w, r)
 							return false
@@ -638,18 +753,19 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					}
 				}
 			}
-			// Every wait from here to the handler shares one databaseAdmissionWait budget.
-			admitCtx, cancelAdmit := context.WithTimeout(r.Context(), databaseAdmissionWait)
-			defer cancelAdmit()
 			var releaseUserAPI func()
 			if userID != "" {
+				tier = api
 				var ok, waitedUser, waitedAPI bool
-				releaseUserAPI, ok, waitedUser = userAPI.admitWithWait(admitCtx, userID)
+				ctx, stop := budget.start(r.Context())
+				releaseUserAPI, ok, waitedUser = userAPI.admitWithWait(ctx, userID)
 				if !ok {
+					stop()
 					writeAdmissionBusy(w, r)
 					return
 				}
-				ok, waitedAPI = api.admitWithWait(admitCtx)
+				ok, waitedAPI = api.admitWithWait(ctx)
+				stop()
 				if !ok {
 					releaseUserAPI()
 					writeAdmissionBusy(w, r)
@@ -659,18 +775,21 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					waitedAfterCheck = true
 				}
 			} else {
-				// The caller is not verified yet, so its credential's own lane goes in front of
-				// the replica-wide queue: one account cannot fill it. Rotating credentials only
-				// reaches the queue as anonymous requests already do.
+				// A verified credential's own lane sits in front of the long queue, so one account
+				// cannot fill it; the lanes exist only for credentials in the bounded known set.
 				releaseCredential := func() {}
-				if key := auth.CredentialKey(r); key != "" {
+				ctx, stop := budget.start(r.Context())
+				if tier == api {
 					var ok bool
-					if releaseCredential, ok = userAPI.admit(admitCtx, key); !ok {
+					if releaseCredential, ok = userAPI.admit(ctx, credential); !ok {
+						stop()
 						writeAdmissionBusy(w, r)
 						return
 					}
 				}
-				if !api.admit(admitCtx) {
+				ok := tier.admit(ctx)
+				stop()
+				if !ok {
 					releaseCredential()
 					writeAdmissionBusy(w, r)
 					return
@@ -678,20 +797,26 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 				releaseUserAPI = releaseCredential
 				if !checkedCaller && db != nil && hasAdmissionCredential(r) {
 					if id, ok, sessionCtx := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
+						known.add(credential)
 						userID = id
 						reqCtx = sessionCtx
 						releaseUser, admitted := userAPI.tryAdmit(userID)
 						if !admitted {
-							// Release the global API slot before waiting on this user's own cap.
-							api.release()
+							// Release the slot before waiting on this user's own cap.
+							tier.release()
 							waitedAfterCheck = true
-							releaseUser, admitted = userAPI.admit(admitCtx, userID)
+							ctx, stop := budget.start(r.Context())
+							releaseUser, admitted = userAPI.admit(ctx, userID)
 							if !admitted {
+								stop()
 								releaseCredential()
 								writeAdmissionBusy(w, r)
 								return
 							}
-							if !api.admit(admitCtx) {
+							tier = api
+							admitted = api.admit(ctx)
+							stop()
+							if !admitted {
 								releaseUser()
 								releaseCredential()
 								writeAdmissionBusy(w, r)
@@ -708,14 +833,18 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 			if waitedAfterCheck || !isSafeReadMethod(r.Method) {
 				reqCtx = auth.WithoutCachedSession(reqCtx)
 			}
+			if userID != "" {
+				tier = api // a verified request retakes its slot from the long queue
+			}
 			permit := requestAdmission{
-				db:          api,
+				db:          tier,
 				bodies:      verifiedBodies,
 				userAPI:     userAPI,
 				userBodies:  userBodies,
 				userID:      userID,
 				releaseUser: releaseUserAPI,
 				readTimeout: readTimeout,
+				budget:      budget,
 				held:        true,
 			}
 			defer permit.release()

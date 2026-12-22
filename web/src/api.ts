@@ -48,7 +48,7 @@ export async function actionFetch(path: string, init: RequestInit = {}): Promise
 }
 
 let retryScope = new AbortController();
-/** Ends every pending automatic read retry; sign-out, Back/Forward and leaving the page call it. */
+/** Ends every pending automatic read retry, in its wait or its fetch; sign-out, an account change in another tab, Back/Forward and leaving the page call it. */
 export function cancelReadRetries() { retryScope.abort(); retryScope = new AbortController(); }
 if (typeof window !== "undefined") for (const event of ["pagehide", "popstate"]) window.addEventListener(event, cancelReadRetries);
 
@@ -81,8 +81,12 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   }
   const cancelled = init.signal ? AbortSignal.any([init.signal, retryScope.signal]) : retryScope.signal;
   let response = await actionFetch(path, { ...init, headers, credentials: "include" });
-  for (let retry = 0; retry < 2 && await busyRead(method, response) && await retryPause(response, cancelled); retry++)
-    response = await actionFetch(path, { ...init, headers, credentials: "include" });
+  for (let retry = 0; retry < 2 && await busyRead(method, response) && await retryPause(response, cancelled); retry++) {
+    // A retry belongs to the scope that asked for it: sign-out, an account change or leaving
+    // the page aborts it, and an answer that arrives after that is dropped.
+    response = await actionFetch(path, { ...init, signal: cancelled, headers, credentials: "include" });
+    cancelled.throwIfAborted();
+  }
   if (!response.ok) {
     let detail: APIError = {};
     try { detail = await response.json() as APIError; } catch { /* opaque server error */ }

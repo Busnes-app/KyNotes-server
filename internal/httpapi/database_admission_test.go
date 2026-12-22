@@ -1094,9 +1094,10 @@ func TestDatabaseAdmissionRechecksRevokedAndDisabledSessions(t *testing.T) {
 // queue is still refused at once.
 func TestDatabaseAdmissionTwoSlotBurstWaitsAndFloodIsRefused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// 2 running and a full queue.
+		// 2 running and a full short queue: callers without a verified credential.
 		const slots = 2
-		burst := slots + requestQueueSize(slots)
+		shortWait, _, _ := admissionQueueSizes(slots)
+		burst := slots + shortWait
 		hold := make(chan struct{})
 		h := limitDatabaseRequests(nil, slots, 0, config.Server{}, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			<-hold
@@ -1183,31 +1184,72 @@ func TestAdmissionQueueSizesBounded(t *testing.T) {
 // KYNOTES_DB_MAX_OPEN_CONNS=10 leaves 7 request slots per replica (3 are reserved).
 const burstReplicaSlots = 7
 
-// burstGet serves one bodiless read for the session cookie value, holding its slot for hold.
-func burstServer(hold func()) http.Handler {
-	return limitDatabaseRequests(nil, burstReplicaSlots, 0, config.Server{}, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hold()
-	}))
+// burstReplica is one replica's admission over a real session store. Its handler holds a slot
+// for hold() once warm is set; until then every request returns at once.
+type burstReplica struct {
+	h     http.Handler
+	warm  atomic.Bool
+	users []*http.Cookie
 }
 
-func burstGet(h http.Handler, session string) *httptest.ResponseRecorder {
+// newBurstReplica signs in users accounts, then has each make one request so this replica has
+// verified their sessions, as it has for people already using it.
+func newBurstReplica(t *testing.T, slots, users int, hold func()) *burstReplica {
+	t.Helper()
+	s, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	b := &burstReplica{}
+	for i := range users {
+		id := fmt.Sprintf("usr_burst_%04d", i)
+		if _, err := s.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,'h','s',1,'now','now')`, id, id); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		if _, err := auth.MintSession(s.DB(), rec, id, true, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == "kynotes_session" {
+				b.users = append(b.users, c)
+			}
+		}
+	}
+	b.h = limitDatabaseRequests(nil, DatabaseRequestSlots(slots), 0, config.Server{}, s.DB(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if b.warm.Load() {
+			hold()
+		}
+	}))
+	for _, c := range b.users {
+		if code := b.get(c).Code; code != http.StatusOK {
+			t.Fatalf("warm-up read answered %d", code)
+		}
+	}
+	b.warm.Store(true)
+	return b
+}
+
+func (b *burstReplica) get(cookie *http.Cookie) *httptest.ResponseRecorder {
 	req := httptest.NewRequest("GET", "/api/v1/notebooks", nil)
-	req.AddCookie(&http.Cookie{Name: "kynotes_session", Value: session})
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	b.h.ServeHTTP(rec, req)
 	return rec
 }
 
-// A client that stalls for a second and then sends everything at once: 150 people's cheap
-// reads arrive in the same instant on one replica. Each holds its slot for the measured
-// service time and every one must be answered, not refused.
+// A stalled network then sends everything at once: 150 people's cheap reads reach one replica
+// in the same instant. Each holds its slot for the measured service time; all are answered.
 func TestDatabaseAdmissionBurstOfCheapReadsWaits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const burst = 150
-		h := burstServer(func() { time.Sleep(40 * time.Millisecond) })
+		b := newBurstReplica(t, burstReplicaSlots, burst, func() { time.Sleep(40 * time.Millisecond) })
 		codes := make(chan int, burst)
-		for i := range burst {
-			go func() { codes <- burstGet(h, fmt.Sprintf("user-%d", i)).Code }()
+		for _, c := range b.users {
+			go func() { codes <- b.get(c).Code }()
 		}
 		refused := 0
 		for range burst {
@@ -1222,29 +1264,30 @@ func TestDatabaseAdmissionBurstOfCheapReadsWaits(t *testing.T) {
 }
 
 // A lasting overload still answers 503 with Retry-After: past the full queue at once, and in
-// the queue within databaseAdmissionWait, well before a proxy or client gives up.
+// the queue when the 2 s budget runs out, well before a proxy or client gives up.
 func TestDatabaseAdmissionSustainedOverloadStillRefuses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const slots = 2
 		stuck := make(chan struct{})
 		defer close(stuck)
-		h := burstServer(func() { <-stuck })
-		queued := burstReplicaSlots + requestQueueSize(burstReplicaSlots)
+		queued := slots + requestQueueSize(slots)
+		b := newBurstReplica(t, slots, queued+1, func() { <-stuck })
 		codes := make(chan int, queued)
-		for i := range queued {
-			go func() { codes <- burstGet(h, fmt.Sprintf("user-%d", i)).Code }()
+		for _, c := range b.users[:queued] {
+			go func() { codes <- b.get(c).Code }()
 		}
-		synctest.Wait() // slots held, queue full
+		synctest.Wait()
 		start := time.Now()
-		rec := burstGet(h, "late")
-		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || time.Since(start) != 0 {
-			t.Fatalf("request past the full queue: %d Retry-After %q after %v, want an immediate 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"), time.Since(start))
+		rec := b.get(b.users[queued])
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" || time.Since(start) != 0 {
+			t.Fatalf("request past the full queue: %d Retry-After %q after %v, want an immediate 503", rec.Code, rec.Header().Get("Retry-After"), time.Since(start))
 		}
 		time.Sleep(databaseAdmissionWait)
 		synctest.Wait()
-		if got := len(codes); got != queued-burstReplicaSlots {
-			t.Fatalf("%d queued requests answered after databaseAdmissionWait, want %d", got, queued-burstReplicaSlots)
+		if got := len(codes); got != queued-slots {
+			t.Fatalf("%d queued requests answered after databaseAdmissionWait, want %d", got, queued-slots)
 		}
-		for range queued - burstReplicaSlots {
+		for range queued - slots {
 			if code := <-codes; code != http.StatusServiceUnavailable {
 				t.Fatalf("queued request under lasting overload answered %d, want 503", code)
 			}
@@ -1252,20 +1295,20 @@ func TestDatabaseAdmissionSustainedOverloadStillRefuses(t *testing.T) {
 	})
 }
 
-// One account flooding bodiless reads holds at most its own cap of the replica: its extra
-// requests queue on its own lane, and another account's read is admitted at once.
+// One account flooding reads holds at most its own cap: its extra requests queue on its own
+// lane, and another account's read is admitted at once.
 func TestDatabaseAdmissionOneAccountFloodDoesNotStarveAnother(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		stuck := make(chan struct{})
-		h := burstServer(func() { <-stuck })
+		b := newBurstReplica(t, burstReplicaSlots, 2, func() { <-stuck })
 		const flood = 1000
 		codes := make(chan int, flood)
 		for range flood {
-			go func() { codes <- burstGet(h, "flooder").Code }()
+			go func() { codes <- b.get(b.users[0]).Code }()
 		}
 		synctest.Wait()
 		other := make(chan int, 1)
-		go func() { other <- burstGet(h, "neighbour").Code }()
+		go func() { other <- b.get(b.users[1]).Code }()
 		synctest.Wait()
 		close(stuck)
 		if code := <-other; code != http.StatusOK {
@@ -1280,6 +1323,121 @@ func TestDatabaseAdmissionOneAccountFloodDoesNotStarveAnother(t *testing.T) {
 		_, _, userWait := admissionQueueSizes(burstReplicaSlots)
 		if limit := perUserAdmissionCap(burstReplicaSlots) + userWait; served > limit {
 			t.Fatalf("flooding account had %d requests served from one instant, want at most its cap and own queue (%d)", served, limit)
+		}
+	})
+}
+
+// Callers without a verified credential (no cookie, or a made-up one per request) flood the
+// replica with cheap requests for 3 s. They get only the short queue, as before, so a person
+// already using the replica is still answered; the flood itself is refused in part.
+func TestDatabaseAdmissionUnverifiedFloodDoesNotRefuseVerifiedUser(t *testing.T) {
+	for _, mode := range []string{"no cookie", "rotating made-up cookies"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newBurstReplica(t, burstReplicaSlots, 1, func() { time.Sleep(40 * time.Millisecond) })
+				var refused, sent atomic.Int64
+				stop := time.Now().Add(3 * time.Second)
+				var flood sync.WaitGroup
+				for sender := range 400 {
+					flood.Go(func() {
+						for i := 0; time.Now().Before(stop); i++ {
+							var cookie *http.Cookie
+							if mode != "no cookie" {
+								// A few requests per made-up cookie, so per-cookie lanes would fill.
+								cookie = &http.Cookie{Name: "kynotes_session", Value: fmt.Sprintf("forged-%d-%d", sender, i/4)}
+							}
+							sent.Add(1)
+							if b.get(cookie).Code != http.StatusOK {
+								refused.Add(1)
+							}
+							time.Sleep(50 * time.Millisecond) // 400 senders: ~8,000 requests a second
+						}
+					})
+				}
+				time.Sleep(time.Second)
+				if code := b.get(b.users[0]).Code; code != http.StatusOK {
+					t.Errorf("verified user answered %d during the flood", code)
+				}
+				flood.Wait()
+				if refused.Load() == 0 {
+					t.Fatalf("%d flood requests and none refused: the flood did not saturate the replica", sent.Load())
+				}
+			})
+		})
+	}
+}
+
+// Every queue and lane of a replica draws on one cap of waiting requests, taken before any of
+// them, so no mix of lanes can park more than maxRequestWaiters.
+func TestAdmissionWaitersShareOneCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parked := make(chan struct{}, 3)
+		a := newDatabaseAdmissionWithWait(1, 10, time.Second)
+		b := databaseAdmission{active: a.active, waiting: make(chan struct{}, 10), wait: time.Second, parked: parked}
+		a.parked = parked
+		lanes := newUserAdmissionPool(1, 10, time.Second)
+		lanes.parked = parked
+		if !a.admit(t.Context()) {
+			t.Fatal("free slot refused")
+		}
+		releaseLane, ok := lanes.admit(t.Context(), "k1")
+		if !ok {
+			t.Fatal("free lane refused")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go a.admit(ctx)
+		go b.admit(ctx)
+		go lanes.admit(ctx, "k1")
+		synctest.Wait()
+		start := time.Now()
+		if b.admit(t.Context()) || time.Since(start) != 0 {
+			t.Fatal("a fourth waiter was parked past the shared cap")
+		}
+		if _, ok := lanes.admit(t.Context(), "k1"); ok || time.Since(start) != 0 {
+			t.Fatal("a lane parked a waiter past the shared cap")
+		}
+		if _, ok := lanes.admit(t.Context(), "k2"); !ok {
+			t.Fatal("a free lane must still admit without waiting")
+		}
+		cancel()
+		releaseLane()
+	})
+}
+
+// One budget covers a request's whole admission: time spent waiting early is not available
+// later, a spent budget still takes a free slot, and a cancelled request is never admitted.
+func TestAdmissionBudgetCoversEveryWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newDatabaseAdmissionWithWait(1, 4, databaseAdmissionWait)
+		if !a.admit(t.Context()) {
+			t.Fatal("free slot refused")
+		}
+		budget := &admissionBudget{left: databaseAdmissionWait}
+		go func() { time.Sleep(1500 * time.Millisecond); a.release() }()
+		ctx, stop := budget.start(t.Context())
+		start := time.Now()
+		if !a.admit(ctx) || time.Since(start) != 1500*time.Millisecond {
+			t.Fatalf("first wait: %v", time.Since(start))
+		}
+		stop()
+		ctx, stop = budget.start(t.Context())
+		start = time.Now()
+		if a.admit(ctx) || time.Since(start) != 500*time.Millisecond {
+			t.Fatalf("second wait took %v, want the 500ms left of the budget", time.Since(start))
+		}
+		stop()
+		a.release()
+		ctx, stop = budget.start(t.Context())
+		if !a.admit(ctx) {
+			t.Fatal("a spent budget refused a free slot")
+		}
+		stop()
+		a.release()
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		if a.admit(cancelled) {
+			t.Fatal("cancelled request admitted")
 		}
 	})
 }

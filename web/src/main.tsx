@@ -412,7 +412,7 @@ function App() {
   useEffect(() => {
     if (!signedIn || typeof BroadcastChannel === "undefined") return;
     const channel = new BroadcastChannel("kynotes-account");
-    channel.onmessage = (event) => { if (event.data !== signedIn) location.reload(); };
+    channel.onmessage = (event) => { if (event.data !== signedIn) { cancelReadRetries(); location.reload(); } };
     channel.postMessage(signedIn);
     return () => channel.close();
   }, [signedIn]);

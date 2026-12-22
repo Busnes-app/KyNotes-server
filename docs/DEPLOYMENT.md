@@ -309,17 +309,20 @@ they do not interrupt a checked-out connection or revoke the worker's election l
 
 Setting any of the four enables admission before API and OIDC requests touch the database.
 Three slots are reserved: one for worker election, one for scheduled work, and one shared by
-`/healthz` and `/readyz`. The remaining slots (at least two) serve API and OIDC requests. Up to
-50 requests per slot (at most 1,024) can wait in the application, for at most 2 s in total
-before the handler runs; a full queue or expired wait returns HTTP 503 with `Retry-After: 1`.
-The queue holds what the slots can serve in 2 s at about 40 ms per request, so a burst of a few
-hundred cheap reads (a client or office network that stalled and then sends everything at once,
-or a replica restart) is answered a little later instead of refused. Each
-authenticated user is capped strictly below the replica's total slots (`max(1, slots/2)`) on both
-body intake and API execution, so one account cannot hold every slot, and can queue up to two
-more requests per slot (at least 8, at most 64) behind its own cap; that per-account queue sits
-in front of the replica-wide one, also for reads without a body, so one account cannot fill it.
-Body intake and blob transfers wait at most 650 ms. The browser app retries a read answered 503
+`/healthz` and `/readyz`. The remaining slots (at least two) serve API and OIDC requests.
+Requests whose session or paired device this replica verified in the last 10 minutes wait in a
+long queue: up to 50 per slot (what the slots serve in 2 s at about 40 ms per request), so a
+burst of a few hundred cheap reads from people already using the replica (a client or office
+network that stalled and then sends everything at once) is answered a little later instead of
+refused. Everyone else (anonymous callers, credentials not yet verified here, including just
+after a restart) waits in a short queue: four per slot, at least 16, at most 256, for at most
+650 ms. Every request waits at most 2 s in admission in total, whatever the steps, and at most
+1,024 requests wait on a replica at once across all queues. A full queue or spent wait returns
+HTTP 503 with `Retry-After: 1`. Each authenticated user is capped strictly below the replica's
+total slots (`max(1, slots/2)`) on both body intake and API execution, so one account cannot
+hold every slot, and can queue up to two more requests per slot (at least 8, at most 64) behind
+its own cap, in front of the long queue, so one account cannot fill it. Body intake and blob
+transfers wait at most 650 ms. The browser app retries a read answered 503
 `temporarily_unavailable` with `Retry-After` up to twice; it never retries a write. Static assets and `/livez` are not queued. This bounds admission wait,
 not the execution time of an admitted request.
 

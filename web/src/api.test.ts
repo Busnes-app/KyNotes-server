@@ -272,6 +272,36 @@ describe("busy read retry", () => {
     }
   });
 
+  it("aborts the retry fetch itself on sign-out or an account change", async () => {
+    vi.useFakeTimers();
+    let retrySignal: AbortSignal | undefined;
+    const fetcher = vi.fn(async (_path: string, init?: RequestInit) => {
+      if (fetcher.mock.calls.length === 1) return busy();
+      retrySignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const settled = expect(containers()).rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(retrySignal?.aborted).toBe(false);
+    cancelReadRetries();
+    await settled;
+    expect(retrySignal?.aborted).toBe(true);
+  });
+
+  it("drops a retried answer that arrives after the account changed", async () => {
+    vi.useFakeTimers();
+    let answer: (response: Response) => void = () => {};
+    const fetcher = vi.fn(async () => fetcher.mock.calls.length === 1 ? busy() : new Promise<Response>((resolve) => { answer = resolve; }));
+    vi.stubGlobal("fetch", fetcher);
+    const settled = expect(containers()).rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(1500);
+    cancelReadRetries();
+    answer(ok()); // a fetch that ignores the abort still must not hand back the old account's data
+    await settled;
+  });
+
   it("stops waiting when the caller aborts", async () => {
     vi.useFakeTimers();
     const fetcher = stub(busy, ok);
