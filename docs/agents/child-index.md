@@ -543,9 +543,19 @@
   `admin.team.create` (object = owner). It takes no name; the owner's browser seals one after the first
   key. `GET /admin/teams` carries no name ciphertext. The admin member add (step-up) takes an active everyday
   account as `editor`, `commenter` or `viewer` only. `POST /admin/users` takes `accountKind`; `PATCH` refuses
-  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account revokes its sessions
-  and paired devices in the same transaction, so re-enabling revives none
-  (`TestDisablingAnAccountEndsItsSessions`); it takes access, not keys, and deletes no envelope
+  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account calls
+  `revokeForRoleChange` in the same transaction, so re-enabling revives no session, device or earlier
+  single sign-on proof, even with the same role (`TestDisablingAnAccountEndsItsSessions`,
+  `TestReEnablingAnSSOAccountRefusesAProofFromBeforeItWasDisabled`). Any role change (raise or lower; only
+  an administrator account's role can change, never one's own) calls `revokeForRoleChange` in the same
+  transaction: its sessions and paired devices end, and a single sign-on account's earlier login proofs are
+  cut off (`sso_login_cutoffs`; a local account has none to cut). It deletes no envelope (old ones of
+  revoked devices may remain), so a role change takes nobody's access to notes. The edit's audit row
+  (`admin.user.update`) commits in the same transaction, or nothing does
+  (`TestAnAccountEditRollsBackWhenItsAuditCannotBeWritten`). An edit that keeps the role keeps the sessions
+  (`TestLoweringAndRaisingARoleEndsTheOldSession`, `TestRaisingARoleEndsTheOldSessionAndCutsOffSSOProofs`,
+  `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`).
+  Disabling takes access, not keys, and deletes no envelope
   (`TestDisablingAnAccountKeepsItsNotebookKeys`). Removing a device, an administrator password
   reset, account recovery and an identity reset delete the revoked devices' envelopes through
   `deleteEnvelopesKeepingLastTx` (`internal/httpapi/key_copies.go`), which keeps any that is the last
@@ -555,8 +565,9 @@
   that only the kept key opens (a newer key generation may still open elsewhere), audited
   `keys_kept=N`. Every caller holds a writer lock from its transaction's start, before the check
   reads: device removal and the identity reset `requestOrgTx` (the account's org lock), the
-  administrator password reset and account recovery `dbTx` (the exclusive install lock), so two
-  removals never both see the other's copy as live (`TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo`,
+  administrator password reset and account recovery `dbTx` (the exclusive install lock). A
+  notebook, its members and the devices its keys are wrapped to are all in one org (migration 0033), so
+  two removals, by two members too, never both see the other's copy as live (`TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo`,
   `TestTwoRemovalsAtOnceKeepTheLastCopy`, `TestResetAndRecoveryKeepTheLastCopyOfAKey`,
   `TestIdentityResetReplacesTheIdentityAndEveryKeyItHeld`). Verify `TestAdminUserRoutesKeepKindsApart`,
   `TestAdminTeamAccessNeedsStepUpAndListsNoNames`.
@@ -847,7 +858,13 @@
   Changes revoke sessions/devices and advance the callback cutoff atomically with
   audit. `revokeForRoleChange` (directory and apply-setup grants) upserts the cutoff into
   `sso_login_cutoffs` (migration 0020), independent of directory state, so auto-provisioned
-  subjects are fenced too; `checkSSOIdentityTx` enforces it with the directory cutoff.
+  subjects are fenced too; `checkSSOIdentityTx` enforces it with the directory cutoff. Both cutoffs
+  are on this server's clock, so they refuse a proof whose sign-in this server began at or before
+  them (`SSOIdentity.Started`: the browser transaction's `Opened`, the native flow's `created_at`,
+  the step-up row's `created_at`) as well as one the issuer stamped at or before them: an issuer
+  clock running ahead carries no earlier proof past a cutoff, and a sign-in begun after it works from
+  the cutoff's next second (cutoffs are whole seconds; one begun in the same second is refused). A flow an older replica began has no start time and is fenced by the token's `iat` only.
+  Verify `TestACutoffRefusesASignInBegunBeforeItWhateverTheIssuersClock`.
   Readback includes the local role. Verify `TestSSOAppRoles*`,
   `TestDirectoryAppRoleShapes`, `TestDirectoryDeactivationIgnoresRoles`,
   `TestDirectoryRetainsLastActiveAdminGrant`, `TestSSOAppRoleUpgradeDoesNotPreserveGlobalAdmin`
