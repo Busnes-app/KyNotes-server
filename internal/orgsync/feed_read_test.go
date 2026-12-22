@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ func feedStamp(t *testing.T, db *sql.DB) int64 {
 
 func setFeedStamp(t *testing.T, db *sql.DB, at int64) {
 	t.Helper()
-	if _, err := db.Exec(`UPDATE server_settings SET value=? WHERE key=?`, at, storage.OrgFeedReadKey); err != nil {
+	if _, err := db.Exec(`UPDATE server_settings SET value=? WHERE key=?`, strconv.FormatInt(at, 10), storage.OrgFeedReadKey); err != nil {
 		t.Fatal(err)
 	}
 }
