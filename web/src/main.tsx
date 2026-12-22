@@ -375,6 +375,9 @@ function App() {
   const [sessionUser, setSessionUser] = useState<Session["user"] | null>(null);
   const [checking, setChecking] = useState(true);
   const [signedOut, setSignedOut] = useState(false);
+  // The session check could not get an answer (503, offline): not a sign-out. Bumping attempt retries in place.
+  const [unreachable, setUnreachable] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     applyStoredTheme();
 
@@ -404,14 +407,15 @@ function App() {
         setSessionUser(res.user);
         // The vault keeps no login secret: this session reopens, and a step-up asks for the password.
         if (await vaultReady(res.user.username)) setAuth({ username: res.user.username, authSecret: "", user: res.user });
+      }, (error) => {
+        // Signed out here (back-channel logout, expiry): the cached app key goes with the session.
+        if (error instanceof APIRequestError && error.status === 401) return void forgetKeyring();
+        // Any other failure (503, offline) keeps the key and shows no sign-in page, so nothing starts a sign-in.
+        setUnreachable(true);
       })
-      .catch((error) => {
-        setSessionUser(null);
-        // Signed out here (back-channel logout, expiry): the cached app key goes with the session. A network error keeps it.
-        if (error instanceof APIRequestError && error.status === 401) void forgetKeyring();
-      })
+      .catch(() => setSessionUser(null))
       .finally(() => setChecking(false));
-  }, []);
+  }, [attempt]);
   // Every tab shares the session cookie: once another tab signs in as someone else, this tab's
   // requests would act as that account under this one's name and keys. It reloads as the account now signed in.
   const signedIn = auth?.user.id;
@@ -424,6 +428,7 @@ function App() {
   }, [signedIn]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
+  if (unreachable) return <Unreachable onRetry={() => { setUnreachable(false); setChecking(true); setAttempt((n) => n + 1); }} />;
   // A browser's push subscription belongs to the signed-in account: it ends with the session.
   const endSession = () => dropPushSubscription().catch(() => undefined).then(logout).finally(() => forgetKeyring());
   const signOut = () => {
@@ -517,6 +522,20 @@ function SharedNote() {
       </main>
       <LegalFooter />
     </div>
+  );
+}
+
+/** The start-up session check got no answer: nothing is signed out, so offer a retry, not the sign-in page. */
+function Unreachable({ onRetry }: { onRetry: () => void }) {
+  return (
+    <AuthScreen tagline={`Can’t reach ${names.notes} right now.`}>
+      <div className="ky-auth-card">
+        <p role="alert">Your key and any unsent edits stay in this browser.</p>
+        <button type="button" className="ky-auth-submit" onClick={onRetry}>
+          Try again
+        </button>
+      </div>
+    </AuthScreen>
   );
 }
 

@@ -20,7 +20,18 @@ describe("hosted keyring wiring", () => {
   });
   it("wipes the cached app key on sign-out and on a 401, never on a network error", () => {
     expect(main).toContain(".then(logout).finally(() => forgetKeyring())");
-    expect(main).toContain("error instanceof APIRequestError && error.status === 401) void forgetKeyring()");
+    expect(main).toContain("error instanceof APIRequestError && error.status === 401) return void forgetKeyring();");
+  });
+  it("answers a start-up session check that got no answer with Try again, never the sign-in page", () => {
+    const check = main.slice(main.indexOf("session()\n      .then("), main.indexOf("}, [attempt]);"));
+    // Only the session request's own failure counts: an error after it still falls to the sign-in page.
+    expect(check).toContain("return void forgetKeyring();\n        // Any other failure (503, offline) keeps the key and shows no sign-in page, so nothing starts a sign-in.\n        setUnreachable(true);\n      })\n      .catch(() => setSessionUser(null))");
+    expect(main.indexOf("if (unreachable) return <Unreachable")).toBeGreaterThan(main.indexOf("if (checking) return"));
+    expect(main.indexOf("if (unreachable) return <Unreachable")).toBeLessThan(main.indexOf("if (auth?.passwordChangeRequired)"));
+    // Try again re-runs the check in place: no reload, so nothing in memory is dropped.
+    expect(main).toContain("onRetry={() => { setUnreachable(false); setChecking(true); setAttempt((n) => n + 1); }}");
+    const screen = main.slice(main.indexOf("function Unreachable"), main.indexOf("function HostedSignIn"));
+    expect(screen).not.toMatch(/location\.(reload|replace|assign)|forgetKeyring|beginKeyringSignIn|startSignIn/);
   });
   it("starts hosted sign-in by POST with a keyring_pk, never by the GET start route", () => {
     const hosted = main.slice(main.indexOf("function HostedSignIn"), main.indexOf("function Login("));
