@@ -233,11 +233,15 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	native := func(expires, hard string) func(*testing.T, *pairClient, member, string) {
+	from := func(d time.Duration) string { return time.Now().UTC().Add(d).Format(time.RFC3339) }
+	const days = 24 * time.Hour
+	// used is empty for a device that has not been used since it signed in.
+	native := func(signedIn time.Duration, used, expires, hard string) func(*testing.T, *pairClient, member, string) {
 		return func(t *testing.T, p *pairClient, _ member, device string) {
-			exec(t, p, `UPDATE devices SET sso_issuer='https://id.example',expires_at=?,hard_expires_at=? WHERE id=?`, expires, hard, device)
+			exec(t, p, `UPDATE devices SET sso_issuer='https://id.example',sso_issued_at=?,last_seen_at=?,expires_at=?,hard_expires_at=? WHERE id=?`, time.Now().Add(-signedIn).Unix(), used, expires, hard, device)
 		}
 	}
+	signedIn := native(10*days, from(-days), from(13*days), from(20*days))
 	session := func(revoked, expires, hard string) func(*testing.T, *pairClient, member, string) {
 		return func(t *testing.T, p *pairClient, colleague member, device string) {
 			id := mint(t, "ses")
@@ -245,7 +249,6 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 			exec(t, p, `UPDATE devices SET sso_session_id=? WHERE id=?`, id, device)
 		}
 	}
-	from := func(d time.Duration) string { return time.Now().UTC().Add(d).Format(time.RFC3339) }
 	// multi runs change on a multi-tenant server: its session began ago and ends in the given times.
 	multi := func(change func(*testing.T, *pairClient, member, string)) func(*testing.T, *pairClient, member, string) {
 		return func(t *testing.T, p *pairClient, m member, device string) {
@@ -296,15 +299,18 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 		}, func(t *testing.T, p *pairClient, m member, _ string) {
 			exec(t, p, `UPDATE memberships SET approved=1,role='editor',pending_role='' WHERE user_id=?`, m.id)
 		}, true},
-		{"native device signed in", false, native(future, future), nil, false},
-		{"native device idle too long", false, native(past, future), native(future, future), true},
-		{"native device past its hard limit", false, native(future, past), native(future, future), true},
+		{"native device signed in", false, signedIn, nil, false},
+		{"native device idle too long", false, native(20*days, from(-days), from(-time.Hour), from(10*days)), signedIn, true},
+		{"native device past its hard limit", false, native(20*days, from(-days), from(13*days), from(-time.Hour)), signedIn, true},
+		{"native device idle too long, longer limits stored", false, native(20*days, from(-15*days), from(15*days), from(70*days)), signedIn, true},
+		{"native device signed in over 30 days ago, longer limits stored", false, native(31*days, from(-days), from(29*days), from(59*days)), signedIn, true},
+		{"native device not used yet", false, native(time.Hour, "", from(14*days), from(30*days)), signedIn, true},
 		{"session device", false, session("", future, future), nil, false},
 		{"session idle too long", false, session("", past, future), session("", future, future), true},
 		{"session past its hard limit", false, session("", future, past), session("", future, future), true},
 		{"session ended", false, session(past, future, future), session("", future, future), true},
 		{"multi-tenant, identity", true, multi(nil), nil, false},
-		{"multi-tenant, native device signed in", false, multi(native(future, future)), nil, false},
+		{"multi-tenant, native device signed in", false, multi(signedIn), nil, false},
 		{"multi-tenant, session device", false, multi(live), nil, false},
 		{"multi-tenant, paired without a session", false, multi(nil), live, true},
 		{"multi-tenant, session begun over 24 h ago", false, multi(hosted(0, -25*time.Hour, time.Hour, time.Hour)), live, true},

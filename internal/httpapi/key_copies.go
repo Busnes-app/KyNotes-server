@@ -31,11 +31,11 @@ func allDevices(userID string) deviceSet {
 
 // otherCopySQL is whether the key_envelopes row in scope has a twin (same container and generation)
 // that someone can fetch and open now: on a device not revoked, of an active account that is a
-// current, approved member of the container, and still signed in: a native device within its limits
-// (auth.nativeDeviceState), one paired from a single sign-on session while that session lives. In
-// doubt a copy does not count, which only keeps more. ponytail: a native device from before the 14 d
-// idle limit counts by its stored, longer one.
-const otherCopySQL = `EXISTS (SELECT 1 FROM key_envelopes o JOIN devices d ON d.id=o.device_id AND d.revoked_at='' JOIN users u ON u.id=d.user_id AND u.status='active' JOIN memberships m ON m.container_id=o.container_id AND m.user_id=d.user_id AND m.revoked_at='' AND m.approved=1 WHERE o.container_id=key_envelopes.container_id AND o.key_generation=key_envelopes.key_generation AND (d.sso_issuer='' OR (d.expires_at>? AND d.hard_expires_at>?)) AND (d.sso_session_id='' OR EXISTS (SELECT 1 FROM sessions s WHERE s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>?`
+// current, approved member of the container, and still signed in: a native device within its stored
+// limits, signed in within auth.NativeDeviceHard and used within auth.NativeDeviceIdle (so limits
+// stored longer before an upgrade do not count, nor a device not used yet), one paired from a single
+// sign-on session while that session lives. In doubt a copy does not count, which only keeps more.
+const otherCopySQL = `EXISTS (SELECT 1 FROM key_envelopes o JOIN devices d ON d.id=o.device_id AND d.revoked_at='' JOIN users u ON u.id=d.user_id AND u.status='active' JOIN memberships m ON m.container_id=o.container_id AND m.user_id=d.user_id AND m.revoked_at='' AND m.approved=1 WHERE o.container_id=key_envelopes.container_id AND o.key_generation=key_envelopes.key_generation AND (d.sso_issuer='' OR (d.expires_at>? AND d.hard_expires_at>? AND d.sso_issued_at>? AND d.last_seen_at>?)) AND (d.sso_session_id='' OR EXISTS (SELECT 1 FROM sessions s WHERE s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>?`
 
 // otherCopyMultiSQL adds what a multi-tenant server demands of that session, more strictly than
 // auth.sessionBounds, so it only ever counts fewer: begun within the 24 h hard limit, not export-only,
@@ -51,7 +51,7 @@ func otherCopy(tx *sql.Tx, going deviceSet) (string, []any, error) {
 	}
 	at := time.Now().UTC()
 	now := at.Format(time.RFC3339)
-	q, args := otherCopySQL, []any{now, now, now, now}
+	q, args := otherCopySQL, []any{now, now, at.Add(-auth.NativeDeviceHard).Unix(), at.Add(-auth.NativeDeviceIdle).Format(time.RFC3339), now, now}
 	if hostedClient(recorded) {
 		q += otherCopyMultiSQL
 		args = append(args, at.Add(-auth.MultiSessionHard).Format(time.RFC3339), at.Add(auth.MultiSessionHard).Format(time.RFC3339))
