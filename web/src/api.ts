@@ -128,6 +128,28 @@ export type SuiteApp = { id: string; name: string; url: string };
 export const suiteApps = () => request<{ apps: SuiteApp[] }>("/api/v1/suite/apps");
 export const serverTheme = () => request<{ defaultTheme: string }>("/api/v1/theme");
 export const logout = () => request<void>("/api/v1/auth/logout", { method: "POST" });
+
+const alreadySignedOut = (error: unknown) => error instanceof APIRequestError && error.status === 401;
+
+/**
+ * Ends this browser's session and resolves only once the server ended it (or it had already ended):
+ * a 503 or a network error rejects, because the session still works. Sign-out keeps its CSRF check;
+ * a page that lost its csrf_token cookie reads the session once, which re-issues it, and tries again.
+ */
+export async function endServerSession(): Promise<void> {
+  try {
+    return await logout();
+  } catch (error) {
+    if (alreadySignedOut(error)) return;
+    if (!(error instanceof APIRequestError && error.code === "csrf_failed")) throw error;
+  }
+  try {
+    await session();
+    await logout();
+  } catch (error) {
+    if (!alreadySignedOut(error)) throw error;
+  }
+}
 export const containers = () => request<Container[]>("/api/v1/containers");
 
 /** Created without a name: the server refuses one, and the name is sealed only once the first key exists. */

@@ -32,7 +32,7 @@ import {
   login,
   loginParams,
   upgradeLoginIterations,
-  logout,
+  endServerSession,
   members,
   notifications,
   objectConflicts,
@@ -378,6 +378,8 @@ function App() {
   // The session check could not get an answer (503, offline): not a sign-out. Bumping attempt retries in place.
   const [unreachable, setUnreachable] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  // A sign-out the server did not finish (503, offline): the session still works, so say so and offer the same step again.
+  const [unfinished, setUnfinished] = useState<(() => void) | null>(null);
   useEffect(() => {
     applyStoredTheme();
 
@@ -430,50 +432,60 @@ function App() {
   if (location.pathname.startsWith("/share/")) return <SharedNote />;
   if (unreachable) return <Unreachable onRetry={() => { setUnreachable(false); setChecking(true); setAttempt((n) => n + 1); }} />;
   // A browser's push subscription belongs to the signed-in account: it ends with the session.
-  const endSession = () => dropPushSubscription().catch(() => undefined).then(logout).finally(() => forgetKeyring());
-  const signOut = () => {
-    void endSession().finally(() => {
-      clearFloors();
-      setSignedOut(true);
-      setAuth(null);
-      setSessionUser(null);
-    });
+  // The cached app key goes only once the server ended the session; until then nothing is signed out.
+  const endSession = () => dropPushSubscription().catch(() => undefined).then(endServerSession).then(() => forgetKeyring());
+  const ending = (step: () => Promise<unknown>, done: () => void) => {
+    const run = () => {
+      setUnfinished(null);
+      void step().then(done, () => setUnfinished(() => run));
+    };
+    run();
   };
+  const leave = () => {
+    clearFloors();
+    setSignedOut(true);
+    setAuth(null);
+    setSessionUser(null);
+  };
+  const signOut = () => ending(endSession, leave);
+  const shown = (screen: React.ReactNode) => (
+    <>
+      {screen}
+      {unfinished && <SignOutUnfinished onRetry={unfinished} />}
+    </>
+  );
   if (auth?.passwordChangeRequired)
-    return <ChoosePassword auth={auth} onChanged={(authSecret) => setAuth({ ...auth, authSecret: auth.user.accountKind === "admin" ? "" : authSecret, passwordChangeRequired: false })} onLogout={signOut} />;
+    return shown(<ChoosePassword auth={auth} onChanged={(authSecret) => setAuth({ ...auth, authSecret: auth.user.accountKind === "admin" ? "" : authSecret, passwordChangeRequired: false })} onLogout={signOut} />);
   if (auth?.user.accountKind === "admin")
-    return <AdminConsole deployment={auth.user.tenancy === "multi" ? "multi" : "single"} username={auth.username} sso={auth.sso === true} onLogout={signOut} password={<PasswordSettings username={auth.username} userID={auth.user.id} everyday={false} onAuthSecret={() => {}} onIdentityCreated={() => {}} />} />;
-  if (auth?.keyringLocked) return <KeyringLocked reason={auth.keyringLocked} onLogout={signOut} />;
-  return auth ? (
+    return shown(<AdminConsole deployment={auth.user.tenancy === "multi" ? "multi" : "single"} username={auth.username} sso={auth.sso === true} onLogout={signOut} password={<PasswordSettings username={auth.username} userID={auth.user.id} everyday={false} onAuthSecret={() => {}} onIdentityCreated={() => {}} />} />);
+  if (auth?.keyringLocked) return shown(<KeyringLocked reason={auth.keyringLocked} onLogout={signOut} />);
+  return shown(auth ? (
     <Workspace
       auth={auth}
       onAuthSecret={(authSecret) => setAuth((value) => value && { ...value, authSecret })}
       onLogout={signOut}
-      onForgetDevice={() => {
-        void clearDeviceKey(auth.username).then(() => {
-          void endSession().finally(() => {
-            clearFloors();
-            setSignedOut(true);
-            setAuth(null);
-            setSessionUser(null);
-          });
-        });
-      }}
+      onForgetDevice={() => ending(() => clearDeviceKey(auth.username).then(endSession), leave)}
     />
   ) : (
     <Login
       signedOut={signedOut}
       sessionUser={sessionUser}
-      onClearSession={() => {
-        void endSession().finally(() => setSessionUser(null));
-      }}
-      onForgetDevice={(username) => {
-        void clearDeviceKey(username).then(() => {
-          void endSession().finally(() => setSessionUser(null));
-        });
-      }}
+      onClearSession={() => ending(endSession, () => setSessionUser(null))}
+      onForgetDevice={(username) => ending(() => clearDeviceKey(username).then(endSession), () => setSessionUser(null))}
       onLogin={setAuth}
     />
+  ));
+}
+
+/** The server did not end the session (503, offline): it still works here, so this is not a sign-out. */
+function SignOutUnfinished({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="conflict-banner sign-out-unfinished" role="alert">
+      Not signed out yet: {names.notes} can’t be reached right now.{" "}
+      <button type="button" className="secondary" onClick={onRetry}>
+        Try again
+      </button>
+    </div>
   );
 }
 

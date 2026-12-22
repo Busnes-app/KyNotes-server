@@ -9,8 +9,8 @@ describe("hosted keyring wiring", () => {
   it("unlocks a hosted member before any workspace mounts, and locks every surface without a key", () => {
     expect(main.indexOf("res.sso && res.keyringScope")).toBeGreaterThan(-1);
     expect(main.indexOf("res.sso && res.keyringScope")).toBeLessThan(main.indexOf("if (res.sso) {"));
-    expect(main).toContain("if (auth?.keyringLocked) return <KeyringLocked");
-    expect(main.indexOf("if (auth?.keyringLocked)")).toBeLessThan(main.indexOf("return auth ? ("));
+    expect(main).toContain("if (auth?.keyringLocked) return shown(<KeyringLocked");
+    expect(main.indexOf("if (auth?.keyringLocked)")).toBeLessThan(main.indexOf("return shown(auth ? ("));
   });
   it("shows the code-not-verified notice boxed under the legal footer on the locked screen and the signed-in hosted shell", () => {
     const locked = main.slice(main.indexOf("function KeyringLocked"), main.indexOf("type PlainComment"));
@@ -19,8 +19,16 @@ describe("hosted keyring wiring", () => {
     expect(main).not.toContain("{CODE_NOTICE}");
   });
   it("wipes the cached app key on sign-out and on a 401, never on a network error", () => {
-    expect(main).toContain(".then(logout).finally(() => forgetKeyring())");
+    expect(main).toContain(".then(endServerSession).then(() => forgetKeyring())");
     expect(main).toContain("error instanceof APIRequestError && error.status === 401) return void forgetKeyring();");
+  });
+  it("keeps the key and the screen when the server did not end the session, and offers the same step again", () => {
+    const app = main.slice(main.indexOf("const endSession ="), main.indexOf("function SignOutUnfinished"));
+    expect(app).toContain("void step().then(done, () => setUnfinished(() => run));");
+    expect(app).not.toMatch(/endSession\(\)\.finally|\.then\(logout\)/);
+    for (const screen of ["<ChoosePassword", "<AdminConsole", "<KeyringLocked", "auth ? ("]) expect(app).toContain(`shown(${screen}`);
+    expect(app).toContain("{unfinished && <SignOutUnfinished onRetry={unfinished} />}");
+    expect((app.match(/ending\(/g) ?? []).length).toBe(4); // sign-out, forget device (twice), clear session
   });
   it("answers a start-up session check that got no answer with Try again, never the sign-in page", () => {
     const check = main.slice(main.indexOf("session()\n      .then("), main.indexOf("}, [attempt]);"));

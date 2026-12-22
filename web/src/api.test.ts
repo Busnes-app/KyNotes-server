@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { acceptInvitation, APIRequestError, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acceptInvitation, APIRequestError, endServerSession, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
 
 const obj = `obj_${"a".repeat(26)}`;
 const serve = (headers: Record<string, string>) => vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]), { headers })));
@@ -170,5 +170,49 @@ describe("writes and creation", () => {
     const sent = capture();
     await createComment(obj, "AA==", 2, ["usr_bob"]);
     expect(sent[0].body).toEqual({ bodyCiphertext: "AA==", keyGeneration: 2, mentions: ["usr_bob"] });
+  });
+});
+
+describe("endServerSession", () => {
+  beforeEach(() => { vi.stubGlobal("document", { cookie: "csrf_token=t" }); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const reply = (status: number, code?: string) => new Response(status === 204 ? null : JSON.stringify(code ? { error: { code, message: code } } : {}), { status, headers: { "Content-Type": "application/json" } });
+  const answers = (...replies: Response[]) => {
+    const fetch = vi.fn(async (path: string) => { const next = replies.shift(); if (!next) throw new Error(`unexpected ${path}`); return next; });
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  };
+  const paths = (fetch: ReturnType<typeof answers>) => fetch.mock.calls.map((call) => call[0]);
+
+  it("is done when the server ended the session or it had already ended", async () => {
+    answers(reply(204));
+    await expect(endServerSession()).resolves.toBeUndefined();
+    answers(reply(401, "unauthenticated"));
+    await expect(endServerSession()).resolves.toBeUndefined();
+  });
+
+  it("is not done while the session still works", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("offline"); }));
+    await expect(endServerSession()).rejects.toThrow("offline");
+    answers(reply(503, "unavailable"));
+    await expect(endServerSession()).rejects.toMatchObject({ status: 503 });
+    answers(reply(500, "internal"));
+    await expect(endServerSession()).rejects.toMatchObject({ status: 500 });
+  });
+
+  it("recovers a lost CSRF cookie with one session read and one retry, never skipping the check", async () => {
+    let fetch = answers(reply(403, "csrf_failed"), reply(200), reply(204));
+    await expect(endServerSession()).resolves.toBeUndefined();
+    expect(paths(fetch)).toEqual(["/api/v1/auth/logout", "/api/v1/auth/session", "/api/v1/auth/logout"]);
+    // The session read finds it signed out: done, nothing more to send.
+    fetch = answers(reply(403, "csrf_failed"), reply(401, "unauthenticated"));
+    await expect(endServerSession()).resolves.toBeUndefined();
+    expect(paths(fetch)).toEqual(["/api/v1/auth/logout", "/api/v1/auth/session"]);
+    // Still refused after the retry: not done, and no third attempt.
+    fetch = answers(reply(403, "csrf_failed"), reply(200), reply(403, "csrf_failed"));
+    await expect(endServerSession()).rejects.toMatchObject({ code: "csrf_failed" });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    fetch = answers(reply(403, "csrf_failed"), reply(503, "unavailable"));
+    await expect(endServerSession()).rejects.toMatchObject({ status: 503 });
   });
 });
