@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,7 +115,13 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	scratch := t.TempDir()
-	stores := storage.ObjectStores(func(_ context.Context, org string) (*blobstore.Objects, error) {
+	var onStore atomic.Pointer[func(context.Context) error] // runs once, as a request opens its org's store
+	stores := storage.ObjectStores(func(ctx context.Context, org string) (*blobstore.Objects, error) {
+		if hook := onStore.Swap(nil); hook != nil {
+			if err := (*hook)(ctx); err != nil {
+				return nil, err
+			}
+		}
 		return blobstore.NewObjects(client, "kynotes", "local", org, scratch, 1000)
 	})
 	cfg := config.Defaults()
@@ -303,6 +310,103 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 			t.Fatalf("waiting saves left %d versions and %d conflicts (%v), want 1 and 1", versions, conflicts, err)
 		}
 		ok("the same save once the feed is read", save2())
+	})
+
+	// An upload is recorded, and its declared bytes charged, before its store is opened. If that
+	// fails the client gets no upload ID, so the record goes too and the same upload fits again.
+	t.Run("upload never announced", func(t *testing.T) {
+		const size = 1000
+		used, err := storage.OrgChargedBytes(u.db, u.db, storage.DefaultOrgID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		must(`UPDATE org_pool SET ceiling_bytes=$1 WHERE org_id=$2`, used+size, storage.DefaultOrgID) // room for one
+		defer must(`UPDATE org_pool SET ceiling_bytes=100000000 WHERE org_id=$1`, storage.DefaultOrgID)
+		path, body := "/api/v1/containers/"+u.container+"/uploads", fmt.Sprintf(`{"declaredBytes":%d,"kind":"attachment"}`, size)
+		uploads := func() (n int) {
+			t.Helper()
+			if err := side.QueryRow(`SELECT count(*) FROM upload_sessions WHERE declared_bytes=$1`, size).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		fitsOnce := func(what string) {
+			t.Helper()
+			if n := uploads(); n != 0 {
+				t.Errorf("%s left %d uploads, want 0", what, n)
+			}
+			ok("the same upload after "+what, post(path, body))
+			if a := post(path, body); a.code != 413 {
+				t.Errorf("a second upload after %s: %d %s, want 413", what, a.code, a.body)
+			}
+			must(`DELETE FROM upload_sessions WHERE declared_bytes=$1`, size)
+		}
+
+		// The feed turns old in the very commit that records the upload.
+		must(`CREATE FUNCTION feed_turns_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+			UPDATE server_settings SET value=CAST(floor(extract(epoch FROM clock_timestamp()))::bigint-` + fmt.Sprint(int64((storage.OrgFeedMaxAge + time.Minute).Seconds())) + ` AS TEXT) WHERE key='` + storage.OrgFeedReadKey + `';
+			RETURN NULL; END $$`)
+		must(`CREATE CONSTRAINT TRIGGER feed_turns_old AFTER INSERT ON upload_sessions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION feed_turns_old()`)
+		waits("an upload recorded as the feed turns old", post(path, body))
+		must(`DROP TRIGGER feed_turns_old ON upload_sessions`)
+		must(`DROP FUNCTION feed_turns_old()`)
+		serving()
+		fitsOnce("the feed turned old")
+
+		broken := func(context.Context) error { return errors.New("store unavailable") }
+		onStore.Store(&broken)
+		if a := post(path, body); a.code != 500 {
+			t.Errorf("an upload whose store fails: %d %s", a.code, a.body)
+		}
+		fitsOnce("a store failure")
+
+		// The record is unreadable once its lock pins a connection, here the pool's only one.
+		must(`CREATE FUNCTION no_chunks() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.chunk_bytes=0; RETURN NEW; END $$`)
+		must(`CREATE TRIGGER no_chunks BEFORE INSERT ON upload_sessions FOR EACH ROW EXECUTE FUNCTION no_chunks()`)
+		most := u.db.Stats().MaxOpenConnections
+		u.db.SetMaxOpenConns(1)
+		a := post(path, body)
+		u.db.SetMaxOpenConns(most)
+		if a.code != 500 {
+			t.Errorf("an upload with an unreadable record: %d %s", a.code, a.body)
+		}
+		must(`DROP TRIGGER no_chunks ON upload_sessions`)
+		must(`DROP FUNCTION no_chunks()`)
+		fitsOnce("an unreadable record")
+
+		// The client goes away meanwhile: the record still goes.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		recorded := make(chan int, 1)
+		gone := func(request context.Context) error {
+			var n int
+			_ = side.QueryRow(`SELECT count(*) FROM upload_sessions WHERE declared_bytes=$1`, size).Scan(&n)
+			recorded <- n
+			cancel()
+			<-request.Done()
+			return request.Err()
+		}
+		onStore.Store(&gone)
+		req, err := http.NewRequestWithContext(ctx, "POST", u.url+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		for _, c := range u.hc.Jar.Cookies(req.URL) {
+			if c.Name == "csrf_token" {
+				req.Header.Set("X-CSRF-Token", c.Value)
+			}
+		}
+		if res, err := u.hc.Do(req); err == nil {
+			res.Body.Close()
+			t.Fatalf("the abandoned upload was answered %d", res.StatusCode)
+		}
+		if n := <-recorded; n != 1 {
+			t.Fatalf("%d uploads recorded as the store opened, want 1", n)
+		}
+		for deadline := time.Now().Add(5 * time.Second); uploads() != 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		}
+		fitsOnce("the client left")
 	})
 
 	t.Run("upload", func(t *testing.T) {

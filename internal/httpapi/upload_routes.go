@@ -173,6 +173,8 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		tmp, e := blobs.NewTemp(id)
 		if e != nil {
+			releaseBlobs() // its connection may be the pool's only one
+			dropUnannouncedUpload(r, db, id)
 			writeBlobError(w, r, e)
 			return
 		}
@@ -721,6 +723,14 @@ func checkUploader(q rowQuerier, cid, userID, scheme string) error {
 func uploadLive(status, created, expires string) bool {
 	now := time.Now()
 	return status == "pending" && !now.After(parseTime(expires)) && !now.After(parseTime(created).Add(uploadMaxLifetime))
+}
+
+// dropUnannouncedUpload deletes an upload whose ID the client never got, so its declared bytes don't
+// hold quota that a retry needs. It outlives the request; if it fails, the upload expires as usual.
+func dropUnannouncedUpload(r *http.Request, db *sql.DB, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	_, _ = db.ExecContext(storage.OrgWrite(ctx, credentialOrg(r)), `DELETE FROM upload_sessions WHERE id=? AND status='pending'`, id)
 }
 
 // quotaExceeded reports whether n more bytes in cid would exceed its owner's quota or, in a team,
