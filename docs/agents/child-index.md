@@ -358,7 +358,8 @@
   atomic statement without the org's key (it only lowers, only for the answered `seq`; never lock an
   `org_pool` row in a save, or it would wait), and the rest is kept in `Reporter.owed` (`revocation_busy`)
   and installed first each round (`TestAReducedGrantStopsGrowthBeforeTheNextRound`,
-  `TestLowerCapOnlyLowersTheAnsweredReport`). `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
+  `TestLowerCapOnlyLowersTheAnsweredReport`). It is owed before the cap is lowered, so an error there costs
+  a round, not a minute, and no other org's report (`TestACapThatFailsToLowerIsTriedAgainNextRound`). `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
   whose `seq` differs has an unanswered report, takes none of `nextReportAfter`'s shortcuts and, when
   attempted before this process started (`Reporter.since`), is due at once. Verify
   `TestReport*Busy*`, `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`,

@@ -89,7 +89,7 @@ func (r *Reporter) clock() time.Time {
 	return time.Now()
 }
 
-func (r *Reporter) Report(ctx context.Context) error {
+func (r *Reporter) Report(ctx context.Context) (err error) {
 	tenancy, err := storage.TenancyOfContext(ctx, r.DB)
 	if err != nil || !tenancy.Multi() {
 		return err
@@ -97,9 +97,9 @@ func (r *Reporter) Report(ctx context.Context) error {
 	if r.since.IsZero() {
 		r.since = r.clock()
 	}
-	if err := r.payOwed(ctx); err != nil {
-		return err
-	}
+	// An owed answer that fails is tried again next round and stops no other org's report.
+	owedErr := r.payOwed(ctx)
+	defer func() { err = errors.Join(owedErr, err) }()
 	// Keep stopped orgs with an old grant so their next report releases it.
 	query := `SELECT o.id FROM orgs o LEFT JOIN org_pool p ON p.org_id=o.id WHERE ` + storage.InServedCell("o") + ` AND o.id<>? AND ((o.status='active' AND o.enabled=1) OR p.org_id IS NOT NULL)`
 	args := []any{tenancy.StaffOrg}
@@ -603,11 +603,12 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport, round *bus
 	if err != nil {
 		return err
 	}
+	// Owed before anything else can fail, so the next round tries again whatever ends this one.
+	var failed error
 	for _, org := range busy {
 		if takesAway(byOrg[org], answers[org]) {
-			if err := r.lowerCap(ctx, byOrg[org], answers[org]); err != nil {
-				return err
-			}
+			r.owe(byOrg[org], answers[org], sent)
+			failed = errors.Join(failed, r.lowerCap(ctx, byOrg[org], answers[org]))
 		}
 	}
 	for _, org := range r.earliestExpiry(ctx, busy) {
@@ -615,23 +616,23 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport, round *bus
 		if wait > 0 {
 			var still []string
 			if still, err = r.install(ctx, []string{org}, byOrg, answers, sent, wait); err != nil {
-				return err
+				return errors.Join(failed, err)
 			}
 			if len(still) == 0 {
+				delete(r.owed, org)
 				continue
 			}
 		}
 		// An answer that gives headroom can wait for the next report: the prepared cap covers it.
-		// One that takes headroom away has lowered the cap already; the rest of it is kept and
+		// One that takes headroom away has lowered the cap already; the rest of it is owed and
 		// installed at the start of every round.
 		if takesAway(byOrg[org], answers[org]) {
-			r.owe(byOrg[org], answers[org], sent)
 			r.leaveOut(org, "revocation_busy")
 			continue
 		}
 		r.leaveOut(org, "grant_busy")
 	}
-	return nil
+	return failed
 }
 
 // takesAway reports an answer that leaves the org less than the cap prepare stored: no grant
@@ -669,24 +670,25 @@ func (r *Reporter) owe(report storageReport, result storageResult, sent time.Tim
 
 // payOwed installs the answers owed from earlier rounds, each in its own transaction and without
 // waiting for a busy key. One whose org reported again since is stale there, and the seq predicate
-// leaves it out; either way it is no longer owed. One still busy stays owed for the next round.
+// leaves it out; either way it is no longer owed. One still busy, or that failed, stays owed for the
+// next round and keeps no other from its turn.
 func (r *Reporter) payOwed(ctx context.Context) error {
+	var failed error
 	for _, org := range slices.Sorted(maps.Keys(r.owed)) {
 		owed := r.owed[org]
 		busy, err := r.install(ctx, []string{org}, map[string]storageReport{org: owed.report}, map[string]storageResult{org: owed.result}, owed.sent, 0)
 		if err != nil {
-			return err
+			failed = errors.Join(failed, err)
+			continue
 		}
 		if len(busy) > 0 {
-			if err := r.lowerCap(ctx, owed.report, owed.result); err != nil {
-				return err
-			}
+			failed = errors.Join(failed, r.lowerCap(ctx, owed.report, owed.result))
 			r.leaveOut(org, "revocation_busy")
 			continue
 		}
 		delete(r.owed, org)
 	}
-	return nil
+	return failed
 }
 
 // txLimit is the whole life of one writer transaction: a single org's wait, or batchTxLimit.

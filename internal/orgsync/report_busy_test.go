@@ -474,6 +474,83 @@ func TestAReducedGrantStopsGrowthBeforeTheNextRound(t *testing.T) {
 	}
 }
 
+// A cap that cannot be lowered for another reason than a busy row is an error, but the answer is
+// kept: the next round tries again instead of a new report a minute later. Neither round lets the
+// one org's error keep another from its cap or its report.
+func TestACapThatFailsToLowerIsTriedAgainNextRound(t *testing.T) {
+	r, _, pool, now := busyStore(t, "org_b", "org_c")
+	ctx := context.Background()
+	*now = time.Now() // the quota check reads the real clock
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Only lowerCap updates a row and leaves both numbers alone.
+	for _, q := range []string{
+		`CREATE FUNCTION fail_lower_cap() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$`,
+		`CREATE TRIGGER fail_lower_cap BEFORE UPDATE ON org_pool FOR EACH ROW WHEN (NEW.org_id='org_b' AND NEW.seq=OLD.seq AND NEW.answered_seq=OLD.answered_seq) EXECUTE FUNCTION fail_lower_cap()`,
+	} {
+		if _, err := r.DB.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	*now = now.Add(451 * time.Second)
+	var release func()
+	pool.answer = func(rep map[string]any) map[string]any {
+		if rep["org_id"] != "org_b" && rep["org_id"] != "org_c" {
+			return okAnswer(rep)
+		}
+		if release == nil {
+			release = holdOrgs(t, r.DB, "org_b", "org_c")
+		}
+		return map[string]any{"org_id": rep["org_id"], "result": "unknown_org"}
+	}
+	round := func(when string, failed bool, owed int, caps map[string]int64) {
+		t.Helper()
+		if err := r.Report(ctx); (err != nil) != failed || (failed && !strings.Contains(err.Error(), "injected failure")) {
+			t.Errorf("%s: %v, want the injected failure %v", when, err, failed)
+		}
+		if len(r.owed) != owed {
+			t.Errorf("%s: %d answers owed, want %d", when, len(r.owed), owed)
+		}
+		for org, want := range caps {
+			if _, got, _ := storedGrant(t, r, org); got != want {
+				t.Errorf("%s: %s may hold %d, want %d", when, org, got, want)
+			}
+		}
+	}
+	round("the answers arrive", true, 2, map[string]int64{"org_b": 5000, "org_c": 0})
+	// Atomic: the save holds the gate that an install-wide write waits for.
+	if _, err := r.DB.ExecContext(storage.AtomicWrite(ctx), `INSERT INTO orgs(id,status,home_region) VALUES('org_d','active','eu')`); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(time.Second)
+	round("a second later", true, 2, map[string]int64{"org_b": 5000, "org_d": 5000})
+	if _, err := r.DB.ExecContext(storage.AtomicWrite(ctx), `DROP TRIGGER fail_lower_cap ON org_pool`); err != nil {
+		t.Fatal(err)
+	}
+	requests := len(reported(pool))
+	*now = now.Add(time.Second)
+	round("without the failure", false, 2, map[string]int64{"org_b": 0, "org_c": 0})
+	release()
+	*now = now.Add(time.Second)
+	round("once the key is free", false, 0, map[string]int64{"org_b": 0, "org_c": 0})
+	if len(reported(pool)) != requests {
+		t.Error("the kept answers needed another report")
+	}
+	refuses := func(want bool) {
+		t.Helper()
+		if got, err := storage.PoolRefuses(r.DB, r.DB, "org_b", "", 5000); err != nil || got != want {
+			t.Errorf("5000 bytes refused %v (%v), want %v", got, err, want)
+		}
+	}
+	refuses(true)
+	// A later answer gives the headroom back.
+	pool.answer = okAnswer
+	*now = now.Add(time.Minute)
+	round("a later grant", false, 0, map[string]int64{"org_b": 5000, "org_c": 5000})
+	refuses(false)
+}
+
 // A lower cap belongs to one report: once a later one is prepared, or when the cap is lower already,
 // it changes nothing. A row held outside the protocol is not waited for.
 func TestLowerCapOnlyLowersTheAnsweredReport(t *testing.T) {
