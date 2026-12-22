@@ -430,6 +430,9 @@
   browser, and pending chunked uploads are persisted in the IndexedDB vault for
   reload recovery, with visible progress, retry, and cancel controls. Inline
   images use encrypted attachment payloads and attachment-backed image blocks.
+  BlockNote resolves each `attachment://` URL once, so `resolveFileUrl` waits for the open
+  page's attachment list (`pageAttachments`, reset on page open, settled when the list loads or
+  the page closes) and sees inline uploads at once. Verify `web/e2e/inline-image.e2e.ts`.
   The document loader converts the prior encrypted Tiptap JSON envelope to
   BlockNote blocks on read so existing formatting survives editor remounts.
   The workspace surface
