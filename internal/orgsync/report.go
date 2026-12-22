@@ -49,8 +49,8 @@ type Reporter struct {
 	// since is when this process first reported. An unanswered report (poolState.unanswered) from
 	// before it does not wait out its retry minute: its answer may have died with its process.
 	since time.Time
-	// owed holds answers that take headroom away but found their org's key busy (send); each
-	// round installs them first, until they are in.
+	// owed holds answers that take headroom away but found their org's key busy (send): the lower
+	// cap counts already (lowerCap), and each round installs the rest first, until it is in.
 	owed map[string]owedAnswer
 }
 
@@ -603,6 +603,13 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport, round *bus
 	if err != nil {
 		return err
 	}
+	for _, org := range busy {
+		if takesAway(byOrg[org], answers[org]) {
+			if err := r.lowerCap(ctx, byOrg[org], answers[org]); err != nil {
+				return err
+			}
+		}
+	}
 	for _, org := range r.earliestExpiry(ctx, busy) {
 		wait := round.wait()
 		if wait > 0 {
@@ -615,7 +622,8 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport, round *bus
 			}
 		}
 		// An answer that gives headroom can wait for the next report: the prepared cap covers it.
-		// One that takes headroom away is kept and installed at the start of every round.
+		// One that takes headroom away has lowered the cap already; the rest of it is kept and
+		// installed at the start of every round.
 		if takesAway(byOrg[org], answers[org]) {
 			r.owe(byOrg[org], answers[org], sent)
 			r.leaveOut(org, "revocation_busy")
@@ -630,6 +638,26 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport, round *bus
 // (unknown_org), a resync (stale, installed as no grant), or a lower ceiling.
 func takesAway(report storageReport, result storageResult) bool {
 	return result.Result != "ok" || *result.CeilingBytes < report.ceiling
+}
+
+// lowerCap makes an answer that takes headroom away count at once, although a save holds its org's
+// writer key: it lowers the stored cap to what the answer leaves, in one atomic statement without
+// that key. The quota check reads the cap in each growth transaction, so growth stops with the next
+// check, and a restart keeps it. It is safe without the key: it only ever lowers, only while the
+// answered report is the latest, and saves never lock org_pool rows. A row held outside the
+// protocol is not waited for past busyWait; payOwed tries again.
+func (r *Reporter) lowerCap(ctx context.Context, report storageReport, result storageResult) error {
+	var ceiling int64
+	if result.Result == "ok" {
+		ceiling = *result.CeilingBytes
+	}
+	ctx, cancel := context.WithTimeout(storage.AtomicWrite(ctx), busyWait)
+	defer cancel()
+	_, err := r.DB.ExecContext(ctx, `UPDATE org_pool SET ceiling_bytes=? WHERE org_id=? AND seq=? AND ceiling_bytes>?`, ceiling, report.OrgID, report.Seq, ceiling)
+	if storage.WriteBusy(err) {
+		return nil
+	}
+	return err
 }
 
 func (r *Reporter) owe(report storageReport, result storageResult, sent time.Time) {
@@ -650,6 +678,9 @@ func (r *Reporter) payOwed(ctx context.Context) error {
 			return err
 		}
 		if len(busy) > 0 {
+			if err := r.lowerCap(ctx, owed.report, owed.result); err != nil {
+				return err
+			}
 			r.leaveOut(org, "revocation_busy")
 			continue
 		}

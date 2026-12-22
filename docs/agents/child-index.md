@@ -354,8 +354,11 @@
   deadline over locks, statements and commit (`batchTxLimit` 1 s, or the org's wait); with a deadline,
   `lock_timeout` and `statement_timeout` follow what is left of it, and on PostgreSQL 17+ the server ends
   the whole transaction, COMMIT included, 500 ms past it (`transaction_timeout`). An answer that takes
-  headroom away (`takesAway`) is never dropped: kept in `Reporter.owed` (`revocation_busy`) and installed
-  first each round. `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
+  headroom away (`takesAway`) is never dropped: `lowerCap` lowers `org_pool.ceiling_bytes` at once in one
+  atomic statement without the org's key (it only lowers, only for the answered `seq`; never lock an
+  `org_pool` row in a save, or it would wait), and the rest is kept in `Reporter.owed` (`revocation_busy`)
+  and installed first each round (`TestAReducedGrantStopsGrowthBeforeTheNextRound`,
+  `TestLowerCapOnlyLowersTheAnsweredReport`). `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
   whose `seq` differs has an unanswered report, takes none of `nextReportAfter`'s shortcuts and, when
   attempted before this process started (`Reporter.since`), is due at once. Verify
   `TestReport*Busy*`, `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`,
