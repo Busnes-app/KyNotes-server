@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { ADMIN, adminConsole, answerStepUp, ensureSetup, OWNER, openNotebooks, openSettings, person, signIn, withDialog } from "./people";
 
 // One edit is waiting; the exact wording per count is pinned in src/signOut.test.ts.
@@ -130,63 +130,75 @@ test("sign-out after a network error finishes on a confirmed 401, and an old fla
   }
 });
 
-// During a rolling update an older server answers without a mark. A sign-out that then fails keeps the
-// notes closed across reloads, also once a newer server names the same session. Another session is a
-// later sign-in: it opens, mark or none.
-test("a sign-out whose session had no mark keeps the notes closed until it ends or someone signs in", async ({ browser }) => {
+// During a rolling update an older server answers without a mark (until newer()).
+const olderServer = async (context: BrowserContext) => {
+  const paths = ["**/api/v1/auth/session", "**/api/v1/auth/login"];
+  for (const path of paths)
+    await context.route(path, async (route) => {
+      const response = await route.fetch();
+      if (!response.ok()) return route.fulfill({ response });
+      const { sessionMark: _, ...answer } = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({ response, json: answer });
+    });
+  return async () => { for (const path of paths) await context.unroute(path); };
+};
+// A sign-in made elsewhere in this browser, that no page heard of: another context's session, moved here.
+const signInElsewhere = async (browser: Browser, page: Page, who: "owner" | "admin") => {
+  const elsewhere = await person(browser);
+  await (who === "admin" ? adminConsole(elsewhere.page) : signIn(elsewhere.page, OWNER.username, OWNER.password));
+  await page.context().addCookies((await elsewhere.page.context().cookies()).filter((c) => c.name === "kynotes_session" || c.name === "csrf_token"));
+  await elsewhere.page.context().close();
+};
+
+// A sign-out whose page had no mark and that failed keeps the notes closed across reloads, whatever
+// session answers: it can't tell which one it was for, so it ends none by itself, not even one made in
+// the same second. Try again signs out the session the browser holds; a sign-in opens the notes.
+test("a sign-out whose session had no mark keeps the notes closed until Try again or a sign-in", async ({ browser }) => {
   const owner = await person(browser);
   const page = owner.page;
   const context = page.context();
   const closed = async () => {
     await expect(page.getByText("Not signed out yet.")).toBeVisible();
     await expect(page.locator("#notebook-navigation")).toHaveCount(0);
+    expect((await flagOf(page))?.name).toBe(FLAG + "none");
   };
   const opened = async () => {
     await expect(page.locator("#notebook-navigation")).toBeAttached();
     expect(await flagOf(page)).toBeUndefined();
   };
-  const older = async () => {
-    for (const path of ["**/api/v1/auth/session", "**/api/v1/auth/login"])
-      await context.route(path, async (route) => {
-        const response = await route.fetch();
-        if (!response.ok()) return route.fulfill({ response });
-        const { sessionMark: _, ...answer } = (await response.json()) as Record<string, unknown>;
-        await route.fulfill({ response, json: answer });
-      });
-  };
-  const newer = async () => {
-    for (const path of ["**/api/v1/auth/session", "**/api/v1/auth/login"]) await context.unroute(path);
-  };
-  const down = () => context.route("**/api/v1/auth/logout", (route) => route.fulfill({ status: 503, headers: { "Retry-After": "5" }, json: { error: "unavailable", code: "unavailable" } }));
-  // A sign-in made elsewhere in this browser: another context's session, moved here.
-  const signInElsewhere = async () => {
-    const elsewhere = await person(browser);
-    await signIn(elsewhere.page, OWNER.username, OWNER.password);
-    await context.addCookies((await elsewhere.page.context().cookies()).filter((c) => c.name === "kynotes_session" || c.name === "csrf_token"));
-    await elsewhere.page.context().close();
-  };
+  let logouts = 0;
+  page.on("request", (request) => { if (request.url().endsWith("/api/v1/auth/logout")) logouts++; });
   try {
     await ensureSetup(browser);
-    await older();
+    let newer = await olderServer(context);
     await signIn(page, OWNER.username, OWNER.password);
     expect(await sessionOf(page)).toEqual({ status: 200, mark: "" });
-    await down();
+    await context.route("**/api/v1/auth/logout", (route) => route.fulfill({ status: 503, headers: { "Retry-After": "5" }, json: { error: "unavailable", code: "unavailable" } }));
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
     await closed();
     await page.reload();
     await closed();
-    expect((await flagOf(page))?.name).toBe(FLAG + "none");
     await page.getByRole("button", { name: "Try again" }).click();
     await closed();
+    await context.unroute("**/api/v1/auth/logout");
 
-    // A newer server now names the same session: still closed, and waiting under that mark.
+    // A later session, with the same expiry to the second: closed, but never ended by the old sign-out.
+    const { hardExpiresAt } = await page.evaluate(async () => (await (await fetch("/api/v1/auth/session")).json()) as { hardExpiresAt: string });
     await newer();
-    const { status, mark } = await sessionOf(page);
-    expect(status).toBe(200);
+    await signInElsewhere(browser, page, "owner");
+    const later = await sessionOf(page);
+    await context.route("**/api/v1/auth/session", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: response.ok() ? { ...((await response.json()) as object), hardExpiresAt } : undefined });
+    });
+    logouts = 0;
     await page.reload();
     await closed();
-    await expect.poll(async () => (await flagOf(page))?.name).toBe(FLAG + mark);
-    await context.unroute("**/api/v1/auth/logout");
+    expect(await sessionOf(page)).toEqual(later);
+    expect(logouts).toBe(0);
+    await context.unroute("**/api/v1/auth/session");
+
+    // The person's own click ends it, and a new sign-in opens the notes.
     await page.getByRole("button", { name: "Try again" }).click();
     await expect(page.getByLabel("Username")).toBeVisible();
     expect((await sessionOf(page)).status).toBe(401);
@@ -194,23 +206,20 @@ test("a sign-out whose session had no mark keeps the notes closed until it ends 
     await signIn(page, OWNER.username, OWNER.password);
     await opened();
 
-    // A later sign-in is never closed or ended by an older sign-out that had no mark.
-    for (const server of [newer, older]) {
-      await older();
-      await page.reload();
-      await opened();
-      await down();
-      await page.getByRole("button", { name: "Sign out", exact: true }).click();
-      await closed();
-      await newer();
-      await signInElsewhere();
-      if (server === older) await older();
-      await page.reload();
-      await opened();
-      expect((await sessionOf(page)).status).toBe(200);
-      await context.unroute("**/api/v1/auth/logout");
-      if (server === older) await newer();
-    }
+    // A sign-in in another tab drops the flag too: this tab's notes open again.
+    newer = await olderServer(context);
+    await page.reload();
+    await opened();
+    await context.route("**/api/v1/auth/logout", (route) => route.abort());
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await closed();
+    await newer();
+    await context.unroute("**/api/v1/auth/logout");
+    await context.clearCookies({ name: "kynotes_session" });
+    const other = await context.newPage();
+    await signIn(other, OWNER.username, OWNER.password);
+    await opened();
+    await other.close();
     expect(owner.unexpected).toEqual([]);
   } finally {
     await context.close();
@@ -522,34 +531,52 @@ test("a sign-in in another tab before the fresh page loads keeps its key", async
 });
 
 // A page whose start-up check reached an older server (no mark, as during a rolling update) reads its
-// session again when it comes back into view (and each minute), takes the mark, and its writes name it.
-test("a page that opened without a mark takes one from its next session read", async ({ browser }) => {
+// session before each write and when it comes back into view. Once another account signed in, or the
+// session has a mark, it writes nothing more and reloads as the session it finds.
+test("a page that opened without a mark reloads before it writes under another sign-in", async ({ browser }) => {
   const owner = await person(browser);
   const page = owner.page;
   const context = page.context();
+  // No other tab can tell this page of a sign-in.
+  await context.addInitScript(() => { Reflect.deleteProperty(window, "BroadcastChannel"); });
+  const writes: Array<string | undefined> = [];
+  page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/api/v1/containers")) writes.push(request.headers()["x-kynotes-session"]); });
+  const newNotebook = (name: string) => withDialog(owner, { type: "prompt", text: "Notebook name", answer: name }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
+  // Tells a page that reloaded from one that did not.
+  const stay = () => page.evaluate(() => { (window as unknown as { stayed?: boolean }).stayed = true; });
+  const reloaded = () => expect.poll(() => page.evaluate(() => (window as unknown as { stayed?: boolean }).stayed ?? false).catch(() => true)).toBe(false);
   try {
     await ensureSetup(browser);
+    for (const notice of ["write", "view"]) {
+      const newer = await olderServer(context);
+      await signIn(page, OWNER.username, OWNER.password);
+      await openNotebooks(page);
+      await stay();
+      await signInElsewhere(browser, page, "admin");
+      if (notice === "write") await newNotebook("Under the wrong account");
+      else await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await reloaded();
+      await expect(page.getByRole("navigation", { name: "Administration sections" })).toBeVisible();
+      expect(writes).toEqual([]);
+      await newer();
+      await context.clearCookies();
+      await page.goto("/");
+    }
+
+    // The same session, named by a newer server now: the page reloads and its writes carry the mark.
+    const newer = await olderServer(context);
     await signIn(page, OWNER.username, OWNER.password);
+    await openNotebooks(page);
+    await stay();
+    await newer();
     const { mark } = await sessionOf(page);
-    let first = true;
-    await page.route("**/api/v1/auth/session", async (route) => {
-      if (!first) return route.fallback();
-      first = false;
-      const response = await route.fetch();
-      const { sessionMark: _, ...older } = (await response.json()) as Record<string, unknown>;
-      await route.fulfill({ response, json: older });
-    });
-    await page.reload();
+    await newNotebook("Before the reload");
+    await reloaded();
+    expect(writes).toEqual([]);
     await answerStepUp(page, OWNER.password);
     await openNotebooks(page);
-    expect(first).toBe(false);
-    // Back into view: the page reads its session again and takes the mark.
-    const reread = page.waitForResponse((response) => response.url().endsWith("/api/v1/auth/session") && response.ok());
-    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-    await reread;
-    const write = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/v1/containers"));
-    await withDialog(owner, { type: "prompt", text: "Notebook name", answer: "Marked later" }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
-    expect((await write).headers()["x-kynotes-session"]).toBe(mark);
+    await newNotebook("Marked later");
+    await expect.poll(() => writes).toEqual([mark]);
     expect(owner.unexpected).toEqual([]);
   } finally {
     await context.close();

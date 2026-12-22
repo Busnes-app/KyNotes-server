@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, login, openSession, pageSessionHardExpiry, pageSessionMark, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
+import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, pageSessionMark, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
 
 const obj = `obj_${"a".repeat(26)}`;
 const serve = (headers: Record<string, string>) => vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]), { headers })));
@@ -282,29 +282,50 @@ describe("the session a page belongs to", () => {
     serveAll(() => json(200, { user: { id: "usr_b" } }));
     await openSession();
     await createContainer();
-    expect(sent[1]).toMatchObject({ method: "POST", mark: null });
+    expect(sent.at(-1)).toMatchObject({ method: "POST", mark: null });
   });
 
-  it("gives a page that opened without a mark the first one a read of its own account's session names", async () => {
-    // The start-up check reached an older server during a rolling update: no mark, no header.
-    serveAll(() => json(200, { user: { id: "usr_a" } }));
-    await openSession();
-    expect(pageSessionMark()).toBe("");
-    // Another account's session (another tab signed in) never gives this page a mark.
-    serveAll(() => json(200, { user: { id: "usr_b" }, sessionMark: markB }));
-    await session();
-    expect(pageSessionMark()).toBe("");
-    // The next read of this account's session does, and every write names it from then on.
-    serveAll((path) => path === "/api/v1/auth/session" ? json(200, { user: { id: "usr_a" }, sessionMark: markA, hardExpiresAt: "2026-12-23T00:00:00Z" }) : json(200, {}));
-    await session();
-    expect(pageSessionMark()).toBe(markA);
-    expect(pageSessionHardExpiry()).toBe("2026-12-23T00:00:00Z");
+  it("reads the session before every write of a page without a mark, and reloads instead of writing under another sign-in", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { reload });
+    const sessionIs = (answer: object, status = 200) => serveAll((path) => path === "/api/v1/auth/session" ? json(status, answer) : json(200, {}));
+    const opened = async () => { sessionIs({ user: { id: "usr_a" } }); await openSession(); sent.length = 0; }; // an older server
+    const refused = { status: 409, code: "session_changed" };
+    const body = { publicKey: "pk", wrapAlg: "a", wrappedPrivateKey: "w" };
+    await opened();
+    await createContainer(); // still this account, still no mark: written, checked as before
+    expect(sent.map((r) => [r.path, r.mark])).toEqual([["/api/v1/auth/session", null], ["/api/v1/containers", null]]);
+    // Another account signed in, or the session has a mark now: no write goes out, and the page reloads once.
+    for (const [n, answer] of [{ user: { id: "usr_b" } }, { user: { id: "usr_b" }, sessionMark: markB }, { user: { id: "usr_a" }, sessionMark: markA }].entries())
+      for (const write of [() => createContainer(), () => putKeyringIdentity(body)]) {
+        await opened();
+        reload.mockClear();
+        sessionIs(answer);
+        await expect(write(), `answer ${n}`).rejects.toMatchObject(refused);
+        await expect(write()).rejects.toMatchObject(refused); // while the page is going
+        expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session"]);
+        expect(reload).toHaveBeenCalledTimes(1);
+        expect(pageSessionMark()).toBe("");
+      }
+    // An answer that can't tell writes nothing and leaves the page.
+    reload.mockClear();
+    for (const [answer, status, error] of [[{}, 200, refused], [{ error: { code: "unavailable" } }, 503, { status: 503 }]] as const) {
+      await opened();
+      sessionIs(answer, status);
+      await expect(createContainer()).rejects.toMatchObject(error);
+      expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session"]);
+    }
+    // A page that is signing out is not checked: its clean-up and its sign-out go straight out.
+    await opened();
+    leavePageSession();
+    sessionIs({ user: { id: "usr_a" }, sessionMark: markA });
     await createContainer();
-    expect(sent[1]).toMatchObject({ method: "POST", mark: markA });
-    // Once it has one, a later read never moves it.
-    serveAll(() => json(200, { user: { id: "usr_a" }, sessionMark: markB }));
-    await session();
-    expect(pageSessionMark()).toBe(markA);
+    expect(sent.map((r) => r.path)).toEqual(["/api/v1/containers"]);
+    // Nor is a sign-in, which opens another session on purpose.
+    await opened();
+    await login("b", "secret");
+    expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/login"]);
+    expect(reload).not.toHaveBeenCalled();
   });
 
   it("keeps an edit whose write the server refused as another sign-in's", async () => {
