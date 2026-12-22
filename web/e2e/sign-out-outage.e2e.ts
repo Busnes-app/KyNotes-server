@@ -462,6 +462,57 @@ test("a stalled key wipe holds a sign-out only briefly and the fresh page wipes 
   }
 });
 
+// A page without a mark is still signing out when someone else's session, or a later one of the same
+// account, takes this browser's cookie. The sign-out ends neither: another account's opens, the same
+// account's stays until Try again.
+test("a sign-out without a mark never ends a sign-in made before it was sent", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  await context.addInitScript(() => { Reflect.deleteProperty(window, "BroadcastChannel"); });
+  let logouts = 0;
+  page.on("request", (request) => { if (request.url().endsWith("/api/v1/auth/logout")) logouts++; });
+  try {
+    await ensureSetup(browser);
+    await stallKekWipe(page);
+    for (const who of ["admin", "owner"] as const) {
+      const elsewhere = await person(browser);
+      await (who === "admin" ? adminConsole(elsewhere.page) : signIn(elsewhere.page, OWNER.username, OWNER.password));
+      const later = (await elsewhere.page.context().cookies()).filter((c) => c.name === "kynotes_session" || c.name === "csrf_token");
+      await elsewhere.page.context().close();
+      const newer = await olderServer(context);
+      await signIn(page, OWNER.username, OWNER.password);
+      await page.evaluate(() => sessionStorage.setItem("stall-kek-wipe", "1")); // holds the sign-out for KEY_WIPE_MS
+      logouts = 0;
+      await page.getByRole("button", { name: "Sign out", exact: true }).click();
+      await newer();
+      await context.addCookies(later);
+      expect(logouts).toBe(0);
+      const { mark } = await sessionOf(page);
+      if (who === "admin") {
+        await expect(ADMIN_NAV(page)).toBeVisible();
+        expect(await sessionOf(page)).toEqual({ status: 200, mark });
+        expect(await flagOf(page)).toBeUndefined();
+        expect(logouts).toBe(0);
+        await context.clearCookies();
+        await page.evaluate(() => sessionStorage.clear());
+        await page.goto("/");
+        continue;
+      }
+      await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+      expect(await sessionOf(page)).toEqual({ status: 200, mark });
+      expect(logouts).toBe(0);
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(page.getByLabel("Username")).toBeVisible();
+      expect((await sessionOf(page)).status).toBe(401);
+      expect(logouts).toBe(1);
+    }
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
 // Anyone can send a link to the signed-out page. A signed-in person who opens it keeps the cached key
 // and the session: the address wipes nothing and says nothing; only a 401 does.
 test("a signed-in page opened at a signed-out address keeps its key and its session", async ({ browser }) => {

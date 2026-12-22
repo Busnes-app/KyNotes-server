@@ -37,29 +37,32 @@ export const HEADER_SESSION_MARK = "X-Kynotes-Session";
  * changes it. "" (no header) before any, and when an older server answered during a rolling update:
  * such a page remembers its user instead (checkPageSession).
  */
-let pageSession = { mark: "", hardExpiresAt: "", user: "", replaced: false };
+let pageSession = { mark: "", hardExpiresAt: "", user: "", leaving: false, replaced: false };
 export const pageSessionMark = () => pageSession.mark;
 export const pageSessionHardExpiry = () => pageSession.hardExpiresAt;
 function belongsTo<T extends { sessionMark?: unknown; hardExpiresAt?: unknown; user?: { id?: unknown } }>(res: T): T {
   const text = (value: unknown) => (typeof value === "string" ? value : "");
-  pageSession = { mark: text(res.sessionMark), hardExpiresAt: text(res.hardExpiresAt), user: text(res.user?.id), replaced: false };
+  pageSession = { mark: text(res.sessionMark), hardExpiresAt: text(res.hardExpiresAt), user: text(res.user?.id), leaving: false, replaced: false };
   return res;
 }
 /** The page is signing out: its last requests are for the session it ends, and never reload it. */
-export const leavePageSession = () => { pageSession.user = ""; };
+export const leavePageSession = () => { pageSession.leaving = true; };
 const otherSignIn = () => new APIRequestError("this page belongs to another sign-in", { error: { code: "session_changed" } }, 409);
 /**
  * A page without a mark reads its session before every write, since the server can't refuse one that
  * names no session: once another account signed in, or the session has a mark, nothing more is
  * written and the page reloads as the session it finds. An answer without a user can't tell: refused too.
+ * So is a write whose page began to sign out, or signed in anew, while its check was out.
  */
 export async function checkPageSession(): Promise<void> {
   const page = pageSession;
   if (page.mark || !page.user) return;
   if (!page.replaced) {
+    const leaving = page.leaving;
     const now = await session();
-    if (page !== pageSession || !page.user || (now.user?.id === page.user && !now.sessionMark)) return;
-    if (now.user && !page.replaced) {
+    if (page !== pageSession || page.leaving !== leaving) throw otherSignIn();
+    if (now.user?.id === page.user && !now.sessionMark) return;
+    if (now.user && !page.replaced && !leaving) {
       page.replaced = true;
       location.reload();
     }
@@ -182,8 +185,25 @@ const answered = (error: unknown, status: number, code?: string) => error instan
  * session_changed and ended nothing, or a 401's session read found that sign-in). Anything else rejects, because the session may still work:
  * a 503, a network error, and a 401 the session read does not confirm. Sign-out keeps its CSRF
  * check; a page that lost its csrf_token cookie reads the session once, which re-issues it, and tries again.
+ *
+ * A page without a mark can't have the server refuse, so it reads the session first: another
+ * account's is "changed"; its own account's that has a mark, or another expiry, may be a later
+ * sign-in, so it rejects and nothing is ended. again: the person's own Try again, which ends that one.
  */
-export async function endServerSession(mark: string): Promise<"done" | "changed"> {
+export async function endServerSession(mark: string, again = false): Promise<"done" | "changed"> {
+  if (!mark) {
+    const page = pageSession;
+    let now: Session;
+    try {
+      now = await session();
+    } catch (error) {
+      if (answered(error, 401)) return "done";
+      throw error;
+    }
+    if (page.user && now.user && now.user.id !== page.user) return "changed";
+    if (!now.user || (!again && (now.sessionMark || (now.hardExpiresAt ?? "") !== page.hardExpiresAt))) throw new Error("can't tell which session the sign-out was for");
+    mark = now.sessionMark ?? "";
+  }
   const end = async (): Promise<"done" | "changed"> => {
     try {
       await logout(mark);
