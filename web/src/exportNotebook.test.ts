@@ -141,16 +141,30 @@ describe("notebook export of a malformed page", () => {
 describe("notebook export of a legacy Markdown page", () => {
   // Escapes like BlockNote 0.58's serializer does for paragraph text.
   const escaping = (blocks: PartialBlock[]) => blocks.map((block) => JSON.stringify(block.content ?? "")).join("\n").replace(/[\\`*_#[\]()-]/g, "\\$&").replace(/\\n/g, "<br>");
-  const LEGACY = ["# Legacy heading", "", "Some *italic*, **bold** and snake_case_words with [a link](https://example.com/a_b).", "", "- First item", "- Second item", "", "```js", "const x = 1;", "```", ""].join("\r\n");
+  // Leading spaces and trailing blank lines are part of the text and survive.
+  const LEGACY = ["   indented first line", "# Legacy heading", "", "Some *italic*, **bold** and snake_case_words with [a link](https://example.com/a_b).", "", "- First item", "- Second item", "", "a < b, <3 and x<5 stay as written.", "", "```js", "const x = 1;", "```", "", "  ", ""].join("\r\n");
+  const exported = async (body: string) => {
+    const base = input({ toMarkdown: escaping });
+    const legacy = page("6", "Legacy", body, { section: SEC_A, order: "a2" });
+    const result = await buildNotebookExport({ ...base, notes: [...base.notes, legacy] });
+    expect(result.entries.some((entry) => entry.path.endsWith("003 Legacy.json"))).toBe(false);
+    return decode(result.entries.find((entry) => entry.path.endsWith("003 Legacy.md"))!.data);
+  };
 
   it("exports a legacy plain-text body as written, with LF line ends", async () => {
-    const base = input({ toMarkdown: escaping });
-    const legacy = page("6", "Legacy", LEGACY, { section: SEC_A, order: "a2" });
-    const result = await buildNotebookExport({ ...base, notes: [...base.notes, legacy] });
-    const markdown = decode(result.entries.find((entry) => entry.path.endsWith("003 Legacy.md"))!.data);
-    expect(markdown).toBe(`# Legacy\n\n${LEGACY.replace(/\r\n/g, "\n").trim()}\n`);
+    const markdown = await exported(LEGACY);
+    expect(markdown).toBe(`# Legacy\n\n${LEGACY.replace(/\r\n/g, "\n")}\n`);
+    expect(markdown).toContain("\n\n   indented first line\n");
+    expect(markdown.endsWith("```\n\n  \n\n")).toBe(true);
     expect(markdown).not.toMatch(/\\|<br>|\r/);
-    expect(result.entries.some((entry) => entry.path.endsWith("003 Legacy.json"))).toBe(false);
+  });
+
+  it("keeps HTML in a legacy body visible as text, as the serializer always did", async () => {
+    const markdown = await exported(["Before", "<script>alert(1)</script>", "", "[click me](javascript:alert(1))", "", "<img src=x onerror=alert(2)>", "<!-- note --> <!DOCTYPE html> <?xml?>", "```html", "<b>in code</b>", "```", "After"].join("\n"));
+    expect(markdown).toBe([
+      "# Legacy", "", "Before", "\\<script>alert(1)\\</script>", "", "[click me](javascript:alert(1))", "",
+      "\\<img src=x onerror=alert(2)>", "\\<!-- note --> \\<!DOCTYPE html> \\<?xml?>", "```html", "\\<b>in code\\</b>", "```", "After", "",
+    ].join("\n"));
   });
 
   it("still serialises blocks and canvas pages", async () => {

@@ -175,8 +175,9 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
       let converted = true;
       let text: string;
       try {
-        // A legacy plain-text body is already Markdown: kept as written, never re-serialised (which escapes it).
-        text = (page.body && !isStructuredNoteBody(page.body) ? page.body.replace(/\r\n?/g, "\n") : pageMarkdown(pageBlocks(page.body), input.toMarkdown, attachmentPaths, path)).trim();
+        // A legacy plain-text body is already Markdown: kept as written, never re-serialised (which escapes it)
+        // or trimmed. Only line endings change, and HTML stays visible text as it always was.
+        text = page.body && !isStructuredNoteBody(page.body) ? legacyMarkdown(page.body) : pageMarkdown(pageBlocks(page.body), input.toMarkdown, attachmentPaths, path).trim();
       } catch {
         converted = false;
         unreadable += 1;
@@ -213,6 +214,10 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
 }
 
 /** BlockNote's own Markdown serializer, loaded only when an export runs. Needs a DOM, not a mounted editor. */
+/** A legacy body as Markdown: LF line ends, and every `<` that could open an HTML tag, comment or
+ * declaration escaped, inside code too (no second Markdown parser to fool), so it shows as text. */
+export const legacyMarkdown = (body: string): string => body.replace(/\r\n?/g, "\n").replace(/<(?=[A-Za-z/!?])/g, "\\<");
+
 export async function blockNoteMarkdown(): Promise<(blocks: PartialBlock[]) => string> {
   const { BlockNoteEditor } = await import("@blocknote/core");
   const editor = BlockNoteEditor.create();
