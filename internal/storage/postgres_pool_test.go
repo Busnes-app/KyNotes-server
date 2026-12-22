@@ -25,7 +25,7 @@ func TestPostgresPoolEnvironment(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	want := postgresPool{maxOpen: runtime.NumCPU() + 4, maxIdle: 4, lifetime: 5 * time.Minute}
+	want := postgresPool{maxOpen: runtime.NumCPU() + 4, maxIdle: runtime.NumCPU() + 4, lifetime: 5 * time.Minute}
 	if got, err := postgresPoolFromEnv(); err != nil || got != want {
 		t.Fatalf("legacy defaults: %+v, want %+v (%v)", got, want, err)
 	}
@@ -38,6 +38,11 @@ func TestPostgresPoolEnvironment(t *testing.T) {
 		if s.DB().Stats().MaxOpenConnections != want.maxOpen || s.RequestSlots() != 0 {
 			t.Fatal("the unconfigured store did not keep legacy pool size and admission")
 		}
+	}
+	// Idle follows the open limit unless set.
+	t.Setenv(maxOpenEnv, "7")
+	if got, err := postgresPoolFromEnv(); err != nil || got.maxOpen != 7 || got.maxIdle != 7 {
+		t.Fatalf("idle without its own setting: %+v (%v)", got, err)
 	}
 	t.Setenv(maxOpenEnv, "5")
 	t.Setenv(maxIdleEnv, "2")

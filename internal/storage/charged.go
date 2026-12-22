@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -21,14 +23,32 @@ func ChargedBytes(q rowQuerier, scope, key, skip string) (int64, error) {
 
 func chargedBytesAt(q rowQuerier, scope, key, skip string, at time.Time) (int64, error) {
 	var used int64
-	err := q.QueryRow(`SELECT
- (SELECT COALESCE(SUM(v.ciphertext_bytes),0) FROM object_versions v JOIN objects o ON o.id=v.object_id WHERE o.container_id IN (`+scope+`))
-+(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM conflicts WHERE container_id IN (`+scope+`))
-+(SELECT COALESCE(SUM(length(body_ciphertext)),0) FROM comments WHERE deleted_at='' AND container_id IN (`+scope+`))
-+(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM attachments WHERE deleted_at='' AND container_id IN (`+scope+`))
-+(SELECT COALESCE(SUM(declared_bytes),0) FROM upload_sessions WHERE status='pending' AND expires_at>?2 AND id<>?3 AND container_id IN (`+scope+`))
-+(SELECT COALESCE(SUM(b.size_bytes),0) FROM blobs b WHERE (b.org_id,b.digest) IN (SELECT s.org_id,s.finalized_digest FROM upload_sessions s WHERE s.kind='preview' AND s.finalized_digest<>'' AND s.container_id IN (SELECT id FROM containers WHERE deleted_at='') AND s.container_id IN (`+scope+`)))`, key, at.UTC().Format(time.RFC3339), skip).Scan(&used)
+	err := q.QueryRow(`SELECT `+chargedSQL(scope, "?2", "?3"), key, at.UTC().Format(time.RFC3339), skip).Scan(&used)
 	return used, err
+}
+
+// chargedSQL is ChargedBytes as an SQL expression: scope selects the container IDs, cutoff and
+// skip are SQL for the pending-upload cutoff and the upload session to leave out.
+func chargedSQL(scope, cutoff, skip string) string {
+	return `(SELECT COALESCE(SUM(v.ciphertext_bytes),0) FROM object_versions v JOIN objects o ON o.id=v.object_id WHERE o.container_id IN (` + scope + `))
++(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM conflicts WHERE container_id IN (` + scope + `))
++(SELECT COALESCE(SUM(length(body_ciphertext)),0) FROM comments WHERE deleted_at='' AND container_id IN (` + scope + `))
++(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM attachments WHERE deleted_at='' AND container_id IN (` + scope + `))
++(SELECT COALESCE(SUM(declared_bytes),0) FROM upload_sessions WHERE status='pending' AND expires_at>` + cutoff + ` AND id<>` + skip + ` AND container_id IN (` + scope + `))
++(SELECT COALESCE(SUM(b.size_bytes),0) FROM blobs b WHERE (b.org_id,b.digest) IN (SELECT s.org_id,s.finalized_digest FROM upload_sessions s WHERE s.kind='preview' AND s.finalized_digest<>'' AND s.container_id IN (SELECT id FROM containers WHERE deleted_at='') AND s.container_id IN (` + scope + `)))`
+}
+
+// orgChargedSQL is OrgChargedBytesAt as an SQL expression of org (a column or placeholder), with
+// cutoff and skip as in chargedSQL. PostgreSQL reads the trigger-kept org_usage counter.
+func orgChargedSQL(pg bool, org, cutoff, skip string) string {
+	links := `+(SELECT COALESCE(SUM(length(ciphertext)),0) FROM sealed_share_links WHERE org_id=` + org + ` AND revoked_at='' AND expires_at>` + cutoff + `)`
+	if !pg {
+		return chargedSQL(`SELECT id FROM containers WHERE org_id=`+org, cutoff, skip) + links
+	}
+	return `COALESCE((SELECT bytes FROM org_usage WHERE org_id=` + org + `),0)
+ +(SELECT COALESCE(SUM(declared_bytes),0) FROM upload_sessions WHERE org_id=` + org + ` AND status='pending' AND expires_at>` + cutoff + ` AND id<>` + skip + `)
+ +(SELECT COALESCE(SUM(b.size_bytes),0) FROM blobs b WHERE b.org_id=` + org + ` AND b.digest IN
+   (SELECT s.finalized_digest FROM upload_sessions s JOIN containers c ON c.id=s.container_id WHERE s.org_id=` + org + ` AND s.kind='preview' AND s.finalized_digest<>'' AND c.deleted_at=''))` + links
 }
 
 // OrgChargedBytes is the org's figure for its storage pool (tenancy N10): its notebooks'
@@ -39,23 +59,40 @@ func OrgChargedBytes(db *sql.DB, q rowQuerier, org, skip string) (int64, error) 
 
 // OrgChargedBytesAt uses the same cutoff for every time-limited charge in a snapshot.
 func OrgChargedBytesAt(db *sql.DB, q rowQuerier, org, skip string, at time.Time) (int64, error) {
-	cutoff := at.UTC().Format(time.RFC3339)
 	var used int64
-	var err error
-	if IsPostgres(db) {
-		err = q.QueryRow(`SELECT COALESCE((SELECT bytes FROM org_usage WHERE org_id=?1),0)
- +(SELECT COALESCE(SUM(declared_bytes),0) FROM upload_sessions WHERE org_id=?1 AND status='pending' AND expires_at>?2 AND id<>?3)
- +(SELECT COALESCE(SUM(b.size_bytes),0) FROM blobs b WHERE b.org_id=?1 AND b.digest IN
-   (SELECT s.finalized_digest FROM upload_sessions s JOIN containers c ON c.id=s.container_id WHERE s.org_id=?1 AND s.kind='preview' AND s.finalized_digest<>'' AND c.deleted_at=''))`, org, cutoff, skip).Scan(&used)
-	} else {
-		used, err = chargedBytesAt(q, `SELECT id FROM containers WHERE org_id=?1`, org, skip, at)
+	err := q.QueryRow(`SELECT `+orgChargedSQL(IsPostgres(db), "?1", "?2", "?3"), org, at.UTC().Format(time.RFC3339), skip).Scan(&used)
+	return used, err
+}
+
+// OrgsChargedBytesAt is OrgChargedBytesAt for several orgs in one statement (none skipped), for
+// the storage reporter. Orgs absent from the orgs table are absent from the result.
+func OrgsChargedBytesAt(ctx context.Context, db *sql.DB, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, orgs []string, at time.Time) (map[string]int64, error) {
+	if len(orgs) == 0 {
+		return map[string]int64{}, nil
 	}
+	args := make([]any, 0, len(orgs)+1)
+	args = append(args, at.UTC().Format(time.RFC3339))
+	for _, org := range orgs {
+		args = append(args, org)
+	}
+	rows, err := q.QueryContext(ctx, `SELECT charged_org.id,`+orgChargedSQL(IsPostgres(db), "charged_org.id", "?1", "''")+
+		` FROM orgs charged_org WHERE charged_org.id IN (?`+strings.Repeat(",?", len(orgs)-1)+`)`, args...)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var links int64
-	err = q.QueryRow(`SELECT COALESCE(SUM(length(ciphertext)),0) FROM sealed_share_links WHERE org_id=? AND revoked_at='' AND expires_at>?`, org, cutoff).Scan(&links)
-	return used + links, err
+	defer rows.Close()
+	used := make(map[string]int64, len(orgs))
+	for rows.Next() {
+		var org string
+		var n int64
+		if err := rows.Scan(&org, &n); err != nil {
+			return nil, err
+		}
+		used[org] = n
+	}
+	return used, rows.Err()
 }
 
 // PoolRefuses reports whether n more bytes would leave the org's pool grant (tenancy N10, owner

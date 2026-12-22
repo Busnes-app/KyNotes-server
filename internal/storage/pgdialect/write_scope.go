@@ -59,15 +59,16 @@ func (c *conn) lock(ctx context.Context) error {
 	if _, err := c.inner.ExecContext(ctx, sharedGate, gateArg); err != nil {
 		return err
 	}
-	for _, key := range keys {
-		// The two-int key space is disjoint from the legacy gate, migrations and session leases.
-		if _, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1,$2)", []driver.NamedValue{
-			{Ordinal: 1, Value: int32(key >> 32)}, {Ordinal: 2, Value: int32(key)},
-		}); err != nil {
-			return err
-		}
+	// The two-int key space is disjoint from the legacy gate, migrations and session leases. One
+	// statement takes every key in sorted order, so a batch of orgs costs two statements, not one
+	// per org.
+	hi, lo := make([]int32, len(keys)), make([]int32, len(keys))
+	for i, key := range keys {
+		hi[i], lo[i] = int32(key>>32), int32(key)
 	}
-	return nil
+	_, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock(k.hi,k.lo) FROM unnest($1::int4[],$2::int4[]) WITH ORDINALITY AS k(hi,lo,n) ORDER BY k.n",
+		[]driver.NamedValue{{Ordinal: 1, Value: hi}, {Ordinal: 2, Value: lo}})
+	return err
 }
 
 // Busy reports a write that gave up waiting rather than failed: PostgreSQL's lock_timeout

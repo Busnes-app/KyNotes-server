@@ -108,6 +108,40 @@ func TestPostgresOrgWriterOrderedStress(t *testing.T) {
 	}
 }
 
+// A transaction scoped to many orgs holds every org's key (taken in one statement after the
+// gate): its backend holds one two-int advisory lock per org, and a writer to any of them waits.
+func TestPostgresOrgWriterHoldsEveryKeyOfABatch(t *testing.T) {
+	a, b := sharedReplicas(t)
+	ctx := t.Context()
+	orgs := make([]string, 300)
+	for i := range orgs {
+		orgs[i] = fmt.Sprintf("org-%03d", i)
+	}
+	tx, err := a.BeginTx(OrgWrite(ctx, orgs...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var pid, held int
+	if err := tx.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.QueryRow(`SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objsubid=2 AND granted AND pid=?`, pid).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	if held != len(orgs) {
+		t.Fatalf("the batch holds %d org keys, want %d", held, len(orgs))
+	}
+	for _, org := range []string{orgs[0], orgs[150], orgs[299]} {
+		wait, cancel := context.WithTimeout(OrgWrite(ctx, org), 300*time.Millisecond)
+		_, err := b.ExecContext(wait, `UPDATE server_settings SET value=value WHERE key='tenancy_mode'`)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a write to %s did not wait for the batch: %v", org, err)
+		}
+	}
+}
+
 func writeStressPair(ctx context.Context, db *sql.DB, first, second string) error {
 	tx, err := db.BeginTx(OrgWrite(ctx, first, second), nil)
 	if err != nil {

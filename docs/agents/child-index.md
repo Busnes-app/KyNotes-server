@@ -103,6 +103,7 @@
   `TestPostgresSchemaMatchesSQLite`, `TestPostgresWritersAreSerialised`,
   `TestTranslate*`, `TestObjectReadSelectsTheVersion`, and the `postgres` CI job.
 - PostgreSQL connection budget (`docs/DEPLOYMENT.md`): keep a single pool (`postgres_pool.go`).
+  Idle connections default to the open limit (`TestPostgresPoolEnvironment`).
   Budgeted API work, including database-backed rate limiting, borrows at most one connection
   per admitted request; pinned paths reuse their lease and step-up spends its token in its
   existing write transaction. Reserve three slots for worker election, serial jobs and probes,
@@ -299,7 +300,14 @@
   in the same transaction as charge, grant or org-state changes, migration 0041 clamps small upward
   `org_usage.bytes` edits to `attempted_at+60s` while ample headroom remains, and `Reporter.send` writes
   the next `report_after` in the grant-commit transaction so accepted grants do not re-trigger on the
-  next 1 s tick (`TestReportSendSetsNextReportAfterWithoutLoop`). Keep the next upload/share expiry
+  next 1 s tick (`TestReportSendSetsNextReportAfterWithoutLoop`). `Reporter.prepare` and `send`
+  work on a batch of up to `reportBatch` orgs in one transaction under every org's lock, with a
+  fixed number of statements per batch (`readPoolStates`, `storage.OrgsChargedBytesAt`, one
+  `org_pool` insert or update, one `report_after` update); keep new per-org reads inside those
+  statements (`TestReportStatementsGrowWithBatchesNotOrgs`, both backends). One org whose usage is
+  past the wire limit, or that left the database, is left out of its batch and logged by its opaque
+  `org_id` and a `reason_code` only (PostgreSQL looks again a minute later); when a later batch fails,
+  the reports already prepared are still sent (`TestReportLeavesOutABrokenOrgAndKeepsFinishedChunks`). Keep the next upload/share expiry
   in the schedule even without a write; the worker reconciles on startup and every ten minutes.
   The hint only selects work, never admits growth. Verify `TestOrgUsage*`, `TestPool*`, `TestReport*`,
   `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.

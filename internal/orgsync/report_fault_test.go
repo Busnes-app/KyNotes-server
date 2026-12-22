@@ -1,0 +1,100 @@
+package orgsync
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kynotes-server/internal/logging"
+	"github.com/Busnes-app/kynotes-server/internal/storage"
+)
+
+// One broken org (usage past the wire limit) between healthy ones is left out and logged by its
+// opaque ID only; its neighbours still report. When a later chunk fails, the reports already
+// prepared are still sent, and the next pass reports the rest. Both backends.
+func TestReportLeavesOutABrokenOrgAndKeepsFinishedChunks(t *testing.T) {
+	r := poolStore(t)
+	ctx := context.Background()
+	// Sorted: org_0000..org_0247, org_a (poolStore) and org_b (broken) fill the first chunk; org_c (fails once) starts the second.
+	for i := range reportBatch - 2 {
+		if _, err := r.DB.Exec(`INSERT INTO orgs(id,status,home_region) VALUES(?,'active','eu')`, fmt.Sprintf("org_%04d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []string{
+		`INSERT INTO orgs(id,status,home_region) VALUES('org_b','active','eu'),('org_c','active','eu')`,
+		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_b','b','x','x',1,'t','t','org_b')`,
+		`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at,org_id) VALUES('cnt_b','workbook','usr_b','t','t','org_b')`,
+		`INSERT INTO upload_sessions(id,user_id,container_id,declared_bytes,chunk_bytes,created_at,updated_at,expires_at,org_id) VALUES('upl_b','usr_b','cnt_b',9007199254740993,1,'t','t','2099-01-01T00:00:00Z','org_b')`,
+	} {
+		if _, err := r.DB.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	// org_c's chunk fails to commit, once.
+	failC := []string{`CREATE TRIGGER fail_c BEFORE INSERT ON org_pool WHEN NEW.org_id='org_c' BEGIN SELECT RAISE(ABORT,'chunk failed'); END`}
+	unfailC := `DROP TRIGGER fail_c`
+	if storage.IsPostgres(r.DB) {
+		failC = []string{
+			`CREATE FUNCTION fail_c() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.org_id='org_c' THEN RAISE EXCEPTION 'chunk failed'; END IF; RETURN NEW; END $$`,
+			`CREATE TRIGGER fail_c BEFORE INSERT ON org_pool FOR EACH ROW EXECUTE FUNCTION fail_c()`,
+		}
+		unfailC = `DROP TRIGGER fail_c ON org_pool`
+	}
+	for _, q := range failC {
+		if _, err := r.DB.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	pool := &fakePool{answer: okAnswer}
+	r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	var logs bytes.Buffer
+	r.Log = logging.New(&logs, "info", "json")
+	now := time.Unix(1_800_000_000, 0)
+	r.now = func() time.Time { return now }
+	granted := func(org string) bool {
+		var expires string
+		err := r.DB.QueryRow(`SELECT expires_at FROM org_pool WHERE org_id=?`, org).Scan(&expires)
+		return err == nil && expires != ""
+	}
+
+	if err := r.Report(ctx); err == nil || !strings.Contains(err.Error(), "chunk failed") {
+		t.Fatalf("a failed chunk is still an error: %v", err)
+	}
+	if len(pool.requests) != 1 || len(pool.requests[0]) != reportBatch-1 {
+		t.Fatalf("the first chunk's reports were not sent: %d requests", len(pool.requests))
+	}
+	for _, rep := range pool.requests[0] {
+		if rep["org_id"] == "org_b" || rep["org_id"] == "org_c" {
+			t.Fatalf("%s was reported", rep["org_id"])
+		}
+	}
+	if !granted("org_0000") || !granted("org_a") || granted("org_b") || granted("org_c") {
+		t.Fatal("only the healthy orgs of the finished chunk hold a grant")
+	}
+	// The log names the broken org by its ID and a reason, nothing else.
+	var line map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &line); err != nil {
+		t.Fatalf("want one log line: %q", logs.String())
+	}
+	if line["msg"] != "storage_report_skipped" || line["org_id"] != "org_b" || line["reason_code"] != "usage_outside_wire_limit" || len(line) != 5 {
+		t.Fatalf("log line %v", line)
+	}
+
+	if _, err := r.DB.Exec(unfailC); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	r.reconcileAt = time.Time{}
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !granted("org_c") || granted("org_b") {
+		t.Fatal("the next pass reports the rest and still leaves out the broken org")
+	}
+}

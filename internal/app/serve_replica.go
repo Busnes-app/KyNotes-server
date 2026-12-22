@@ -113,7 +113,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	}
 	workerCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
-	schedules := replicaSchedules{db: store.DB(), orgs: orgs, directory: directory, report: (&orgsync.Reporter{DB: store.DB(), Dir: directory}).Report, push: push, gcInterval: parse(c.GC.Interval), log: log,
+	schedules := replicaSchedules{db: store.DB(), orgs: orgs, directory: directory, report: (&orgsync.Reporter{DB: store.DB(), Dir: directory, Log: log}).Report, push: push, gcInterval: parse(c.GC.Interval), log: log,
 		gc: func(ctx context.Context, now time.Time, start bool) (bool, error) {
 			if err := holds(ctx); err != nil {
 				return false, err

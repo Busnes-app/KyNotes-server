@@ -24,7 +24,9 @@ type postgresPool struct {
 }
 
 func postgresPoolFromEnv() (postgresPool, error) {
-	p := postgresPool{maxOpen: runtime.NumCPU() + 4, maxIdle: 4, lifetime: 5 * time.Minute}
+	// Idle connections default to the open limit, so a burst reuses its connections instead of
+	// reconnecting for the next one; the lifetime still recycles them.
+	p := postgresPool{maxOpen: runtime.NumCPU() + 4, maxIdle: -1, lifetime: 5 * time.Minute}
 	for _, setting := range []struct {
 		name     string
 		dst      *int
@@ -40,6 +42,9 @@ func postgresPoolFromEnv() (postgresPool, error) {
 			}
 			*setting.dst, p.configured = n, true
 		}
+	}
+	if p.maxIdle < 0 {
+		p.maxIdle = p.maxOpen
 	}
 	if p.maxIdle > p.maxOpen {
 		return p, fmt.Errorf("%w: KYNOTES_DB_MAX_IDLE_CONNS cannot exceed KYNOTES_DB_MAX_OPEN_CONNS", ErrPostgresPoolConfig)

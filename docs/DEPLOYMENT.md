@@ -299,11 +299,13 @@ settings also apply to PostgreSQL maintenance commands; they do not tune self-ho
 | Environment variable | Default | Accepted values |
 | --- | --- | --- |
 | `KYNOTES_DB_MAX_OPEN_CONNS` | Visible CPUs + 4 | Integer, at least 5 |
-| `KYNOTES_DB_MAX_IDLE_CONNS` | `4` | Integer from 0 to max open; 0 keeps no idle connections |
+| `KYNOTES_DB_MAX_IDLE_CONNS` | Max open | Integer from 0 to max open; 0 keeps no idle connections |
 | `KYNOTES_DB_CONN_MAX_LIFETIME` | `5m` | Nonnegative Go duration such as `10m`; 0 disables expiry by age |
 | `KYNOTES_DB_CONN_MAX_IDLE_TIME` | `0` | Nonnegative Go duration such as `30s`; 0 disables expiry by idle time |
 
-Leave all four unset to retain the original pool and request behavior. Empty or invalid
+Leave all four unset to retain the original request behavior. Idle connections default to the
+open limit, so a replica reuses the connections a burst opened instead of reconnecting for the
+next one; the 5-minute lifetime still recycles them. Empty or invalid
 values refuse PostgreSQL startup. Lifetime and idle-time limits recycle returned connections;
 they do not interrupt a checked-out connection or revoke the worker's election lock.
 
