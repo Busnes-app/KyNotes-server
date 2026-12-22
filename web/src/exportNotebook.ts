@@ -1,6 +1,6 @@
 import type { PartialBlock } from "@blocknote/core";
 import type { Note } from "./api";
-import { CANVAS_FORMAT, pageBlocks } from "./document";
+import { CANVAS_FORMAT, isStructuredNoteBody, pageBlocks } from "./document";
 import { displayLevels, groupParents, groupPath, sectionGroup } from "./outline";
 import { compareOrdered, pagesInSection, QUICK_NOTES, sortedSections, type Group, type Section } from "./pages";
 import type { ZipEntry } from "./zip";
@@ -175,7 +175,8 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
       let converted = true;
       let text: string;
       try {
-        text = pageMarkdown(pageBlocks(page.body), input.toMarkdown, attachmentPaths, path).trim();
+        // A legacy plain-text body is already Markdown: kept as written, never re-serialised (which escapes it).
+        text = (page.body && !isStructuredNoteBody(page.body) ? page.body.replace(/\r\n?/g, "\n") : pageMarkdown(pageBlocks(page.body), input.toMarkdown, attachmentPaths, path)).trim();
       } catch {
         converted = false;
         unreadable += 1;

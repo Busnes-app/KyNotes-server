@@ -137,3 +137,26 @@ describe("notebook export of a malformed page", () => {
     expect(JSON.parse(files.get("My Notebook/manifest.json")!).unreadable).toBe(2);
   });
 });
+
+describe("notebook export of a legacy Markdown page", () => {
+  // Escapes like BlockNote 0.58's serializer does for paragraph text.
+  const escaping = (blocks: PartialBlock[]) => blocks.map((block) => JSON.stringify(block.content ?? "")).join("\n").replace(/[\\`*_#[\]()-]/g, "\\$&").replace(/\\n/g, "<br>");
+  const LEGACY = ["# Legacy heading", "", "Some *italic*, **bold** and snake_case_words with [a link](https://example.com/a_b).", "", "- First item", "- Second item", "", "```js", "const x = 1;", "```", ""].join("\r\n");
+
+  it("exports a legacy plain-text body as written, with LF line ends", async () => {
+    const base = input({ toMarkdown: escaping });
+    const legacy = page("6", "Legacy", LEGACY, { section: SEC_A, order: "a2" });
+    const result = await buildNotebookExport({ ...base, notes: [...base.notes, legacy] });
+    const markdown = decode(result.entries.find((entry) => entry.path.endsWith("003 Legacy.md"))!.data);
+    expect(markdown).toBe(`# Legacy\n\n${LEGACY.replace(/\r\n/g, "\n").trim()}\n`);
+    expect(markdown).not.toMatch(/\\|<br>|\r/);
+    expect(result.entries.some((entry) => entry.path.endsWith("003 Legacy.json"))).toBe(false);
+  });
+
+  it("still serialises blocks and canvas pages", async () => {
+    const result = await buildNotebookExport(input());
+    const files = new Map(result.entries.map((entry) => [entry.path, decode(entry.data)]));
+    expect(files.get("My Notebook/Ideas/002 Second.md")).toContain(`# Second\n\n${JSON.stringify(text("two"))}\n\n## Attachments\n`);
+    expect(files.get("My Notebook/Work/Plans/001 Board.md")).toContain(JSON.stringify(text("on canvas")));
+  });
+});

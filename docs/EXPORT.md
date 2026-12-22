@@ -23,7 +23,8 @@ so and asks before it starts.
 - **Page order:** pages are numbered in notebook order. Subpage nesting is in the manifest, not in
   the folders.
 - **Page files:** each page is Markdown. It starts with `# <title>`, followed by BlockNote's own
-  Markdown output (`blocksToMarkdownLossy`), which loses some formatting.
+  Markdown output (`blocksToMarkdownLossy`), which loses some formatting. A page still stored as
+  legacy plain-text Markdown is written as saved, with line ends changed to LF.
 - **Canvas pages** get two files:
   - a `.md` file with the text boxes in reading order (top to bottom, then left to right);
   - a `.canvas.json` file holding the stored `kynotes.canvas.v1` body unchanged.
