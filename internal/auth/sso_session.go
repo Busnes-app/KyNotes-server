@@ -94,8 +94,8 @@ func MintSSOSession(ctx context.Context, db *sql.DB, w http.ResponseWriter, user
 // whose clock runs ahead cannot carry a proof from before a cutoff past it.
 func checkSSOIdentityTx(tx *sql.Tx, userID string, identity SSOIdentity, now time.Time) error {
 	fence := identity.IssuedAt.Unix()
-	if !identity.Started.IsZero() && identity.Started.Unix() < fence {
-		fence = identity.Started.Unix()
+	if started := identity.Started.Unix(); started > 0 && started < fence { // zero or the epoch: unknown
+		fence = started
 	}
 	var allowed int
 	err := tx.QueryRow(`SELECT count(*) FROM users u WHERE id=? AND status='active' AND sso_issuer=? AND sso_subject=?

@@ -135,8 +135,9 @@ func TestReEnablingAnSSOAccountRefusesAProofFromBeforeItWasDisabled(t *testing.T
 			t.Fatal(err)
 		}
 	}
+	var started time.Time // unknown, as a flow an older replica began
 	proof := func(at time.Time, sid string) error {
-		identity := auth.SSOIdentity{Issuer: "https://id.example", ClientID: "kynotes", Subject: "sub-two", SessionID: sid, IssuedAt: at, LoginExpires: time.Now().Add(time.Minute)}
+		identity := auth.SSOIdentity{Issuer: "https://id.example", ClientID: "kynotes", Subject: "sub-two", SessionID: sid, IssuedAt: at, LoginExpires: time.Now().Add(time.Minute), Started: started}
 		_, err := auth.MintSSOSession(t.Context(), target.db, httptest.NewRecorder(), target.id, identity, true, "re-enable")
 		return err
 	}
@@ -158,6 +159,14 @@ func TestReEnablingAnSSOAccountRefusesAProofFromBeforeItWasDisabled(t *testing.T
 	}
 	if err := proof(time.Unix(cutoff+1, 0), "sid-later"); err != nil {
 		t.Fatalf("a proof after the cutoff: %v", err)
+	}
+	// A stored start of 0 is unknown too: the proof's own time decides, both ways.
+	started = time.Unix(0, 0)
+	if err := proof(time.Unix(cutoff+1, 0), "sid-no-start"); err != nil {
+		t.Fatalf("a proof after the cutoff with a start of 0: %v", err)
+	}
+	if err := proof(pending, "sid-pending-no-start"); !errors.Is(err, auth.ErrSSOLoginRejected) {
+		t.Fatalf("a proof from before the cutoff with a start of 0: %v, want rejected", err)
 	}
 }
 
