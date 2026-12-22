@@ -167,6 +167,17 @@ describe("notebook export of a legacy Markdown page", () => {
     ].join("\n"));
   });
 
+  it("never lets a backslash already in the note cancel the escape", async () => {
+    // A tag is live in Markdown only after an even run of backslashes (zero too); the result's run is odd.
+    for (const [slashes, want] of [[0, 1], [1, 1], [2, 3], [3, 3]]) {
+      const markdown = await exported(`${"\\".repeat(slashes)}<script>alert(1)</script>`);
+      const run = /(\\*)<script>/.exec(markdown)![1].length;
+      expect([slashes, run]).toEqual([slashes, want]);
+      expect(run % 2).toBe(1);
+      expect(markdown).toContain("\\</script>");
+    }
+  });
+
   it("still serialises blocks and canvas pages", async () => {
     const result = await buildNotebookExport(input());
     const files = new Map(result.entries.map((entry) => [entry.path, decode(entry.data)]));

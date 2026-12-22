@@ -213,11 +213,13 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
   return { entries, pages: manifestPages.length, unreadable };
 }
 
-/** BlockNote's own Markdown serializer, loaded only when an export runs. Needs a DOM, not a mounted editor. */
 /** A legacy body as Markdown: LF line ends, and every `<` that could open an HTML tag, comment or
- * declaration escaped, inside code too (no second Markdown parser to fool), so it shows as text. */
-export const legacyMarkdown = (body: string): string => body.replace(/\r\n?/g, "\n").replace(/<(?=[A-Za-z/!?])/g, "\\<");
+ * declaration escaped, inside code too (no second Markdown parser to fool), so it shows as text.
+ * An odd run of backslashes before it already escapes it; an even run (zero too) gets one more. */
+export const legacyMarkdown = (body: string): string =>
+  body.replace(/\r\n?/g, "\n").replace(/(\\*)<(?=[A-Za-z/!?])/g, (match: string, slashes: string) => (slashes.length % 2 ? match : `${slashes}\\<`));
 
+/** BlockNote's own Markdown serializer, loaded only when an export runs. Needs a DOM, not a mounted editor. */
 export async function blockNoteMarkdown(): Promise<(blocks: PartialBlock[]) => string> {
   const { BlockNoteEditor } = await import("@blocknote/core");
   const editor = BlockNoteEditor.create();
