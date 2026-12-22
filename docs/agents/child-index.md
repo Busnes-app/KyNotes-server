@@ -565,9 +565,9 @@
   `admin.team.create` (object = owner). It takes no name; the owner's browser seals one after the first
   key. `GET /admin/teams` carries no name ciphertext. The admin member add (step-up) takes an active everyday
   account as `editor`, `commenter` or `viewer` only. `POST /admin/users` takes `accountKind`; `PATCH` refuses
-  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account calls `revokeForRoleChange` and deletes
-  its paired devices' envelopes in the same transaction, so re-enabling revives no session, device or
-  earlier single sign-on proof, even with the same role (`TestDisablingAnAccountEndsItsSessions`,
+  the grant on an everyday account (`409 account_kind_mismatch`); disabling an account calls
+  `revokeForRoleChange` in the same transaction, so re-enabling revives no session, device or earlier
+  single sign-on proof, even with the same role (`TestDisablingAnAccountEndsItsSessions`,
   `TestReEnablingAnSSOAccountRefusesAProofFromBeforeItWasDisabled`). Any role change (raise or lower; only
   an administrator account's role can change, never one's own) calls `revokeForRoleChange` in the same
   transaction: its sessions and paired devices end, and a single sign-on account's earlier login proofs are
@@ -576,7 +576,22 @@
   (`admin.user.update`) commits in the same transaction, or nothing does
   (`TestAnAccountEditRollsBackWhenItsAuditCannotBeWritten`). An edit that keeps the role keeps the sessions
   (`TestLoweringAndRaisingARoleEndsTheOldSession`, `TestRaisingARoleEndsTheOldSessionAndCutsOffSSOProofs`,
-  `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`). Verify `TestAdminUserRoutesKeepKindsApart`,
+  `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`).
+  Disabling takes access, not keys, and deletes no envelope
+  (`TestDisablingAnAccountKeepsItsNotebookKeys`). Removing a device, an administrator password
+  reset, account recovery and an identity reset delete the revoked devices' envelopes through
+  `deleteEnvelopesKeepingLastTx` (`internal/httpapi/key_copies.go`), which keeps any that is the last
+  copy of its container's key generation on a live device outside those the change takes away (for
+  the identity reset, the old identity too). Removing a device always answers 204 (installed clients
+  expect it); one that kept a copy adds `X-Kynotes-Kept-Keys: N`, the notebooks with some content
+  that only the kept key opens (a newer key generation may still open elsewhere), audited
+  `keys_kept=N`. Every caller holds a writer lock from its transaction's start, before the check
+  reads: device removal and the identity reset `requestOrgTx` (the account's org lock), the
+  administrator password reset and account recovery `dbTx` (the exclusive install lock). A
+  notebook, its members and the devices its keys are wrapped to are all in one org (migration 0033), so
+  two removals, by two members too, never both see the other's copy as live (`TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo`,
+  `TestTwoRemovalsAtOnceKeepTheLastCopy`, `TestResetAndRecoveryKeepTheLastCopyOfAKey`,
+  `TestIdentityResetReplacesTheIdentityAndEveryKeyItHeld`). Verify `TestAdminUserRoutesKeepKindsApart`,
   `TestAdminTeamAccessNeedsStepUpAndListsNoNames`.
 - Steward approval: administrator-added members have `memberships.approved=0` and the `viewer` role, the requested
   role in `pending_role` (`0027_pending_viewer.sql` triggers keep the three consistent), so no write or delete reaches

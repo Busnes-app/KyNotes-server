@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -210,6 +211,10 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		auditID, _ := ids.Mint("aud")
+		var kept int
+		// The org's writer lock makes every removal that could count the same copies take turns, two
+		// members of one shared notebook included: a notebook, its members and every device its keys
+		// are wrapped to belong to one org (the *_org_match triggers of migration 0033).
 		e := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			var n int
 			if e := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE id=? AND user_id=? AND platform<>'identity'`, id, s.UserID).Scan(&n); e != nil || n == 0 {
@@ -218,13 +223,19 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			if _, e := tx.Exec(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), id); e != nil {
 				return e
 			}
-			if _, e := tx.Exec(`DELETE FROM key_envelopes WHERE device_id=?`, id); e != nil {
+			// Its envelopes go, except the last copy of a notebook key: a removed only device keeps it.
+			var e error
+			if kept, e = deleteEnvelopesKeepingLastTx(tx, oneDevice(id), oneDevice(id)); e != nil {
 				return e
 			}
 			if _, e := tx.Exec(`DELETE FROM device_containers WHERE device_id=?`, id); e != nil {
 				return e
 			}
-			_, e := tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,actor_device_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+storage.AuditOrgSQL+`)`, auditID, s.UserID, "device.revoke", "", "", time.Now().UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), "success", s.UserID, id, RequestID(r), "", s.UserID)
+			reason := ""
+			if kept > 0 {
+				reason = "keys_kept=" + strconv.Itoa(kept)
+			}
+			_, e = tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,actor_device_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+storage.AuditOrgSQL+`)`, auditID, s.UserID, "device.revoke", "", "", time.Now().UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), "success", s.UserID, id, RequestID(r), reason, s.UserID)
 			return e
 		})
 		if e == sql.ErrNoRows {
@@ -234,6 +245,11 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
+		}
+		if kept > 0 {
+			// Still removed, and 204 as before (installed clients expect it): the header counts the
+			// notebooks with some content that only the kept key opens. No body.
+			w.Header().Set("X-Kynotes-Kept-Keys", strconv.Itoa(kept))
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))

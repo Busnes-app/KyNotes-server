@@ -195,7 +195,7 @@ it in one transaction for a new one with a new recovery copy (and, for a passwor
 account, a new password copy, as on a first identity; an account linked to KySignOn
 never gets one, from any session), deletes the old envelopes,
 copies and link requests, and revokes the account's other sessions and paired
-device credentials with their envelopes. It refuses the old identity's own key. Like a member
+device credentials with their envelopes (except a last copy of a key, which stays). It refuses the old identity's own key. Like a member
 removal, it advances the key generation of every keyed container the user belongs to, so a stolen
 browser holding the old identity opens nothing written afterwards: the new generation has no
 envelopes and takes no writes until a steward mints it. A steward's browser mints on its next
@@ -390,10 +390,15 @@ only encrypted device-wrapped key envelopes.
 The server derives device identity and fingerprints from the registered public
 key rather than trusting client-provided identity fields.
 
-Revoking a device deletes its server-side key envelopes and marks the device
-revoked. The client must delete local key material and wipe local encrypted
-storage on the next successful connection. Local memory and browser storage
-wiping are best effort.
+Revoking a device marks it revoked and deletes its server-side key envelopes,
+except the last copy of a notebook key: an envelope whose container and key
+generation keep no other envelope on a live device. That copy stays, so no change
+of access destroys a key; only erasing the account, or a rotation that replaces
+the key, removes it. Removing such a device answers 204 as any removal does, with
+`X-Kynotes-Kept-Keys`: the notebooks with some content that only the kept key opens. Disabling an account revokes
+its devices and sessions and deletes no envelope. The client must delete local key
+material and wipe local encrypted storage on the next successful connection. Local
+memory and browser storage wiping are best effort.
 
 Recovery uses an exported recovery code. Using recovery revokes all device
 keys and all active web sessions, and removes the password copy of the user's identity key; the

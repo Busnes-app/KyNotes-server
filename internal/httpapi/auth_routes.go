@@ -819,8 +819,8 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			if _, e := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity'`, now, uid); e != nil {
 				return e
 			}
-			_, e = tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (SELECT id FROM devices WHERE user_id=? AND platform<>'identity')`, uid)
-			if e != nil {
+			// Their envelopes go with them, except the last copy of a notebook key.
+			if _, e := deleteEnvelopesKeepingLastTx(tx, pairedDevices(uid), pairedDevices(uid)); e != nil {
 				return e
 			}
 			_, e = tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,`+storage.AuditOrgSQL+`)`, auditID, uid, "account.recovery", "", "", now, now, "success", uid, RequestID(r), "", uid)
