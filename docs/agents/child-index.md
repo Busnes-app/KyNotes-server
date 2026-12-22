@@ -187,7 +187,9 @@
 - The org feed's age: `OrgServes` also needs `storage.OrgFeedCurrent()` (`org_feed_read_at`, the DB
   time of the last complete `orgsync` read, within `OrgFeedMaxAge` and at most 5 minutes ahead of the
   DB clock, and no restore replay) for a
-  customer org. `OrgPending`/`OrgExportPending` are the orgs that would serve but for that: a session
+  customer org. `OrgPending`/`OrgExportPending` are the orgs that would serve but for that, and during
+  a replay the enabled `stale` ones in a served cell (a restore marks every customer org `stale`); a
+  stop stays a refusal during a replay (`TestARestoreReplayKeepsStopsRefused`). A session
   (`auth.ErrOrgUnknown`), device (`codeUnavailable`) or share link of one answers 503 and is kept;
   `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
   for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one

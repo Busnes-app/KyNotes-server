@@ -75,7 +75,7 @@ func TestStoppedOrgIsRefusedOnEveryCredential(t *testing.T) {
 	if got := answers(); got != serving {
 		t.Fatalf("after resuming: %v", got)
 	}
-	// A restore's replay gate makes every customer org wait until the feeds are replayed: its
+	// A restore's replay gate makes a serving org wait until the feeds are replayed: its
 	// credentials get 503 and keep working afterwards.
 	set(`INSERT INTO server_settings(key,value,updated_at) SELECT '` + storage.RestoreReplayKey + `','pending',?`)
 	if got, waiting := answers(), [3]int{503, 503, 503}; got != waiting {

@@ -862,7 +862,9 @@ it once, so an upgrade does not lock anyone out before the first poll. Past
 would stretch the 24 h; the next complete read lowers it), and during a restore replay, a customer org whose last answer
 serves is pending, not stopped: its sessions, devices and share links answer 503 `unavailable` and
 are kept, along with its keys, and work again after the next complete read. A confirmed stop
-(suspended, disabled, another region) is still refused at once, however old the feed. A blob route
+(suspended, disabled, another region) is still refused at once, however old the feed, and during a
+replay too. A restore marks every customer org `stale`: until the replay reads such an org it is
+pending as well, unless it is disabled or in another region. A blob route
 of the replicated profile checks the org again after its session check; an org that turned pending
 in between gets the same 503 there, and an upload stays live for the retry. Sign-in to
 such an org, and a cold-start sign-in whose poll fails, answers 503, not `org_not_active`. The

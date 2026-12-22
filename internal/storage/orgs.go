@@ -179,16 +179,19 @@ func OrgExports(col string) string {
 
 // OrgPending is SQL true, in multi mode, for a customer org whose state is unknown: KyIdentity's
 // last answer would serve it (OrgServes but for the feed) and the feed is not current, or a
-// restore's replay is running and the row is not a tombstone. A credential of such an org is
+// restore's replay is running and has not read the org yet (stale). A credential of such an org is
 // kept and answered 503 until a feed read decides; workers wait. OrgExportPending is the same for
-// an export_only credential (OrgExports). A stopping answer is never pending, however old.
-func OrgPending(col string) string { return orgPending(col, "active") }
+// an export_only credential (OrgExports). A stopping answer is never pending, however old, nor
+// during a replay: if KyIdentity lifted the stop since the backup, the replay itself says so.
+func OrgPending(col string) string {
+	return orgPending(col, `(po.status='active' OR po.status='stale' AND EXISTS(SELECT 1 FROM server_settings WHERE key='`+RestoreReplayKey+`'))`)
+}
 
-func OrgExportPending(col string) string { return orgPending(col, "deletion_scheduled") }
+func OrgExportPending(col string) string { return orgPending(col, `po.status='deletion_scheduled'`) }
 
 func orgPending(col, admits string) string {
 	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND NOT ` + orgFeedCurrent() +
-		` AND EXISTS(SELECT 1 FROM orgs po WHERE po.id=` + col + ` AND po.id<>COALESCE((SELECT value FROM server_settings WHERE key='staff_org_id'),'') AND po.status<>'deleted' AND (EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `') OR (po.status='` + admits + `' AND po.enabled=1 AND ` + InServedCell("po") + `))))`
+		` AND EXISTS(SELECT 1 FROM orgs po WHERE po.id=` + col + ` AND po.id<>COALESCE((SELECT value FROM server_settings WHERE key='staff_org_id'),'') AND ` + admits + ` AND po.enabled=1 AND ` + InServedCell("po") + `))`
 }
 
 // OrgFeedReadKey is the server_settings row holding the database time, in unix seconds, of the

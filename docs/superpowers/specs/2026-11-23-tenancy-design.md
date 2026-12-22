@@ -359,8 +359,9 @@ A customer org also needs a current feed: `org_feed_read_at`, the database time 
 that read the whole listing, at most 24 h old (`storage.OrgFeedMaxAge`) and at most 5 minutes
 ahead of the database's clock, and no restore replay
 running. Without one, an org whose last answer serves is pending, not stopped: its credentials
-answer 503 and are kept, and sign-in for it answers 503. A confirmed stop is refused however old
-the feed. The staff org never ages.
+answer 503 and are kept, and sign-in for it answers 503. During a replay the same holds for an
+org still `stale` (enabled, in this region): the replay has not read it yet. A confirmed stop is
+refused however old the feed, and during a replay. The staff org never ages.
 **Single mode runs no org check.** Its one org always serves. Its `local` region is never
 compared, and `ResolveSession` and `resolveDevice` keep today's queries, with no join on
 `orgs`. The single-tenant golden pins that.

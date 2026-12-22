@@ -126,6 +126,89 @@ func TestAnOldOrgFeedWaitsAndKeepsEveryCredential(t *testing.T) {
 	}
 }
 
+// During a restore's replay only an org that would serve, or that the replay has not read yet
+// (stale), waits: a stop stays a refusal for an ordinary credential, and an export_only session
+// waits only for the state it exports in. Neither answer ends a session, device or share link, so
+// each works again once the replay is over and its org serves, or exports.
+func TestARestoreReplayKeepsStopsRefused(t *testing.T) {
+	p := newPairClient(t, strings.Repeat("p", 32))
+	var code int
+	p.deviceID, p.deviceSecret, code = p.register(t, p.mintToken(t), bytes.Repeat([]byte{1}, 32))
+	if code != http.StatusOK {
+		t.Fatalf("register=%d", code)
+	}
+	expires := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	_, sealedBody := status(t, p.do(t, http.MethodPost, "/api/v1/share-links", []byte(`{"ciphertext":"`+base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))+`","expiresAt":"`+expires+`"}`), true, false))
+	var sealed struct{ Token string }
+	if json.Unmarshal([]byte(sealedBody), &sealed) != nil || sealed.Token == "" {
+		t.Fatalf("links: %s", sealedBody)
+	}
+	var exporting string
+	if err := p.db.QueryRow(`SELECT id FROM sessions WHERE user_id=?`, pairUser).Scan(&exporting); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := p.secondSession(t)
+	toMultiMode(t, p.db, "org_staff")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := p.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE sessions SET export_only=1 WHERE id=?`, exporting)
+	exec(`UPDATE devices SET sso_issuer='https://idp',expires_at=?,hard_expires_at=? WHERE id=?`,
+		time.Now().UTC().Add(auth.NativeDeviceIdle).Format(time.RFC3339), time.Now().UTC().Add(auth.NativeDeviceHard).Format(time.RFC3339), p.deviceID)
+	exec(`UPDATE server_settings SET value='eu' WHERE key='region'`)
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('cell:eu','','')`)
+	answers := func() (out [4]int) {
+		t.Helper()
+		out[0], _ = status(t, ordinary.do(t, http.MethodGet, "/api/v1/containers", nil, false, false))
+		out[1], _ = status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil))
+		out[2], _ = status(t, p.do(t, http.MethodGet, "/api/v1/share-links/"+sealed.Token, nil, false, false))
+		out[3], _ = status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false))
+		return
+	}
+	set := func(status string, enabled int, region string) {
+		t.Helper()
+		exec(`UPDATE orgs SET status=?,enabled=?,home_region=? WHERE id=?`, status, enabled, region, storage.DefaultOrgID)
+	}
+	const replay = `INSERT INTO server_settings(key,value,updated_at) VALUES('` + storage.RestoreReplayKey + `','pending','t')`
+	exec(replay)
+	refused := [4]int{401, 401, 404, 401}
+	for _, c := range []struct {
+		status  string
+		enabled int
+		region  string
+		want    [4]int
+	}{
+		{"active", 1, "eu", [4]int{503, 503, 503, 503}},
+		{"stale", 1, "eu", [4]int{503, 503, 503, 503}},
+		{"deletion_scheduled", 1, "eu", [4]int{401, 401, 404, 503}},
+		{"suspended", 1, "eu", refused},
+		{"deleted", 1, "eu", refused},
+		{"active", 0, "eu", refused},
+		{"active", 1, "us", refused},
+		{"stale", 0, "eu", refused},
+		{"stale", 1, "us", refused},
+		{"deletion_scheduled", 0, "eu", refused},
+		{"deletion_scheduled", 1, "us", refused},
+	} {
+		set(c.status, c.enabled, c.region)
+		if got := answers(); got != c.want {
+			t.Errorf("%s enabled=%d in %s during a replay: session, device, share link, export session %v, want %v", c.status, c.enabled, c.region, got, c.want)
+		}
+	}
+	exec(`DELETE FROM server_settings WHERE key=?`, storage.RestoreReplayKey)
+	set("active", 1, "eu")
+	if got := answers(); got != [4]int{200, 200, 200, 200} {
+		t.Errorf("served after the replay: %v", got)
+	}
+	set("deletion_scheduled", 1, "eu")
+	if got := answers(); got != [4]int{401, 401, 404, 200} {
+		t.Errorf("exporting after the replay: %v", got)
+	}
+}
+
 // Sign-in waits while the org cannot be checked: on a cold start whose poll fails, with an old
 // feed, and during a restore's replay, the browser callback answers 503 unavailable and the native
 // exchange 503 restart_sign_in, never org_not_active, and no account is written. A complete feed
@@ -165,6 +248,16 @@ func TestSignInWaitsWhileTheOrgCannotBeChecked(t *testing.T) {
 		waitsResponse(t, "browser sign-in with "+name, res.Code, res.Header(), res.Body.String())
 		if res := native("bob"); res.Code != http.StatusServiceUnavailable || authErrorCode(t, res) != "restart_sign_in" || res.Header().Get("Retry-After") != "" {
 			t.Errorf("native sign-in with %s: %d %s", name, res.Code, res.Body)
+		}
+		// A stop is an answer, however old and also during a replay.
+		if err := exec(`UPDATE orgs SET status='suspended' WHERE id='org_a'`); err != nil {
+			t.Fatal(err)
+		}
+		if res := browser("alice", "org_a"); res.Code != 403 || errorCode(t, res.Body.String()) != "org_not_active" {
+			t.Errorf("sign-in to a suspended org with %s: %d %s", name, res.Code, res.Body)
+		}
+		if err := exec(`UPDATE orgs SET status='active' WHERE id='org_a'`); err != nil {
+			t.Fatal(err)
 		}
 		if err := exec(`DELETE FROM server_settings WHERE key=?`, storage.RestoreReplayKey); err != nil {
 			t.Fatal(err)
