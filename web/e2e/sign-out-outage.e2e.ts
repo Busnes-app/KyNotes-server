@@ -539,18 +539,32 @@ test("a page that opened without a mark reloads before it writes under another s
   const context = page.context();
   // No other tab can tell this page of a sign-in.
   await context.addInitScript(() => { Reflect.deleteProperty(window, "BroadcastChannel"); });
-  const writes: Array<string | undefined> = [];
-  page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/api/v1/containers")) writes.push(request.headers()["x-kynotes-session"]); });
+  const writes: string[] = []; // the mark each carried; never undefined, which toEqual([]) would overlook
+  page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/api/v1/containers")) writes.push(request.headers()["x-kynotes-session"] ?? "no mark"); });
   const newNotebook = (name: string) => withDialog(owner, { type: "prompt", text: "Notebook name", answer: name }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
+  // Signed in with a notebook open. Opening one sends the page's presence, a write that checks the
+  // session too, so it is over before the session changes and the next write is this test's own.
+  const opened = async () => {
+    const present = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/v1/presence"));
+    await signIn(page, OWNER.username, OWNER.password);
+    await openNotebooks(page);
+    await present;
+  };
   // Tells a page that reloaded from one that did not.
   const stay = () => page.evaluate(() => { (window as unknown as { stayed?: boolean }).stayed = true; });
   const reloaded = () => expect.poll(() => page.evaluate(() => (window as unknown as { stayed?: boolean }).stayed ?? false).catch(() => true)).toBe(false);
   try {
     await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    await openNotebooks(page);
+    await newNotebook("One to open");
+    await expect.poll(() => writes.length).toBe(1);
+    writes.length = 0;
+    await context.clearCookies();
+    await page.goto("/");
     for (const notice of ["write", "view"]) {
       const newer = await olderServer(context);
-      await signIn(page, OWNER.username, OWNER.password);
-      await openNotebooks(page);
+      await opened();
       await stay();
       await signInElsewhere(browser, page, "admin");
       if (notice === "write") await newNotebook("Under the wrong account");
@@ -565,18 +579,24 @@ test("a page that opened without a mark reloads before it writes under another s
 
     // The same session, named by a newer server now: the page reloads and its writes carry the mark.
     const newer = await olderServer(context);
-    await signIn(page, OWNER.username, OWNER.password);
-    await openNotebooks(page);
+    await opened();
     await stay();
     await newer();
     const { mark } = await sessionOf(page);
-    await newNotebook("Before the reload");
+    const early = `Before the reload ${mark}`;
+    const later = `Marked later ${mark}`;
+    await newNotebook(early);
     await reloaded();
-    expect(writes).toEqual([]);
     await answerStepUp(page, OWNER.password);
     await openNotebooks(page);
-    await newNotebook("Marked later");
-    await expect.poll(() => writes).toEqual([mark]);
+    await newNotebook(later);
+    const notebooks = page.getByRole("navigation", { name: "Notebooks", exact: true });
+    await expect(notebooks.getByText(later, { exact: true })).toHaveCount(1);
+    // The page's own presence may reload it just before the first click. That notebook is then
+    // written once, by the reloaded page. No write goes without this session's mark either way.
+    expect(writes.filter((sent) => sent !== mark)).toEqual([]);
+    await expect(notebooks.getByText(early, { exact: true })).toHaveCount(writes.length - 1);
+    expect(writes.length).toBeLessThanOrEqual(2);
     expect(owner.unexpected).toEqual([]);
   } finally {
     await context.close();
