@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -40,6 +41,9 @@ func (s *Store) ensureOrgs() error {
 		return errors.Join(err, fmt.Errorf("%w: database is %s, this start is %s", ErrTenancyMode, stored, mode))
 	}
 	if _, err = tx.Exec(`INSERT INTO orgs(id,status,home_region) VALUES(?,'active','local') ON CONFLICT(id) DO NOTHING`, DefaultOrgID); err != nil {
+		return err
+	}
+	if err = seedOrgFeedRead(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -159,18 +163,58 @@ func TenancyOf(q interface {
 
 // OrgServes is SQL that is true when the org named by the column expression col may be served:
 // always in single mode; in multi mode only an active, enabled org in a cell this deployment
-// serves (tenancy N9, N13, Cells). Credential checks and the workers carry it, so a stopped org
-// is refused on the next request and its reminders and blobs wait. After a restore no customer org serves
-// until both suite feeds were replayed from zero (RestoreReplayKey).
+// serves (tenancy N9, N13, Cells), and, but for the staff org, only while the org feed is current
+// (orgFeedCurrent). Credential checks and the workers carry it, so a stopped org is refused on
+// the next request and its reminders and blobs wait.
 func OrgServes(col string) string {
-	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR EXISTS(SELECT 1 FROM orgs so WHERE so.id=` + col + ` AND so.status='active' AND so.enabled=1 AND ` + InServedCell("so") + ` AND (so.id=(SELECT value FROM server_settings WHERE key='staff_org_id') OR NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))))`
+	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR EXISTS(SELECT 1 FROM orgs so WHERE so.id=` + col + ` AND so.status='active' AND so.enabled=1 AND ` + InServedCell("so") + ` AND (so.id=(SELECT value FROM server_settings WHERE key='staff_org_id') OR ` + orgFeedCurrent() + `)))`
 }
 
 // OrgExports is SQL true while the org col names is deletion_scheduled, enabled and in a served
-// cell: the one non-serving state that still admits an export_only session (spec N11). A restored
-// database's org states are stale until its feed replay finishes, so it exports nothing before then.
+// cell: the one non-serving state that still admits an export_only session (spec N11). It too
+// needs the org feed current, so a restored database exports nothing before its replay ends.
 func OrgExports(col string) string {
-	return `(EXISTS(SELECT 1 FROM orgs eo WHERE eo.id=` + col + ` AND eo.status='deletion_scheduled' AND eo.enabled=1 AND ` + InServedCell("eo") + `) AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))`
+	return `(EXISTS(SELECT 1 FROM orgs eo WHERE eo.id=` + col + ` AND eo.status='deletion_scheduled' AND eo.enabled=1 AND ` + InServedCell("eo") + `) AND ` + orgFeedCurrent() + `)`
+}
+
+// OrgPending is SQL true, in multi mode, for a customer org whose state is unknown: KyIdentity's
+// last answer would serve it (OrgServes but for the feed) and the feed is not current, or a
+// restore's replay is running and the row is not a tombstone. A credential of such an org is
+// kept and answered 503 until a feed read decides; workers wait. OrgExportPending is the same for
+// an export_only credential (OrgExports). A stopping answer is never pending, however old.
+func OrgPending(col string) string { return orgPending(col, "active") }
+
+func OrgExportPending(col string) string { return orgPending(col, "deletion_scheduled") }
+
+func orgPending(col, admits string) string {
+	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND NOT ` + orgFeedCurrent() +
+		` AND EXISTS(SELECT 1 FROM orgs po WHERE po.id=` + col + ` AND po.id<>COALESCE((SELECT value FROM server_settings WHERE key='staff_org_id'),'') AND po.status<>'deleted' AND (EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `') OR (po.status='` + admits + `' AND po.enabled=1 AND ` + InServedCell("po") + `))))`
+}
+
+// OrgFeedReadKey is the server_settings row holding the database time, in unix seconds, of the
+// last org feed read that reached the end of KyIdentity's listing (orgsync). Every replica reads
+// the one row, and a failed or cut-short read leaves it, so it ages only by the database's clock.
+const OrgFeedReadKey = "org_feed_read_at"
+
+// OrgFeedMaxAge is how long customer orgs serve on the last complete feed read.
+// ponytail: one constant for every org, as KyMessages has; the owner decides the final value.
+const OrgFeedMaxAge = 24 * time.Hour
+
+// OrgFeedCurrent is SQL true while the last complete feed read is at most OrgFeedMaxAge old by
+// the database's clock and no restore replay is running (RestoreReplayKey).
+func OrgFeedCurrent() string { return orgFeedCurrent() }
+
+func orgFeedCurrent() string {
+	return `(COALESCE((SELECT CAST(value AS BIGINT) FROM server_settings WHERE key='` + OrgFeedReadKey + `'),0)>=unixepoch()-` + strconv.Itoa(int(OrgFeedMaxAge.Seconds())) +
+		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))`
+}
+
+// seedOrgFeedRead stamps the feed as read now if it never was: a database from before the stamp,
+// or a new one, gets OrgFeedMaxAge from its first start rather than refusing every org until the
+// first poll.
+func seedOrgFeedRead(tx *sql.Tx) error {
+	_, err := tx.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('`+OrgFeedReadKey+`',CAST(unixepoch() AS TEXT),?) ON CONFLICT(key) DO NOTHING`, time.Now().UTC().Format(time.RFC3339))
+	return err
 }
 
 // RestoreReplayKey is the server_settings row a restore writes and the elected worker deletes

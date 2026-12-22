@@ -244,6 +244,20 @@ func MintPasswordSession(db *sql.DB, w http.ResponseWriter, userID, passwordHash
 // exportOrg: the account's org admits an export_only session (storage.OrgExports).
 var exportOrg = storage.OrgExports("u.org_id")
 
+// sessionOrgAdmits is SQL over s and u: the account's org admits the session now. sessionOrgKnown
+// also keeps a session whose org is pending (storage.OrgPending): it is read, and refused with
+// ErrOrgUnknown, never deleted or answered as signed out.
+var (
+	sessionOrgAdmits = `(` + storage.OrgServes("u.org_id") + ` OR s.export_only=1 AND ` + exportOrg + `)`
+	sessionOrgKnown  = `(` + sessionOrgAdmits + ` OR ` + storage.OrgPending("u.org_id") + ` OR s.export_only=1 AND ` + storage.OrgExportPending("u.org_id") + `)`
+	sessionOrgFlag   = `CASE WHEN ` + sessionOrgAdmits + ` THEN 0 ELSE 1 END`
+)
+
+// ErrOrgUnknown: the account's org is pending (storage.OrgPending): KyIdentity's org feed was
+// last read completely too long ago, or a restore's replay is running. Not SignedOut: the session,
+// devices and keys stay, and the caller answers 503 until a feed read decides.
+var ErrOrgUnknown = errors.New("org state unknown until the org feed is read")
+
 func HasSessionCookie(r *http.Request) bool {
 	_, err := r.Cookie(sessionCookie)
 	return err == nil
@@ -359,8 +373,8 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	h := sha256.Sum256(raw)
 	var s Session
 	var created, expires, hard, revoked, status, stepup, mode string
-	var adminKnown, exportOnly int
-	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single') FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly, &s.OrgID, &mode)
+	var adminKnown, exportOnly, pending int
+	err = db.QueryRow(`SELECT s.id,s.user_id,s.created_at,s.expires_at,s.hard_expires_at,s.revoked_at,s.stepup_at,u.status,s.sso_issuer,s.sso_client_id,s.sso_subject,u.auth_secret_hash,u.account_kind,u.password_admin_known,s.export_only,u.org_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),`+sessionOrgFlag+` FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND `+sessionOrgKnown, hex.EncodeToString(h[:])).Scan(&s.ID, &s.UserID, &created, &expires, &hard, &revoked, &stepup, &status, &s.SSOIssuer, &s.SSOClientID, &s.SSOSubject, &s.passwordHash, &s.AccountKind, &adminKnown, &exportOnly, &s.OrgID, &mode, &pending)
 	if err != nil {
 		return Session{}, nil, sessionRowErr(err)
 	}
@@ -373,6 +387,9 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	createdAt, effectiveExpires, effectiveHard, ok := sessionBounds(created, expires, hard, s.ExportOnly, multi)
 	if !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
 		return Session{}, nil, ErrSignedOut
+	}
+	if pending == 1 {
+		return Session{}, nil, ErrOrgUnknown
 	}
 	s.CreatedAt = createdAt
 	s.ExpiresAt = effectiveExpires
@@ -406,15 +423,19 @@ func renewSession(db *sql.DB, s Session, createdRaw, expiresRaw, hardRaw string,
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			var revoked, status string
+			var pending int
 			err := db.QueryRow(
-				`SELECT s.expires_at,s.hard_expires_at,s.revoked_at,u.status FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND (`+storage.OrgServes("u.org_id")+` OR s.export_only=1 AND `+exportOrg+`)`,
+				`SELECT s.expires_at,s.hard_expires_at,s.revoked_at,u.status,`+sessionOrgFlag+` FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND `+sessionOrgKnown,
 				s.ID,
-			).Scan(&expiresRaw, &hardRaw, &revoked, &status)
+			).Scan(&expiresRaw, &hardRaw, &revoked, &status, &pending)
 			if err != nil {
 				return Session{}, sessionRowErr(err)
 			}
 			if revoked != "" || status != "active" {
 				return Session{}, ErrSignedOut
+			}
+			if pending == 1 {
+				return Session{}, ErrOrgUnknown
 			}
 		}
 		storedExpires, err1 := time.Parse(time.RFC3339, expiresRaw)

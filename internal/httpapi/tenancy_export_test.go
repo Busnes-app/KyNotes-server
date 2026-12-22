@@ -89,15 +89,19 @@ func TestExportOnlySessionSurvives(t *testing.T) {
 	if code, _ := status(t, ordinary.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusUnauthorized {
 		t.Fatalf("an ordinary session in a deletion_scheduled org: %d", code)
 	}
-	// A restored database exports nothing until its feed replay finishes: the org may be gone since.
+	// A restored database exports nothing until its feed replay finishes, since the org may be
+	// gone since; the session waits (503) and exports again once the replay ends.
 	if _, err := p.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1','t')`, storage.RestoreReplayKey); err != nil {
 		t.Fatal(err)
 	}
-	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusUnauthorized {
+	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusServiceUnavailable {
 		t.Fatalf("an export_only session during restore replay: %d", code)
 	}
 	if _, err := p.db.Exec(`DELETE FROM server_settings WHERE key=?`, storage.RestoreReplayKey); err != nil {
 		t.Fatal(err)
+	}
+	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusOK {
+		t.Fatalf("the export_only session after the restore replay: %d", code)
 	}
 	if _, err := p.db.Exec(`UPDATE orgs SET status='suspended' WHERE id=?`, storage.DefaultOrgID); err != nil {
 		t.Fatal(err)

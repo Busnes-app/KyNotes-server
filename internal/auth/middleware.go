@@ -283,14 +283,15 @@ func RequireEither(db *sql.DB, next http.Handler) http.Handler {
 }
 
 // Device failure codes. Only a native SSO device (devices.sso_issuer<>”), and only after its
-// secret verified, gets a code other than codeUnauthenticated: nothing else tells a caller which
-// device IDs exist. A database fault is codeInternal, a 500 and never a 401, so a transient outage
+// secret verified, gets a code other than codeUnauthenticated, but for codeUnavailable, which any
+// device gets only after its secret verified: nothing else tells a caller which device IDs exist. A database fault is codeInternal, a 500 and never a 401, so a transient outage
 // cannot make an app wipe its key.
 const (
 	codeUnauthenticated = "unauthenticated"
 	CodeDeviceRevoked   = "device_revoked"
 	CodeSessionExpired  = "session_expired"
 	codeInternal        = "internal"
+	codeUnavailable     = "unavailable" // the org is pending: 503, the device stays
 )
 
 func writeDeviceFailure(w http.ResponseWriter, code string) {
@@ -299,6 +300,8 @@ func writeDeviceFailure(w http.ResponseWriter, code string) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "internal", "message": "internal server error", "requestId": w.Header().Get("X-Request-Id")}})
+	case codeUnavailable:
+		SessionUnavailable(w)
 	case CodeDeviceRevoked:
 		WriteAuthError(w, code, "this device was signed out")
 	case CodeSessionExpired:
@@ -383,8 +386,10 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	var stored, status, revoked, issuer, expires, hard, ssoSessionID, mode string
 	var sID, sCreated, sExpires, sHard string
 	var ssoIssuedAt int64
-	var sExportOnly int
-	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.sso_issued_at,d.expires_at,d.hard_expires_at,d.sso_session_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),COALESCE(s.id,''),COALESCE(s.created_at,''),COALESCE(s.expires_at,''),COALESCE(s.hard_expires_at,''),COALESCE(s.export_only,0) FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' LEFT JOIN sessions s ON s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' WHERE d.id=? AND d.platform<>'identity' AND `+storage.OrgServes("u.org_id"), id).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &ssoIssuedAt, &expires, &hard, &ssoSessionID, &mode, &sID, &sCreated, &sExpires, &sHard, &sExportOnly)
+	var sExportOnly, pending int
+	// A device of a pending org (storage.OrgPending) is read too, and refused with codeUnavailable
+	// once its secret checks out: kept, never answered as signed out.
+	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.sso_issued_at,d.expires_at,d.hard_expires_at,d.sso_session_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),COALESCE(s.id,''),COALESCE(s.created_at,''),COALESCE(s.expires_at,''),COALESCE(s.hard_expires_at,''),COALESCE(s.export_only,0),CASE WHEN `+storage.OrgServes("u.org_id")+` THEN 0 ELSE 1 END FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' LEFT JOIN sessions s ON s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' WHERE d.id=? AND d.platform<>'identity' AND (`+storage.OrgServes("u.org_id")+` OR `+storage.OrgPending("u.org_id")+`)`, id).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &ssoIssuedAt, &expires, &hard, &ssoSessionID, &mode, &sID, &sCreated, &sExpires, &sHard, &sExportOnly, &pending)
 	if errors.Is(e, sql.ErrNoRows) {
 		return Device{}, codeUnauthenticated
 	}
@@ -430,6 +435,9 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 		if code := nativeDeviceState(status, revoked, expires, hard, ssoIssuedAt, now); code != "" {
 			return Device{}, code
 		}
+	}
+	if pending == 1 {
+		return Device{}, codeUnavailable
 	}
 	if mutate {
 		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET last_seen_at=? WHERE id=?`, now.Format(time.RFC3339), d.ID)
