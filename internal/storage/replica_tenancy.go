@@ -94,6 +94,9 @@ func (s *Store) ensureReplicaTenancy(ctx context.Context, want replicaBinding) (
 		if !got.Binds(want.Tenancy, want.cells) {
 			return Tenancy{}, ErrTenancyMode
 		}
+		if err := seedOrgFeedRead(tx); err != nil {
+			return Tenancy{}, err
+		}
 		return got, tx.Commit()
 	}
 	// Never convert an existing single install or adopt unbound application data.
@@ -113,6 +116,9 @@ func (s *Store) ensureReplicaTenancy(ctx context.Context, want replicaBinding) (
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO orgs(id,status,enabled,home_region) VALUES(?,'active',1,?)`, want.StaffOrg, want.Region); err != nil {
+		return Tenancy{}, err
+	}
+	if err := seedOrgFeedRead(tx); err != nil {
 		return Tenancy{}, err
 	}
 	return want.Tenancy, tx.Commit()

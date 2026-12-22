@@ -192,7 +192,7 @@ Tables this spec adds:
 |---|---|---|
 | `orgs` (`id`, `status`, `revision`, `enabled`, `home_region`, `pool_allowance_bytes`, `pool_checked_at`, `pool_low`, `seen_at`, `purged_at`) | P | The mirror of `/api/suite/orgs` (N9) and of the org's pool allowance (N10), and the target of every `org_id`. It holds the default org in single mode and the staff org in multi mode. A deleted org stays as a tombstone (N14). |
 | `org_usage` (`org_id`, `bytes`) | O | PostgreSQL only, created in PR 4e. The durable part of the org's charged bytes, kept by triggers, and the last figure reported to KyIdentity ("The org storage pool") |
-| `org_pool` (`org_id`, `seq`, `reported_bytes`, `ceiling_bytes`, `expires_at`, `attempted_at`, `pool_bytes`, `org_used_bytes`, `over_since`) | P | Grant and report state from KyIdentity, written only in multi mode. |
+| `org_pool` (`org_id`, `seq`, `reported_bytes`, `ceiling_bytes`, `expires_at`, `attempted_at`, `pool_bytes`, `org_used_bytes`, `over_since`, `answered_seq`) | P | Grant and report state from KyIdentity, written only in multi mode. |
 | `erased_subjects` (`subject`, `org_id`, `revision`) | P | The local copy of `/api/suite/erased`, so a restore can re-erase (Lifecycle) |
 | `worker_claims` | P | Only if the elected-worker port needs one. The replica pattern uses a session advisory lock and no table. |
 
@@ -355,6 +355,13 @@ upgrade golden test (Tests).
 `orgs.status` takes KyIdentity's values (`active`, `suspended`, `deletion_scheduled`, `deleted`)
 plus `stale`, which means KyNotes has no current answer for the org (C). In multi mode only
 `active`, `enabled`, in this region (`KYNOTES_REGION`), serves. A failed poll changes nothing.
+A customer org also needs a current feed: `org_feed_read_at`, the database time of the last poll
+that read the whole listing, at most 24 h old (`storage.OrgFeedMaxAge`) and at most 5 minutes
+ahead of the database's clock, and no restore replay
+running. Without one, an org whose last answer serves is pending, not stopped: its credentials
+answer 503 and are kept, and sign-in for it answers 503. During a replay the same holds for an
+org still `stale` (enabled, in this region): the replay has not read it yet. A confirmed stop is
+refused however old the feed, and during a replay. The staff org never ages.
 **Single mode runs no org check.** Its one org always serves. Its `local` region is never
 compared, and `ResolveSession` and `resolveDevice` keep today's queries, with no join on
 `orgs`. The single-tenant golden pins that.
@@ -455,7 +462,8 @@ In multi mode:
 2. The org must be mirrored, `active`, `enabled` and in this region. An unmirrored org triggers
    one single-flight poll, and the callback waits up to 5 s for it (C "Sign-in", step 2). Each
    unknown org ID can trigger a poll at most once every 10 s. Otherwise the login is refused
-   `403 org_not_active`.
+   `403 org_not_active`, except that a pending org (above) gets 503 `unavailable`, and so does an
+   unmirrored org when its poll failed or the feed is not current.
    - An `export_only` token is the one exception: it is accepted while the org is
      `deletion_scheduled`, and the session is marked `export_only` (N11).
 3. A new account is created with the token's `org_id`, in the same transaction as the user row.

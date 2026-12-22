@@ -8,13 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kynotes-server/internal/logging"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
@@ -24,6 +28,14 @@ const (
 	maxPoolBytes = 1 << 53
 	// flightBytes bounds the growth a report reserves for its own round trip (see prepare).
 	flightBytes = 64 << 20
+	// A batch never waits for a busy org: it takes the free ones, then tries each busy org alone,
+	// earliest grant expiry first, waiting at most busyWait for it, all within busyBudget a round.
+	// An org still busy stays due and is tried again at the next call (each second).
+	busyWait   = 250 * time.Millisecond
+	busyBudget = 2 * time.Second
+	// batchTxLimit bounds a batch's writer transaction as a whole, lock waits, statements and
+	// commit included; a single org's transaction gets its wait (at most busyWait) the same way.
+	batchTxLimit = time.Second
 )
 
 // Reporter renews org grants on the elected worker. Call each second: ordinary changes report
@@ -31,8 +43,22 @@ const (
 type Reporter struct {
 	DB          *sql.DB
 	Dir         suitedir.Client
+	Log         *logging.Logger // optional; names an org left out of a round by its opaque ID only
 	now         func() time.Time
 	reconcileAt time.Time
+	// since is when this process first reported. An unanswered report (poolState.unanswered) from
+	// before it does not wait out its retry minute: its answer may have died with its process.
+	since time.Time
+	// owed holds answers that take headroom away but found their org's key busy (send); each
+	// round installs them first, until they are in.
+	owed map[string]owedAnswer
+}
+
+// owedAnswer is an answer that takes headroom away (takesAway) and could not be installed yet.
+type owedAnswer struct {
+	report storageReport
+	result storageResult
+	sent   time.Time
 }
 
 type storageReport struct {
@@ -41,6 +67,7 @@ type storageReport struct {
 	Seq       int64  `json:"seq"`
 	WantBytes int64  `json:"want_bytes"`
 	charged   int64  // UsedBytes less the flight reservation
+	ceiling   int64  // the cap prepare stored while the report is out
 	attempted time.Time
 }
 
@@ -65,6 +92,12 @@ func (r *Reporter) clock() time.Time {
 func (r *Reporter) Report(ctx context.Context) error {
 	tenancy, err := storage.TenancyOfContext(ctx, r.DB)
 	if err != nil || !tenancy.Multi() {
+		return err
+	}
+	if r.since.IsZero() {
+		r.since = r.clock()
+	}
+	if err := r.payOwed(ctx); err != nil {
 		return err
 	}
 	// Keep stopped orgs with an old grant so their next report releases it.
@@ -96,121 +129,367 @@ func (r *Reporter) Report(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	var batch []storageReport
-	for _, org := range orgs {
-		report, due, err := r.prepare(ctx, org)
-		if err != nil {
-			return err
+	round := &busyRound{until: time.Now().Add(busyBudget)}
+	var batch, due []storageReport
+	var busy []string
+	add := func(got []storageReport, gotErr error) error {
+		if gotErr != nil {
+			// prepare already committed the earlier chunks' caps: send them now rather than leave
+			// those orgs capped until the retry a minute later.
+			if len(batch) > 0 {
+				gotErr = errors.Join(gotErr, r.send(ctx, batch, round))
+			}
+			return gotErr
 		}
-		if !due {
-			continue
-		}
-		batch = append(batch, report)
-		if len(batch) == reportBatch {
-			if err := r.send(ctx, batch); err != nil {
+		batch = append(batch, got...)
+		if len(batch) >= reportBatch {
+			if err := r.send(ctx, batch[:reportBatch], round); err != nil {
 				return err
 			}
-			batch = nil
+			batch = batch[reportBatch:]
+		}
+		return nil
+	}
+	for chunk := range slices.Chunk(orgs, reportBatch) {
+		var more []string
+		due, more, err = r.prepare(ctx, chunk, 0)
+		busy = append(busy, more...)
+		if err := add(due, err); err != nil {
+			return err
+		}
+	}
+	for _, org := range r.earliestExpiry(ctx, busy) {
+		wait := round.wait()
+		if wait <= 0 {
+			r.leaveOut(org, "org_busy")
+			continue
+		}
+		var still []string
+		due, still, err = r.prepare(ctx, []string{org}, wait)
+		if len(still) > 0 {
+			r.leaveOut(org, "org_busy")
+		}
+		if err := add(due, err); err != nil {
+			return err
 		}
 	}
 	if len(batch) > 0 {
-		return r.send(ctx, batch)
+		return r.send(ctx, batch, round)
 	}
 	return nil
 }
 
-// prepare snapshots usage and caps growth in one short writer transaction. KyIdentity replaces
-// the old grant on receipt with used_bytes plus new headroom, which may be none, and frees the
-// rest for other apps. Invariant: charged bytes never pass what KyIdentity holds for this app.
-// So the report reserves a flight allowance inside the old grant (used_bytes = charged + flight),
-// and until an answer, growth is capped at that figure and at the old grant's expiry. Both the
-// old grant and any new one cover the cap, so a save during the round trip, or after a lost
-// answer, still passes, and an expired grant still refuses.
-func (r *Reporter) prepare(ctx context.Context, org string) (storageReport, bool, error) {
-	rep := storageReport{OrgID: org}
-	tx, err := r.DB.BeginTx(storage.OrgWrite(ctx, org), nil)
+// busyRound is what is left of a round's busyBudget, shared by prepare and send.
+type busyRound struct{ until time.Time }
+
+func (b *busyRound) wait() time.Duration { return min(busyWait, time.Until(b.until)) }
+
+// earliestExpiry orders busy orgs by their current grant's expiry, soonest (or none) first, so a
+// short budget goes to the grants closest to running out. A plain read: it takes no lock, and if
+// it fails the given order stands.
+func (r *Reporter) earliestExpiry(ctx context.Context, orgs []string) []string {
+	if len(orgs) < 2 {
+		return orgs
+	}
+	args := make([]any, len(orgs))
+	for i, org := range orgs {
+		args[i] = org
+	}
+	rows, err := r.DB.QueryContext(ctx, `SELECT org_id, expires_at FROM org_pool WHERE org_id IN (?`+strings.Repeat(",?", len(orgs)-1)+`)`, args...)
 	if err != nil {
-		return rep, false, err
+		return orgs
 	}
-	defer tx.Rollback()
-	pg := storage.IsPostgres(r.DB)
-	var reported, ceiling, pool int64
-	var expires, attempted string
-	err = tx.QueryRowContext(ctx, `SELECT reported_bytes,ceiling_bytes,pool_bytes,expires_at,attempted_at FROM org_pool WHERE org_id=?`, org).Scan(&reported, &ceiling, &pool, &expires, &attempted)
-	fresh := errors.Is(err, sql.ErrNoRows)
-	if err != nil && !fresh {
-		return rep, false, err
-	}
-	var serving bool
-	if err := tx.QueryRowContext(ctx, `SELECT status='active' AND enabled=1 FROM orgs WHERE id=?`, org).Scan(&serving); err != nil {
-		return rep, false, err
-	}
-	now := r.clock()
-	used, err := storage.OrgChargedBytesAt(r.DB, tx, org, "", now)
-	if err != nil {
-		return rep, false, err
-	}
-	if used < 0 || used > maxPoolBytes {
-		return rep, false, errors.New("storage pool: usage outside wire limit")
-	}
-	until, _ := time.Parse(time.RFC3339Nano, expires)
-	tried, _ := time.Parse(time.RFC3339Nano, attempted)
-	var next int64
-	if !fresh {
-		next = nextReportAfter(serving, used, reported, ceiling, until, tried, now)
-	}
-	if next != 0 {
-		if !pg {
-			return rep, false, nil
+	defer rows.Close()
+	until := make(map[string]time.Time, len(orgs))
+	for rows.Next() {
+		var org, at string
+		if rows.Scan(&org, &at) != nil {
+			return orgs
 		}
-		return rep, false, deferReport(ctx, tx, org, now, next)
+		until[org], _ = time.Parse(time.RFC3339Nano, at) // none or unreadable: the zero time, first
 	}
-	if pg {
-		// Nontransactional sequence survives rollback. N3 serializes allocation and resync, including
-		// after a restored database has received a higher seq in a stale response.
-		if err := tx.QueryRowContext(ctx, `SELECT nextval('org_storage_report_seq')`).Scan(&rep.Seq); err != nil {
-			return rep, false, err
-		}
-		var last int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM org_pool`).Scan(&last); err != nil {
-			return rep, false, err
-		}
-		if rep.Seq <= last {
-			if last == int64(^uint64(0)>>1) {
-				return rep, false, errors.New("storage pool: sequence exhausted")
-			}
-			if err := tx.QueryRowContext(ctx, `SELECT setval('org_storage_report_seq',?)`, last+1).Scan(&rep.Seq); err != nil {
-				return rep, false, err
-			}
-		}
-	} else {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0)+1 FROM org_pool`).Scan(&rep.Seq); err != nil {
-			return rep, false, err
-		}
+	if rows.Err() != nil {
+		return orgs
 	}
-	var flight int64
-	if serving && ceiling > used && now.Before(until) {
-		flight = min(ceiling-used, flightBytes)
-	}
-	rep.UsedBytes, rep.charged, rep.attempted = used+flight, used, now
-	if serving {
-		rep.WantBytes = max(minWant, pool/10)
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO org_pool(org_id,seq,attempted_at) VALUES(?,?,?) ON CONFLICT(org_id) DO UPDATE SET seq=excluded.seq,attempted_at=excluded.attempted_at,ceiling_bytes=?`, org, rep.Seq, now.UTC().Format(time.RFC3339Nano), min(ceiling, rep.UsedBytes))
-	if err != nil {
-		return rep, false, err
-	}
-	return rep, true, tx.Commit()
+	sorted := slices.Clone(orgs)
+	slices.SortStableFunc(sorted, func(a, b string) int { return until[a].Compare(until[b]) })
+	return sorted
 }
 
-func nextReportAfter(serving bool, used, reported, ceiling int64, until, tried, now time.Time) int64 {
+// beginOrgs opens a writer transaction for orgs. wait 0 is a batch that never waits for an org: it
+// holds only the orgs whose keys were free and returns the rest as busy. wait > 0 is one org whose
+// locks each wait at most that long; not granted, it is busy. A batch whose later lock gave up
+// (a writer outside the protocol) is busy as a whole, so each org is then tried alone.
+func (r *Reporter) beginOrgs(ctx context.Context, orgs []string, wait time.Duration) (tx *sql.Tx, held, busy []string, err error) {
+	if wait > 0 {
+		tx, err = r.DB.BeginTx(storage.OrgWriteWithin(ctx, wait, orgs...), nil)
+		if storage.WriteBusy(err) {
+			return nil, nil, orgs, nil
+		}
+		return tx, orgs, nil, err
+	}
+	txCtx, got := storage.OrgTryWrite(ctx, orgs...)
+	if tx, err = r.DB.BeginTx(txCtx, nil); err != nil {
+		if storage.WriteBusy(err) {
+			return nil, nil, orgs, nil
+		}
+		return nil, nil, nil, err
+	}
+	have := got.Orgs()
+	for _, org := range orgs {
+		if slices.Contains(have, org) {
+			held = append(held, org)
+		} else {
+			busy = append(busy, org)
+		}
+	}
+	if len(held) == 0 {
+		return nil, nil, busy, tx.Rollback()
+	}
+	return tx, held, busy, nil
+}
+
+// poolState is what prepare and send read about one org under its writer lock.
+type poolState struct {
+	fresh                   bool // no org_pool row yet
+	serving                 bool
+	unanswered              bool // the last prepared report's answer was never installed
+	reported, ceiling, pool int64
+	expires, attempted      string
+	used                    int64 // OrgChargedBytesAt
+	nextExpiry              int64 // unix micros of the next live upload or share expiry, 0 if none
+}
+
+// rowsErr closes rows and reports whether they were all read: a lock timeout or deadline while
+// reading ends the loop early and only rows.Err says so. Callers treat that one as busy
+// (storage.WriteBusy) and roll back, so no half-read batch is acted on.
+func rowsErr(rows *sql.Rows) error {
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	return rows.Err()
+}
+
+// readPoolStates reads orgs' grants, serving state, charge and next expiry in two statements,
+// whatever the number of orgs. An org no longer in the database has no entry.
+func (r *Reporter) readPoolStates(ctx context.Context, tx *sql.Tx, orgs []string, now time.Time) (map[string]poolState, error) {
+	cutoff := now.UTC().Format(time.RFC3339)
+	args := []any{cutoff}
+	for _, org := range orgs {
+		args = append(args, org)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT o.id, o.status='active' AND o.enabled=1, p.org_id IS NULL, COALESCE(p.seq<>p.answered_seq,FALSE),
+ COALESCE(p.reported_bytes,0), COALESCE(p.ceiling_bytes,0), COALESCE(p.pool_bytes,0), COALESCE(p.expires_at,''), COALESCE(p.attempted_at,''),
+ COALESCE((SELECT MIN(expires_at) FROM upload_sessions WHERE org_id=o.id AND status='pending' AND expires_at>?1),''),
+ COALESCE((SELECT MIN(expires_at) FROM sealed_share_links WHERE org_id=o.id AND revoked_at='' AND expires_at>?1),'')
+ FROM orgs o LEFT JOIN org_pool p ON p.org_id=o.id WHERE o.id IN (?`+strings.Repeat(",?", len(orgs)-1)+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	states := make(map[string]poolState, len(orgs))
+	for rows.Next() {
+		var org, upload, link string
+		var st poolState
+		if err := rows.Scan(&org, &st.serving, &st.fresh, &st.unanswered, &st.reported, &st.ceiling, &st.pool, &st.expires, &st.attempted, &upload, &link); err != nil {
+			return nil, err
+		}
+		for _, at := range []string{upload, link} {
+			if t, err := time.Parse(time.RFC3339Nano, at); err == nil && (st.nextExpiry == 0 || t.UnixMicro() < st.nextExpiry) {
+				st.nextExpiry = t.UnixMicro()
+			}
+		}
+		states[org] = st
+	}
+	if err := rowsErr(rows); err != nil {
+		return nil, err
+	}
+	used, err := storage.OrgsChargedBytesAt(ctx, r.DB, tx, orgs, now)
+	if err != nil {
+		return nil, err
+	}
+	for org, st := range states {
+		n, charged := used[org]
+		if !charged {
+			delete(states, org)
+			continue
+		}
+		st.used = n
+		states[org] = st
+	}
+	return states, nil
+}
+
+// leaveOut logs an org left out of this round by its opaque ID only; the others still report.
+func (r *Reporter) leaveOut(org, reason string) {
+	if r.Log != nil {
+		r.Log.Warn("storage_report_skipped", "org_id", org, "reason_code", reason)
+	}
+}
+
+// prepare snapshots usage and caps growth for a batch of orgs in one short writer transaction,
+// which holds every org's lock and costs a fixed number of statements. KyIdentity replaces the
+// old grant on receipt with used_bytes plus new headroom, which may be none, and frees the rest
+// for other apps. Invariant: charged bytes never pass what KyIdentity holds for this app. So the
+// report reserves a flight allowance inside the old grant (used_bytes = charged + flight), and
+// until an answer, growth is capped at that figure and at the old grant's expiry. Both the old
+// grant and any new one cover the cap, so a save during the round trip, or after a lost answer,
+// still passes, and an expired grant still refuses. It returns the orgs due a report, in order.
+//
+// It never waits for a busy org (beginOrgs): orgs whose writer key another transaction holds are
+// returned as busy, untouched and still due, for Report to try alone.
+func (r *Reporter) prepare(ctx context.Context, all []string, wait time.Duration) ([]storageReport, []string, error) {
+	ctx, cancel := context.WithTimeout(ctx, txLimit(wait))
+	defer cancel()
+	tx, orgs, busy, err := r.beginOrgs(ctx, all, wait)
+	if err != nil || len(orgs) == 0 {
+		return nil, busy, err
+	}
+	defer tx.Rollback()
+	due, err := r.prepareHeld(ctx, tx, orgs)
+	if err == nil {
+		err = tx.Commit()
+	}
+	if storage.WriteBusy(err) {
+		return nil, all, nil
+	}
+	if err != nil {
+		return nil, busy, err
+	}
+	return due, busy, nil
+}
+
+func (r *Reporter) prepareHeld(ctx context.Context, tx *sql.Tx, orgs []string) ([]storageReport, error) {
+	pg := storage.IsPostgres(r.DB)
+	now := r.clock()
+	states, err := r.readPoolStates(ctx, tx, orgs, now)
+	if err != nil {
+		return nil, err
+	}
+	var due []storageReport
+	var caps []int64
+	var later []reportAfter
+	for _, org := range orgs {
+		st, ok := states[org]
+		if !ok { // removed since the list was read
+			r.leaveOut(org, "org_missing")
+			continue
+		}
+		if st.used < 0 || st.used > maxPoolBytes {
+			// Its grant stays as it is; the others in the chunk still report. Look again in a minute.
+			r.leaveOut(org, "usage_outside_wire_limit")
+			if pg {
+				later = append(later, reportAfter{org, now.Add(time.Minute).UnixMicro(), 0})
+			}
+			continue
+		}
+		until, _ := time.Parse(time.RFC3339Nano, st.expires)
+		tried, _ := time.Parse(time.RFC3339Nano, st.attempted)
+		if st.unanswered && tried.Before(r.since) {
+			tried = time.Time{} // an earlier process's report: send it again now
+		}
+		var next int64
+		if !st.fresh {
+			next = nextReportAfter(st.serving, st.unanswered, st.used, st.reported, st.ceiling, until, tried, now)
+		}
+		if next != 0 {
+			if pg {
+				later = append(later, reportAfter{org, next, st.nextExpiry})
+			}
+			continue
+		}
+		var flight int64
+		if st.serving && st.ceiling > st.used && now.Before(until) {
+			flight = min(st.ceiling-st.used, flightBytes)
+		}
+		rep := storageReport{OrgID: org, UsedBytes: st.used + flight, charged: st.used, ceiling: min(st.ceiling, st.used+flight), attempted: now}
+		if st.serving {
+			rep.WantBytes = max(minWant, st.pool/10)
+		}
+		due = append(due, rep)
+		caps = append(caps, rep.ceiling)
+	}
+	if err := setReportAfter(ctx, tx, later); err != nil {
+		return nil, err
+	}
+	if len(due) > 0 {
+		seqs, err := allocateSeqs(ctx, tx, pg, len(due))
+		if err != nil {
+			return nil, err
+		}
+		values, args := make([]string, len(due)), make([]any, 0, 4*len(due))
+		attempted := now.UTC().Format(time.RFC3339Nano)
+		for i := range due {
+			due[i].Seq = seqs[i]
+			values[i] = "(?,?,?,?)"
+			args = append(args, due[i].OrgID, seqs[i], attempted, caps[i])
+		}
+		// A new row's ceiling is min(0, usage) = 0, the column default.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO org_pool(org_id,seq,attempted_at,ceiling_bytes) VALUES `+strings.Join(values, ",")+
+			` ON CONFLICT(org_id) DO UPDATE SET seq=excluded.seq,attempted_at=excluded.attempted_at,ceiling_bytes=excluded.ceiling_bytes`, args...); err != nil {
+			return nil, err
+		}
+	}
+	return due, nil
+}
+
+// allocateSeqs returns n rising report sequence numbers above every stored one.
+func allocateSeqs(ctx context.Context, tx *sql.Tx, pg bool, n int) ([]int64, error) {
+	seqs := make([]int64, 0, n)
+	var last int64
+	if !pg {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM org_pool`).Scan(&last); err != nil {
+			return nil, err
+		}
+	} else {
+		// Nontransactional sequence survives rollback. The org locks and the single elected
+		// reporter serialize allocation and resync, including after a restored database has
+		// received a higher seq in a stale response.
+		rows, err := tx.QueryContext(ctx, `SELECT nextval('org_storage_report_seq'), (SELECT COALESCE(MAX(seq),0) FROM org_pool) FROM generate_series(1,?)`, n)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var seq int64
+			if err := rows.Scan(&seq, &last); err != nil {
+				return nil, err
+			}
+			seqs = append(seqs, seq)
+		}
+		if err := rowsErr(rows); err != nil {
+			return nil, err
+		}
+		slices.Sort(seqs)
+		if len(seqs) == n && seqs[0] > last {
+			return seqs, nil
+		}
+	}
+	if last > math.MaxInt64-int64(n) {
+		return nil, errors.New("storage pool: sequence exhausted")
+	}
+	if pg {
+		if _, err := tx.ExecContext(ctx, `SELECT setval('org_storage_report_seq',?)`, last+int64(n)); err != nil {
+			return nil, err
+		}
+	}
+	seqs = seqs[:0]
+	for i := range n {
+		seqs = append(seqs, last+1+int64(i))
+	}
+	return seqs, nil
+}
+
+// nextReportAfter is when an org reports next, 0 for now. An unanswered report keeps none of the
+// shortcuts below: the answer it lost may have changed or ended the grant.
+func nextReportAfter(serving, unanswered bool, used, reported, ceiling int64, until, tried, now time.Time) int64 {
 	retryAt, renewAt := tried.Add(time.Minute), until.Add(-450*time.Second)
 	halfSpent := ceiling > reported && used > reported && used-reported >= (ceiling-reported+1)/2
 	switch {
-	case !serving && used == reported && ceiling == 0:
+	case !unanswered && !serving && used == reported && ceiling == 0:
 		return math.MaxInt64
 	// Only usable headroom earns the unchanged-usage shortcut.
-	case serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
+	case !unanswered && serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
 		return max(retryAt.UnixMicro(), renewAt.UnixMicro())
 	// Retry failures and zero grants once per minute. A lower figure is reported immediately.
 	case used >= reported && now.Before(retryAt) && !halfSpent:
@@ -220,33 +499,34 @@ func nextReportAfter(serving bool, used, reported, ceiling int64, until, tried, 
 	}
 }
 
-// The org writer lock covers both the usage snapshot and the new hint. Expiry can
-// change the charge without a write, so wake for the next live reservation or link.
-func updateReportAfter(ctx context.Context, tx *sql.Tx, org string, now time.Time, next int64) error {
-	cutoff := now.UTC().Format(time.RFC3339)
-	var expiry sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT LEAST(
-	 (SELECT MIN(expires_at) FROM upload_sessions WHERE org_id=? AND status='pending' AND expires_at>?),
-	 (SELECT MIN(expires_at) FROM sealed_share_links WHERE org_id=? AND revoked_at='' AND expires_at>?))`, org, cutoff, org, cutoff).Scan(&expiry); err != nil {
-		return err
-	}
-	if at, err := time.Parse(time.RFC3339Nano, expiry.String); err == nil {
-		next = min(next, at.UnixMicro())
-	}
-	_, err := tx.ExecContext(ctx, `UPDATE org_usage SET report_after=?1 WHERE org_id=?2 AND report_after<>?1`, next, org)
-	return err
+// reportAfter is an org's next report time and its next upload or share expiry (0 if none).
+type reportAfter struct {
+	org          string
+	next, expiry int64
 }
 
-func deferReport(ctx context.Context, tx *sql.Tx, org string, now time.Time, next int64) error {
-	if err := updateReportAfter(ctx, tx, org, now, next); err != nil {
-		return err
+// setReportAfter stores the next report time of orgs in one statement (PostgreSQL only). The
+// org writer locks cover both the usage snapshot and the new hint. Expiry can change the charge
+// without a write, so wake for the next live reservation or link.
+func setReportAfter(ctx context.Context, tx *sql.Tx, after []reportAfter) error {
+	if len(after) == 0 {
+		return nil
 	}
-	return tx.Commit()
+	orgs, next := make([]string, len(after)), make([]int64, len(after))
+	for i, a := range after {
+		orgs[i], next[i] = a.org, a.next
+		if a.expiry != 0 {
+			next[i] = min(next[i], a.expiry)
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE org_usage SET report_after=v.next FROM unnest(?::text[],?::bigint[]) AS v(org,next)
+ WHERE org_usage.org_id=v.org AND org_usage.report_after<>v.next`, orgs, next)
+	return err
 }
 
 var errAnswer = errors.New("storage pool: the answer does not match the reports")
 
-func (r *Reporter) send(ctx context.Context, reports []storageReport) error {
+func (r *Reporter) send(ctx context.Context, reports []storageReport, round *busyRound) error {
 	u, err := url.Parse(r.Dir.Issuer)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		(u.Scheme != "https" && !(u.Scheme == "http" && loopback(u.Hostname()))) {
@@ -308,23 +588,121 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport) error {
 			return errAnswer
 		}
 	}
+	// Every answer that can be installed now is; an org whose writer key is busy is tried alone
+	// within the round's budget. One still busy keeps its prepared cap (both grants cover it) and
+	// reports again after its retry minute, with a higher seq, so the unused answer costs nothing.
+	answers := make(map[string]storageResult, len(answer.Results))
+	byOrg := make(map[string]storageReport, len(reports))
 	orgs := make([]string, len(reports))
 	for i, report := range reports {
 		orgs[i] = report.OrgID
+		answers[report.OrgID] = answer.Results[i]
+		byOrg[report.OrgID] = report
 	}
-	tx, err := r.DB.BeginTx(storage.OrgWrite(ctx, orgs...), nil)
+	busy, err := r.install(ctx, orgs, byOrg, answers, sent, 0)
 	if err != nil {
 		return err
 	}
+	for _, org := range r.earliestExpiry(ctx, busy) {
+		wait := round.wait()
+		if wait > 0 {
+			var still []string
+			if still, err = r.install(ctx, []string{org}, byOrg, answers, sent, wait); err != nil {
+				return err
+			}
+			if len(still) == 0 {
+				continue
+			}
+		}
+		// An answer that gives headroom can wait for the next report: the prepared cap covers it.
+		// One that takes headroom away is kept and installed at the start of every round.
+		if takesAway(byOrg[org], answers[org]) {
+			r.owe(byOrg[org], answers[org], sent)
+			r.leaveOut(org, "revocation_busy")
+			continue
+		}
+		r.leaveOut(org, "grant_busy")
+	}
+	return nil
+}
+
+// takesAway reports an answer that leaves the org less than the cap prepare stored: no grant
+// (unknown_org), a resync (stale, installed as no grant), or a lower ceiling.
+func takesAway(report storageReport, result storageResult) bool {
+	return result.Result != "ok" || *result.CeilingBytes < report.ceiling
+}
+
+func (r *Reporter) owe(report storageReport, result storageResult, sent time.Time) {
+	if r.owed == nil {
+		r.owed = map[string]owedAnswer{}
+	}
+	r.owed[report.OrgID] = owedAnswer{report, result, sent}
+}
+
+// payOwed installs the answers owed from earlier rounds, each in its own transaction and without
+// waiting for a busy key. One whose org reported again since is stale there, and the seq predicate
+// leaves it out; either way it is no longer owed. One still busy stays owed for the next round.
+func (r *Reporter) payOwed(ctx context.Context) error {
+	for _, org := range slices.Sorted(maps.Keys(r.owed)) {
+		owed := r.owed[org]
+		busy, err := r.install(ctx, []string{org}, map[string]storageReport{org: owed.report}, map[string]storageResult{org: owed.result}, owed.sent, 0)
+		if err != nil {
+			return err
+		}
+		if len(busy) > 0 {
+			r.leaveOut(org, "revocation_busy")
+			continue
+		}
+		delete(r.owed, org)
+	}
+	return nil
+}
+
+// txLimit is the whole life of one writer transaction: a single org's wait, or batchTxLimit.
+func txLimit(wait time.Duration) time.Duration {
+	if wait > 0 {
+		return wait
+	}
+	return batchTxLimit
+}
+
+// install stores KyIdentity's answers for the orgs it can lock (beginOrgs) in one transaction and
+// returns the busy ones.
+func (r *Reporter) install(ctx context.Context, all []string, byOrg map[string]storageReport, answers map[string]storageResult, sent time.Time, wait time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, txLimit(wait))
+	defer cancel()
+	tx, orgs, busy, err := r.beginOrgs(ctx, all, wait)
+	if err != nil || len(orgs) == 0 {
+		return busy, err
+	}
 	defer tx.Rollback()
+	reports, results := make([]storageReport, len(orgs)), make([]storageResult, len(orgs))
+	for i, org := range orgs {
+		reports[i], results[i] = byOrg[org], answers[org]
+	}
+	err = r.installHeld(ctx, tx, reports, results, sent)
+	if err == nil {
+		err = tx.Commit()
+	}
+	if storage.WriteBusy(err) {
+		return all, nil
+	}
+	return busy, err
+}
+
+func (r *Reporter) installHeld(ctx context.Context, tx *sql.Tx, reports []storageReport, results []storageResult, sent time.Time) error {
 	pg := storage.IsPostgres(r.DB)
 	now := r.clock()
-	for i, res := range answer.Results {
+	// One UPDATE installs every answer; the org_id/seq predicate keeps a stale answer from
+	// reopening headroom.
+	values, args := make([]string, len(reports)), make([]any, 0, 9*len(reports))
+	untils := make(map[string]time.Time, len(reports))
+	for i, res := range results {
 		// reported_bytes is the true charge, so the flight reservation alone never looks like a drop.
 		seq, used, ceiling, expiry, pool, orgUsed := reports[i].Seq, reports[i].charged, int64(0), "", int64(0), int64(0)
-		var until time.Time
 		if res.Result == "ok" {
-			until = sent.Add(time.Duration(*res.TTLSeconds) * time.Second)
+			until := sent.Add(time.Duration(*res.TTLSeconds) * time.Second)
+			untils[res.OrgID] = until
 			ceiling, expiry = *res.CeilingBytes, until.UTC().Format(time.RFC3339Nano)
 			pool, orgUsed = *res.PoolBytes, *res.OrgUsedBytes
 		}
@@ -332,32 +710,54 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport) error {
 			seq = *res.Seq
 			used = -1
 		} // resync, then send a fresh report; never extend an old grant
-		execRes, err := tx.ExecContext(ctx, `UPDATE org_pool SET seq=?,reported_bytes=?,ceiling_bytes=?,expires_at=?,pool_bytes=?,org_used_bytes=?,over_since=? WHERE org_id=? AND seq=?`, seq, used, ceiling, expiry, pool, orgUsed, res.OverSince, res.OrgID, reports[i].Seq)
-		if err != nil {
+		values[i] = "SELECT CAST(? AS TEXT) AS rorg,CAST(? AS BIGINT) AS rold,CAST(? AS BIGINT) AS rseq,CAST(? AS BIGINT) AS rused,CAST(? AS BIGINT) AS rceiling,CAST(? AS TEXT) AS rexpires,CAST(? AS BIGINT) AS rpool,CAST(? AS BIGINT) AS rorgused,CAST(? AS BIGINT) AS rover"
+		args = append(args, res.OrgID, reports[i].Seq, seq, used, ceiling, expiry, pool, orgUsed, res.OverSince)
+	}
+	rows, err := tx.QueryContext(ctx, `UPDATE org_pool SET seq=v.rseq,answered_seq=v.rseq,reported_bytes=v.rused,ceiling_bytes=v.rceiling,expires_at=v.rexpires,pool_bytes=v.rpool,org_used_bytes=v.rorgused,over_since=v.rover
+ FROM (`+strings.Join(values, " UNION ALL ")+`) v WHERE org_id=v.rorg AND seq=v.rold RETURNING org_id`, args...)
+	if err != nil {
+		return err
+	}
+	var granted []string
+	for rows.Next() {
+		var org string
+		if err := rows.Scan(&org); err != nil {
+			rows.Close()
 			return err
 		}
-		// UPDATE org_pool fires org_pool_report_dirty (resetting report_after=0). For an accepted
-		// grant, set the next report_after in the same transaction so the next 1s tick does not
-		// re-run prepare() + deferReport() under OrgWrite.
-		if pg && res.Result == "ok" {
-			if n, _ := execRes.RowsAffected(); n == 1 {
-				var serving bool
-				if err := tx.QueryRowContext(ctx, `SELECT status='active' AND enabled=1 FROM orgs WHERE id=?`, res.OrgID).Scan(&serving); err != nil {
-					return err
-				}
-				curUsed, err := storage.OrgChargedBytesAt(r.DB, tx, res.OrgID, "", now)
-				if err != nil {
-					return err
-				}
-				if next := nextReportAfter(serving, curUsed, used, ceiling, until, reports[i].attempted, now); next != 0 {
-					if err := updateReportAfter(ctx, tx, res.OrgID, now, next); err != nil {
-						return err
-					}
-				}
-			}
+		if _, ok := untils[org]; ok {
+			granted = append(granted, org)
 		}
 	}
-	return tx.Commit()
+	if err := rowsErr(rows); err != nil {
+		return err
+	}
+	// UPDATE org_pool fires org_pool_report_dirty (resetting report_after=0). For each accepted
+	// grant, set the next report_after in the same transaction so the next 1s tick does not re-run
+	// prepare() under OrgWrite.
+	if !pg || len(granted) == 0 {
+		return nil
+	}
+	states, err := r.readPoolStates(ctx, tx, granted, now)
+	if err != nil {
+		return err
+	}
+	byOrg := make(map[string]storageReport, len(reports))
+	for _, rep := range reports {
+		byOrg[rep.OrgID] = rep
+	}
+	var later []reportAfter
+	for _, org := range granted {
+		st, ok := states[org]
+		if !ok {
+			continue // removed meanwhile: nothing left to schedule
+		}
+		rep := byOrg[org]
+		if next := nextReportAfter(st.serving, false, st.used, rep.charged, st.ceiling, untils[org], rep.attempted, now); next != 0 {
+			later = append(later, reportAfter{org, next, st.nextExpiry})
+		}
+	}
+	return setReportAfter(ctx, tx, later)
 }
 
 func loopback(host string) bool { ip := net.ParseIP(host); return ip != nil && ip.IsLoopback() }

@@ -10,7 +10,7 @@ var allowed = map[string]bool{
 	"request_id": true, "route": true, "method": true, "status": true, "duration_ms": true, "bytes": true,
 	"event": true, "outcome": true, "user_id": true, "device_id": true, "container_id": true, "object_id": true,
 	"attachment_id": true, "upload_id": true, "session_id": true, "audit_id": true, "count": true,
-	"reason_code": true, "retry_after_s": true, "version": true, "error_kind": true,
+	"reason_code": true, "org_id": true, "retry_after_s": true, "version": true, "error_kind": true,
 }
 
 type Logger struct{ *slog.Logger }

@@ -56,11 +56,13 @@ var tenancyMessages = map[string]string{
 }
 
 // tenancyRefusal applies the multi-mode sign-in rules (tenancy spec, Identity binding,
-// Sign-in): the token names an org that is mirrored, active, enabled and in a served cell, and a
-// subject that was never erased. It returns the refusal code and audit reason, or "" to go on;
-// single mode always goes on. An org not yet mirrored waits for one poll (orgsync.Poller.Await,
-// at most 5 s, once per org every 10 s). An export_only token is admitted while its org is
-// deletion_scheduled, and its session reaches only auth.ExportRoutes.
+// Sign-in): the token names an org that serves (storage.OrgServes) and a subject that was never
+// erased. It returns the refusal code and audit reason, or "" to go on; single mode always goes
+// on. An org not yet mirrored waits for one poll (orgsync.Poller.Await, at most 5 s, once per org
+// every 10 s). An export_only token is admitted while its org exports (storage.OrgExports), and
+// its session reaches only auth.ExportRoutes. An org whose state is unknown is errOrgUnknown, not
+// a refusal: one that is pending (storage.OrgPending), or one still unmirrored after a failed poll
+// or while the org feed is not current.
 func tenancyRefusal(ctx context.Context, db *sql.DB, t storage.Tenancy, claims *sso.Claims, poller *orgsync.Poller) (code, reason string, err error) {
 	if !t.Multi() {
 		return "", "", nil
@@ -68,16 +70,18 @@ func tenancyRefusal(ctx context.Context, db *sql.DB, t storage.Tenancy, claims *
 	if claims.OrgID == "" {
 		return "org_required", "no_org", nil
 	}
-	var erased, serving, exporting, mirrored int
+	var erased, serving, exporting, pending, exportPending, mirrored, current int
 	read := func() error {
-		return db.QueryRow(`SELECT (SELECT count(*) FROM erased_subjects WHERE subject=?),(SELECT count(*) FROM orgs o WHERE o.id=? AND o.status='active' AND o.enabled=1 AND `+storage.InServedCell("o")+`),(SELECT count(*) FROM orgs o WHERE o.id=? AND o.status='deletion_scheduled' AND o.enabled=1 AND `+storage.InServedCell("o")+`),(SELECT count(*) FROM orgs WHERE id=?)`, claims.Subject, claims.OrgID, claims.OrgID, claims.OrgID).Scan(&erased, &serving, &exporting, &mirrored)
+		return db.QueryRow(`SELECT (SELECT count(*) FROM erased_subjects WHERE subject=?),CASE WHEN `+storage.OrgServes("?")+` THEN 1 ELSE 0 END,CASE WHEN `+storage.OrgExports("?")+` THEN 1 ELSE 0 END,CASE WHEN `+storage.OrgPending("?")+` THEN 1 ELSE 0 END,CASE WHEN `+storage.OrgExportPending("?")+` THEN 1 ELSE 0 END,(SELECT count(*) FROM orgs WHERE id=?),CASE WHEN `+storage.OrgFeedCurrent()+` THEN 1 ELSE 0 END`,
+			claims.Subject, claims.OrgID, claims.OrgID, claims.OrgID, claims.OrgID, claims.OrgID).Scan(&erased, &serving, &exporting, &pending, &exportPending, &mirrored, &current)
 	}
 	if err = read(); err != nil {
 		return "", "", err
 	}
+	var pollErr error
 	if mirrored == 0 && poller != nil {
 		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = poller.Await(wait, claims.OrgID) // a failed or late poll refuses below, as unmirrored
+		_, pollErr = poller.Await(wait, claims.OrgID)
 		cancel()
 		if err = read(); err != nil {
 			return "", "", err
@@ -86,10 +90,21 @@ func tenancyRefusal(ctx context.Context, db *sql.DB, t storage.Tenancy, claims *
 	switch {
 	case erased > 0:
 		return "account_erased", "erased", nil
-	case serving == 0 && !(claims.ExportOnly && exporting == 1): // N11: export_only during deletion
-		return "org_not_active", "org_not_active", nil
+	case serving == 1 || claims.ExportOnly && exporting == 1: // N11: export_only during deletion
+		return "", "", nil
+	case pending == 1 || claims.ExportOnly && exportPending == 1 || mirrored == 0 && (pollErr != nil || current == 0):
+		return "", "", errOrgUnknown
 	}
-	return "", "", nil
+	return "org_not_active", "org_not_active", nil
+}
+
+// errOrgUnknown: the sign-in's org state is unknown until KyIdentity's org feed is read. Callers
+// answer 503 unavailable with Retry-After (writeOrgUnknown), not org_not_active.
+var errOrgUnknown = errors.New("org state unknown until the org feed is read")
+
+func writeOrgUnknown(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "30")
+	WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "this organisation cannot be checked right now; try again shortly")
 }
 
 // forwardedFromProxy reports whether r's forwarded headers come from a trusted proxy,
@@ -445,6 +460,11 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		if transaction.Challenge != "" {
 			current, err := auth.ResolveSession(db, r, time.Now())
+			if err != nil && !auth.SignedOut(err) {
+				// The state is already taken, so a replay cannot succeed: restart, never 403.
+				writeSignInRestart(w, r, cfg, "sso.reauth_session", err)
+				return
+			}
 			if err != nil || current.ID != transaction.ReauthSession.ID {
 				WriteError(w, r, 403, "session_changed", "original session is no longer available")
 				return
@@ -485,7 +505,10 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		// A confirmation for an export_only session keeps that session's server-recorded mark.
 		exportOnly := transaction.Challenge != "" && transaction.ReauthSession.ExportOnly
 		claims.ExportOnly = claims.ExportOnly || exportOnly
-		if code, reason, err := tenancyRefusal(r.Context(), db, tenancy, claims, poller); err != nil {
+		if code, reason, err := tenancyRefusal(r.Context(), db, tenancy, claims, poller); errors.Is(err, errOrgUnknown) {
+			writeOrgUnknown(w, r)
+			return
+		} else if err != nil {
 			writeInternal(w, r, "auth.sso_tenancy", err)
 			return
 		} else if code != "" {

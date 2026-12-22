@@ -52,6 +52,28 @@
   routes are listed there. Verify `TestEveryServedRouteIsClassified`, `TestEveryRouteRefusesTheOtherKind`,
   `TestEveryAccountRouteServesBothKindsUnfenced`, `TestPasswordChangeIsForcedAtFirstSignIn`,
   `TestAdminAccountsCannotPairDevices`, `TestKindGatesHoldWithoutTheTriggers`, `TestRefuseSessionKeepsKindsApart`.
+- Session failures in `internal/auth`: only `auth.ErrSignedOut` (no cookie, a malformed or unknown
+  token, a revoked, expired or disabled session; test with `auth.SignedOut`) is 401. Any other session or
+  role lookup error is the store failing: every wrapper, `GET /auth/session` and admin intake answer
+  `503 unavailable` with `Retry-After` (`auth.SessionUnavailable`) and never run the handler, so a browser
+  keeps its key and queued edits. A step-up callback that hits it restarts sign-in. Logout and logout-all
+  whose revocation does not commit answer 503 "not signed out yet" and leave the cookies alone; logout
+  refuses (400, nothing ended) a request that also carries a device credential it would not end. Logout
+  keeps its CSRF check: a page that lost `csrf_token` reads `GET /auth/session`, which re-issues it. Verify
+  `TestSessionWrappersAnswer503WhenTheStoreFails`, `TestSessionWrappersKeep401WhenSignedOut`,
+  `TestRequireAdminAnswers503WhenTheRoleLookupFails`, `TestSessionRouteAnswers503WhenTheRoleLookupFails`,
+  `TestAdminIntakeAnswers503WhenTheStoreFails`, `TestSignOutDuringAnOutageKeepsTheSessionAndItsCookies`,
+  `TestSSOStepUpCallbackRestartsWhenTheSessionLookupFails`, `TestSignOutRefusesADeviceCredentialItWouldNotEnd`,
+  `TestSessionReadReissuesALostCSRFCookie`.
+- Session mark in `internal/auth`: `SessionMark(id)` (SHA-256 of `kynotes/session-mark/v1\x00` + the
+  stored session ID, first 16 bytes as hex) names a session for its whole life, independent of the pairing
+  secret; login, setup and `GET /auth/session` answer it as `sessionMark`. `refuseChangedSession` runs in
+  `RequireAccount` (so every cookie wrapper and logout) and `RequireEither`: a non-GET/HEAD/OPTIONS request
+  whose `X-Kynotes-Session` names another session gets `409 session_changed` before the handler; no
+  header is checked as before. The mark is never logged or audited. Verify
+  `TestEveryWrapperRefusesAWriteFromAnotherSessionsPage`, `TestEveryCookieWriteRefusesAnotherSessionsMark`
+  (walks every unsafe cookie route), `TestSessionMarkSurvivesAPairingSecretChange`,
+  `TestSignOutEndsOnlyTheSessionThePageNames`, `TestSetupAndSignInNameTheirSession`.
 - Tenancy PR 1 (`docs/superpowers/specs/2026-11-23-tenancy-design.md`, DESIGN.md "Tenancy amendment"):
   migration `0032_orgs.sql` and `storage.ensureOrgs` (run by `Open` after migrating). Every org-owned
   table has `org_id`, defaulting to `storage.DefaultOrgID`; `audit_events.org_id` is nullable with no
@@ -162,6 +184,23 @@
   `orgsync` deletes an org's sessions and audits `org.sessions_ended` (platform row) when a poll stops it.
   Verify `TestStoppedOrgIsRefusedOnEveryCredential`, `TestStoppedOrgsRemindersWait`,
   `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsTheSessionsOfAnOrgThatStops`.
+- The org feed's age: `OrgServes` also needs `storage.OrgFeedCurrent()` (`org_feed_read_at`, the DB
+  time of the last complete `orgsync` read, within `OrgFeedMaxAge` and at most 5 minutes ahead of the
+  DB clock, and no restore replay) for a
+  customer org. `OrgPending`/`OrgExportPending` are the orgs that would serve but for that, and during
+  a replay the enabled `stale` ones in a served cell (a restore marks every customer org `stale`); a
+  stop stays a refusal during a replay (`TestARestoreReplayKeepsStopsRefused`). A session
+  (`auth.ErrOrgUnknown`), device (`codeUnavailable`) or share link of one answers 503 and is kept;
+  `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
+  for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one
+  standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once and never
+  refreshes it. Workers keep `OrgServes`, so they wait. The replica blob backend (`replica_blobs.go`)
+  rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
+  with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
+  upload failed; a stop stays that route's refusal. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
+  `TestReplicasShareTheFeedStamp`, `TestAnOldFeedMakesServingOrgsPendingNotStopped`,
+  `TestACompleteReadLowersAStampFromTheFuture`, `TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest` (PostgreSQL),
+  `TestAnOldOrgFeedWaitsAndKeepsEveryCredential`, `TestSignInWaitsWhileTheOrgCannotBeChecked`.
 - Tenancy PR 4c, `export_only`: `auth.ExportRoutes` (patterns, matched on `r.Pattern`) is the whole
   surface an export-only session reaches; `refuseExportOnly` runs in `RequireAccount` and `RequireEither`,
   before any kind or handler check. Adding a route the browser export needs means adding it there;
@@ -299,7 +338,35 @@
   in the same transaction as charge, grant or org-state changes, migration 0041 clamps small upward
   `org_usage.bytes` edits to `attempted_at+60s` while ample headroom remains, and `Reporter.send` writes
   the next `report_after` in the grant-commit transaction so accepted grants do not re-trigger on the
-  next 1 s tick (`TestReportSendSetsNextReportAfterWithoutLoop`). Keep the next upload/share expiry
+  next 1 s tick (`TestReportSendSetsNextReportAfterWithoutLoop`). `Reporter.prepare` and `send`
+  work on a batch of up to `reportBatch` orgs in one transaction under every org's lock, with a
+  fixed number of statements per batch (`readPoolStates`, `storage.OrgsChargedBytesAt`, one
+  `org_pool` insert or update, one `report_after` update); keep new per-org reads inside those
+  statements (`TestReportStatementsGrowWithBatchesNotOrgs`, both backends). One org whose usage is
+  past the wire limit, or that left the database, is left out of its batch and logged by its opaque
+  `org_id` and a `reason_code` only (PostgreSQL looks again a minute later); when a later batch fails,
+  the reports already prepared are still sent (`TestReportLeavesOutABrokenOrgAndKeepsFinishedChunks`). Batches
+  never wait for an org (`storage.OrgTryWrite`): they write only the orgs whose keys were free, and
+  their later locks give up after 100 ms. Each busy org is tried alone (`storage.OrgWriteWithin`, 250 ms),
+  earliest grant expiry first, within `busyBudget` (2 s) a round shared by prepare and install; one
+  still busy is logged `org_busy` (nothing written, stays due) or `grant_busy` (its answer is not
+  installed; it keeps its reserved cap and reports again with a higher seq). Each transaction has one
+  deadline over locks, statements and commit (`batchTxLimit` 1 s, or the org's wait); with a deadline,
+  `lock_timeout` and `statement_timeout` follow what is left of it, and on PostgreSQL 17+ the server ends
+  the whole transaction, COMMIT included, 500 ms past it (`transaction_timeout`). An answer that takes
+  headroom away (`takesAway`) is never dropped: kept in `Reporter.owed` (`revocation_busy`) and installed
+  first each round. `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
+  whose `seq` differs has an unanswered report, takes none of `nextReportAfter`'s shortcuts and, when
+  attempted before this process started (`Reporter.since`), is due at once. Verify
+  `TestReport*Busy*`, `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`,
+  `TestBatchLockHold`, `TestReportLetsGoOfEveryKeyWhenTheTableIsHeld`, `TestReportEndsASlow*`,
+  `TestAnAnswerThatTakesAGrantAwayIsInstalledAtTheNextRound`,
+  `TestAReportLostWithItsProcessIsSentAgainAtOnceAfterARestart`, `TestAnUnansweredReportOutlivesItsProcess`,
+  `TestTheServerEndsACommitPastItsDeadline`,
+  `TestReportLeavesOutAnOrgWhoseChargeOverflows` (a charge past int64 is clamped per org in SQL and
+  left out alone). `RunObjectMaintenance` deletes expired uploads and spent share links per org under
+  its key, only trying it: a busy org is left for the next pass and a busy gate ends the deletes
+  (`TestObjectMaintenanceDeletesSpentRowsUnderEachOrgsKey`, `TestObjectMaintenanceWaitsOnceForALockedInstall`). Keep the next upload/share expiry
   in the schedule even without a write; the worker reconciles on startup and every ten minutes.
   The hint only selects work, never admits growth. Verify `TestOrgUsage*`, `TestPool*`, `TestReport*`,
   `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.

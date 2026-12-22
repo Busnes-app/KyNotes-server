@@ -356,7 +356,11 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			WriteError(w, r, http.StatusForbidden, "export_only", "this organisation is being deleted")
 			return
 		}
-		if code, reason, err := tenancyRefusal(r.Context(), db, tenancy, claims, poller); err != nil {
+		if code, reason, err := tenancyRefusal(r.Context(), db, tenancy, claims, poller); errors.Is(err, errOrgUnknown) {
+			// The IdP code is spent (see below): the app starts sign-in again, so no Retry-After.
+			WriteError(w, r, http.StatusServiceUnavailable, "restart_sign_in", "this organisation cannot be checked right now; start sign-in again shortly")
+			return
+		} else if err != nil {
 			writeInternal(w, r, "auth.sso_tenancy", err)
 			return
 		} else if code != "" {

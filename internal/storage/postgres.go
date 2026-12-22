@@ -33,6 +33,20 @@ func OrgWrite(ctx context.Context, orgs ...string) context.Context {
 	return pgdialect.OrgWrite(ctx, orgs...)
 }
 
+// HeldOrgs names the orgs an OrgTryWrite transaction holds (every org asked for on SQLite).
+type HeldOrgs = pgdialect.Held
+
+// OrgTryWrite is OrgWrite that never waits for an org's key: the transaction holds only the orgs
+// whose keys were free (held, filled in by BeginTx), and its later locks give up within 100 ms.
+func OrgTryWrite(ctx context.Context, orgs ...string) (context.Context, *HeldOrgs) {
+	return pgdialect.OrgTryWrite(ctx, orgs...)
+}
+
+// OrgWriteWithin is OrgWrite whose locks each wait at most wait; one not granted fails WriteBusy.
+func OrgWriteWithin(ctx context.Context, wait time.Duration, orgs ...string) context.Context {
+	return pgdialect.OrgWriteWithin(ctx, wait, orgs...)
+}
+
 // AtomicWrite marks a standalone statement that needs no advisory fence.
 func AtomicWrite(ctx context.Context) context.Context { return pgdialect.AtomicWrite(ctx) }
 
