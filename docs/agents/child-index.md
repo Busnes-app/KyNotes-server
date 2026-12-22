@@ -775,6 +775,14 @@
   `TestPostgresPendingLoginInstallCap`, `TestPostgresWriteBusyClassifiesLockTimeout`,
   `TestReplicaSSOSignInWhileInstallWriterHeld`, `TestReplicaSSOPendingCapIsInstallWide` and
   `TestReplicaSSOTakeFailureIsTerminal`.
+  A callback whose state is spent or not this browser's (missing state cookie, other state, no
+  pending login) is a replay: Back, a bookmark or a restored tab. A browser page load
+  (`Sec-Fetch-Mode: navigate`, else `Accept: text/html`) gets 303, no-store, to `/` when it holds a
+  valid session (`auth.CheckSession`, not extended) and to `/?sso_failed=1` otherwise
+  (`writeSpentCallback`); it never depends on the `web-` state marker and never echoes the query.
+  Neither target is a sign-in route and the retry screen starts nothing by itself, so it cannot
+  loop. Other callers keep 400 `invalid_state`. Verify
+  `TestReplayedCallbackSendsBrowserToAppOrRetryScreen` and `web/e2e/sso-signin.e2e.ts` ("cannot loop").
 - CLI server mode accepts flags only. Removed `backup` names `copy-data-dir`/`deposit`
   in its error; unknown commands and trailing positional arguments exit before loading
   configuration or starting the server. `TestUnknownSubcommandIsRejected` covers dispatch.

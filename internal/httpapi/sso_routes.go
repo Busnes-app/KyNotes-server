@@ -416,12 +416,12 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 
 		if cookieErr != nil || cookie.Value == "" {
-			WriteError(w, r, http.StatusBadRequest, "invalid_state", "missing or expired SSO cookie")
+			writeSpentCallback(w, r, db, "missing or expired SSO cookie")
 			return
 		}
 
 		if cookie.Value != state {
-			WriteError(w, r, http.StatusBadRequest, "invalid_state", "invalid SSO state")
+			writeSpentCallback(w, r, db, "invalid SSO state")
 			return
 		}
 		transaction, ok, err := transactions.take(state)
@@ -436,7 +436,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			sameSettings = transaction.SettingsHash == ssoSettingsHash(settings)
 		}
 		if !ok || !sameSettings {
-			WriteError(w, r, http.StatusBadRequest, "invalid_state", "expired or changed SSO login")
+			writeSpentCallback(w, r, db, "expired or changed SSO login")
 			return
 		}
 		if code == "" {
@@ -837,6 +837,37 @@ func (s *ssoTransactions) dropLocked(state string) (pendingSSO, bool) {
 		delete(s.counts, p.client)
 	}
 	return p, true
+}
+
+// writeSpentCallback answers a callback whose one-use state is gone or belongs to another
+// sign-in: the Back button, a bookmark or a restored tab replaying a finished callback. A
+// browser page load goes to the app when this browser already has a valid session, else to the
+// sign-in screen's "start sign-in again" state, which never starts a sign-in by itself, so
+// neither target can lead back here. Nothing from the query string is echoed. Other callers
+// keep the 400 invalid_state error.
+func writeSpentCallback(w http.ResponseWriter, r *http.Request, db *sql.DB, message string) {
+	if !browserNavigation(r) {
+		WriteError(w, r, http.StatusBadRequest, "invalid_state", message)
+		return
+	}
+	target := "/?sso_failed=1"
+	if db != nil {
+		if _, err := auth.CheckSession(db, r, time.Now().UTC()); err == nil {
+			target = "/"
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+// browserNavigation reports a top-level page load. Browsers send Sec-Fetch-Mode on every
+// navigation, including Back, bookmarks and restored tabs; fetch and native callers do not
+// send "navigate". Older browsers without it are recognised by asking for HTML.
+func browserNavigation(r *http.Request) bool {
+	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" {
+		return mode == "navigate"
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
 }
 
 // writeSignInBusy answers a sign-in start whose pending-state store could not finish. Nothing
