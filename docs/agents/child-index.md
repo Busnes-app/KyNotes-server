@@ -307,7 +307,13 @@
   statements (`TestReportStatementsGrowWithBatchesNotOrgs`, both backends). One org whose usage is
   past the wire limit, or that left the database, is left out of its batch and logged by its opaque
   `org_id` and a `reason_code` only (PostgreSQL looks again a minute later); when a later batch fails,
-  the reports already prepared are still sent (`TestReportLeavesOutABrokenOrgAndKeepsFinishedChunks`). Keep the next upload/share expiry
+  the reports already prepared are still sent (`TestReportLeavesOutABrokenOrgAndKeepsFinishedChunks`). Batches
+  never wait for an org (`storage.OrgTryWrite`): they write only the orgs whose keys were free, and
+  their later locks give up after 100 ms. Each busy org is tried alone (`storage.OrgWriteWithin`, 250 ms),
+  earliest grant expiry first, within `busyBudget` (2 s) a round shared by prepare and install; one
+  still busy is logged `org_busy` (nothing written, stays due) or `grant_busy` (its answer is not
+  installed; it keeps its reserved cap and reports again with a higher seq). Verify `TestReport*Busy*`,
+  `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`, `TestBatchLockHold`. Keep the next upload/share expiry
   in the schedule even without a write; the worker reconciles on startup and every ten minutes.
   The hint only selects work, never admits growth. Verify `TestOrgUsage*`, `TestPool*`, `TestReport*`,
   `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.
