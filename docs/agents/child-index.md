@@ -52,6 +52,28 @@
   routes are listed there. Verify `TestEveryServedRouteIsClassified`, `TestEveryRouteRefusesTheOtherKind`,
   `TestEveryAccountRouteServesBothKindsUnfenced`, `TestPasswordChangeIsForcedAtFirstSignIn`,
   `TestAdminAccountsCannotPairDevices`, `TestKindGatesHoldWithoutTheTriggers`, `TestRefuseSessionKeepsKindsApart`.
+- Session failures in `internal/auth`: only `auth.ErrSignedOut` (no cookie, a malformed or unknown
+  token, a revoked, expired or disabled session; test with `auth.SignedOut`) is 401. Any other session or
+  role lookup error is the store failing: every wrapper, `GET /auth/session` and admin intake answer
+  `503 unavailable` with `Retry-After` (`auth.SessionUnavailable`) and never run the handler, so a browser
+  keeps its key and queued edits. A step-up callback that hits it restarts sign-in. Logout and logout-all
+  whose revocation does not commit answer 503 "not signed out yet" and leave the cookies alone; logout
+  refuses (400, nothing ended) a request that also carries a device credential it would not end. Logout
+  keeps its CSRF check: a page that lost `csrf_token` reads `GET /auth/session`, which re-issues it. Verify
+  `TestSessionWrappersAnswer503WhenTheStoreFails`, `TestSessionWrappersKeep401WhenSignedOut`,
+  `TestRequireAdminAnswers503WhenTheRoleLookupFails`, `TestSessionRouteAnswers503WhenTheRoleLookupFails`,
+  `TestAdminIntakeAnswers503WhenTheStoreFails`, `TestSignOutDuringAnOutageKeepsTheSessionAndItsCookies`,
+  `TestSSOStepUpCallbackRestartsWhenTheSessionLookupFails`, `TestSignOutRefusesADeviceCredentialItWouldNotEnd`,
+  `TestSessionReadReissuesALostCSRFCookie`.
+- Session mark in `internal/auth`: `SessionMark(id)` (SHA-256 of `kynotes/session-mark/v1\x00` + the
+  stored session ID, first 16 bytes as hex) names a session for its whole life, independent of the pairing
+  secret; login, setup and `GET /auth/session` answer it as `sessionMark`. `refuseChangedSession` runs in
+  `RequireAccount` (so every cookie wrapper and logout) and `RequireEither`: a non-GET/HEAD/OPTIONS request
+  whose `X-Kynotes-Session` names another session gets `409 session_changed` before the handler; no
+  header is checked as before. The mark is never logged or audited. Verify
+  `TestEveryWrapperRefusesAWriteFromAnotherSessionsPage`, `TestEveryCookieWriteRefusesAnotherSessionsMark`
+  (walks every unsafe cookie route), `TestSessionMarkSurvivesAPairingSecretChange`,
+  `TestSignOutEndsOnlyTheSessionThePageNames`, `TestSetupAndSignInNameTheirSession`.
 - Tenancy PR 1 (`docs/superpowers/specs/2026-11-23-tenancy-design.md`, DESIGN.md "Tenancy amendment"):
   migration `0032_orgs.sql` and `storage.ensureOrgs` (run by `Open` after migrating). Every org-owned
   table has `org_id`, defaulting to `storage.DefaultOrgID`; `audit_events.org_id` is nullable with no

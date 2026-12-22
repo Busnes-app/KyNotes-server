@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { acceptInvitation, APIRequestError, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, pageSessionMark, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
 
 const obj = `obj_${"a".repeat(26)}`;
 const serve = (headers: Record<string, string>) => vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]), { headers })));
@@ -170,5 +170,239 @@ describe("writes and creation", () => {
     const sent = capture();
     await createComment(obj, "AA==", 2, ["usr_bob"]);
     expect(sent[0].body).toEqual({ bodyCiphertext: "AA==", keyGeneration: 2, mentions: ["usr_bob"] });
+  });
+});
+
+describe("endServerSession", () => {
+  const markA = "0123456789abcdef0123456789abcdef";
+  beforeEach(() => { vi.stubGlobal("document", { cookie: "csrf_token=t" }); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const reply = (status: number, code?: string, body?: object) => new Response(status === 204 ? null : JSON.stringify(body ?? (code ? { error: { code, message: code } } : {})), { status, headers: { "Content-Type": "application/json" } });
+  const answers = (...replies: Response[]) => {
+    const fetch = vi.fn(async (path: string, _init?: RequestInit) => { const next = replies.shift(); if (!next) throw new Error(`unexpected ${path}`); return next; });
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  };
+  const paths = (fetch: ReturnType<typeof answers>) => fetch.mock.calls.map((call) => call[0]);
+
+  it("names the session it ends, and is done only when the server ended it", async () => {
+    const fetch = answers(reply(204));
+    await expect(endServerSession(markA)).resolves.toBe("done");
+    expect(new Headers(fetch.mock.calls[0][1]?.headers).get(HEADER_SESSION_MARK)).toBe(markA);
+  });
+
+  it("counts a 401 as signed out only when the session read says so too", async () => {
+    let fetch = answers(reply(401, "unauthenticated"), reply(401, "unauthenticated"));
+    await expect(endServerSession(markA)).resolves.toBe("done");
+    expect(paths(fetch)).toEqual(["/api/v1/auth/logout", "/api/v1/auth/session"]);
+    fetch = answers(reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_a" }, sessionMark: markA }));
+    await expect(endServerSession(markA)).rejects.toThrow("still works");
+    answers(reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_a" } }));
+    await expect(endServerSession(markA)).rejects.toThrow("still works");
+    // The cookie now holds another sign-in (it replaced this one while the request was out): left alone.
+    answers(reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_b" }, sessionMark: "fedcba9876543210fedcba9876543210" }));
+    await expect(endServerSession(markA)).resolves.toBe("changed");
+    // A page without a mark can't tell that session from its own, now named by a newer server: not ended, never "changed".
+    // (its own read, before the sign-out, still found the session it opened)
+    answers(reply(200, undefined, { user: { id: "usr_a" } }));
+    await openSession();
+    answers(reply(200, undefined, { user: { id: "usr_a" } }), reply(401, "unauthenticated"), reply(200, undefined, { user: { id: "usr_a" }, sessionMark: markA }));
+    await expect(endServerSession("")).rejects.toThrow("still works");
+    answers(reply(401, "unauthenticated"), reply(503, "unavailable"));
+    await expect(endServerSession(markA)).rejects.toMatchObject({ status: 503 });
+  });
+
+  it("reads the session before signing out a page without a mark, and ends no other sign-in", async () => {
+    const own = { user: { id: "usr_a" }, hardExpiresAt: "2026-12-23T00:00:00Z" };
+    const opened = async () => { answers(reply(200, undefined, own)); await openSession(); leavePageSession(); };
+    const [read, out] = ["/api/v1/auth/session", "/api/v1/auth/logout"];
+    const markSent = (fetch: ReturnType<typeof answers>) => new Headers(fetch.mock.calls.at(-1)![1]?.headers).get(HEADER_SESSION_MARK);
+    await opened();
+    let fetch = answers(reply(200, undefined, own), reply(204));
+    await expect(endServerSession("")).resolves.toBe("done");
+    expect(paths(fetch)).toEqual([read, out]);
+    // Another account signed in meanwhile: kept, whoever asks.
+    for (const again of [false, true]) {
+      fetch = answers(reply(200, undefined, { ...own, user: { id: "usr_b" }, sessionMark: markA }));
+      await expect(endServerSession("", again)).resolves.toBe("changed");
+      expect(paths(fetch)).toEqual([read]);
+    }
+    // This account's, but named now, or with another expiry: perhaps a later sign-in. Kept until the person's Try again.
+    for (const [later, mark] of [[{ ...own, sessionMark: markA }, markA], [{ ...own, hardExpiresAt: "2026-12-23T00:00:01Z" }, null]] as const) {
+      fetch = answers(reply(200, undefined, later));
+      await expect(endServerSession("")).rejects.toThrow("can't tell");
+      expect(paths(fetch)).toEqual([read]);
+      fetch = answers(reply(200, undefined, later), reply(204));
+      await expect(endServerSession("", true)).resolves.toBe("done");
+      expect(markSent(fetch)).toBe(mark);
+    }
+    // No user, or no answer, can't tell either; a 401 is a sign-out.
+    fetch = answers(reply(200));
+    await expect(endServerSession("", true)).rejects.toThrow("can't tell");
+    fetch = answers(reply(503, "unavailable"));
+    await expect(endServerSession("")).rejects.toMatchObject({ status: 503 });
+    fetch = answers(reply(401, "unauthenticated"));
+    await expect(endServerSession("")).resolves.toBe("done");
+    expect(paths(fetch)).toEqual([read]);
+  });
+
+  it("ends nothing when the browser now holds another sign-in", async () => {
+    const fetch = answers(reply(409, "session_changed"));
+    await expect(endServerSession(markA)).resolves.toBe("changed");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    // Any other 409 is not that answer.
+    answers(reply(409, "conflict"));
+    await expect(endServerSession(markA)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("is not done while the session still works", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("offline"); }));
+    await expect(endServerSession(markA)).rejects.toThrow("offline");
+    answers(reply(503, "unavailable"));
+    await expect(endServerSession(markA)).rejects.toMatchObject({ status: 503 });
+    answers(reply(500, "internal"));
+    await expect(endServerSession(markA)).rejects.toMatchObject({ status: 500 });
+  });
+
+  it("recovers a lost CSRF cookie with one session read and one retry, never skipping the check", async () => {
+    let fetch = answers(reply(403, "csrf_failed"), reply(200), reply(204));
+    await expect(endServerSession(markA)).resolves.toBe("done");
+    expect(paths(fetch)).toEqual(["/api/v1/auth/logout", "/api/v1/auth/session", "/api/v1/auth/logout"]);
+    // The retry still names the session the sign-out was for, whatever the read found.
+    expect(new Headers(fetch.mock.calls[2][1]?.headers).get(HEADER_SESSION_MARK)).toBe(markA);
+    fetch = answers(reply(403, "csrf_failed"), reply(200), reply(409, "session_changed"));
+    await expect(endServerSession(markA)).resolves.toBe("changed");
+    // The session read finds it signed out: done, nothing more to send.
+    fetch = answers(reply(403, "csrf_failed"), reply(401, "unauthenticated"));
+    await expect(endServerSession(markA)).resolves.toBe("done");
+    expect(paths(fetch)).toEqual(["/api/v1/auth/logout", "/api/v1/auth/session"]);
+    // Still refused after the retry: not done, and no third attempt.
+    fetch = answers(reply(403, "csrf_failed"), reply(200), reply(403, "csrf_failed"));
+    await expect(endServerSession(markA)).rejects.toMatchObject({ code: "csrf_failed" });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    fetch = answers(reply(403, "csrf_failed"), reply(503, "unavailable"));
+    await expect(endServerSession(markA)).rejects.toMatchObject({ status: 503 });
+  });
+});
+
+describe("the session a page belongs to", () => {
+  const markA = "0123456789abcdef0123456789abcdef";
+  const markB = "fedcba9876543210fedcba9876543210";
+  beforeEach(() => { vi.stubGlobal("document", { cookie: "csrf_token=t" }); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const json = (status: number, body: object) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const sent: Array<{ path: string; method: string; mark: string | null }> = [];
+  const serveAll = (answer: (path: string) => Response) => {
+    sent.length = 0;
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+      sent.push({ path, method: init?.method ?? "GET", mark: new Headers(init?.headers).get(HEADER_SESSION_MARK) });
+      return answer(path);
+    }));
+  };
+
+  it("is named on every write, by the start-up check or a sign-in, and never moved by a later read", async () => {
+    serveAll((path) => path === "/api/v1/auth/session" ? json(200, { user: { id: "usr_a" }, sessionMark: markA, hardExpiresAt: "2026-12-23T00:00:00Z" }) : path.endsWith("/members") ? json(200, []) : json(200, {}));
+    await openSession();
+    expect(pageSessionMark()).toBe(markA);
+    expect(pageSessionHardExpiry()).toBe("2026-12-23T00:00:00Z");
+    await createContainer();
+    await members("cnt_1");
+    expect(sent.slice(1).map((r) => [r.method, r.mark])).toEqual([["POST", markA], ["GET", null]]);
+    // Another tab signed in meanwhile: a plain read must not move this page onto that session.
+    serveAll(() => json(200, { user: { id: "usr_b" }, sessionMark: markB }));
+    await session();
+    expect(pageSessionMark()).toBe(markA);
+    serveAll(() => json(200, { user: { id: "usr_b" }, sessionMark: markB, hardExpiresAt: "2026-12-23T01:00:00Z" }));
+    await login("b", "secret");
+    expect(pageSessionMark()).toBe(markB);
+    // An older server gives no mark: no header, checked as before.
+    serveAll(() => json(200, { user: { id: "usr_b" } }));
+    await openSession();
+    await createContainer();
+    expect(sent.at(-1)).toMatchObject({ method: "POST", mark: null });
+  });
+
+  it("reads the session before every write of a page without a mark, and reloads instead of writing under another sign-in", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { reload });
+    const sessionIs = (answer: object, status = 200) => serveAll((path) => path === "/api/v1/auth/session" ? json(status, answer) : json(200, {}));
+    const opened = async () => { sessionIs({ user: { id: "usr_a" } }); await openSession(); sent.length = 0; }; // an older server
+    const refused = { status: 409, code: "session_changed" };
+    const body = { publicKey: "pk", wrapAlg: "a", wrappedPrivateKey: "w" };
+    await opened();
+    await createContainer(); // still this account, still no mark: written, checked as before
+    expect(sent.map((r) => [r.path, r.mark])).toEqual([["/api/v1/auth/session", null], ["/api/v1/containers", null]]);
+    // Another account signed in, or the session has a mark now: no write goes out, and the page reloads once.
+    for (const [n, answer] of [{ user: { id: "usr_b" } }, { user: { id: "usr_b" }, sessionMark: markB }, { user: { id: "usr_a" }, sessionMark: markA }].entries())
+      for (const write of [() => createContainer(), () => putKeyringIdentity(body)]) {
+        await opened();
+        reload.mockClear();
+        sessionIs(answer);
+        await expect(write(), `answer ${n}`).rejects.toMatchObject(refused);
+        await expect(write()).rejects.toMatchObject(refused); // while the page is going
+        expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session"]);
+        expect(reload).toHaveBeenCalledTimes(1);
+        expect(pageSessionMark()).toBe("");
+      }
+    // An answer that can't tell writes nothing and leaves the page.
+    reload.mockClear();
+    for (const [answer, status, error] of [[{}, 200, refused], [{ error: { code: "unavailable" } }, 503, { status: 503 }]] as const) {
+      await opened();
+      sessionIs(answer, status);
+      await expect(createContainer()).rejects.toMatchObject(error);
+      expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session"]);
+    }
+    // A page that is signing out checks its clean-up too, and never reloads: its sign-out goes on.
+    await opened();
+    leavePageSession();
+    sessionIs({ user: { id: "usr_a" } });
+    await createContainer();
+    expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session", "/api/v1/containers"]);
+    sessionIs({ user: { id: "usr_b" }, sessionMark: markB });
+    await expect(createContainer()).rejects.toMatchObject(refused);
+    expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/session"]);
+    // Nor is a sign-in, which opens another session on purpose.
+    await opened();
+    await login("b", "secret");
+    expect(sent.map((r) => r.path)).toEqual(["/api/v1/auth/login"]);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("sends no write whose page signed out, or in, while its session check was out", async () => {
+    for (const leave of [async () => leavePageSession(), async () => { await login("b", "secret"); }]) {
+      serveAll(() => json(200, { user: { id: "usr_a" } }));
+      await openSession();
+      let answer!: () => void;
+      const held = new Promise<void>((resolve) => { answer = resolve; });
+      sent.length = 0;
+      vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+        sent.push({ path, method: init?.method ?? "GET", mark: null });
+        if (path === "/api/v1/auth/session") await held;
+        return json(200, { user: { id: "usr_a" } });
+      }));
+      const writes = [createContainer(), putKeyringIdentity({ publicKey: "pk", wrapAlg: "a", wrappedPrivateKey: "w" })];
+      await leave();
+      answer();
+      for (const write of await Promise.allSettled(writes)) expect(write).toMatchObject({ status: "rejected", reason: { status: 409, code: "session_changed" } });
+      expect(sent.filter((r) => r.path === "/api/v1/containers" || r.path === "/api/v1/me/identity")).toEqual([]);
+    }
+  });
+
+  it("keeps an edit whose write the server refused as another sign-in's", async () => {
+    serveAll(() => json(200, { user: { id: "usr_a" }, sessionMark: markA }));
+    await openSession();
+    serveAll(() => json(409, { error: { code: "session_changed", message: "this page belongs to another sign-in; nothing was changed" } }));
+    await expect(createContainer()).rejects.toMatchObject({ status: 409, code: "session_changed" });
+  });
+
+  it("reads a first identity write's 409 as an existing identity only when it is not another sign-in's", async () => {
+    serveAll(() => json(200, { user: { id: "usr_a" }, sessionMark: markA }));
+    await openSession();
+    const body = { publicKey: "pk", wrapAlg: "a", wrappedPrivateKey: "w" };
+    serveAll(() => json(409, { error: { code: "already_exists" } }));
+    await expect(putKeyringIdentity(body)).resolves.toBe("exists");
+    expect(sent[0]).toMatchObject({ method: "PUT", mark: markA });
+    serveAll(() => json(409, { error: { code: "session_changed" } }));
+    await expect(putKeyringIdentity(body)).rejects.toMatchObject({ status: 409, code: "session_changed" });
   });
 });

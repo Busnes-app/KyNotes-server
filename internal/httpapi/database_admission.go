@@ -490,9 +490,11 @@ func isSafeReadMethod(method string) bool {
 	}
 }
 
-func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool, nextCtx context.Context) {
+// checkAdmissionCaller verifies the caller for intake priority. unavailable reports that an admin
+// caller's session or role lookup failed in the store rather than finding it signed out.
+func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool, nextCtx context.Context, unavailable bool) {
 	if db == nil {
-		return "", false, r.Context()
+		return "", false, r.Context(), false
 	}
 	now := time.Now().UTC()
 	if auth.HasSessionCookie(r) {
@@ -501,17 +503,20 @@ func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID strin
 			if admin {
 				role, err := auth.SessionRole(db, session)
 				// Never cache pre-body sessions for admin routes; RequireAdmin rechecks after body read.
-				return session.UserID, err == nil && role == "admin", r.Context()
+				return session.UserID, err == nil && role == "admin", r.Context(), err != nil && !errors.Is(err, sql.ErrNoRows)
 			}
-			return session.UserID, true, ctx
+			return session.UserID, true, ctx, false
+		}
+		if admin && !auth.SignedOut(err) {
+			return "", false, r.Context(), true
 		}
 	}
 	if !admin && auth.HasDeviceHeaders(r) {
 		if d, ok := auth.CheckDevice(db, r, now); ok {
-			return d.UserID, true, r.Context()
+			return d.UserID, true, r.Context(), false
 		}
 	}
-	return "", false, r.Context()
+	return "", false, r.Context(), false
 }
 
 func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxControlBytes int64, server config.Server, db *sql.DB, next http.Handler) http.Handler {
@@ -552,7 +557,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 			waitedAfterCheck := false
 			reqCtx := r.Context()
 			if r.Body != nil && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !ciphertextRequest(r) {
-				var verified bool
+				var verified, unavailable bool
 				admin := strings.HasPrefix(canonicalAPIPath(path), "/api/v1/admin/")
 				if db != nil && hasAdmissionCredential(r) {
 					if !api.admit(r.Context()) {
@@ -563,7 +568,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 						defer api.release()
 						checkedCaller = true
 						var sessionCtx context.Context
-						userID, verified, sessionCtx = checkAdmissionCaller(db, checkReq, admin)
+						userID, verified, sessionCtx, unavailable = checkAdmissionCaller(db, checkReq, admin)
 						if verified && !admin {
 							reqCtx = sessionCtx
 						}
@@ -571,6 +576,10 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 				}
 				if admin && !verified {
 					w.Header().Set("Connection", "close")
+					if unavailable {
+						auth.SessionUnavailable(w)
+						return
+					}
 					auth.WriteAuthError(w, "unauthenticated", "authentication required")
 					return
 				}
@@ -640,7 +649,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					return
 				}
 				if !checkedCaller && db != nil && hasAdmissionCredential(r) {
-					if id, ok, sessionCtx := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
+					if id, ok, sessionCtx, _ := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
 						userID = id
 						reqCtx = sessionCtx
 						var admitted bool

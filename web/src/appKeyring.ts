@@ -159,8 +159,10 @@ export async function keyringIdentity(kek: ky.CachedKek, scope: string[], deps: 
   return { identity: { ...fresh, deviceId: sent.deviceId, orgId: sent.orgId } };
 }
 
+/** Wipes the cached subkey, and rejects when it could not. */
+export const wipeKeyring = (): Promise<unknown> => ky.clearCachedKek(keyringStore);
 /** Wipes the cached subkey (sign-out, back-channel logout, a changed scope). Best effort. */
-export const forgetKeyring = () => ky.clearCachedKek(keyringStore).catch(() => undefined);
+export const forgetKeyring = () => wipeKeyring().catch(() => undefined);
 
 /** Restart once with a new keyring_pk after a failed first write; a second failure is a retry screen. */
 export async function restartAfterRefusal(restart: () => Promise<void>): Promise<boolean> {

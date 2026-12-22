@@ -1,7 +1,7 @@
 == a1 alice login: POST /api/v1/auth/login
 200
 Cache-Control: no-store
-Content-Length: 175
+Content-Length: 224
 Content-Security-Policy: default-src 'none'
 Content-Type: application/json; charset=utf-8
 Referrer-Policy: no-referrer
@@ -9,41 +9,41 @@ Set-Cookie: kynotes_session=<tok1>; Path=/; Max-Age=604800; HttpOnly; SameSite=L
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user"}}
+{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sessionMark":"<tok3>","user":{"accountKind":"user","id":"usr_golden_alice","role":"user"}}
 
 
 == a2 bob login: POST /api/v1/auth/login
 200
 Cache-Control: no-store
-Content-Length: 173
+Content-Length: 222
 Content-Security-Policy: default-src 'none'
 Content-Type: application/json; charset=utf-8
 Referrer-Policy: no-referrer
-Set-Cookie: kynotes_session=<tok3>; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax; csrf_token=<tok4>; Path=/; Max-Age=604800; SameSite=Lax
+Set-Cookie: kynotes_session=<tok4>; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax; csrf_token=<tok5>; Path=/; Max-Age=604800; SameSite=Lax
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"user":{"accountKind":"user","id":"usr_golden_bob","role":"user"}}
+{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sessionMark":"<tok6>","user":{"accountKind":"user","id":"usr_golden_bob","role":"user"}}
 
 
 == a3 admin login: POST /api/v1/auth/login
 200
 Cache-Control: no-store
-Content-Length: 177
+Content-Length: 226
 Content-Security-Policy: default-src 'none'
 Content-Type: application/json; charset=utf-8
 Referrer-Policy: no-referrer
-Set-Cookie: kynotes_session=<tok5>; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax; csrf_token=<tok6>; Path=/; Max-Age=604800; SameSite=Lax
+Set-Cookie: kynotes_session=<tok7>; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax; csrf_token=<tok8>; Path=/; Max-Age=604800; SameSite=Lax
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"user":{"accountKind":"admin","id":"usr_golden_admin","role":"admin"}}
+{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sessionMark":"<tok9>","user":{"accountKind":"admin","id":"usr_golden_admin","role":"admin"}}
 
 
 == b session: GET /api/v1/auth/session
 200
 Cache-Control: no-store
-Content-Length: 224
+Content-Length: 273
 Content-Security-Policy: default-src 'none'
 Content-Type: application/json; charset=utf-8
 Referrer-Policy: no-referrer
@@ -51,7 +51,7 @@ Set-Cookie: csrf_token=<tok2>; Path=/; Max-Age=604800; SameSite=Lax
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sso":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user","username":"alice"},"version":"0.6.5"}
+{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sessionMark":"<tok3>","sso":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user","username":"alice"},"version":"0.6.5"}
 
 
 == b containers: GET /api/v1/containers
@@ -64,7 +64,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"changeSeq":5,"id":"<cnt7>","keyGeneration":1,"kind":"workbook","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""},{"changeSeq":4,"id":"<cnt8>","keyGeneration":1,"kind":"team","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""}]
+[{"changeSeq":5,"id":"<cnt10>","keyGeneration":1,"kind":"workbook","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""},{"changeSeq":4,"id":"<cnt11>","keyGeneration":1,"kind":"team","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""}]
 
 
 == b bob containers: GET /api/v1/containers
@@ -77,10 +77,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"changeSeq":4,"id":"<cnt8>","keyGeneration":1,"kind":"team","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""}]
+[{"changeSeq":4,"id":"<cnt11>","keyGeneration":1,"kind":"team","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""}]
 
 
-== b changes: GET /api/v1/containers/<cnt7>/changes
+== b changes: GET /api/v1/containers/<cnt10>/changes
 200
 Cache-Control: no-store
 Content-Length: 311
@@ -90,10 +90,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"changes":[{"changeSeq":3,"deleted":false,"id":"<obj9>","kind":"object"},{"changeSeq":4,"deleted":false,"id":"<cfl10>","kind":"conflict"},{"changeSeq":5,"deleted":false,"id":"<att11>","kind":"attachment"}],"hasMore":false,"nextCursor":"5"}
+{"changes":[{"changeSeq":3,"deleted":false,"id":"<obj12>","kind":"object"},{"changeSeq":4,"deleted":false,"id":"<cfl13>","kind":"conflict"},{"changeSeq":5,"deleted":false,"id":"<att14>","kind":"attachment"}],"hasMore":false,"nextCursor":"5"}
 
 
-== b team changes: GET /api/v1/containers/<cnt8>/changes
+== b team changes: GET /api/v1/containers/<cnt11>/changes
 200
 Cache-Control: no-store
 Content-Length: 220
@@ -103,10 +103,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"changes":[{"changeSeq":3,"deleted":false,"id":"<obj12>","kind":"object"},{"changeSeq":4,"deleted":false,"id":"<cmt13>","kind":"comment"}],"hasMore":false,"nextCursor":"4"}
+{"changes":[{"changeSeq":3,"deleted":false,"id":"<obj15>","kind":"object"},{"changeSeq":4,"deleted":false,"id":"<cmt16>","kind":"comment"}],"hasMore":false,"nextCursor":"4"}
 
 
-== b members: GET /api/v1/containers/<cnt8>/members
+== b members: GET /api/v1/containers/<cnt11>/members
 200
 Cache-Control: no-store
 Content-Length: 159
@@ -119,7 +119,7 @@ X-Frame-Options: DENY
 [{"approved":true,"role":"owner","userId":"usr_golden_alice","username":"alice"},{"approved":true,"role":"editor","userId":"usr_golden_bob","username":"bob"}]
 
 
-== b envelopes: GET /api/v1/containers/<cnt8>/envelopes
+== b envelopes: GET /api/v1/containers/<cnt11>/envelopes
 200
 Cache-Control: no-store
 Content-Length: 624
@@ -129,10 +129,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"alg":"<tok18>","createdAt":"now","deviceId":"<dev14>","envelope":"<tok19>","id":"<env15>","keyGeneration":1},{"alg":"<tok18>","createdAt":"now","deviceId":"<dev16>","envelope":"<tok19>","id":"<env17>","keyGeneration":1}]
+[{"alg":"<tok21>","createdAt":"now","deviceId":"<dev17>","envelope":"<tok22>","id":"<env18>","keyGeneration":1},{"alg":"<tok21>","createdAt":"now","deviceId":"<dev19>","envelope":"<tok22>","id":"<env20>","keyGeneration":1}]
 
 
-== b page: GET /api/v1/objects/<obj9>
+== b page: GET /api/v1/objects/<obj12>
 200
 Cache-Control: no-store
 Content-Length: 13
@@ -142,14 +142,14 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 X-Kynotes-Change-Seq: 5
-X-Kynotes-Digest: <tok20>
+X-Kynotes-Digest: <tok23>
 X-Kynotes-Key-Generation: 1
 X-Kynotes-Saved-At: <time>
 X-Kynotes-Version: 1
 
 ciphertext-v1
 
-== b team page: GET /api/v1/objects/<obj12>
+== b team page: GET /api/v1/objects/<obj15>
 200
 Cache-Control: no-store
 Content-Length: 15
@@ -159,14 +159,14 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 X-Kynotes-Change-Seq: 4
-X-Kynotes-Digest: <tok21>
+X-Kynotes-Digest: <tok24>
 X-Kynotes-Key-Generation: 1
 X-Kynotes-Saved-At: <time>
 X-Kynotes-Version: 1
 
 team-ciphertext
 
-== b comments: GET /api/v1/objects/<obj12>/comments
+== b comments: GET /api/v1/objects/<obj15>/comments
 200
 Cache-Control: no-store
 Content-Length: 173
@@ -176,11 +176,11 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"authorUserId":"usr_golden_alice","bodyCiphertext":"Y3Q=","createdAt":"<time>","id":"<cmt13>","keyGeneration":1,"username":"alice"}
+[{"authorUserId":"usr_golden_alice","bodyCiphertext":"Y3Q=","createdAt":"<time>","id":"<cmt16>","keyGeneration":1,"username":"alice"}
 ]
 
 
-== b attachments: GET /api/v1/objects/<obj9>/attachments
+== b attachments: GET /api/v1/objects/<obj12>/attachments
 200
 Cache-Control: no-store
 Content-Length: 3
@@ -193,7 +193,7 @@ X-Frame-Options: DENY
 []
 
 
-== b attachment: GET /api/v1/attachments/<att11>
+== b attachment: GET /api/v1/attachments/<att14>
 200
 Accept-Ranges: bytes
 Cache-Control: no-store
@@ -216,10 +216,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"id":"<shl22>","createdAt":"<time>","expiresAt":"<time>","bytes":32}]
+[{"id":"<shl25>","createdAt":"<time>","expiresAt":"<time>","bytes":32}]
 
 
-== b public link: GET /api/v1/share-links/<tok23>
+== b public link: GET /api/v1/share-links/<tok26>
 404
 Cache-Control: no-store
 Content-Length: 98
@@ -229,10 +229,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"error":{"code":"not_found","message":"not found","requestId":"<req24>"}}
+{"error":{"code":"not_found","message":"not found","requestId":"<req27>"}}
 
 
-== b bob reads alice's notebook: GET /api/v1/containers/<cnt7>/changes
+== b bob reads alice's notebook: GET /api/v1/containers/<cnt10>/changes
 404
 Cache-Control: no-store
 Content-Length: 98
@@ -242,7 +242,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"error":{"code":"not_found","message":"not found","requestId":"<req25>"}}
+{"error":{"code":"not_found","message":"not found","requestId":"<req28>"}}
 
 
 == b admin users: GET /api/v1/admin/users
@@ -281,7 +281,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"id":"<cnt8>","keyed":true,"memberCount":2,"named":false,"ownerUserId":"usr_golden_alice","ownerUsername":"alice"}]
+[{"id":"<cnt11>","keyed":true,"memberCount":2,"named":false,"ownerUserId":"usr_golden_alice","ownerUsername":"alice"}]
 
 
 == b admin audit: GET /api/v1/admin/audit
@@ -294,9 +294,9 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"actorUserId":"usr_golden_admin","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"share_link.create","objectId":"<shl22>","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt7>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt8>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_bob","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_bob","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""}]
+[{"actorUserId":"usr_golden_admin","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"share_link.create","objectId":"<shl25>","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt10>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt11>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_bob","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_bob","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""}]
 
-== c1 save: PUT /api/v1/objects/<obj9>
+== c1 save: PUT /api/v1/objects/<obj12>
 200
 Cache-Control: no-store
 Content-Length: 191
@@ -306,10 +306,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"bytes":13,"commitReceipt":"sha256:<tok26>","digest":"<tok27>","version":2}
+{"bytes":13,"commitReceipt":"sha256:<tok29>","digest":"<tok30>","version":2}
 
 
-== c2 stale save: PUT /api/v1/objects/<obj9>
+== c2 stale save: PUT /api/v1/objects/<obj12>
 409
 Cache-Control: no-store
 Content-Length: 182
@@ -319,10 +319,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"conflictId":"<cfl28>","currentVersion":2,"error":{"code":"version_conflict","message":"base version is stale","requestId":"<req29>"}}
+{"conflictId":"<cfl31>","currentVersion":2,"error":{"code":"version_conflict","message":"base version is stale","requestId":"<req32>"}}
 
 
-== c3 bob comments: POST /api/v1/objects/<obj12>/comments
+== c3 bob comments: POST /api/v1/objects/<obj15>/comments
 200
 Cache-Control: no-store
 Content-Length: 40
@@ -332,7 +332,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"id":"<cmt30>"}
+{"id":"<cmt33>"}
 
 
 == c4 new notebook: POST /api/v1/containers
@@ -345,10 +345,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"changeSeq":1,"id":"<cnt31>","keyGeneration":1,"kind":"workbook","metaCiphertext":"","metaVersion":0,"sharedGeneration":0,"teamId":""}
+{"changeSeq":1,"id":"<cnt34>","keyGeneration":1,"kind":"workbook","metaCiphertext":"","metaVersion":0,"sharedGeneration":0,"teamId":""}
 
 
-== c5 page in it: POST /api/v1/containers/<cnt31>/objects
+== c5 page in it: POST /api/v1/containers/<cnt34>/objects
 200
 Cache-Control: no-store
 Content-Length: 66
@@ -358,10 +358,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"changeSeq":2,"id":"<obj32>","version":0}
+{"changeSeq":2,"id":"<obj35>","version":0}
 
 
-== c6 unkeyed save: PUT /api/v1/objects/<obj32>
+== c6 unkeyed save: PUT /api/v1/objects/<obj35>
 409
 Cache-Control: no-store
 Content-Length: 117
@@ -371,10 +371,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"error":{"code":"already_exists","message":"key rotation incomplete","requestId":"<req33>"}}
+{"error":{"code":"already_exists","message":"key rotation incomplete","requestId":"<req36>"}}
 
 
-== c7 upload: POST /api/v1/containers/<cnt7>/uploads
+== c7 upload: POST /api/v1/containers/<cnt10>/uploads
 200
 Cache-Control: no-store
 Content-Length: 116
@@ -384,10 +384,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"chunkBytes":4194304,"expiresAt":"<time>","nextChunk":0,"uploadId":"<ups34>"}
+{"chunkBytes":4194304,"expiresAt":"<time>","nextChunk":0,"uploadId":"<ups37>"}
 
 
-== c8 chunk: PATCH /api/v1/uploads/<ups34>
+== c8 chunk: PATCH /api/v1/uploads/<ups37>
 200
 Cache-Control: no-store
 Content-Length: 35
@@ -400,7 +400,7 @@ X-Frame-Options: DENY
 {"nextChunk":1,"receivedBytes":17}
 
 
-== c9 finalize: POST /api/v1/uploads/<ups34>/finalize
+== c9 finalize: POST /api/v1/uploads/<ups37>/finalize
 200
 Cache-Control: no-store
 Content-Length: 137
@@ -410,7 +410,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"attachmentId":"<att35>","bytes":17,"digest":"<tok36>"}
+{"attachmentId":"<att38>","bytes":17,"digest":"<tok39>"}
 
 
 == c10 sealed link: POST /api/v1/share-links
@@ -423,10 +423,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"expiresAt":"<time>","id":"<shl37>","token":"<tok38>"}
+{"expiresAt":"<time>","id":"<shl40>","token":"<tok41>"}
 
 
-== c11 delete page: DELETE /api/v1/objects/<obj9>
+== c11 delete page: DELETE /api/v1/objects/<obj12>
 204
 Cache-Control: no-store
 Content-Security-Policy: default-src 'none'
@@ -439,7 +439,7 @@ X-Frame-Options: DENY
 == d session: GET /api/v1/auth/session
 200
 Cache-Control: no-store
-Content-Length: 224
+Content-Length: 273
 Content-Security-Policy: default-src 'none'
 Content-Type: application/json; charset=utf-8
 Referrer-Policy: no-referrer
@@ -447,7 +447,7 @@ Set-Cookie: csrf_token=<tok2>; Path=/; Max-Age=604800; SameSite=Lax
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sso":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user","username":"alice"},"version":"0.6.5"}
+{"expiresAt":"<time>","hardExpiresAt":"<time>","passwordChangeRequired":false,"sessionMark":"<tok3>","sso":false,"user":{"accountKind":"user","id":"usr_golden_alice","role":"user","username":"alice"},"version":"0.6.5"}
 
 
 == d containers: GET /api/v1/containers
@@ -460,7 +460,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"changeSeq":9,"id":"<cnt7>","keyGeneration":1,"kind":"workbook","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""},{"changeSeq":5,"id":"<cnt8>","keyGeneration":1,"kind":"team","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""},{"changeSeq":2,"id":"<cnt31>","keyGeneration":1,"kind":"workbook","metaCiphertext":"","metaVersion":0,"sharedGeneration":0,"teamId":""}]
+[{"changeSeq":9,"id":"<cnt10>","keyGeneration":1,"kind":"workbook","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""},{"changeSeq":5,"id":"<cnt11>","keyGeneration":1,"kind":"team","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""},{"changeSeq":2,"id":"<cnt34>","keyGeneration":1,"kind":"workbook","metaCiphertext":"","metaVersion":0,"sharedGeneration":0,"teamId":""}]
 
 
 == d bob containers: GET /api/v1/containers
@@ -473,10 +473,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"changeSeq":5,"id":"<cnt8>","keyGeneration":1,"kind":"team","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""}]
+[{"changeSeq":5,"id":"<cnt11>","keyGeneration":1,"kind":"team","metaCiphertext":"","metaVersion":0,"sharedGeneration":1,"teamId":""}]
 
 
-== d changes: GET /api/v1/containers/<cnt7>/changes
+== d changes: GET /api/v1/containers/<cnt10>/changes
 200
 Cache-Control: no-store
 Content-Length: 312
@@ -486,10 +486,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"changes":[{"changeSeq":5,"deleted":false,"id":"<att11>","kind":"attachment"},{"changeSeq":8,"deleted":false,"id":"<att35>","kind":"attachment"},{"changeSeq":9,"deleted":true,"id":"<obj9>","kind":"object"}],"hasMore":false,"nextCursor":"9"}
+{"changes":[{"changeSeq":5,"deleted":false,"id":"<att14>","kind":"attachment"},{"changeSeq":8,"deleted":false,"id":"<att38>","kind":"attachment"},{"changeSeq":9,"deleted":true,"id":"<obj12>","kind":"object"}],"hasMore":false,"nextCursor":"9"}
 
 
-== d team changes: GET /api/v1/containers/<cnt8>/changes
+== d team changes: GET /api/v1/containers/<cnt11>/changes
 200
 Cache-Control: no-store
 Content-Length: 307
@@ -499,10 +499,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"changes":[{"changeSeq":3,"deleted":false,"id":"<obj12>","kind":"object"},{"changeSeq":4,"deleted":false,"id":"<cmt13>","kind":"comment"},{"changeSeq":5,"deleted":false,"id":"<cmt30>","kind":"comment"}],"hasMore":false,"nextCursor":"5"}
+{"changes":[{"changeSeq":3,"deleted":false,"id":"<obj15>","kind":"object"},{"changeSeq":4,"deleted":false,"id":"<cmt16>","kind":"comment"},{"changeSeq":5,"deleted":false,"id":"<cmt33>","kind":"comment"}],"hasMore":false,"nextCursor":"5"}
 
 
-== d members: GET /api/v1/containers/<cnt8>/members
+== d members: GET /api/v1/containers/<cnt11>/members
 200
 Cache-Control: no-store
 Content-Length: 159
@@ -515,7 +515,7 @@ X-Frame-Options: DENY
 [{"approved":true,"role":"owner","userId":"usr_golden_alice","username":"alice"},{"approved":true,"role":"editor","userId":"usr_golden_bob","username":"bob"}]
 
 
-== d envelopes: GET /api/v1/containers/<cnt8>/envelopes
+== d envelopes: GET /api/v1/containers/<cnt11>/envelopes
 200
 Cache-Control: no-store
 Content-Length: 624
@@ -525,10 +525,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"alg":"<tok18>","createdAt":"now","deviceId":"<dev14>","envelope":"<tok19>","id":"<env15>","keyGeneration":1},{"alg":"<tok18>","createdAt":"now","deviceId":"<dev16>","envelope":"<tok19>","id":"<env17>","keyGeneration":1}]
+[{"alg":"<tok21>","createdAt":"now","deviceId":"<dev17>","envelope":"<tok22>","id":"<env18>","keyGeneration":1},{"alg":"<tok21>","createdAt":"now","deviceId":"<dev19>","envelope":"<tok22>","id":"<env20>","keyGeneration":1}]
 
 
-== d page: GET /api/v1/objects/<obj9>
+== d page: GET /api/v1/objects/<obj12>
 404
 Cache-Control: no-store
 Content-Length: 98
@@ -538,10 +538,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"error":{"code":"not_found","message":"not found","requestId":"<req39>"}}
+{"error":{"code":"not_found","message":"not found","requestId":"<req42>"}}
 
 
-== d team page: GET /api/v1/objects/<obj12>
+== d team page: GET /api/v1/objects/<obj15>
 200
 Cache-Control: no-store
 Content-Length: 15
@@ -551,14 +551,14 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 X-Kynotes-Change-Seq: 5
-X-Kynotes-Digest: <tok21>
+X-Kynotes-Digest: <tok24>
 X-Kynotes-Key-Generation: 1
 X-Kynotes-Saved-At: <time>
 X-Kynotes-Version: 1
 
 team-ciphertext
 
-== d comments: GET /api/v1/objects/<obj12>/comments
+== d comments: GET /api/v1/objects/<obj15>/comments
 200
 Cache-Control: no-store
 Content-Length: 340
@@ -568,12 +568,12 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"authorUserId":"usr_golden_alice","bodyCiphertext":"Y3Q=","createdAt":"<time>","id":"<cmt13>","keyGeneration":1,"username":"alice"}
-,{"authorUserId":"usr_golden_bob","bodyCiphertext":"Y3Q=","createdAt":"<time>","id":"<cmt30>","keyGeneration":1,"username":"bob"}
+[{"authorUserId":"usr_golden_alice","bodyCiphertext":"Y3Q=","createdAt":"<time>","id":"<cmt16>","keyGeneration":1,"username":"alice"}
+,{"authorUserId":"usr_golden_bob","bodyCiphertext":"Y3Q=","createdAt":"<time>","id":"<cmt33>","keyGeneration":1,"username":"bob"}
 ]
 
 
-== d attachments: GET /api/v1/objects/<obj9>/attachments
+== d attachments: GET /api/v1/objects/<obj12>/attachments
 200
 Cache-Control: no-store
 Content-Length: 3
@@ -586,7 +586,7 @@ X-Frame-Options: DENY
 []
 
 
-== d attachment: GET /api/v1/attachments/<att11>
+== d attachment: GET /api/v1/attachments/<att14>
 200
 Accept-Ranges: bytes
 Cache-Control: no-store
@@ -609,10 +609,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"id":"<shl37>","createdAt":"<time>","expiresAt":"<time>","bytes":32},{"id":"<shl22>","createdAt":"<time>","expiresAt":"<time>","bytes":32}]
+[{"id":"<shl40>","createdAt":"<time>","expiresAt":"<time>","bytes":32},{"id":"<shl25>","createdAt":"<time>","expiresAt":"<time>","bytes":32}]
 
 
-== d public link: GET /api/v1/share-links/<tok23>
+== d public link: GET /api/v1/share-links/<tok26>
 404
 Cache-Control: no-store
 Content-Length: 98
@@ -622,10 +622,10 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"error":{"code":"not_found","message":"not found","requestId":"<req40>"}}
+{"error":{"code":"not_found","message":"not found","requestId":"<req43>"}}
 
 
-== d bob reads alice's notebook: GET /api/v1/containers/<cnt7>/changes
+== d bob reads alice's notebook: GET /api/v1/containers/<cnt10>/changes
 404
 Cache-Control: no-store
 Content-Length: 98
@@ -635,7 +635,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"error":{"code":"not_found","message":"not found","requestId":"<req41>"}}
+{"error":{"code":"not_found","message":"not found","requestId":"<req44>"}}
 
 
 == d admin users: GET /api/v1/admin/users
@@ -674,7 +674,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"id":"<cnt8>","keyed":true,"memberCount":2,"named":false,"ownerUserId":"usr_golden_alice","ownerUsername":"alice"}]
+[{"id":"<cnt11>","keyed":true,"memberCount":2,"named":false,"ownerUserId":"usr_golden_alice","ownerUsername":"alice"}]
 
 
 == d admin audit: GET /api/v1/admin/audit
@@ -687,5 +687,5 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[{"actorUserId":"usr_golden_admin","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"share_link.create","objectId":"<shl22>","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"share_link.create","objectId":"<shl37>","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt31>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt7>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt8>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_bob","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_bob","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""}]
+[{"actorUserId":"usr_golden_admin","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"share_link.create","objectId":"<shl25>","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"","event":"share_link.create","objectId":"<shl40>","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt10>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt11>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_alice","at":"<time>","containerId":"<cnt34>","event":"container.create","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_bob","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""},{"actorUserId":"usr_golden_bob","at":"<time>","containerId":"","event":"auth.login","objectId":"","outcome":"success","reasonCode":""}]
 
