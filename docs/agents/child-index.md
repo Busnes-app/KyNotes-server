@@ -550,9 +550,14 @@
   reset, account recovery and an identity reset delete the revoked devices' envelopes through
   `deleteEnvelopesKeepingLastTx` (`internal/httpapi/key_copies.go`), which keeps any that is the last
   copy of its container's key generation on a live device outside those the change takes away (for
-  the identity reset, the old identity too). Removing a device that kept one answers 200 with
-  `keptKeyNotebooks` and a `notice`, audited `keys_kept=N`; otherwise 204 as before
-  (`TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo`, `TestResetAndRecoveryKeepTheLastCopyOfAKey`,
+  the identity reset, the old identity too). Removing a device always answers 204 (installed clients
+  expect it); one that kept a copy adds `X-Kynotes-Kept-Keys: N`, the notebooks with some content
+  that only the kept key opens (a newer key generation may still open elsewhere), audited
+  `keys_kept=N`. Every caller holds a writer lock from its transaction's start, before the check
+  reads: device removal and the identity reset `requestOrgTx` (the account's org lock), the
+  administrator password reset and account recovery `dbTx` (the exclusive install lock), so two
+  removals never both see the other's copy as live (`TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo`,
+  `TestTwoRemovalsAtOnceKeepTheLastCopy`, `TestResetAndRecoveryKeepTheLastCopyOfAKey`,
   `TestIdentityResetReplacesTheIdentityAndEveryKeyItHeld`). Verify `TestAdminUserRoutesKeepKindsApart`,
   `TestAdminTeamAccessNeedsStepUpAndListsNoNames`.
 - Steward approval: administrator-added members have `memberships.approved=0` and the `viewer` role, the requested

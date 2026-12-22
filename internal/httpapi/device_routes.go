@@ -244,9 +244,9 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		if kept > 0 {
-			// Still removed; the answer says which keys stayed and why nobody can open them now.
-			writeJSON(w, map[string]any{"keptKeyNotebooks": kept, "notice": keptKeysNotice(kept)})
-			return
+			// Still removed, and 204 as before (installed clients expect it): the header counts the
+			// notebooks with some content that only the kept key opens. No body.
+			w.Header().Set("X-Kynotes-Kept-Keys", strconv.Itoa(kept))
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))

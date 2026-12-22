@@ -3,8 +3,9 @@ package httpapi
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -98,14 +99,12 @@ func TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo(t *testing.T) {
 	wrapGeneration(t, p, rotated, phone, 1)
 	wrapGeneration(t, p, rotated, tablet, 2)
 
+	// 204 as before, which installed clients expect; the header counts the notebooks with some
+	// content that only the kept key opens, and there is no body.
 	res := p.do(t, http.MethodDelete, "/api/v1/devices/"+phone, nil, true, false)
-	code, out := status(t, res)
-	var answer struct {
-		KeptKeyNotebooks int    `json:"keptKeyNotebooks"`
-		Notice           string `json:"notice"`
-	}
-	if code != http.StatusOK || json.Unmarshal([]byte(out), &answer) != nil || answer.KeptKeyNotebooks != 2 || !strings.Contains(answer.Notice, "only copy of the keys to 2 notebooks.") {
-		t.Fatalf("remove the phone=%d %s", code, out)
+	kept := res.Header.Get("X-Kynotes-Kept-Keys")
+	if code, out := status(t, res); code != http.StatusNoContent || out != "" || kept != "2" {
+		t.Fatalf("remove the phone=%d %q kept=%q", code, out, kept)
 	}
 	if !revoked(t, p, phone) || envelopes(t, p, phone, only) != 1 || envelopes(t, p, phone, both) != 0 || envelopes(t, p, tablet, both) != 1 || envelopes(t, p, phone, rotated) != 1 {
 		t.Fatalf("after removing the phone: revoked=%v only=%d both(phone)=%d both(tablet)=%d rotated(phone)=%d", revoked(t, p, phone), envelopes(t, p, phone, only), envelopes(t, p, phone, both), envelopes(t, p, tablet, both), envelopes(t, p, phone, rotated))
@@ -119,7 +118,11 @@ func TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("register=%d", code)
 	}
-	if code, out := status(t, p.do(t, http.MethodDelete, "/api/v1/devices/"+spare, nil, true, false)); code != http.StatusNoContent || out != "" {
+	res = p.do(t, http.MethodDelete, "/api/v1/devices/"+spare, nil, true, false)
+	if kept := res.Header.Get("X-Kynotes-Kept-Keys"); kept != "" {
+		t.Fatalf("a device with no last copy says kept=%q", kept)
+	}
+	if code, out := status(t, res); code != http.StatusNoContent || out != "" {
 		t.Fatalf("remove a device with no last copy=%d %q", code, out)
 	}
 }
@@ -178,8 +181,77 @@ func TestResetAndRecoveryKeepTheLastCopyOfAKey(t *testing.T) {
 	}
 }
 
-func TestKeptKeysNoticeCountsNotebooks(t *testing.T) {
-	if one, two := keptKeysNotice(1), keptKeysNotice(2); !strings.Contains(one, "keys to 1 notebook.") || !strings.Contains(two, "keys to 2 notebooks.") {
-		t.Fatalf("%q / %q", one, two)
+// Two devices that hold the only two copies of a notebook key, removed at the same moment: each
+// removal checks for a copy on another live device, so without a shared lock both could see the
+// other's copy as live and both delete theirs. Every caller of deleteEnvelopesKeepingLastTx takes
+// the account's org writer lock (requestOrgTx) or the exclusive install lock (dbTx) when its
+// transaction begins, before that check reads, so the removals run one after the other: the first
+// deletes its copy, the second keeps the last one and says so. On PostgreSQL that is the advisory
+// lock; on SQLite, the immediate transaction.
+func TestTwoRemovalsAtOnceKeepTheLastCopy(t *testing.T) {
+	p, _ := pairedOnly(t)
+	base, err := url.Parse(p.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := p.hc.Jar.Cookies(base)
+	remove := func(device string) (int, string, error) {
+		req, err := http.NewRequest(http.MethodDelete, p.url+"/api/v1/devices/"+device, nil)
+		if err != nil {
+			return 0, "", err
+		}
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		for _, c := range cookies {
+			req.AddCookie(c)
+			if c.Name == "csrf_token" {
+				req.Header.Set("X-CSRF-Token", c.Value)
+			}
+		}
+		res, err := p.hc.Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		res.Body.Close()
+		return res.StatusCode, res.Header.Get("X-Kynotes-Kept-Keys"), nil
+	}
+	for round := range 5 {
+		a, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{byte(10 + 2*round)}, 32))
+		if code != http.StatusOK {
+			t.Fatalf("register=%d", code)
+		}
+		b, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{byte(11 + 2*round)}, 32))
+		if code != http.StatusOK {
+			t.Fatalf("register=%d", code)
+		}
+		notebook := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+		wrapTo(t, p, notebook, a)
+		wrapTo(t, p, notebook, b)
+		type answer struct {
+			code int
+			kept string
+			err  error
+		}
+		answers := make(chan answer, 2)
+		start := make(chan struct{})
+		for _, device := range []string{a, b} {
+			go func() {
+				<-start
+				code, kept, err := remove(device)
+				answers <- answer{code, kept, err}
+			}()
+		}
+		close(start)
+		var said []string
+		for range 2 {
+			got := <-answers
+			if got.err != nil || got.code != http.StatusNoContent {
+				t.Fatalf("round %d: remove=%d %v", round, got.code, got.err)
+			}
+			said = append(said, got.kept)
+		}
+		left := envelopes(t, p, a, notebook) + envelopes(t, p, b, notebook)
+		if left != 1 || !slices.Contains(said, "1") || !slices.Contains(said, "") {
+			t.Fatalf("round %d: %d copies left, kept headers %q; want one copy, said once", round, left, said)
+		}
 	}
 }

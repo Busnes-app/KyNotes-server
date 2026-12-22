@@ -394,7 +394,8 @@ Revoking a device marks it revoked and deletes its server-side key envelopes,
 except the last copy of a notebook key: an envelope whose container and key
 generation keep no other envelope on a live device. That copy stays, so no change
 of access destroys a key; only erasing the account, or a rotation that replaces
-the key, removes it. Removing such a device says so. Disabling an account revokes
+the key, removes it. Removing such a device answers 204 as any removal does, with
+`X-Kynotes-Kept-Keys`: the notebooks with some content that only the kept key opens. Disabling an account revokes
 its devices and sessions and deletes no envelope. The client must delete local key
 material and wipe local encrypted storage on the next successful connection. Local
 memory and browser storage wiping are best effort.
