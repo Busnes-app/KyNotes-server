@@ -3,17 +3,18 @@ import { pendingSaves, pendingUploads } from "./storage";
 /**
  * This account's changes still waiting in this browser: queued saves the next sign-in here sends
  * (not those sealed for a replaced key, or for a page deleted elsewhere: Settings → Unsent edits
- * lists those) and pending uploads. undefined when the browser's storage could not be read.
+ * lists those) and pending uploads. undefined when the browser's storage could not be read within
+ * WAITING_READ_MS: a stalled read never holds the sign-out, or keeps the notes open.
  */
-export async function waitingChanges(userID: string): Promise<number | undefined> {
-  try {
+export function waitingChanges(userID: string): Promise<number | undefined> {
+  const count = async () => {
     const saves = (await pendingSaves()).filter((item) => item.owner === userID);
     const uploads = await pendingUploads(userID);
     return saves.filter((item) => !item.previousKey && !item.gone).length + uploads.length;
-  } catch {
-    return undefined;
-  }
+  };
+  return within(count(), WAITING_READ_MS);
 }
+export const WAITING_READ_MS = 3000;
 
 /** What sign-out asks first, or undefined when nothing is waiting. An unknown count still asks, never blocks. */
 export function signOutQuestion(waiting: number | undefined): string | undefined {

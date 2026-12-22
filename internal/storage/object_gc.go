@@ -447,18 +447,20 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 			return err
 		}
 	}
-	atomicCtx := AtomicWrite(ctx)
 	at, cut := now.UTC().Format(time.RFC3339), now.Add(-24*time.Hour).UTC().Format(time.RFC3339)
+	if err := deleteSpentPerOrg(ctx, db, cut, at); err != nil {
+		return err
+	}
+	// None of these touch an org's charge, so they need no org key.
+	atomicCtx := AtomicWrite(ctx)
 	for _, stmt := range []struct {
 		q    string
 		args []any
 	}{
-		{`DELETE FROM upload_sessions WHERE status='expired' AND updated_at<?`, []any{cut}},
 		{`DELETE FROM sessions WHERE (revoked_at!='' AND revoked_at<?) OR hard_expires_at<?`, []any{cut, at}},
 		{`DELETE FROM idempotency_keys WHERE created_at<?`, []any{cut}},
 		{`DELETE FROM invitation_envelopes WHERE invitation_id IN (SELECT id FROM invitations WHERE status='pending' AND expires_at<=?)`, []any{at}},
 		{`DELETE FROM link_requests WHERE expires_at<=?`, []any{at}},
-		{`DELETE FROM sealed_share_links WHERE expires_at<=? OR revoked_at<>''`, []any{at}},
 	} {
 		if _, err := db.ExecContext(atomicCtx, stmt.q, stmt.args...); err != nil {
 			return err
@@ -466,6 +468,71 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 	}
 	return nil
 }
+
+// spentBatch bounds the rows of each kind one org's delete transaction removes.
+const spentBatch = 500
+
+// deleteSpentPerOrg deletes expired upload sessions and spent share links. Both change an org's
+// charge and mark its usage for a report (migration 0037), so each org's are deleted under its
+// writer key, like every other change to that charge, in transactions of at most spentBatch rows
+// of each kind. It never waits for a busy org: its key is only tried, and the org is left for the
+// next pass. When the whole install is locked, every org is.
+func deleteSpentPerOrg(ctx context.Context, db *sql.DB, cut, at string) error {
+	orgs, err := idList(ctx, db, `SELECT org_id FROM upload_sessions WHERE status='expired' AND updated_at<? UNION SELECT org_id FROM sealed_share_links WHERE expires_at<=? OR revoked_at<>'' ORDER BY 1`, cut, at)
+	if err != nil {
+		return err
+	}
+	for _, org := range orgs {
+		for full := true; full; {
+			tryCtx, held := OrgTryWrite(ctx, org)
+			tx, err := db.BeginTx(tryCtx, nil)
+			if WriteBusy(err) {
+				return nil // the gate, not this org's key: each other org would wait for it again
+			}
+			if err != nil {
+				return err
+			}
+			if len(held.Orgs()) == 0 {
+				_ = tx.Rollback()
+				break
+			}
+			full, err = deleteSpent(ctx, tx, org, cut, at)
+			_ = tx.Rollback()
+			if WriteBusy(err) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// deleteSpent removes up to spentBatch of each kind for org, commits tx, and reports whether
+// either kind may have more.
+func deleteSpent(ctx context.Context, tx *sql.Tx, org, cut, at string) (bool, error) {
+	full := false
+	for _, stmt := range []struct {
+		q    string
+		args []any
+	}{
+		{`DELETE FROM upload_sessions WHERE id IN (SELECT id FROM upload_sessions WHERE org_id=? AND status='expired' AND updated_at<? LIMIT ?)`, []any{org, cut, spentBatch}},
+		{`DELETE FROM sealed_share_links WHERE id IN (SELECT id FROM sealed_share_links WHERE org_id=? AND (expires_at<=? OR revoked_at<>'') LIMIT ?)`, []any{org, at, spentBatch}},
+	} {
+		res, err := tx.ExecContext(ctx, stmt.q, stmt.args...)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		full = full || n >= spentBatch
+	}
+	return full, tx.Commit()
+}
+
 func expireObjectUpload(ctx context.Context, db *sql.DB, stores ObjectStores, org, id string, now time.Time) error {
 	// Resolve before locking: the lookup takes a pool connection and the lease pins one.
 	store, err := stores(ctx, org)

@@ -4,6 +4,33 @@ import { ADMIN, adminConsole, answerStepUp, ensureSetup, OWNER, openNotebooks, o
 // One edit is waiting; the exact wording per count is pinned in src/signOut.test.ts.
 const WAITING = /^\d+ changes? (?:hasn’t|haven’t) been saved to the server yet\. (?:It stays|They stay) encrypted in this browser and (?:is|are) sent the next time you sign in here\. Sign out anyway\?$/;
 
+const UNKNOWN = /^Some changes may not have been saved to the server yet\. .*encrypted in this browser.*Sign out anyway\?$/;
+
+// The browser's storage never answers how many changes wait. Sign-out asks as if it could not know,
+// after a few seconds, then closes the notes and ends the session.
+test("a stalled read of the waiting changes holds a sign-out only briefly", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  try {
+    await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    await openNotebooks(page);
+    await page.evaluate(() => {
+      const getAll = IDBObjectStore.prototype.getAll;
+      IDBObjectStore.prototype.getAll = function (this: IDBObjectStore, ...args: Parameters<IDBObjectStore["getAll"]>) {
+        return this.name === "pending" ? ({} as IDBRequest<unknown[]>) : getAll.apply(this, args); // no answer, ever
+      };
+    });
+    await withDialog(owner, { type: "confirm", text: UNKNOWN }, () => Promise.all([page.waitForEvent("dialog", { timeout: 30_000 }), page.getByRole("button", { name: "Sign out", exact: true }).click()]));
+    await expect(page.getByLabel("Username")).toBeVisible();
+    await expect(page.locator("#notebook-navigation")).toHaveCount(0);
+    expect((await sessionOf(page)).status).toBe(401);
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await page.context().close();
+  }
+});
+
 // Keys-first sign-out while the server is down: the person is told about the waiting edit first,
 // every tab closes its notes, a reload keeps "Not signed out yet", and after recovery the edit is sent.
 test("sign-out during an outage keeps a waiting edit and sends it after the next sign-in", async ({ browser }) => {

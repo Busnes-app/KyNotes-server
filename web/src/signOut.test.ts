@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearDeviceKey, clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, WAITING_READ_MS, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -33,6 +33,21 @@ describe("waiting changes at sign-out", () => {
     try {
       expect(await waitingChanges(me)).toBeUndefined();
     } finally {
+      vi.unstubAllGlobals();
+    }
+    // A read that never answers counts as unknown too, after WAITING_READ_MS and not before.
+    vi.stubGlobal("indexedDB", { open: () => ({}) });
+    vi.useFakeTimers();
+    try {
+      let count: number | "stalled" | undefined = "stalled";
+      void waitingChanges(me).then((answer) => { count = answer; });
+      await vi.advanceTimersByTimeAsync(WAITING_READ_MS - 1);
+      expect(count).toBe("stalled");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(count).toBeUndefined();
+      expect(WAITING_READ_MS).toBeLessThanOrEqual(3000);
+    } finally {
+      vi.useRealTimers();
       vi.unstubAllGlobals();
     }
     expect(signOutQuestion(undefined)).toMatch(/^Some changes may not have been saved to the server yet\..*Sign out anyway\?$/);

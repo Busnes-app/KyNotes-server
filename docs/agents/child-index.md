@@ -338,7 +338,35 @@
   in the same transaction as charge, grant or org-state changes, migration 0041 clamps small upward
   `org_usage.bytes` edits to `attempted_at+60s` while ample headroom remains, and `Reporter.send` writes
   the next `report_after` in the grant-commit transaction so accepted grants do not re-trigger on the
-  next 1 s tick (`TestReportSendSetsNextReportAfterWithoutLoop`). Keep the next upload/share expiry
+  next 1 s tick (`TestReportSendSetsNextReportAfterWithoutLoop`). `Reporter.prepare` and `send`
+  work on a batch of up to `reportBatch` orgs in one transaction under every org's lock, with a
+  fixed number of statements per batch (`readPoolStates`, `storage.OrgsChargedBytesAt`, one
+  `org_pool` insert or update, one `report_after` update); keep new per-org reads inside those
+  statements (`TestReportStatementsGrowWithBatchesNotOrgs`, both backends). One org whose usage is
+  past the wire limit, or that left the database, is left out of its batch and logged by its opaque
+  `org_id` and a `reason_code` only (PostgreSQL looks again a minute later); when a later batch fails,
+  the reports already prepared are still sent (`TestReportLeavesOutABrokenOrgAndKeepsFinishedChunks`). Batches
+  never wait for an org (`storage.OrgTryWrite`): they write only the orgs whose keys were free, and
+  their later locks give up after 100 ms. Each busy org is tried alone (`storage.OrgWriteWithin`, 250 ms),
+  earliest grant expiry first, within `busyBudget` (2 s) a round shared by prepare and install; one
+  still busy is logged `org_busy` (nothing written, stays due) or `grant_busy` (its answer is not
+  installed; it keeps its reserved cap and reports again with a higher seq). Each transaction has one
+  deadline over locks, statements and commit (`batchTxLimit` 1 s, or the org's wait); with a deadline,
+  `lock_timeout` and `statement_timeout` follow what is left of it, and on PostgreSQL 17+ the server ends
+  the whole transaction, COMMIT included, 500 ms past it (`transaction_timeout`). An answer that takes
+  headroom away (`takesAway`) is never dropped: kept in `Reporter.owed` (`revocation_busy`) and installed
+  first each round. `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
+  whose `seq` differs has an unanswered report, takes none of `nextReportAfter`'s shortcuts and, when
+  attempted before this process started (`Reporter.since`), is due at once. Verify
+  `TestReport*Busy*`, `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`,
+  `TestBatchLockHold`, `TestReportLetsGoOfEveryKeyWhenTheTableIsHeld`, `TestReportEndsASlow*`,
+  `TestAnAnswerThatTakesAGrantAwayIsInstalledAtTheNextRound`,
+  `TestAReportLostWithItsProcessIsSentAgainAtOnceAfterARestart`, `TestAnUnansweredReportOutlivesItsProcess`,
+  `TestTheServerEndsACommitPastItsDeadline`,
+  `TestReportLeavesOutAnOrgWhoseChargeOverflows` (a charge past int64 is clamped per org in SQL and
+  left out alone). `RunObjectMaintenance` deletes expired uploads and spent share links per org under
+  its key, only trying it: a busy org is left for the next pass and a busy gate ends the deletes
+  (`TestObjectMaintenanceDeletesSpentRowsUnderEachOrgsKey`, `TestObjectMaintenanceWaitsOnceForALockedInstall`). Keep the next upload/share expiry
   in the schedule even without a write; the worker reconciles on startup and every ten minutes.
   The hint only selects work, never admits growth. Verify `TestOrgUsage*`, `TestPool*`, `TestReport*`,
   `TestOrgMemberWritesLandInItsOrg`, the golden and both backend suites.
