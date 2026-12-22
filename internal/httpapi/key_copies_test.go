@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 )
@@ -244,6 +245,24 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 			exec(t, p, `UPDATE devices SET sso_session_id=? WHERE id=?`, id, device)
 		}
 	}
+	from := func(d time.Duration) string { return time.Now().UTC().Add(d).Format(time.RFC3339) }
+	// multi runs change on a multi-tenant server: its session began ago and ends in the given times.
+	multi := func(change func(*testing.T, *pairClient, member, string)) func(*testing.T, *pairClient, member, string) {
+		return func(t *testing.T, p *pairClient, m member, device string) {
+			toMultiMode(t, p.db, "org_staff")
+			if change != nil {
+				change(t, p, m, device)
+			}
+		}
+	}
+	hosted := func(exportOnly int, began, expires, hard time.Duration) func(*testing.T, *pairClient, member, string) {
+		return func(t *testing.T, p *pairClient, m member, device string) {
+			id := mint(t, "ses")
+			exec(t, p, `INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at,export_only) VALUES(?,?,?,?,?,?,?,?)`, id, m.id, id, id, from(began), from(expires), from(hard), exportOnly)
+			exec(t, p, `UPDATE devices SET sso_session_id=? WHERE id=?`, id, device)
+		}
+	}
+	live := hosted(0, -time.Hour, 7*time.Hour, 23*time.Hour)
 	setStatus := func(t *testing.T, p *pairClient, user, to string) {
 		t.Helper()
 		admin := p.addAdmin(t, "ops-"+to)
@@ -284,6 +303,13 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 		{"session idle too long", false, session("", past, future), session("", future, future), true},
 		{"session past its hard limit", false, session("", future, past), session("", future, future), true},
 		{"session ended", false, session(past, future, future), session("", future, future), true},
+		{"multi-tenant, identity", true, multi(nil), nil, false},
+		{"multi-tenant, native device signed in", false, multi(native(future, future)), nil, false},
+		{"multi-tenant, session device", false, multi(live), nil, false},
+		{"multi-tenant, paired without a session", false, multi(nil), live, true},
+		{"multi-tenant, session begun over 24 h ago", false, multi(hosted(0, -25*time.Hour, time.Hour, time.Hour)), live, true},
+		{"multi-tenant, session with older, longer limits", false, multi(hosted(0, -20*time.Hour, 10*time.Hour, 6*24*time.Hour)), live, true},
+		{"multi-tenant, export-only session", false, multi(hosted(1, -30*time.Minute, 20*time.Minute, 20*time.Minute)), live, true},
 	} {
 		for _, by := range []string{"deselect", "remove"} {
 			t.Run(c.name+"/"+by, func(t *testing.T) {
@@ -358,8 +384,9 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 	}
 }
 
-// A personal notebook, made through the API, counts its owner's own other device, also
-// should the owner's membership row be missing.
+// A personal notebook, made through the API, counts its owner's own other device. Every
+// notebook has its owner's membership row; without it the server hands out no key, so a copy counts
+// for nothing and both stay.
 func TestAPersonalNotebookCountsTheOwnersOtherDevice(t *testing.T) {
 	for _, row := range []bool{true, false} {
 		t.Run(map[bool]string{true: "with its owner's row", false: "without"}[row], func(t *testing.T) {
@@ -383,8 +410,9 @@ func TestAPersonalNotebookCountsTheOwnersOtherDevice(t *testing.T) {
 			if code, out := status(t, p.do(t, http.MethodPut, "/api/v1/devices/"+p.deviceID+"/containers", []byte(`[]`), true, false)); code != http.StatusNoContent {
 				t.Fatalf("deselect=%d %s", code, out)
 			}
-			if here, there := envelopes(t, p, p.deviceID, notebook.ID), envelopes(t, p, tablet, notebook.ID); here != 0 || there != 1 {
-				t.Fatalf("after deselecting on the phone: phone %d, tablet %d; want 0, 1", here, there)
+			want := map[bool]int{true: 0, false: 1}[row]
+			if here, there := envelopes(t, p, p.deviceID, notebook.ID), envelopes(t, p, tablet, notebook.ID); here != want || there != 1 {
+				t.Fatalf("after deselecting on the phone: phone %d, tablet %d; want %d, 1", here, there, want)
 			}
 			res := p.do(t, http.MethodDelete, "/api/v1/devices/"+tablet, nil, true, false)
 			res.Body.Close()
