@@ -856,6 +856,25 @@ identities and envelopes are kept, so a resume needs no re-linking. When the org
 org stop serving, the same transaction deletes its sessions and records a platform audit row.
 Single mode is unchanged.
 
+### The org feed's age
+
+The org mirror is only as current as its last complete read. `server_settings` key
+`org_feed_read_at` holds the database time of the last poll that read the feed to its end (an
+empty listing counts; a failed poll or a page cut short does not move it). It is one row shared by
+every replica and read on the database clock, so a replica's clock step changes nothing. Open seeds
+it once, so an upgrade does not lock anyone out before the first poll. Past
+`storage.OrgFeedMaxAge` (24 h), with a stamp more than 5 minutes ahead of the database's clock (it
+would stretch the 24 h; the next complete read lowers it), and during a restore replay, a customer org whose last answer
+serves is pending, not stopped: its sessions, devices and share links answer 503 `unavailable` and
+are kept, along with its keys, and work again after the next complete read. A confirmed stop
+(suspended, disabled, another region) is still refused at once, however old the feed, and during a
+replay too. A restore marks every customer org `stale`: until the replay reads such an org it is
+pending as well, unless it is disabled or in another region. A blob route
+of the replicated profile checks the org again after its session check; an org that turned pending
+in between gets the same 503 there, and an upload stays live for the retry. Sign-in to
+such an org, and a cold-start sign-in whose poll fails, answers 503, not `org_not_active`. The
+staff org and single mode never age.
+
 ## Tenancy amendment, PR 4c (export during deletion)
 
 Migration 0034 adds `sessions.export_only`. In multi mode a sign-in whose ID token carries

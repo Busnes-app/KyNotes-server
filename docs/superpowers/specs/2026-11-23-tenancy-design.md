@@ -355,6 +355,13 @@ upgrade golden test (Tests).
 `orgs.status` takes KyIdentity's values (`active`, `suspended`, `deletion_scheduled`, `deleted`)
 plus `stale`, which means KyNotes has no current answer for the org (C). In multi mode only
 `active`, `enabled`, in this region (`KYNOTES_REGION`), serves. A failed poll changes nothing.
+A customer org also needs a current feed: `org_feed_read_at`, the database time of the last poll
+that read the whole listing, at most 24 h old (`storage.OrgFeedMaxAge`) and at most 5 minutes
+ahead of the database's clock, and no restore replay
+running. Without one, an org whose last answer serves is pending, not stopped: its credentials
+answer 503 and are kept, and sign-in for it answers 503. During a replay the same holds for an
+org still `stale` (enabled, in this region): the replay has not read it yet. A confirmed stop is
+refused however old the feed, and during a replay. The staff org never ages.
 **Single mode runs no org check.** Its one org always serves. Its `local` region is never
 compared, and `ResolveSession` and `resolveDevice` keep today's queries, with no join on
 `orgs`. The single-tenant golden pins that.
@@ -455,7 +462,8 @@ In multi mode:
 2. The org must be mirrored, `active`, `enabled` and in this region. An unmirrored org triggers
    one single-flight poll, and the callback waits up to 5 s for it (C "Sign-in", step 2). Each
    unknown org ID can trigger a poll at most once every 10 s. Otherwise the login is refused
-   `403 org_not_active`.
+   `403 org_not_active`, except that a pending org (above) gets 503 `unavailable`, and so does an
+   unmirrored org when its poll failed or the feed is not current.
    - An `export_only` token is the one exception: it is accepted while the org is
      `deletion_scheduled`, and the session is marked `export_only` (N11).
 3. A new account is created with the token's `org_id`, in the same transaction as the user row.

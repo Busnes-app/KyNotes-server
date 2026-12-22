@@ -62,6 +62,8 @@ func writeTeamKeyError(w http.ResponseWriter, r *http.Request, err error) bool {
 	status, code, message := teamKeyError(err)
 	if code == "unauthenticated" || code == "step_up_required" {
 		auth.WriteAuthError(w, code, message)
+	} else if code == "unavailable" {
+		auth.SessionUnavailable(w)
 	} else {
 		WriteError(w, r, status, code, message)
 	}
@@ -73,6 +75,8 @@ func teamKeyError(err error) (status int, code, message string) {
 	switch {
 	case errors.Is(err, auth.ErrSessionInvalid):
 		return 401, "unauthenticated", "authentication required"
+	case errors.Is(err, auth.ErrOrgUnknown):
+		return 503, "unavailable", "temporarily unavailable, try again shortly"
 	case errors.Is(err, auth.ErrStepUpInvalid):
 		return 403, "step_up_required", "re-enter your password to continue"
 	case errors.Is(err, auth.ErrPasswordAdminKnown):

@@ -64,12 +64,14 @@ func (p *Poller) poll(ctx context.Context) error {
 		return err
 	}
 	if len(orgs) == 0 {
-		if next == since {
-			return nil
+		// Standalone statements, so a no-op poll takes no writer lock. The stamp follows the
+		// cursor: an empty listing reached the end and vouches for every org.
+		if next != since {
+			if _, err = p.db.ExecContext(storage.AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, cursorKey, strconv.FormatInt(next, 10), p.now().UTC().Format(time.RFC3339)); err != nil {
+				return err
+			}
 		}
-		seen := p.now().UTC().Format(time.RFC3339)
-		_, err = p.db.ExecContext(storage.AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, cursorKey, strconv.FormatInt(next, 10), seen)
-		return err
+		return stampFeedRead(storage.AtomicWrite(ctx), p.db, p.now())
 	}
 	changedOrgs := make([]string, len(orgs))
 	for i, o := range orgs {
@@ -149,7 +151,21 @@ func (p *Poller) poll(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, cursorKey, strconv.FormatInt(next, 10), seen); err != nil {
 		return err
 	}
+	// A listing cut short at its page bound (a cursor below its last revision) vouches for no org.
+	if next >= orgs[len(orgs)-1].Revision {
+		if err = stampFeedRead(ctx, tx, p.now()); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// stampFeedRead records a feed read that reached the end, at the database's time.
+func stampFeedRead(ctx context.Context, tx interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,CAST(unixepoch() AS TEXT),?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, storage.OrgFeedReadKey, now.UTC().Format(time.RFC3339))
+	return err
 }
 
 // unknownGate is how often one unmirrored org ID may trigger a poll (spec, Sign-in, step 2).
