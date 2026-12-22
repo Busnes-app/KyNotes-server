@@ -84,6 +84,36 @@ export function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> 
 
 /** The key wipe holds a confirmed sign-out at most this long; the fresh page it loads wipes again on its 401. */
 export const KEY_WIPE_MS = 3000;
+
+/**
+ * Whether a key deletion finished within ms: a rejection, or a deletion still waiting (a blocked
+ * IndexedDB), is false. "Forget this device" signs out only on true.
+ */
+export async function removed(remove: () => Promise<unknown>, ms = KEY_WIPE_MS): Promise<boolean> {
+  return (await within(remove().then(() => true), ms)) === true;
+}
+
+/**
+ * A key this tab could not remove: an everyday account's device key ("Sign out anyway" after Forget
+ * this device failed), or the hosted app key the signed-out page could not wipe. Kept in this tab's
+ * sessionStorage, so the signed-out page it loads keeps saying the key is still here until a
+ * removal succeeds or someone signs in. Storage blocked: only this page knows.
+ */
+export type KeyKept = { kind: "device"; username: string } | { kind: "hosted" };
+const KEY_KEPT = "kynotes-key-kept";
+export function keyKept(): KeyKept | null {
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(KEY_KEPT) ?? "null") as KeyKept | null;
+    if (kept?.kind === "hosted" || (kept?.kind === "device" && typeof kept.username === "string")) return kept;
+  } catch { /* unreadable: nothing was kept */ }
+  return null;
+}
+export function rememberKeyKept(kept: KeyKept | null): void {
+  try {
+    if (kept) sessionStorage.setItem(KEY_KEPT, JSON.stringify(kept));
+    else sessionStorage.removeItem(KEY_KEPT);
+  } catch { /* storage blocked */ }
+}
 /**
  * The fresh page a confirmed sign-out loads: `?signedOut`, with no value. Anyone can send such a link,
  * so it does nothing by itself: never a wipe, and "You signed out" only after the session check's 401.
