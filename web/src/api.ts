@@ -47,6 +47,29 @@ export async function actionFetch(path: string, init: RequestInit = {}): Promise
  return fetch(path, { ...init, headers });
 }
 
+let retryScope = new AbortController();
+/** Ends every pending automatic read retry; sign-out, Back/Forward and leaving the page call it. */
+export function cancelReadRetries() { retryScope.abort(); retryScope = new AbortController(); }
+if (typeof window !== "undefined") for (const event of ["pagehide", "popstate"]) window.addEventListener(event, cancelReadRetries);
+
+/** A read the server refused as briefly busy and asked to retry. Writes are never retried automatically. */
+async function busyRead(method: string, response: Response) {
+  if ((method !== "GET" && method !== "HEAD") || response.status !== 503 || !response.headers.has("Retry-After")) return false;
+  try { return ((await response.clone().json()) as APIError).error?.code === "temporarily_unavailable"; } catch { return false; }
+}
+
+/** Waits Retry-After (1-10 s) plus up to half again, so a burst's retries spread out; false once cancelled. */
+function retryPause(response: Response, signal: AbortSignal) {
+  const seconds = Math.min(10, Math.max(1, Number(response.headers.get("Retry-After")) || 1));
+  return new Promise<boolean>((resolve) => {
+    if (signal.aborted) return resolve(false);
+    const done = (go: boolean) => { clearTimeout(timer); signal.removeEventListener("abort", stop); resolve(go); };
+    const stop = () => done(false);
+    const timer = setTimeout(() => done(true), seconds * 1000 * (1 + Math.random() / 2));
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -56,7 +79,10 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     headers.set("X-CSRF-Token", csrfToken());
     headers.set("X-Kynotes-Key-Scheme", KEY_SCHEME);
   }
-  const response = await actionFetch(path, { ...init, headers, credentials: "include" });
+  const cancelled = init.signal ? AbortSignal.any([init.signal, retryScope.signal]) : retryScope.signal;
+  let response = await actionFetch(path, { ...init, headers, credentials: "include" });
+  for (let retry = 0; retry < 2 && await busyRead(method, response) && await retryPause(response, cancelled); retry++)
+    response = await actionFetch(path, { ...init, headers, credentials: "include" });
   if (!response.ok) {
     let detail: APIError = {};
     try { detail = await response.json() as APIError; } catch { /* opaque server error */ }

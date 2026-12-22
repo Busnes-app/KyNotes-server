@@ -65,6 +65,7 @@ import {
   serverReminders,
   putReminder,
   deleteReminder,
+  cancelReadRetries,
 } from "./api";
 import { sameBytes } from "./teamKeys";
 import { currentCopy, identityStatus, recoverable, rewrapIdentity, settlePasswordIdentity, settleSSOIdentity, unfinishedReset, type HeldIdentity, type IdentityRecord, type IdentityStatus, type IdentityStore, type PublicIdentity } from "./identity";
@@ -420,6 +421,7 @@ function App() {
   // A browser's push subscription belongs to the signed-in account: it ends with the session.
   const endSession = () => dropPushSubscription().catch(() => undefined).then(logout).finally(() => forgetKeyring());
   const signOut = () => {
+    cancelReadRetries();
     void endSession().finally(() => {
       clearFloors();
       setSignedOut(true);

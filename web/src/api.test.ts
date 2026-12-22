@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { acceptInvitation, APIRequestError, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
+import { acceptInvitation, APIRequestError, cancelLinkRequest, cancelReadRetries, containers, request, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
 
 const obj = `obj_${"a".repeat(26)}`;
 const serve = (headers: Record<string, string>) => vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]), { headers })));
@@ -170,5 +170,117 @@ describe("writes and creation", () => {
     const sent = capture();
     await createComment(obj, "AA==", 2, ["usr_bob"]);
     expect(sent[0].body).toEqual({ bodyCiphertext: "AA==", keyGeneration: 2, mentions: ["usr_bob"] });
+  });
+});
+
+describe("busy read retry", () => {
+  const busy = () => new Response(JSON.stringify({ error: { code: "temporarily_unavailable", message: "service busy; retry shortly" } }), { status: 503, headers: { "Retry-After": "1", "Content-Type": "application/json" } });
+  const ok = () => new Response(JSON.stringify([{ id: "ctr_1" }]), { status: 200, headers: { "Content-Type": "application/json" } });
+  const stub = (...responses: (() => Response)[]) => {
+    const fetcher = vi.fn(async () => (responses.length > 1 ? responses.shift()! : responses[0])());
+    vi.stubGlobal("fetch", fetcher);
+    return fetcher;
+  };
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it("retries a busy read after Retry-After and returns the answer", async () => {
+    vi.useFakeTimers();
+    const fetcher = stub(busy, ok);
+    const result = containers();
+    await vi.advanceTimersByTimeAsync(1500);
+    await expect(result).resolves.toEqual([{ id: "ctr_1" }]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits at least Retry-After, jittered by up to half again", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0.999);
+    const fetcher = stub(busy, ok);
+    const result = containers();
+    await vi.advanceTimersByTimeAsync(1400);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(result).resolves.toEqual([{ id: "ctr_1" }]);
+    vi.restoreAllMocks();
+  });
+
+  it("gives up after two retries with the busy error", async () => {
+    vi.useFakeTimers();
+    const fetcher = stub(busy);
+    const result = containers();
+    const settled = expect(result).rejects.toMatchObject({ status: 503, code: "temporarily_unavailable" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settled;
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it("never retries a write", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("document", { cookie: "" });
+    const fetcher = stub(busy, ok);
+    const result = createContainer();
+    const settled = expect(result).rejects.toMatchObject({ status: 503 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settled;
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry other errors or a 503 without Retry-After", async () => {
+    vi.useFakeTimers();
+    const unready = () => new Response(JSON.stringify({ error: { code: "temporarily_unavailable" } }), { status: 503 });
+    const sso = () => new Response(JSON.stringify({ error: { code: "sso_disabled" } }), { status: 503, headers: { "Retry-After": "1" } });
+    for (const refusal of [unready, sso]) {
+      const fetcher = stub(refusal, ok);
+      const settled = expect(containers()).rejects.toMatchObject({ status: 503 });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await settled;
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("stops waiting on sign-out", async () => {
+    vi.useFakeTimers();
+    const fetcher = stub(busy, ok);
+    const result = containers();
+    const settled = expect(result).rejects.toMatchObject({ status: 503 });
+    await vi.advanceTimersByTimeAsync(10);
+    cancelReadRetries();
+    await settled;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const next = stub(busy, ok);
+    const later = containers();
+    await vi.advanceTimersByTimeAsync(1500);
+    await expect(later).resolves.toEqual([{ id: "ctr_1" }]);
+    expect(next).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops waiting when the person navigates Back or leaves the page", async () => {
+    vi.useFakeTimers();
+    for (const event of ["popstate", "pagehide"]) {
+      const page = new EventTarget();
+      vi.stubGlobal("window", page);
+      vi.resetModules();
+      const fresh = await import("./api");
+      const fetcher = stub(busy, ok);
+      const settled = expect(fresh.containers()).rejects.toMatchObject({ status: 503 });
+      await vi.advanceTimersByTimeAsync(10);
+      page.dispatchEvent(new Event(event));
+      await settled;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("stops waiting when the caller aborts", async () => {
+    vi.useFakeTimers();
+    const fetcher = stub(busy, ok);
+    const abort = new AbortController();
+    const result = request("/api/v1/containers", { signal: abort.signal });
+    const settled = expect(result).rejects.toMatchObject({ status: 503 });
+    await vi.advanceTimersByTimeAsync(10);
+    abort.abort();
+    await settled;
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });

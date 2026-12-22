@@ -112,11 +112,22 @@
   anonymous; 5 s idle/no-progress extended on 16 KiB control / 64 KiB streamed progress, capped
   at `server.read_timeout`, and cleared once the body is read), release body slots before handler
   execution, cap each authenticated user strictly below total slots (`max(1, slots/2)`) across
-  both body intake and API execution, size wait queues with `admissionQueueSizes` (replica-wide
-  `4×slots` floored at `minAPIWaiters = 16`, per-user `2×slots` floored at `minPerUserWaiters = 8`,
-  both capped) so 2-slot replicas queue a short burst instead of answering 503
-  (`TestDatabaseAdmissionTwoSlotBurstWaitsAndFloodIsRefused`,
-  `TestDatabaseAdmissionTwoSlotPerUserQueueBounded`), and yield on streamed uploads before pinning a lease. SSO login, callback, blob/object reads (`GET /objects/{id}`, `/conflicts/{id}`, `/attachments/{id}`, `/attachments/{id}/preview`), and brand-new note saves (`PUT /objects/{id}`) give their slots back across external/S3 I/O and WAN streaming (`yieldAdmission`) and retake them through the bounded queue when further DB work remains; replica object-store (`*requestObjects`) blob downloads also hold a separate bounded per-user (`maxPerUserBlobTransfers = 4`) and replica-wide transfer permit (`acquireBlobTransfer`) from `blobs.Open` through response completion so staged scratch copies stay bounded per user, while local-volume backends apply no transfer cap (`TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`, `TestBlobReadYieldsDatabaseAdmission`, `TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit`, `TestLocalVolumeConcurrentDownloadsNoTransferCap`, `TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put`).
+  both body intake and API execution, size the replica-wide API queue with `requestQueueSize`
+  (`databaseAdmissionWait / admissionServiceTime` = 2 s / 40 ms = 50 per slot, capped at 1,024;
+  re-measure the cheap-read service time before changing either) and body intake and per-user
+  queues with `admissionQueueSizes` (body `4×slots` floored at `minAPIWaiters = 16`, per-user
+  `2×slots` floored at `minPerUserWaiters = 8`, both capped). Admission before a handler shares
+  one `databaseAdmissionWait` (2 s) budget, as does `reacquire`; body intake and blob transfers
+  wait `intakeAdmissionWait` (650 ms) so a queued body never starts reading past its budget.
+  Requests whose caller is not verified yet queue on their credential's lane
+  (`auth.CredentialKey`, hashed session cookie or device id) in front of the replica-wide queue
+  (`TestDatabaseAdmissionBurstOfCheapReadsWaits`, `TestDatabaseAdmissionSustainedOverloadStillRefuses`,
+  `TestDatabaseAdmissionOneAccountFloodDoesNotStarveAnother`,
+  `TestDatabaseAdmissionTwoSlotBurstWaitsAndFloodIsRefused`,
+  `TestDatabaseAdmissionTwoSlotPerUserQueueBounded`). The browser's shared `request()` retries
+  GET/HEAD answered 503 `temporarily_unavailable` with `Retry-After` at most twice, jittered,
+  cancelled by sign-out, `popstate`, `pagehide` or the caller's signal (`web/src/api.test.ts`
+  "busy read retry"), and yield on streamed uploads before pinning a lease. SSO login, callback, blob/object reads (`GET /objects/{id}`, `/conflicts/{id}`, `/attachments/{id}`, `/attachments/{id}/preview`), and brand-new note saves (`PUT /objects/{id}`) give their slots back across external/S3 I/O and WAN streaming (`yieldAdmission`) and retake them through the bounded queue when further DB work remains; replica object-store (`*requestObjects`) blob downloads also hold a separate bounded per-user (`maxPerUserBlobTransfers = 4`) and replica-wide transfer permit (`acquireBlobTransfer`) from `blobs.Open` through response completion so staged scratch copies stay bounded per user, while local-volume backends apply no transfer cap (`TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`, `TestBlobReadYieldsDatabaseAdmission`, `TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit`, `TestLocalVolumeConcurrentDownloadsNoTransferCap`, `TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put`).
   Intake session checks are cached on the request context with a verification timestamp (`maxSessionCacheAge = 100 ms`, enforced in `ResolveSessionCached` and `CachedSessionUserID`) for safe read methods (`GET`, `HEAD`, `OPTIONS`) on non-admin routes that do not wait in admission; any request that queues in admission, any non-safe/mutating HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`), and `RequireAdmin` always drop the pre-admission snapshot and re-query live revocation/user status after admission (`TestSingleSessionLookupPerHTTPRequest`, `TestDatabaseAdmissionRechecksRevokedAndDisabledSessions`, `TestResolveSessionCachedExpiresByAge`).
   Intake priority does not replace route authorization, and intake device checks read lockout
   state without reserving failures (`Lockout.Locked`). Verify `TestDatabaseAdmission*`,

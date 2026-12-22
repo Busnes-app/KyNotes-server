@@ -310,12 +310,17 @@ they do not interrupt a checked-out connection or revoke the worker's election l
 Setting any of the four enables admission before API and OIDC requests touch the database.
 Three slots are reserved: one for worker election, one for scheduled work, and one shared by
 `/healthz` and `/readyz`. The remaining slots (at least two) serve API and OIDC requests. Up to
-four requests per slot, and never fewer than 16 (at most 256), can wait in the application for
-up to 650 ms; a full queue or expired wait returns HTTP 503 with `Retry-After: 1`. Each
+50 requests per slot (at most 1,024) can wait in the application, for at most 2 s in total
+before the handler runs; a full queue or expired wait returns HTTP 503 with `Retry-After: 1`.
+The queue holds what the slots can serve in 2 s at about 40 ms per request, so a burst of a few
+hundred cheap reads (a client or office network that stalled and then sends everything at once,
+or a replica restart) is answered a little later instead of refused. Each
 authenticated user is capped strictly below the replica's total slots (`max(1, slots/2)`) on both
 body intake and API execution, so one account cannot hold every slot, and can queue up to two
-more requests per slot (at least 8, at most 64) behind its own cap. With the minimum of 5
-connections, two request slots still absorb a short burst instead of refusing it. Static assets and `/livez` are not queued. This bounds admission wait,
+more requests per slot (at least 8, at most 64) behind its own cap; that per-account queue sits
+in front of the replica-wide one, also for reads without a body, so one account cannot fill it.
+Body intake and blob transfers wait at most 650 ms. The browser app retries a read answered 503
+`temporarily_unavailable` with `Retry-After` up to twice; it never retries a write. Static assets and `/livez` are not queued. This bounds admission wait,
 not the execution time of an admitted request.
 
 Body intake is separate from database work and releases its slot as soon as reading finishes. A
