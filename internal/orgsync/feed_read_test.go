@@ -114,6 +114,26 @@ func TestTheFeedStampMovesOnlyOnACompleteRead(t *testing.T) {
 	}
 }
 
+// A stamp left ahead of the database's clock (the clock was wrong and stepped back) stops serving,
+// and the next complete read, empty or not, lowers it to the database's time.
+func TestACompleteReadLowersAStampFromTheFuture(t *testing.T) {
+	db := open(t).DB()
+	multiMode(t, db)
+	for what, orgs := range map[string][]suitedir.Org{"an empty listing": nil,
+		"a listing": {{ID: "org_a", Status: "active", Revision: 7, HomeRegion: "eu", Enabled: true}}} {
+		setFeedStamp(t, db, dbNow(t, db)+int64((48*time.Hour).Seconds()))
+		if serves(t, db, "org_a") || !serves(t, db, "org_staff") {
+			t.Fatalf("a stamp two days ahead: org_a serves %t, staff %t", serves(t, db, "org_a"), serves(t, db, "org_staff"))
+		}
+		if err := New(db, (&fakeDirectory{orgs: orgs}).list).Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got, now := feedStamp(t, db), dbNow(t, db); got > now || got < now-5 || !serves(t, db, "org_a") {
+			t.Fatalf("%s left the stamp at %d, database time %d, org_a serves %t", what, got, now, serves(t, db, "org_a"))
+		}
+	}
+}
+
 // Replicas share one stamp: a read on one makes the org serve on another, and an old stamp stops
 // it on both. The staff org never ages.
 func TestReplicasShareTheFeedStamp(t *testing.T) {

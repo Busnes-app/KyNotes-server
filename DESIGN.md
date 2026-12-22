@@ -858,10 +858,13 @@ The org mirror is only as current as its last complete read. `server_settings` k
 empty listing counts; a failed poll or a page cut short does not move it). It is one row shared by
 every replica and read on the database clock, so a replica's clock step changes nothing. Open seeds
 it once, so an upgrade does not lock anyone out before the first poll. Past
-`storage.OrgFeedMaxAge` (24 h), and during a restore replay, a customer org whose last answer
+`storage.OrgFeedMaxAge` (24 h), with a stamp more than 5 minutes ahead of the database's clock (it
+would stretch the 24 h; the next complete read lowers it), and during a restore replay, a customer org whose last answer
 serves is pending, not stopped: its sessions, devices and share links answer 503 `unavailable` and
 are kept, along with its keys, and work again after the next complete read. A confirmed stop
-(suspended, disabled, another region) is still refused at once, however old the feed. Sign-in to
+(suspended, disabled, another region) is still refused at once, however old the feed. A blob route
+of the replicated profile checks the org again after its session check; an org that turned pending
+in between gets the same 503 there, and an upload stays live for the retry. Sign-in to
 such an org, and a cold-start sign-in whose poll fails, answers 503, not `org_not_active`. The
 staff org and single mode never age.
 

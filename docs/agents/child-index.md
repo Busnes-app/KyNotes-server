@@ -185,14 +185,19 @@
   Verify `TestStoppedOrgIsRefusedOnEveryCredential`, `TestStoppedOrgsRemindersWait`,
   `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsTheSessionsOfAnOrgThatStops`.
 - The org feed's age: `OrgServes` also needs `storage.OrgFeedCurrent()` (`org_feed_read_at`, the DB
-  time of the last complete `orgsync` read, within `OrgFeedMaxAge`, and no restore replay) for a
+  time of the last complete `orgsync` read, within `OrgFeedMaxAge` and at most 5 minutes ahead of the
+  DB clock, and no restore replay) for a
   customer org. `OrgPending`/`OrgExportPending` are the orgs that would serve but for that: a session
   (`auth.ErrOrgUnknown`), device (`codeUnavailable`) or share link of one answers 503 and is kept;
   `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
   for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one
   standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once and never
-  refreshes it. Workers keep `OrgServes`, so they wait. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
+  refreshes it. Workers keep `OrgServes`, so they wait. The replica blob backend (`replica_blobs.go`)
+  rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
+  with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
+  upload failed; a stop stays that route's refusal. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
   `TestReplicasShareTheFeedStamp`, `TestAnOldFeedMakesServingOrgsPendingNotStopped`,
+  `TestACompleteReadLowersAStampFromTheFuture`, `TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest` (PostgreSQL),
   `TestAnOldOrgFeedWaitsAndKeepsEveryCredential`, `TestSignInWaitsWhileTheOrgCannotBeChecked`.
 - Tenancy PR 4c, `export_only`: `auth.ExportRoutes` (patterns, matched on `r.Pattern`) is the whole
   surface an export-only session reaches; `refuseExportOnly` runs in `RequireAccount` and `RequireEither`,

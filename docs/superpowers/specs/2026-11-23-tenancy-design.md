@@ -356,7 +356,8 @@ upgrade golden test (Tests).
 plus `stale`, which means KyNotes has no current answer for the org (C). In multi mode only
 `active`, `enabled`, in this region (`KYNOTES_REGION`), serves. A failed poll changes nothing.
 A customer org also needs a current feed: `org_feed_read_at`, the database time of the last poll
-that read the whole listing, at most 24 h old (`storage.OrgFeedMaxAge`), and no restore replay
+that read the whole listing, at most 24 h old (`storage.OrgFeedMaxAge`) and at most 5 minutes
+ahead of the database's clock, and no restore replay
 running. Without one, an org whose last answer serves is pending, not stopped: its credentials
 answer 503 and are kept, and sign-in for it answers 503. A confirmed stop is refused however old
 the feed. The staff org never ages.

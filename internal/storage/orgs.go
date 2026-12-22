@@ -200,12 +200,18 @@ const OrgFeedReadKey = "org_feed_read_at"
 // suite app (owner decision, 2026-12-22).
 const OrgFeedMaxAge = 24 * time.Hour
 
-// OrgFeedCurrent is SQL true while the last complete feed read is at most OrgFeedMaxAge old by
-// the database's clock and no restore replay is running (RestoreReplayKey).
+// orgFeedMaxAhead is how far ahead of the database's clock the stamp may read, for a clock that
+// stepped back a little. Further ahead it proves nothing: it would stretch OrgFeedMaxAge by as
+// much. The next complete read overwrites it.
+const orgFeedMaxAhead = 5 * time.Minute
+
+// OrgFeedCurrent is SQL true while the last complete feed read is at most OrgFeedMaxAge old and at
+// most orgFeedMaxAhead ahead by the database's clock, and no restore replay is running
+// (RestoreReplayKey).
 func OrgFeedCurrent() string { return orgFeedCurrent() }
 
 func orgFeedCurrent() string {
-	return `(COALESCE((SELECT CAST(value AS BIGINT) FROM server_settings WHERE key='` + OrgFeedReadKey + `'),0)>=unixepoch()-` + strconv.Itoa(int(OrgFeedMaxAge.Seconds())) +
+	return `(COALESCE((SELECT CAST(value AS BIGINT) FROM server_settings WHERE key='` + OrgFeedReadKey + `'),0) BETWEEN unixepoch()-` + strconv.Itoa(int(OrgFeedMaxAge.Seconds())) + ` AND unixepoch()+` + strconv.Itoa(int(orgFeedMaxAhead.Seconds())) +
 		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))`
 }
 

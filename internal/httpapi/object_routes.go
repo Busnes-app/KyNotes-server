@@ -122,7 +122,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			return
 		}
 		if e := prepareBlobOpen(blobs); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		releaseTransfer, ok := acquireBlobTransfer(w, r, blobs, uid)
@@ -132,7 +132,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		defer releaseTransfer()
 		f, _, e := blobs.Open(digest)
 		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		defer f.Close()
@@ -250,7 +250,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			}
 		}
 		if e := prepareBlobOpen(blobs); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		releaseTransfer, ok := acquireBlobTransfer(w, r, blobs, uid)
@@ -260,7 +260,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		defer releaseTransfer()
 		f, size, e := blobs.Open(digest)
 		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		defer f.Close()
@@ -330,7 +330,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		tmp, e := blobs.NewTemp(oid + "-" + strconv.FormatInt(time.Now().UnixNano(), 10))
 		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		e, admitted := readStreamedBody(w, r, func(raw io.Reader) error {
@@ -383,7 +383,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 				writeAdmissionBusy(w, r)
 				return
 			}
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		if hook := onAfterObjectFinalize.Load(); hook != nil {
@@ -453,7 +453,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			}
 			if e != nil {
 				_ = tx.Rollback()
-				WriteError(w, r, 500, "internal", "internal server error")
+				writeBlobError(w, r, e)
 				return
 			}
 			if e = tx.Commit(); e != nil {
@@ -479,7 +479,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		if e != nil {
 			_ = tx.Rollback()
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeBlobError(w, r, e)
 			return
 		}
 		if e = tx.Commit(); e != nil {

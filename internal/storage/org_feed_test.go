@@ -105,6 +105,16 @@ func TestAnOldFeedMakesServingOrgsPendingNotStopped(t *testing.T) {
 	if got := states(); got != current {
 		t.Fatalf("a feed just inside the limit:\n got %s\nwant %s", got, current)
 	}
+	// A stamp ahead of the database's clock counts up to orgFeedMaxAhead; further, it is no proof.
+	exec(`UPDATE server_settings SET value=CAST(unixepoch()+? AS TEXT) WHERE key=?`, int64(orgFeedMaxAhead.Seconds()), OrgFeedReadKey)
+	if got := states(); got != current {
+		t.Fatalf("a stamp 5 minutes ahead:\n got %s\nwant %s", got, current)
+	}
+	exec(`UPDATE server_settings SET value=CAST(unixepoch()+? AS TEXT) WHERE key=?`, int64(orgFeedMaxAhead.Seconds())+30, OrgFeedReadKey)
+	if got, want := states(), "org_staff=1000 org_a=0010 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0001 org_missing=0000"; got != want {
+		t.Fatalf("a stamp further ahead:\n got %s\nwant %s", got, want)
+	}
+	exec(`UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key=?`, OrgFeedReadKey)
 	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'pending','t')`, RestoreReplayKey)
 	if got, want := states(), "org_staff=1000 org_a=0011 org_paused=0011 org_off=0011 org_far=0011 org_gone=0000 org_closing=0011 org_missing=0000"; got != want {
 		t.Fatalf("during a restore replay:\n got %s\nwant %s", got, want)
