@@ -559,8 +559,10 @@
   (`TestDisablingAnAccountKeepsItsNotebookKeys`). Removing a device, an administrator password
   reset, account recovery and an identity reset delete the revoked devices' envelopes through
   `deleteEnvelopesKeepingLastTx` (`internal/httpapi/key_copies.go`), which keeps any that is the last
-  copy of its container's key generation on a live device outside those the change takes away (for
-  the identity reset, the old identity too). Removing a device always answers 204 (installed clients
+  copy of its container's key generation outside those the change takes away (for the identity reset,
+  the old identity too). Another copy counts only while someone can open it (`otherCopySQL`: device not
+  revoked and still signed in, account active, membership current and approved, or the owner's without a row;
+  `TestACopyNobodyCanOpenKeepsTheLastKey`, `TestAPersonalNotebookCountsTheOwnersOtherDevice`). Removing a device always answers 204 (installed clients
   expect it); one that kept a copy adds `X-Kynotes-Kept-Keys: N`, the notebooks with some content
   that only the kept key opens (a newer key generation may still open elsewhere), audited
   `keys_kept=N`. Every caller holds a writer lock from its transaction's start, before the check
