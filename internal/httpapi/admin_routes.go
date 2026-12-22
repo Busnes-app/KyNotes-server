@@ -314,10 +314,9 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			// when it is restored. Disabling ends the account's sessions and paired device
 			// credentials the same way, so re-enabling it revives none of them. Both also write the
 			// sign-in cutoff of an SSO account, so a single sign-on proof from before cannot open a
-			// session afterwards, even when the account is re-enabled with the same role. A role
-			// change deletes no key envelope, so it takes nobody's access to notes. Disabling also
-			// deletes the key envelopes of the account's paired devices (below): a re-enabled
-			// account's devices are paired and given keys again; the identity's own envelopes stay.
+			// session afterwards, even when the account is re-enabled with the same role. Neither
+			// deletes a key envelope: they take away access, not keys. The revoked devices can no
+			// longer fetch their envelopes, and the envelopes stay, so no notebook key is lost.
 			// Its own session is never this one: an administrator cannot change their own role or
 			// status (checked above).
 			if role != in.Role || in.Status == "disabled" {
@@ -325,11 +324,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 					return err
 				}
 			}
-			if in.Status != "disabled" {
-				return nil
-			}
-			_, err := tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (SELECT id FROM devices WHERE user_id=? AND platform<>'identity')`, id)
-			return err
+			return nil
 		}); errors.Is(err, errActorRevoked) {
 			WriteError(w, r, 403, "forbidden", "administrator access required")
 			return
@@ -371,7 +366,8 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			if _, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, r.PathValue("id")); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (SELECT id FROM devices WHERE user_id=? AND platform<>'identity')`, r.PathValue("id")); err != nil {
+			// Their envelopes go with them, except the last copy of a notebook key.
+			if _, err := deleteEnvelopesKeepingLastTx(tx, pairedDevices(r.PathValue("id")), pairedDevices(r.PathValue("id"))); err != nil {
 				return err
 			}
 			return stripPasswordWrapTx(tx, r.PathValue("id"), s.UserID, RequestID(r))

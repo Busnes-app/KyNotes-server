@@ -321,7 +321,9 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 				if err != nil {
 					return err
 				}
-				if _, err := tx.Exec(`DELETE FROM key_envelopes WHERE device_id IN (SELECT id FROM devices WHERE user_id=? AND platform<>'identity')`, s.UserID); err != nil {
+				// Their envelopes go, except the last copy of a notebook key. The old identity's own
+				// envelopes go with it below (deleteIdentityTx), so they count as no copy.
+				if _, err := deleteEnvelopesKeepingLastTx(tx, pairedDevices(s.UserID), allDevices(s.UserID)); err != nil {
 					return err
 				}
 				retired, err := retireKeysTx(tx, s.UserID, now)

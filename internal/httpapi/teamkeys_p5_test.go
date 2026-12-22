@@ -374,9 +374,12 @@ func TestIdentityResetReplacesTheIdentityAndEveryKeyItHeld(t *testing.T) {
 	if code, _ := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil)); code != http.StatusUnauthorized {
 		t.Fatal("a paired device credential survived the reset", code)
 	}
-	var oldRows, envelopes, links int
-	if err := p.db.QueryRow(`SELECT (SELECT COUNT(*) FROM devices WHERE id=?),(SELECT COUNT(*) FROM key_envelopes),(SELECT COUNT(*) FROM link_requests)`, old).Scan(&oldRows, &envelopes, &links); err != nil || oldRows+envelopes+links != 0 {
-		t.Fatalf("left behind: device=%d envelopes=%d links=%d %v", oldRows, envelopes, links, err)
+	// The old identity goes with its envelope. The revoked phone's envelope was the notebook key's
+	// last copy once the identity went, so it stays (deleteEnvelopesKeepingLastTx); it opens nothing
+	// while the phone is revoked.
+	var oldRows, others, phone, links int
+	if err := p.db.QueryRow(`SELECT (SELECT COUNT(*) FROM devices WHERE id=?),(SELECT COUNT(*) FROM key_envelopes WHERE device_id<>?),(SELECT COUNT(*) FROM key_envelopes WHERE device_id=?),(SELECT COUNT(*) FROM link_requests)`, old, p.deviceID, p.deviceID).Scan(&oldRows, &others, &phone, &links); err != nil || oldRows+others+links != 0 || phone != 1 {
+		t.Fatalf("left behind: device=%d envelopes=%d phone=%d links=%d %v", oldRows, others, phone, links, err)
 	}
 	// The password user keeps the password unlock path (spec §8) and gets the new recovery copy.
 	var alg string
