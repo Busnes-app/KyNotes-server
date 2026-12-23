@@ -8,6 +8,7 @@ import (
 // Compare the trigger total against the independent full sum after each content lifecycle step.
 func TestOrgUsageMatchesUsedBytes(t *testing.T) {
 	s := requirePostgres(t)
+	feedJustRead(t, s.db)
 	seedPurgeOrg(t, s, "org_b", "bbb")
 	check := func() {
 		t.Helper()

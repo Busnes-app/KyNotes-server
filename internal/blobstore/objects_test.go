@@ -276,7 +276,7 @@ func TestObjectsVerifyPrivateStreamsDeduplicateAndKeepOrgsSeparate(t *testing.T)
 	if err != nil || len(digests) != 1 || digests[0] != digest {
 		t.Fatal(digests, err)
 	}
-	if err := a.Purge(t.Context()); err != nil {
+	if err := a.Purge(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists, err := a.Stat(t.Context(), digest); err != nil || exists {

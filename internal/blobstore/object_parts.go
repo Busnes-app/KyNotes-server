@@ -175,5 +175,5 @@ func (s *Objects) DeleteParts(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return s.erasePrefix(ctx, prefix)
+	return s.erasePrefix(ctx, prefix, nil)
 }

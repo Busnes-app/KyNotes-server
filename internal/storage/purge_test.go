@@ -116,6 +116,14 @@ func everyValue(t *testing.T, s *Store, skip ...string) map[string]string {
 	return out
 }
 
+// feedJustRead stamps a complete org feed read, as a poll does: without one nothing is purged or collected.
+func feedJustRead(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key=?`, OrgFeedReadKey); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func purgeFixture(t *testing.T) (*Store, []string, map[string]string) {
 	t.Helper()
 	s := openFresh(t)
@@ -124,6 +132,7 @@ func purgeFixture(t *testing.T) (*Store, []string, map[string]string) {
 			t.Fatal(err)
 		}
 	}
+	feedJustRead(t, s.db)
 	seedPurgeOrg(t, s, "org_a", "aaa")
 	bIDs := seedPurgeOrg(t, s, "org_b", "bbb")
 	before := everyValue(t, s)
@@ -224,6 +233,66 @@ func TestPurgeKilledBetweenBatchesFinishesNextRun(t *testing.T) {
 		if !strings.Contains(","+counts+",", ","+want+",") {
 			t.Errorf("the completion audit %q lacks %s", counts, want)
 		}
+	}
+}
+
+// Between two batches the org is listed as active again, or the last directory read gets too old: not
+// one more row or object goes and the progress stays. Once a complete read still says deleted, the
+// next run finishes, and its audit counts the rows of both.
+func TestPurgeStopsBetweenBatches(t *testing.T) {
+	for _, c := range []struct{ name, stop, resume string }{
+		{"the org is active again", `UPDATE orgs SET status='active' WHERE id='org_b'`, `UPDATE orgs SET status='deleted' WHERE id='org_b'`},
+		{"the read is too old", `UPDATE server_settings SET value=CAST(unixepoch()-3660 AS TEXT) WHERE key='org_feed_read_at'`, `UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key='org_feed_read_at'`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, bIDs, before := purgeFixture(t)
+			exec := func(q string) {
+				t.Helper()
+				if _, err := s.db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			purgeBatch = 1
+			batches := 0
+			purgeBatchHook = func(string) error {
+				if batches++; batches == 12 {
+					exec(c.stop)
+				}
+				return nil
+			}
+			t.Cleanup(func() { purgeBatch, purgeBatchHook = 500, func(string) error { return nil } })
+			objects := 0
+			step := func(ctx context.Context, _ string, may func(context.Context) error) error {
+				objects++
+				return may(ctx)
+			}
+			if err := PurgeDeletedOrgs(context.Background(), s.db, step); err != nil {
+				t.Fatal(err)
+			}
+			var purgedAt string
+			var progress int
+			if err := s.db.QueryRow(`SELECT purged_at,(SELECT count(*) FROM server_settings WHERE key LIKE 'purge_rows:org_b:%') FROM orgs WHERE id='org_b'`).Scan(&purgedAt, &progress); err != nil {
+				t.Fatal(err)
+			}
+			if batches != 12 || objects != 0 || purgedAt != "" || progress == 0 {
+				t.Fatalf("after the stop: %d batches, %d object steps, purged_at %q, %d progress rows; want 12, 0, none and some", batches, objects, purgedAt, progress)
+			}
+			exec(c.resume)
+			endPurgeWindow(t, s)
+			if err := PurgeDeletedOrgs(context.Background(), s.db, step); err != nil || objects != 1 {
+				t.Fatalf("the next run: %v, %d object steps", err, objects)
+			}
+			assertPurged(t, s, bIDs, before)
+			var counts string
+			if err := s.db.QueryRow(`SELECT reason_code FROM audit_events WHERE event='platform.org_deleted' AND object_id='org_b'`).Scan(&counts); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"activity=1", "containers=1", "users=2"} {
+				if !strings.Contains(","+counts+",", ","+want+",") {
+					t.Errorf("the completion audit %q lacks %s", counts, want)
+				}
+			}
+		})
 	}
 }
 
@@ -344,7 +413,7 @@ func TestEraseMembersKilledBetweenBatchesFinishesNextRun(t *testing.T) {
 }
 
 // noObjects is a purge's object step for row-only tests; internal/blobstore tests the real one.
-func noObjects(context.Context, string) error { return nil }
+func noObjects(context.Context, string, func(context.Context) error) error { return nil }
 
 func TestPurgeRefusesWithoutObjectsAndKeepsTheOrgUnpurged(t *testing.T) {
 	s, _, _ := purgeFixture(t)
@@ -355,7 +424,7 @@ func TestPurgeRefusesWithoutObjectsAndKeepsTheOrgUnpurged(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT count(*) FROM users WHERE org_id='org_b'`).Scan(&users); err != nil || users != 2 {
 		t.Fatalf("a purge without an object store deleted rows: users=%d %v", users, err)
 	}
-	failing := func(context.Context, string) error { return errors.New("bucket down") }
+	failing := func(context.Context, string, func(context.Context) error) error { return errors.New("bucket down") }
 	if err := PurgeDeletedOrgs(context.Background(), s.db, failing); err == nil {
 		t.Fatal("a failed prefix delete reported success")
 	}
@@ -383,7 +452,7 @@ func TestPurgeRereadsTheStatusBeforeThePrefixAndTheMark(t *testing.T) {
 	}
 	t.Cleanup(func() { purgeBatchHook = func(string) error { return nil } })
 	called := false
-	objects := func(context.Context, string) error { called = true; return nil }
+	objects := func(context.Context, string, func(context.Context) error) error { called = true; return nil }
 	if err := PurgeOrg(context.Background(), s.db, objects, "org_b"); err == nil || called {
 		t.Fatalf("prefix deleted for an org no longer deleted: err=%v called=%v", err, called)
 	}
@@ -392,13 +461,29 @@ func TestPurgeRereadsTheStatusBeforeThePrefixAndTheMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	endPurgeWindow(t, s)
-	flip := func(context.Context, string) error { restore(); return nil }
+	flip := func(context.Context, string, func(context.Context) error) error { restore(); return nil }
 	if err := PurgeOrg(context.Background(), s.db, flip, "org_b"); err == nil {
 		t.Fatal("an org restored during the prefix delete was marked purged")
 	}
 	var purgedAt string
 	if err := s.db.QueryRow(`SELECT purged_at FROM orgs WHERE id='org_b'`).Scan(&purgedAt); err != nil || purgedAt != "" {
 		t.Fatalf("purged_at=%q %v", purgedAt, err)
+	}
+	// The same when the directory read gets too old during the prefix delete.
+	if _, err := s.db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	endPurgeWindow(t, s)
+	age := func(context.Context, string, func(context.Context) error) error {
+		_, err := s.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()-3660 AS TEXT) WHERE key=?`, OrgFeedReadKey)
+		return err
+	}
+	if err := PurgeOrg(context.Background(), s.db, age, "org_b"); !errors.Is(err, errPurgeStopped) {
+		t.Fatalf("marked purged on a read too old: %v", err)
+	}
+	var progress int
+	if err := s.db.QueryRow(`SELECT purged_at,(SELECT count(*) FROM server_settings WHERE key LIKE 'purge_rows:org_b:%') FROM orgs WHERE id='org_b'`).Scan(&purgedAt, &progress); err != nil || purgedAt != "" || progress == 0 {
+		t.Fatalf("purged_at=%q, %d progress rows, %v", purgedAt, progress, err)
 	}
 }
 
@@ -411,7 +496,7 @@ func TestPurgeRefusesStaffOrgAndMissingStaffConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var objectsPurged []string
-	objects := func(_ context.Context, org string) error {
+	objects := func(_ context.Context, org string, _ func(context.Context) error) error {
 		objectsPurged = append(objectsPurged, org)
 		return nil
 	}
