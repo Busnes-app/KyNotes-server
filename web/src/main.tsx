@@ -1496,6 +1496,8 @@ function Workspace({
   const [queueMode, setQueueMode] = useState(false);
   const [loadingContainer, setLoadingContainer] = useState(false);
   const loadingContainerID = useRef<string | undefined>(undefined);
+  // The address changed inside the notebook while it was loading: it is followed once the load is done.
+  const lateHash = useRef(false);
   const loads = useMemo(loadGate, []);
   // Versions saved while a load reads; the load's fresh list would otherwise drop them.
   const loadCarried = useRef(new Map<string, { version: number; updatedAt?: string }>());
@@ -1711,7 +1713,7 @@ function Workspace({
   }, [view]);
   useEffect(() => {
     // A Settings hash whose hashchange is still queued is not ours to overwrite.
-    if (viewRef.current !== "workspace" || settingsTabOf(location.hash) || queueMode || loadingContainer || !selected) return;
+    if (viewRef.current !== "workspace" || settingsTabOf(location.hash) || queueMode || loadingContainer || lateHash.current || !selected) return;
     const next = formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id });
     if (location.hash === next) return;
     // Normalizing an empty or unparseable hash must not add a history entry.
@@ -1726,7 +1728,9 @@ function Workspace({
       const route = parseRoute(location.hash);
       const container = items.find((item) => item.id === route.container);
       // Our own hash writes match the current state and stop here.
-      if (!container || route.container === loadingContainerID.current || (container.id === selected?.id && route.section === sectionID && route.page === selectedNote?.id)) return;
+      if (route.container && route.container === selected?.id && route.section === sectionID && route.page === selectedNote?.id) return;
+      if (route.container && route.container === loadingContainerID.current) { lateHash.current = true; return; }
+      if (!container) return;
       // A refused leave keeps the open page, so the URL goes back to it without a history entry.
       const stay = () => selected && history.replaceState(null, "", formatRoute({ container: selected.id, section: sectionID, page: selectedNoteRef.current?.id }));
       if (container.id !== selected?.id) { if (!(await selectContainer(container, route))) stay(); return; }
@@ -1737,8 +1741,9 @@ function Workspace({
       else if (!parseRoute(location.hash).page) setSelectedNote(null);
     })();
     window.addEventListener("hashchange", follow);
+    if (lateHash.current && !loadingContainer) { lateHash.current = false; follow(); }
     return () => window.removeEventListener("hashchange", follow);
-  }, [items, selected?.id, sectionID, selectedNote?.id, notes, sections]);
+  }, [items, selected?.id, sectionID, selectedNote?.id, notes, sections, loadingContainer]);
   useEffect(() => {
     if (!commitToastAt) return;
     const timer = window.setInterval(() => setCommitToastTick((value) => value + 1), 1000);
@@ -1979,6 +1984,7 @@ function Workspace({
     // Every call supersedes the ones before it, a second load of the same notebook included.
     const load = loads.begin();
     loadingContainerID.current = container.id;
+    lateHash.current = false;
     setLoadingContainer(true);
     try {
       return await loadContainer(container, route, load.superseded, leaveQueue);
