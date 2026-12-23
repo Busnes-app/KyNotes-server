@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- With Notes open in two tabs, a file one tab finished uploading, or started again, no longer stays listed as uploading or waiting in the other until a reload. When the server ends an upload because a chunk doesn't fit it, it removes the received part only after it has recorded that; while the database can't answer, it answers 503 and the upload can go on. No API route, configuration or schema change.
+
 - Hosted Android sign-in: the app's own sign-in now reads and writes what its person's browser does: notebooks, sections, pages, conflicts, comments and attachments, with the same roles, quotas and rate limits. It can make the first key of a new notebook that only its person is in. Members, invitations, teams, later keys, sharing, devices and account changes stay in the browser, and a fixed list of routes refuses everything else. Every write checks the device, the account and the organization again in the transaction that stores it, and its audit record names the device. A device paired by QR code still reads only the notebooks selected for it.
 
 - New `POST /api/v1/devices/self/revoke`: a phone, also one paired by QR code, ends its own sign-in with its own credential and nothing else. It works while the organization or the person is paused. The person's notebooks, their other devices and their browsers stay as they are, and the last copy of a notebook key is kept, as when a device is removed in the browser. No configuration or schema change.
