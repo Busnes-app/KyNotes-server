@@ -342,6 +342,123 @@ func TestAPhoneSignedInLaterWorksUntilItIsRemoved(t *testing.T) {
 	inBrowser(page, "from the phone") // and the person keeps everything
 }
 
+const selfRevoke = "POST /api/v1/devices/self/revoke"
+
+// A phone's sign-out ends that phone and nothing else: not another phone, not the browser, not by a
+// cookie, a wrong secret or somebody else's credential. The notebooks and their keys stay.
+func TestAPhoneSignsItselfOut(t *testing.T) {
+	f := nativeApp(t, nil)
+	p := f.phone(t, "alice")
+	n := p.notebook(t)
+	other := &phone{logoutFixture: f, nativeCreds: f.nativeLogin(t, "alice", delivered(true))}
+	bob := f.phone(t, "bob")
+	_, path, _ := strings.Cut(selfRevoke, " ")
+	audits := func(device string) (reasons []string) {
+		t.Helper()
+		rows, err := f.db.Query(`SELECT reason_code FROM audit_events WHERE event='device.revoke' AND actor_device_id=?`, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var reason string
+			if err := rows.Scan(&reason); err != nil {
+				t.Fatal(err)
+			}
+			reasons = append(reasons, reason)
+		}
+		return reasons
+	}
+
+	if res := p.inBrowser("POST", path, "", nil); res.Code != 401 || authErrorCode(t, res) != "unauthenticated" {
+		t.Errorf("a browser: %d %s", res.Code, res.Body)
+	}
+	wrong := nativeCreds{ID: p.ID, Secret: "x" + p.Secret}
+	if res := f.asDevice(wrong, "POST", path, ""); res.Code != 401 || authErrorCode(t, res) != "unauthenticated" {
+		t.Errorf("a wrong secret: %d %s", res.Code, res.Body)
+	}
+	identity := nativeCreds{ID: p.identity, Secret: p.Secret}
+	if res := f.asDevice(identity, "POST", path, ""); res.Code != 401 {
+		t.Errorf("the identity's device: %d %s", res.Code, res.Body)
+	}
+	p.want(t, 200, "GET", "/api/v1/containers", "", nil)
+
+	// Bob's cookies and a body naming another device decide nothing.
+	req := withCookies(newContentRequest("POST", path, `{"id":"`+other.ID+`","deviceId":"`+bob.ID+`"}`, nil), bob.browser)
+	if res := f.send(p.nativeCreds.sign(req)); res.Code != 204 || res.Body.Len() != 0 {
+		t.Fatalf("signing out: %d %s", res.Code, res.Body)
+	}
+	for _, c := range [][2]string{{"GET", "/api/v1/containers"}, {"PUT", "/api/v1/objects/" + n.page}, {"POST", path}} {
+		if res := p.want(t, 401, c[0], c[1], "", saveHeaders(2, 2)); authErrorCode(t, res) != "device_revoked" {
+			t.Errorf("%s %s after signing out: %s", c[0], c[1], res.Body)
+		}
+	}
+	if got := audits(p.ID); !slices.Equal(got, []string{"self"}) || len(audits(other.ID))+len(audits(bob.ID)) != 0 {
+		t.Errorf("audited %q", got)
+	}
+	other.want(t, 200, "PUT", "/api/v1/objects/"+n.page, "third", saveHeaders(2, 2))
+	bob.want(t, 200, "GET", "/api/v1/containers", "", nil)
+	for path, want := range map[string]string{"/api/v1/objects/" + n.page: "third", "/api/v1/containers/" + n.id + "/envelopes": p.identity} {
+		if res := p.inBrowser("GET", path, "", nil); res.Code != 200 || !strings.Contains(res.Body.String(), want) {
+			t.Errorf("the browser's %s: %d %s", path, res.Code, res.Body)
+		}
+	}
+	if res := bob.inBrowser("GET", "/api/v1/containers", "", nil); res.Code != 200 {
+		t.Errorf("bob's browser: %d %s", res.Code, res.Body)
+	}
+
+	// Twice at once: signed out once.
+	codes := make(chan int, 2)
+	for range 2 {
+		go func() { codes <- other.call("POST", path, "", nil).Code }()
+	}
+	if got := []int{<-codes, <-codes}; !slices.Contains(got, 204) || (got[0] != 204 && got[0] != 401) || (got[1] != 204 && got[1] != 401) {
+		t.Errorf("twice at once: %v", got)
+	}
+	if got := audits(other.ID); !slices.Equal(got, []string{"self"}) {
+		t.Errorf("twice at once audited %q", got)
+	}
+}
+
+// Signing out works while the person or the organisation is paused and while KyIdentity's answer is
+// too old, and it holds once they are back. An ended sign-in needs none.
+func TestAPhoneSignsItselfOutWhilePaused(t *testing.T) {
+	feedRead := func(moved string) string {
+		return `UPDATE server_settings SET value=CAST(CAST(value AS bigint)` + moved + ` AS text) WHERE key='` + storage.OrgFeedReadKey + `'`
+	}
+	f := nativeApp(t, nil)
+	_, path, _ := strings.Cut(selfRevoke, " ")
+	for name, c := range map[string]struct{ stop, undo, code string }{
+		"organisation suspended": {`UPDATE orgs SET status='suspended' WHERE id='org_a'`, `UPDATE orgs SET status='active' WHERE id='org_a'`, "org_not_active"},
+		"person paused":          {`UPDATE users SET status='paused' WHERE sso_subject='alice'`, `UPDATE users SET status='active' WHERE sso_subject='alice'`, "org_not_active"},
+		"answer too old":         {feedRead(`-90000`), feedRead(`+90000`), "unavailable"},
+	} {
+		phone := f.nativeLogin(t, "alice", delivered(true))
+		if _, err := f.db.Exec(c.stop); err != nil {
+			t.Fatal(err)
+		}
+		if res := f.asDevice(phone, "GET", "/api/v1/containers", ""); authErrorCode(t, res) != c.code {
+			t.Errorf("%s: reading %d %s, want %s", name, res.Code, res.Body, c.code)
+		}
+		if res := f.asDevice(phone, "POST", path, ""); res.Code != 204 {
+			t.Errorf("%s: signing out %d %s", name, res.Code, res.Body)
+		}
+		if _, err := f.db.Exec(c.undo); err != nil {
+			t.Fatal(err)
+		}
+		if res := f.asDevice(phone, "GET", "/api/v1/containers", ""); res.Code != 401 || authErrorCode(t, res) != "device_revoked" {
+			t.Errorf("%s, afterwards: %d %s", name, res.Code, res.Body)
+		}
+	}
+	expired := f.nativeLogin(t, "alice", delivered(true))
+	if _, err := f.db.Exec(`UPDATE devices SET expires_at='2020-01-01T00:00:00Z' WHERE id=?`, expired.ID); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.asDevice(expired, "POST", path, ""); res.Code != 401 || authErrorCode(t, res) != "session_expired" {
+		t.Errorf("expired: %d %s", res.Code, res.Body)
+	}
+}
+
 // Every served route but the allowed ones refuses a phone, and none of the allowed ones but the
 // reads of selected notebooks takes a device paired by QR code.
 func TestAPhoneReachesOnlyItsOwnRoutes(t *testing.T) {
@@ -360,7 +477,7 @@ func TestAPhoneReachesOnlyItsOwnRoutes(t *testing.T) {
 		}
 	}
 	for _, route := range served {
-		if catchAllRoutes[route] || publicRoutes[route] {
+		if catchAllRoutes[route] || publicRoutes[route] || route == selfRevoke { // that one ends p: TestAPhoneSignsItselfOut
 			continue
 		}
 		method, path, _ := strings.Cut(route, " ")
@@ -675,7 +792,8 @@ func TestAPhoneStoppedBeforeTheCommitWritesNothing(t *testing.T) {
 	for route := range auth.NativeDeviceRoutes {
 		method, _, _ := strings.Cut(route, " ")
 		_, covered := writes[route]
-		elsewhere := []string{"PUT /api/v1/me/identity", "POST /api/v1/auth/sso/keyring-binding", "POST /api/auth/sso/keyring-binding", "POST /api/v1/uploads/{id}/finalize"} // below
+		elsewhere := []string{"PUT /api/v1/me/identity", "POST /api/v1/auth/sso/keyring-binding", "POST /api/auth/sso/keyring-binding", "POST /api/v1/uploads/{id}/finalize", // below
+			selfRevoke} // refuses nobody: TestAPhoneSignsItselfOutWhilePaused
 		if method != "GET" && method != "HEAD" && !covered && !slices.Contains(elsewhere, route) {
 			t.Errorf("%s has no case here", route)
 		}

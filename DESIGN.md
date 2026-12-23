@@ -543,7 +543,9 @@ native sign-in may make the first key of a notebook that only its person is in.
 A device paired by QR code may retrieve only the envelope sealed for that device
 and reads only its selected notebooks. A native device reads and writes the
 content its person may, and retrieves the envelopes sealed for itself or for
-that person's identity. Members, sharing, devices and accounts need a web session.
+that person's identity. Members, sharing, devices and accounts need a web session,
+except that either kind of device can sign itself out (`POST /api/v1/devices/self/revoke`),
+also while its organization or its person is paused.
 
 ## 10. Deployment and operations
 

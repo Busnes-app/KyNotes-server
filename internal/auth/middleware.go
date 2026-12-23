@@ -259,6 +259,19 @@ func RequireDevice(db *sql.DB, next http.Handler) http.Handler {
 	})
 }
 
+// RequireDeviceSignOut admits a live device of either kind, also while its org or its person is paused
+// or the org's state is unknown: signing out is always possible. next only ever ends that device.
+func RequireDeviceSignOut(db *sql.DB, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d, code := resolveDevice(db, r)
+		if d.ID == "" {
+			writeDeviceFailure(w, code)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), deviceKey{}, d)))
+	})
+}
+
 // RequireEither admits a device or an everyday session. A request with device headers is the
 // device's alone: one that fails is refused, also when a cookie came with it.
 func RequireEither(db *sql.DB, next http.Handler) http.Handler {
@@ -273,7 +286,7 @@ func RequireEither(db *sql.DB, next http.Handler) http.Handler {
 }
 
 // NativeDeviceRoutes are the routes a native device reaches: its own key and the content of every
-// notebook its person is a member of. Sharing, members, devices, account and administration are the
+// notebook its person is a member of, and its own sign-out. Sharing, members, devices, account and administration are the
 // browser's. RequireDevice refuses a native device on any other route.
 var NativeDeviceRoutes = map[string]bool{
 	"POST /api/v1/auth/sso/keyring-binding": true, "POST /api/auth/sso/keyring-binding": true,
@@ -291,6 +304,8 @@ var NativeDeviceRoutes = map[string]bool{
 	"POST /api/v1/conflicts/{id}/resolve": true, "POST /api/v1/objects/{id}/comments": true, "DELETE /api/v1/comments/{id}": true,
 	"POST /api/v1/containers/{id}/uploads": true, "PATCH /api/v1/uploads/{id}": true, "POST /api/v1/uploads/{id}/finalize": true,
 	"DELETE /api/v1/uploads/{id}": true, "POST /api/v1/objects/{id}/attachments": true, "DELETE /api/v1/objects/{id}/attachments/{attachmentId}": true,
+
+	"POST /api/v1/devices/self/revoke": true, // RequireDeviceSignOut: its own sign-out
 }
 
 // RequireSessionOrNative admits an everyday session or a native device. A device paired by QR code
@@ -415,6 +430,8 @@ const (
 	NativeDeviceTombstone = storage.EndedDeviceKeep
 )
 
+// lookupDevice answers the live device, or a code. With a code the device is set only when nothing but
+// its org's state or its person's pause stands in the way, for RequireDeviceSignOut.
 func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Device, string) {
 	lockout := deviceLockout.For(db, "device")
 	id := r.Header.Get("X-Kynotes-Device-Id")
@@ -490,11 +507,11 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	switch orgVerdict(status, orgState) {
 	case nil:
 	case ErrOrgUnknown:
-		return Device{}, codeUnavailable
+		return d, codeUnavailable
 	case ErrSignedOut: // a deleted org; a native device already answered device_revoked above
 		return Device{}, codeUnauthenticated
 	default:
-		return Device{}, CodeOrgNotActive
+		return d, CodeOrgNotActive
 	}
 	if mutate {
 		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET last_seen_at=? WHERE id=?`, now.Format(time.RFC3339), d.ID)

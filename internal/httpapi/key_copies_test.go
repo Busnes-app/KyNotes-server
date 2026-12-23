@@ -132,6 +132,38 @@ func TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo(t *testing.T) {
 	}
 }
 
+// A device paired by QR code signs itself out as its person would remove it: the last copy of a key
+// stays, the other device goes on, and the ended credential gets a paired device's plain 401.
+func TestAPairedDeviceSignsItselfOut(t *testing.T) {
+	p, only := pairedOnly(t)
+	phone := p.deviceID
+	tablet, tabletSecret, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{2}, 32))
+	if code != http.StatusOK {
+		t.Fatalf("register=%d", code)
+	}
+	both := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapTo(t, p, both, phone)
+	wrapTo(t, p, both, tablet)
+	method, path, _ := strings.Cut(selfRevoke, " ")
+	if code, out := status(t, p.doDeviceOnly(t, method, path, nil)); code != http.StatusNoContent || out != "" {
+		t.Fatalf("signing out=%d %q", code, out)
+	}
+	if !revoked(t, p, phone) || revoked(t, p, tablet) || envelopes(t, p, phone, only) != 1 || envelopes(t, p, phone, both) != 0 || envelopes(t, p, tablet, both) != 1 {
+		t.Fatalf("revoked=%v tablet=%v only=%d both(phone)=%d both(tablet)=%d", revoked(t, p, phone), revoked(t, p, tablet), envelopes(t, p, phone, only), envelopes(t, p, phone, both), envelopes(t, p, tablet, both))
+	}
+	var reason string
+	if err := p.db.QueryRow(`SELECT reason_code FROM audit_events WHERE event='device.revoke' AND actor_device_id=?`, phone).Scan(&reason); err != nil || reason != "self,keys_kept=1" {
+		t.Fatalf("audit reason=%q %v", reason, err)
+	}
+	if code, out := status(t, p.doDeviceOnly(t, method, path, nil)); code != 401 || errorCode(t, out) != "unauthenticated" {
+		t.Fatalf("again=%d %q", code, out)
+	}
+	p.deviceID, p.deviceSecret = tablet, tabletSecret
+	if code, out := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/containers", nil)); code != 200 {
+		t.Fatalf("the tablet=%d %q", code, out)
+	}
+}
+
 // Deselecting a notebook on a device deletes that device's envelopes of it except the last copy of a
 // key, and says so as a removal does. The kept copy is out of the device's reach until the notebook is
 // selected again, and then opens it. A copy on a revoked device counts for nothing, and a device that

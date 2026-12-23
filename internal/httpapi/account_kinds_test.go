@@ -51,7 +51,7 @@ var publicRoutes = map[string]bool{
 }
 
 // Device-credential routes: a session of either kind gets 401.
-var deviceRoutes = map[string]bool{"GET /api/v1/sync/pending": true, "POST /api/v1/push/registrations": true}
+var deviceRoutes = map[string]bool{"GET /api/v1/sync/pending": true, "POST /api/v1/push/registrations": true, selfRevoke: true}
 
 // Patterns that are not driven: the catch-alls, which answer 405/404 or serve the static bundle.
 var catchAllRoutes = map[string]bool{"/api/v1/": true, "/api/": true, "/": true}
