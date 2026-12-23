@@ -914,7 +914,7 @@ Migration 0034 adds `sessions.export_only`. In multi mode a sign-in whose ID tok
 marked session reaches only the routes the browser export needs (`auth.ExportRoutes`: its own
 session and sign-out, its identity and recovery-code fetch, browser linking, and the notebook,
 page and attachment reads); every other route answers `403 export_only`. When an org moves to
-`deletion_scheduled` its export-only sessions are kept and the others deleted. The server
+`deletion_scheduled` its export-only sessions go on; the others answer 403 `org_not_active`. The server
 produces no plaintext: the export runs in the browser, as before.
 
 ## Tenancy amendment, PR 4d (purging a deleted org)
@@ -923,7 +923,9 @@ produces no plaintext: the export runs in the browser, as before.
 transactions of at most 500 rows, children before parents, behind a `platform.org_purge_started`
 audit row that must be written first; it then sets `orgs.purged_at` and records
 `platform.org_deleted` with the row counts. The org row stays as a tombstone. A purge killed
-between batches finishes on its next run. It runs in multi mode only, on the elected worker.
+between batches finishes on its next run. It runs in multi mode only, on the elected worker. The
+device rows go too: a phone gets `device_revoked` until then, and a plain 401 afterwards. A
+member's Delete everything (below) removes that member's devices the same way.
 
 ## Tenancy amendment, PR 4d-2 (Delete everything for a member)
 

@@ -186,8 +186,8 @@
   (`org.sessions_ended`) and its native devices answer `device_revoked`. The same 403 answers one person
   paused by the directory (`storage.AccountPaused`): `users.status='active'` stays the test for serving.
   Nothing but the signed update changes a paused account's access, password or keys (`admin_routes.go`,
-  `auth/recover`; `TestAPasswordResetWaitsOutAPause`). An org deleted during an attachment request answers
-  as the credential's own check (`errOrgDeleted`).
+  `auth/recover`; `TestAPasswordResetWaitsOutAPause`). An org deleted, or already purged, during an attachment
+  request ends the credential there too (`errAccountEnded`); a missing row is never `org_not_active`.
   Verify `TestStoppedOrgIsRefusedOnEveryCredential`, `TestStoppedOrgsRemindersWait`,
   `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsOnlyADeletedOrgsSessions`, `TestSuspendAndResumeThroughThePoll`,
   `TestAPausedPersonsRemindersWait`.

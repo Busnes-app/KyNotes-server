@@ -427,26 +427,28 @@ func TestAPasswordResetWaitsOutAPause(t *testing.T) {
 	}
 }
 
-// An organisation deleted between the credential check and the attachment answers as the credential's
-// own check would: only that tells a phone to erase. A stopped one still answers org_not_active.
+// An organisation deleted between the credential check and the attachment, or already purged by then,
+// answers as the credential's own check would for a deleted one: only that tells a phone to erase. A
+// stopped one still answers org_not_active.
 func TestAnOrgDeletedUnderAnAttachmentEndsTheCredential(t *testing.T) {
-	p := newPauseFixture(t)
 	for _, c := range []struct {
-		status, browser, phone string
-		code                   int
-	}{{"suspended", "org_not_active", "org_not_active", 403}, {"deleted", "unauthenticated", "device_revoked", 401}} {
-		h := auth.RequireEither(p.db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if _, err := p.db.Exec(`UPDATE orgs SET status=? WHERE id='org_a'`, c.status); err != nil {
-				t.Error(err)
-			}
-			blobs, done := requestBlobs(r, &replicaBlobs{db: p.db})
-			defer done()
-			writeBlobError(w, r, prepareBlobOpen(blobs))
-		}))
+		name, change, browser, phone string
+		code                         int
+	}{
+		{"suspended", `UPDATE orgs SET status='suspended' WHERE id='org_a'`, "org_not_active", "org_not_active", 403},
+		{"deleted", `UPDATE orgs SET status='deleted' WHERE id='org_a'`, "unauthenticated", "device_revoked", 401},
+		{"purged", `DELETE FROM users WHERE org_id='org_a'`, "unauthenticated", "device_revoked", 401},
+	} {
 		for who, want := range map[string]string{"browser": c.browser, "phone": c.phone} {
-			if _, err := p.db.Exec(`UPDATE orgs SET status='active' WHERE id='org_a'`); err != nil {
-				t.Fatal(err)
-			}
+			p := newPauseFixture(t)
+			h := auth.RequireEither(p.db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := p.db.Exec(c.change); err != nil {
+					t.Error(err)
+				}
+				blobs, done := requestBlobs(r, &replicaBlobs{db: p.db})
+				defer done()
+				writeBlobError(w, r, prepareBlobOpen(blobs))
+			}))
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			if who == "phone" {
 				r.Header.Set("X-Kynotes-Device-Id", p.phone.ID)
@@ -459,8 +461,31 @@ func TestAnOrgDeletedUnderAnAttachmentEndsTheCredential(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, r)
 			if rec.Code != c.code || errorCode(t, rec.Body.String()) != want {
-				t.Errorf("%s, %s: %d %s, want %d %s", c.status, who, rec.Code, rec.Body, c.code, want)
+				t.Errorf("%s, %s: %d %s, want %d %s", c.name, who, rec.Code, rec.Body, c.code, want)
 			}
 		}
+	}
+}
+
+// The last check before a save claims its file goes by the organisation, also when the notebook is
+// gone: a purge deletes notebooks first, and a missing one says nothing about a stop.
+func TestAClaimGoesByTheOrgNotTheNotebook(t *testing.T) {
+	p := newPauseFixture(t)
+	b := &requestObjects{db: p.db, org: "org_a"}
+	for _, c := range []struct {
+		status string
+		want   error
+	}{{"active", nil}, {"suspended", auth.ErrOrgStopped}, {"deleted", errAccountEnded}} {
+		if _, err := p.db.Exec(`UPDATE orgs SET status=? WHERE id='org_a'`, c.status); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := p.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.checkServes(tx, "ctr_gone"); err == nil || c.want != nil && !errors.Is(err, c.want) || c.want == nil && (errors.Is(err, auth.ErrOrgStopped) || errors.Is(err, errAccountEnded)) {
+			t.Errorf("%s: %v, want %v", c.status, err, c.want)
+		}
+		tx.Rollback()
 	}
 }

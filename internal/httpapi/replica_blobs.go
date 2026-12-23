@@ -61,31 +61,33 @@ func prepareBlobOpen(backend blobstore.Backend) error {
 }
 
 // orgAdmits reads one row of a storage.OrgState and then dest. A pending org is auth.ErrOrgUnknown, which
-// writeBlobError answers 503; a deleted one is errOrgDeleted; a stopped one, or no row, is refused.
-func orgAdmits(row *sql.Row, refused error, dest ...any) error {
+// writeBlobError answers 503; a deleted one is errAccountEnded; a stopped one is auth.ErrOrgStopped; no
+// row, which says nothing about the org, is missing.
+func orgAdmits(row *sql.Row, missing error, dest ...any) error {
 	var state int
 	err := row.Scan(append([]any{&state}, dest...)...)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return refused
+		return missing
 	case err != nil:
 		return err
 	case state == storage.OrgStatePending:
 		return auth.ErrOrgUnknown
 	case state == storage.OrgStateDeleted:
-		return errOrgDeleted
+		return errAccountEnded
 	case state != storage.OrgStateServes:
-		return refused
+		return auth.ErrOrgStopped
 	}
 	return nil
 }
 
-// errOrgDeleted: the org was deleted since the credential was checked, which ends every credential.
-var errOrgDeleted = errors.New("org deleted")
+// errAccountEnded: since the credential was checked the org was deleted, or its purge took the account.
+// Either ends every credential.
+var errAccountEnded = errors.New("account ended")
 
 // writeBlobError answers a failed blob step: 503 with Retry-After while the org is pending, as the
 // session check answers it, so nothing is lost and the request can be repeated; 403 once it is
-// stopped; the credential's own 401 once it is deleted; otherwise 500.
+// stopped; the credential's own 401 once it is deleted or the account is gone; otherwise 500.
 func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, auth.ErrOrgUnknown) {
 		auth.SessionUnavailable(w)
@@ -95,7 +97,7 @@ func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
 		auth.WriteAuthError(w, auth.CodeOrgNotActive, "this organisation is not active here")
 		return
 	}
-	if errors.Is(err, errOrgDeleted) {
+	if errors.Is(err, errAccountEnded) {
 		if d, ok := auth.DeviceFromContext(r); ok && d.Native {
 			auth.WriteAuthError(w, auth.CodeDeviceRevoked, "this device was signed out")
 		} else {
@@ -155,7 +157,7 @@ func (b *requestObjects) resolve() error {
 	if s, ok := auth.SessionFromContext(b.r); ok && s.ExportOnly {
 		state = `CASE WHEN ` + storage.OrgExports("u.org_id") + ` THEN 1 WHEN ` + storage.OrgExportPending("u.org_id") + ` THEN 2 ELSE ` + state + ` END`
 	}
-	if err := orgAdmits(b.db.QueryRowContext(b.r.Context(), `SELECT `+state+`,u.org_id FROM users u WHERE u.id=?`, uid), auth.ErrOrgStopped, &b.org); err != nil {
+	if err := orgAdmits(b.db.QueryRowContext(b.r.Context(), `SELECT `+state+`,u.org_id FROM users u WHERE u.id=?`, uid), errAccountEnded, &b.org); err != nil {
 		return err
 	}
 	var err error
@@ -245,12 +247,22 @@ func (b *requestObjects) begin() (*sql.Tx, error) {
 	return b.db.BeginTx(storage.OrgWrite(b.r.Context(), credentialOrg(b.r)), nil)
 }
 
+// errOrgMissing cannot happen: the row of a purged org stays.
+var errOrgMissing = errors.New("org row missing")
+
 // serves rechecks the bound org outside a transaction.
 func (b *requestObjects) serves(q rowQuerier) error {
-	return orgAdmits(q.QueryRow(`SELECT `+storage.OrgState("o.id")+` FROM orgs o WHERE o.id=?`, b.org), auth.ErrOrgStopped)
+	return orgAdmits(q.QueryRow(`SELECT `+storage.OrgState("o.id")+` FROM orgs o WHERE o.id=?`, b.org), errOrgMissing)
 }
 func (b *requestObjects) checkServes(tx *sql.Tx, cid string) error {
-	return orgAdmits(tx.QueryRow(`SELECT `+storage.OrgState("o.id")+` FROM containers c JOIN orgs o ON o.id=c.org_id WHERE c.id=? AND o.id=?`, cid, b.org), auth.ErrOrgStopped)
+	var found bool
+	if err := orgAdmits(tx.QueryRow(`SELECT `+storage.OrgState("o.id")+`,c.id IS NOT NULL FROM orgs o LEFT JOIN containers c ON c.org_id=o.id AND c.id=? WHERE o.id=?`, cid, b.org), errOrgMissing, &found); err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("notebook is gone")
+	}
+	return nil
 }
 func (b *requestObjects) exec(q string, args ...any) (sql.Result, error) {
 	if b.blob != nil {
