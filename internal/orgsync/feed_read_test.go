@@ -89,11 +89,14 @@ func TestTheFeedStampMovesOnlyOnACompleteRead(t *testing.T) {
 		t.Fatalf("a failed read moved the stamp to %d", got)
 	}
 	cut := New(db, func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		if since > 0 {
+			return nil, 0, errors.New("unreachable")
+		}
 		return []suitedir.Org{{ID: "org_a", Status: "active", Revision: since + 1, HomeRegion: "eu", Enabled: true},
 			{ID: "org_b", Status: "active", Revision: since + 2, HomeRegion: "eu", Enabled: true}}, since + 1, nil
 	})
-	if err := cut.Poll(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := cut.Poll(context.Background()); err == nil {
+		t.Fatal("a read that never reached the end succeeded")
 	}
 	if got := feedStamp(t, db); got != old {
 		t.Fatalf("a read cut short moved the stamp to %d", got)
