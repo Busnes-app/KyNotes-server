@@ -1,0 +1,369 @@
+package httpapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kynotes-server/internal/auth"
+	"github.com/Busnes-app/kynotes-server/internal/orgsync"
+	"github.com/Busnes-app/kynotes-server/internal/storage"
+)
+
+// pauseFixture is a hosted install with a member of org_a signed in by browser and by phone, and a
+// KyIdentity whose org list the test sets.
+type pauseFixture struct {
+	*logoutFixture
+	t        *testing.T
+	cookies  []*http.Cookie
+	phone    nativeCreds
+	mu       sync.Mutex
+	status   string
+	enabled  bool
+	revision int64
+	down     bool
+	reads    atomic.Int32
+}
+
+func newPauseFixture(t *testing.T) *pauseFixture {
+	t.Helper()
+	p := &pauseFixture{logoutFixture: nativeFixture(t), t: t, status: "active", enabled: true, revision: 1}
+	p.orgPoll = orgsync.New(p.db, func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		p.reads.Add(1)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.down {
+			return nil, 0, errors.New("KyIdentity is down")
+		}
+		if since >= p.revision {
+			return nil, since, nil
+		}
+		return []suitedir.Org{{ID: "org_a", Status: p.status, Revision: p.revision, HomeRegion: "local", Enabled: p.enabled}}, p.revision, nil
+	})
+	settings := p.settings.Load()
+	settings.HMACSecret = strings.Repeat("s", 32)
+	if err := p.settings.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	p.restartRouter()
+	res := p.signInWith("ann", map[string]any{"org_id": "org_a", "sid": "sid-browser"})
+	if res.Code != 302 {
+		t.Fatalf("browser sign-in: %d %s", res.Code, res.Body)
+	}
+	p.cookies = res.Result().Cookies()
+	p.phone = p.nativeLogin(t, "ann", delivered(false))
+	return p
+}
+
+func (p *pauseFixture) at(status string, enabled bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.status, p.enabled, p.revision = status, enabled, p.revision+1
+}
+
+// want checks the browser's session and the phone on two routes each: a status and an error code.
+func (p *pauseFixture) want(when string, browser int, browserCode string, phone int, phoneCode string) {
+	p.t.Helper()
+	check := func(who string, res *httptest.ResponseRecorder, status int, code string) {
+		p.t.Helper()
+		if res.Code != status || code != "" && authErrorCode(p.t, res) != code {
+			p.t.Errorf("%s: %s: %d %s, want %d %s", when, who, res.Code, res.Body, status, code)
+		}
+	}
+	for _, path := range []string{"/protected", "/api/v1/auth/session"} {
+		status := browser
+		if status == 204 && path != "/protected" {
+			status = 200
+		}
+		check("the browser on "+path, p.send(withCookies(httptest.NewRequest("GET", path, nil), p.cookies)), status, browserCode)
+	}
+	check("the phone on /device-protected", p.asDevice(p.phone, "GET", "/device-protected", ""), phone, phoneCode)
+	status := phone
+	if status == 204 {
+		status = 404 // no identity yet, which only an admitted phone learns
+	}
+	check("the phone on /me/identity", p.asDevice(p.phone, "GET", "/api/v1/me/identity", ""), status, phoneCode)
+}
+func (p *pauseFixture) works(when string) { p.t.Helper(); p.want(when, 204, "", 204, "") }
+func (p *pauseFixture) paused(when string) {
+	p.t.Helper()
+	p.want(when, 403, "org_not_active", 403, "org_not_active")
+}
+func (p *pauseFixture) revoked(when string) {
+	p.t.Helper()
+	p.want(when, 401, "unauthenticated", 401, "device_revoked")
+}
+
+var logoutSerial atomic.Int64
+
+func (p *pauseFixture) logoutFor(reason any) *httptest.ResponseRecorder {
+	p.t.Helper()
+	claims := p.logoutClaims(fmt.Sprintf("jti-pause-%d", logoutSerial.Add(1)), "ann", "")
+	claims["org_id"] = "org_a"
+	if reason != nil {
+		claims["ky_reason"] = reason
+	}
+	return p.logout(p.sign("logout+jwt", claims))
+}
+
+// update sends the person's directory update; reason nil leaves ky_reason out.
+func (p *pauseFixture) update(kind string, version int64, active bool, reason any) *httptest.ResponseRecorder {
+	p.t.Helper()
+	body := directoryPayload("ann", "ann", version, active)
+	body["org_id"] = "org_a"
+	if reason != nil {
+		body["ky_reason"] = reason
+	}
+	return sendDirectory(p.t, p.router, "/api/v1/sync/events", strings.Repeat("s", 32), fmt.Sprintf("evt-pause-%d", logoutSerial.Add(1)), kind, body)
+}
+
+func ok200(t *testing.T, what string, res *httptest.ResponseRecorder) {
+	t.Helper()
+	if res.Code != 200 {
+		t.Fatalf("%s: %d %s", what, res.Code, res.Body)
+	}
+}
+
+// A logout because the organisation stopped revokes nothing: the stop is read before the answer, so
+// the session and the phone answer 403 at once, and work again with the same credentials after it.
+func TestALogoutForAStoppedOrgKeepsEverySignIn(t *testing.T) {
+	for _, c := range []struct {
+		name, status string
+		enabled      bool
+	}{{"suspended", "suspended", true}, {"deletion scheduled", "deletion_scheduled", true}, {"app turned off", "active", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newPauseFixture(t)
+			p.works("before")
+			p.at(c.status, c.enabled)
+			ok200(t, "logout", p.logoutFor("org_not_active"))
+			p.paused("stopped")
+			reads := p.reads.Load()
+			ok200(t, "another logout", p.logoutFor("org_not_active"))
+			if n := p.reads.Load(); n != reads {
+				t.Errorf("a stop already known was read again: %d reads after %d", n, reads)
+			}
+			p.at("active", true)
+			if err := p.orgPoll.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			p.works("resumed")
+			ok200(t, "a late logout", p.logoutFor("org_not_active"))
+			p.works("a late delivery after the resume")
+			// The person's own access ends later: the same logout comes without the reason.
+			ok200(t, "the second logout", p.logoutFor(nil))
+			p.revoked("the second logout")
+		})
+	}
+}
+
+// KyIdentity sends the logout again when its status can't be read: nothing has changed until then.
+func TestALogoutForAStoppedOrgWaitsForItsStatus(t *testing.T) {
+	p := newPauseFixture(t)
+	p.at("suspended", true)
+	p.down = true
+	claims := p.logoutClaims("jti-again", "ann", "")
+	claims["org_id"], claims["ky_reason"] = "org_a", "org_not_active"
+	token := p.sign("logout+jwt", claims)
+	if res := p.logout(token); res.Code != 503 || res.Header().Get("Retry-After") == "" || errorCode(t, res.Body.String()) != "unavailable" {
+		t.Fatalf("status unreadable: %d %s", res.Code, res.Body)
+	}
+	p.works("after the refused delivery")
+	p.down = false
+	ok200(t, "the same delivery again", p.logout(token))
+	p.paused("after the repeated delivery")
+	// A member disabled meanwhile is revoked, whatever the org's state.
+	ok200(t, "logout of a disabled member", p.logoutFor(nil))
+	p.revoked("disabled while the org is stopped")
+}
+
+// After a restore of KyIdentity every sign-in ends as expired: an app keeps its data and asks for a
+// new one. A reason this server doesn't know still revokes.
+func TestALogoutThatAsksForANewSignInExpires(t *testing.T) {
+	p := newPauseFixture(t)
+	ok200(t, "logout", p.logoutFor("sign_in_again"))
+	p.want("sign_in_again", 401, "unauthenticated", 401, "session_expired")
+	if n := count(t, p.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+		t.Errorf("%d sessions and devices revoked", n)
+	}
+	ok200(t, "the person's own end", p.logoutFor(nil))
+	p.revoked("revoked after expiring")
+
+	q := newPauseFixture(t)
+	ok200(t, "logout", q.logoutFor("something_new"))
+	q.revoked("an unknown reason")
+}
+
+// Turning the app off sends every member an inactive update. With org_not_active it pauses: refused
+// everywhere, nothing revoked, no fence against the kept sign-ins. active lifts it; access_ended,
+// no reason, an unknown one and a deletion end access, also from a pause.
+func TestADirectoryUpdatePausesOrEndsAPerson(t *testing.T) {
+	for _, end := range []struct {
+		kind   string
+		reason any
+	}{{"user.updated", "access_ended"}, {"user.updated", nil}, {"user.updated", "something_new"}, {"user.updated", ""}, {"user.deleted", "org_not_active"}} {
+		t.Run(fmt.Sprint(end.kind, " ", end.reason), func(t *testing.T) {
+			p := newPauseFixture(t)
+			ok200(t, "pause", p.update("user.updated", 2, false, "org_not_active"))
+			p.paused("paused")
+			if n := count(t, p.db, `SELECT count(*) FROM sso_directory_state WHERE revoked_before>0`); n != 0 {
+				t.Error("the pause wrote a cutoff")
+			}
+			if res := p.signInWith("ann", map[string]any{"org_id": "org_a"}); res.Code != 403 || errorCode(t, res.Body.String()) != "org_not_active" {
+				t.Errorf("sign-in while paused: %d %s", res.Code, res.Body)
+			}
+			ok200(t, "resume", p.update("user.updated", 3, true, nil))
+			p.works("resumed")
+			ok200(t, "pause again", p.update("user.updated", 4, false, "org_not_active"))
+			p.paused("paused again")
+			ok200(t, "end", p.update(end.kind, 5, false, end.reason))
+			p.revoked("ended while paused")
+			// A late or repeated pause doesn't bring an ended person back to paused.
+			ok200(t, "pause after the end", p.update("user.updated", 6, false, "org_not_active"))
+			p.revoked("paused after the end")
+			ok200(t, "back", p.update("user.updated", 7, true, nil))
+			p.revoked("the old sign-ins of a person who is back")
+		})
+	}
+}
+
+// An account an administrator disabled here is not lifted into a pause by the directory.
+func TestAPauseLeavesADisabledAccountDisabled(t *testing.T) {
+	p := newPauseFixture(t)
+	if _, err := p.db.Exec(`UPDATE users SET status='disabled' WHERE sso_subject='ann'`); err != nil {
+		t.Fatal(err)
+	}
+	ok200(t, "pause", p.update("user.updated", 2, false, "org_not_active"))
+	p.revoked("disabled, then paused")
+}
+
+// A pause between the phone's check and its write refuses the write with the same answer.
+func TestAPhonesWriteRechecksThePause(t *testing.T) {
+	p := newPauseFixture(t)
+	tx, err := p.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	device := auth.Device{ID: p.phone.ID, UserID: p.phone.UserID}
+	if err := auth.RecheckNativeDeviceTx(tx, device, time.Now()); err != nil {
+		t.Fatalf("active: %v", err)
+	}
+	for q, want := range map[string]error{
+		`UPDATE users SET status='` + storage.AccountPaused + `' WHERE sso_subject='ann'`: auth.ErrOrgStopped,
+		`UPDATE orgs SET status='deleted' WHERE id='org_a'`:                               auth.ErrDeviceRevoked,
+	} {
+		if _, err := tx.Exec(`SAVEPOINT s`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+		if err := auth.RecheckNativeDeviceTx(tx, device, time.Now()); !errors.Is(err, want) {
+			t.Errorf("%s: %v, want %v", q, err, want)
+		}
+		if _, err := tx.Exec(`ROLLBACK TO SAVEPOINT s`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Every caller waiting for the org's status gives its slot back, and a whole org's logouts share
+// the reads: a big suspension neither blocks the server nor asks KyIdentity once per sign-in.
+func TestManyLogoutsOfAStoppedOrgShareTheRead(t *testing.T) {
+	p := newPauseFixture(t)
+	p.at("suspended", true)
+	const n = 24
+	requests := make([]*http.Request, n)
+	for i := range requests {
+		claims := p.logoutClaims(fmt.Sprintf("jti-many-%d", i), "ann", "")
+		claims["org_id"], claims["ky_reason"] = "org_a", "org_not_active"
+		requests[i] = httptest.NewRequest("POST", logoutPath, strings.NewReader(url.Values{"logout_token": {p.sign("logout+jwt", claims)}}.Encode()))
+		requests[i].Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	p.mu.Lock() // the first read waits in KyIdentity until every logout has arrived
+	var wg sync.WaitGroup
+	codes := make([]int, n)
+	for i := range requests {
+		wg.Go(func() { codes[i] = p.send(requests[i]).Code })
+	}
+	time.Sleep(300 * time.Millisecond)
+	p.mu.Unlock()
+	wg.Wait()
+	for i, code := range codes {
+		if code != 200 {
+			t.Errorf("logout %d: %d", i, code)
+		}
+	}
+	if reads := p.reads.Load(); reads > 3 {
+		t.Errorf("%d reads for %d logouts of one org", reads, n)
+	}
+	p.paused("after the burst")
+}
+
+// While a logout waits for KyIdentity it holds no request slot, and takes one again before it goes on.
+func TestALogoutWaitingForAnOrgHoldsNoSlot(t *testing.T) {
+	p := newPauseFixture(t)
+	slot := newDatabaseAdmission(1)
+	if !slot.admit(context.Background()) {
+		t.Fatal("no slot")
+	}
+	users := newUserAdmissionPool(1, 1)
+	held := &requestAdmission{db: slot, bodies: newDatabaseAdmission(1), userAPI: users, userBodies: users, held: true}
+	ctx := context.WithValue(context.Background(), requestAdmissionKey{}, held)
+	p.mu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- refreshStoppedOrg(ctx, p.db, p.orgPoll, p.issuer.URL, "ann") }()
+	free, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for !slot.admit(free) {
+		if free.Err() != nil {
+			p.mu.Unlock()
+			t.Fatal("the slot stayed taken while KyIdentity was asked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	slot.release()
+	p.mu.Unlock()
+	if err := <-done; err != nil || !held.held {
+		t.Fatalf("after the read: %v, slot held %v", err, held.held)
+	}
+}
+
+// The console sends an account's status back with every edit: a paused one stays paused and keeps
+// its sign-ins, and an edit can't pause anyone or lift a pause into a disable by accident.
+func TestAnAdministratorsEditKeepsAPause(t *testing.T) {
+	actor, target := roleChange(t)
+	if _, err := target.db.Exec(`UPDATE users SET status=? WHERE id=?`, storage.AccountPaused, target.id); err != nil {
+		t.Fatal(err)
+	}
+	if code := adminRead(t, target); code != 403 {
+		t.Fatalf("a paused administrator: %d", code)
+	}
+	if code, out := setAccount(t, actor, target.id, "admin", storage.AccountPaused, "5"); code != 204 {
+		t.Fatalf("a quota edit: %d %s", code, out)
+	}
+	if n := count(t, target.db, `SELECT count(*) FROM users u JOIN sessions s ON s.user_id=u.id AND s.revoked_at='' WHERE u.status='paused' AND u.quota_bytes=5`); n != 1 {
+		t.Fatalf("%d paused accounts with their session and the new quota", n)
+	}
+	if code, out := status(t, target.do(t, http.MethodPatch, "/api/v1/admin/users/"+actor.id, []byte(`{}`), true, false)); code != 403 || errorCode(t, out) != "org_not_active" {
+		t.Fatalf("a paused administrator's write: %d %s", code, out)
+	}
+	if _, err := target.db.Exec(`UPDATE users SET status='active' WHERE id=?`, target.id); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := setAccount(t, actor, target.id, "admin", storage.AccountPaused, "5"); code != 400 {
+		t.Fatalf("pausing by hand: %d %s", code, out)
+	}
+	if code := adminRead(t, target); code != 200 {
+		t.Fatalf("resumed: %d", code)
+	}
+}

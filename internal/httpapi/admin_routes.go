@@ -248,6 +248,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 	})))
 	// errActorRevoked: the acting administrator lost access after the request was authorized.
 	errActorRevoked := errors.New("acting administrator revoked")
+	errPauseByDirectory := errors.New("only the directory pauses an account")
 	mux.Handle("PATCH /api/v1/admin/users/{id}", singleModeOnly(db, auth.RequireStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
@@ -266,7 +267,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			WriteError(w, r, 400, "invalid_request", "invalid role")
 			return
 		}
-		if in.Status != "active" && in.Status != "disabled" {
+		if in.Status != "active" && in.Status != "disabled" && in.Status != storage.AccountPaused {
 			WriteError(w, r, 400, "invalid_request", "invalid status")
 			return
 		}
@@ -298,9 +299,13 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 				return errActorRevoked
 			}
 			now := time.Now().UTC().Format(time.RFC3339)
-			var role, issuer, subject string
-			if err := tx.QueryRow(`SELECT role,sso_issuer,sso_subject FROM users WHERE id=?`, id).Scan(&role, &issuer, &subject); err != nil {
+			var role, status, issuer, subject string
+			if err := tx.QueryRow(`SELECT role,status,sso_issuer,sso_subject FROM users WHERE id=?`, id).Scan(&role, &status, &issuer, &subject); err != nil {
 				return err
+			}
+			// Only the directory pauses an account; here it can only stay so.
+			if in.Status == storage.AccountPaused && status != in.Status {
+				return errPauseByDirectory
 			}
 			if _, err := tx.Exec(`UPDATE users SET role=?,status=?,quota_bytes=?,updated_at=? WHERE id=?`, in.Role, in.Status, *in.QuotaBytes, now, id); err != nil {
 				return err
@@ -327,6 +332,9 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			return nil
 		}); errors.Is(err, errActorRevoked) {
 			WriteError(w, r, 403, "forbidden", "administrator access required")
+			return
+		} else if errors.Is(err, errPauseByDirectory) {
+			WriteError(w, r, 400, "invalid_request", "invalid status")
 			return
 		} else if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")

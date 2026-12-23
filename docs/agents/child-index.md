@@ -181,9 +181,13 @@
 - Tenancy PR 4b, org status: `storage.OrgServes(col)` is the one SQL predicate for "this org may be
   served" (always in single mode). `ResolveSession`, `resolveDevice`, the public share-link reads, GC's
   sweep and `webpush.Fire` carry it; a new credential path or worker over customer rows must too.
-  `orgsync` deletes an org's sessions and audits `org.sessions_ended` (platform row) when a poll stops it.
+  A stopped org keeps its sessions and devices, which answer 403 `org_not_active` (`auth.orgVerdict`,
+  one rule for both), and `orgsync` audits `org.stopped`; only a deleted org's sessions are removed
+  (`org.sessions_ended`) and its native devices answer `device_revoked`. The same 403 answers one person
+  paused by the directory (`storage.AccountPaused`): `users.status='active'` stays the test for serving.
   Verify `TestStoppedOrgIsRefusedOnEveryCredential`, `TestStoppedOrgsRemindersWait`,
-  `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsTheSessionsOfAnOrgThatStops`.
+  `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsOnlyADeletedOrgsSessions`, `TestSuspendAndResumeThroughThePoll`,
+  `TestAPausedPersonsRemindersWait`.
 - The org feed's age: `OrgServes` also needs `storage.OrgFeedCurrent()` (`org_feed_read_at`, the DB
   time of the last complete `orgsync` read, within `OrgFeedMaxAge` and at most 5 minutes ahead of the
   DB clock, and no restore replay) for a
@@ -712,14 +716,17 @@
   binds purpose and subject in the body and audits the subject/event ID; sender
   automation remains unsupported. Configuration storage errors return 500;
   only a successful probe proving changed settings returns 422. Deactivation
-  revokes sessions/device credentials; existing share links retain their expiry.
+  revokes sessions/device credentials, except with `ky_reason` `org_not_active`, which pauses
+  (`directoryUser.pauses`, `TestADirectoryUpdatePausesOrEndsAPerson`); existing share links retain their expiry.
   `docs/SSO.md` owns the
   wire/upgrade contract; verify `TestDirectory*`. Tests cover real TLS/JWKS signatures,
   forged claims, metadata tampering, concurrent/restarted replay, and rollback.
 - Migration `0016_sso_logout.sql` binds users by issuer/subject and SSO sessions
   by issuer/client/subject/sid/issued-at. The canonical back-channel logout POST
   uses `oidcverify@v0.7.0`; replay admission, pending-callback fences, session/device
-  revocation and audit commit together. Audit names the JWT ID and counts sessions
+  revocation and audit commit together. `ky_reason` `org_not_active` revokes nothing and waits for
+  `orgsync.Poller.Refresh`; `sign_in_again` expires instead of revoking (`org_pause_test.go`).
+  Audit names the JWT ID and counts sessions
   and devices actually revoked. Verified tokens bypass IP abuse throttling; only
   malformed/unverifiable requests consume that bucket. Logout with both sid/sub
   covers matching older sid-less sessions and callbacks. Key failures recheck a

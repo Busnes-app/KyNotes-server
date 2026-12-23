@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,9 +153,9 @@ func TestAwaitGivesUpAtItsDeadlineBehindASlowPoll(t *testing.T) {
 	}
 }
 
-// A poll that stops an org deletes its sessions with the change and audits it once; a later
-// listing of the same state changes nothing more.
-func TestPollEndsTheSessionsOfAnOrgThatStops(t *testing.T) {
+// A poll that stops an org audits it once and keeps its sessions; a later listing of the same state
+// changes nothing more. Only a deletion ends them, audited once too.
+func TestPollEndsOnlyADeletedOrgsSessions(t *testing.T) {
 	s := open(t)
 	for _, q := range []string{
 		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
@@ -176,24 +177,69 @@ func TestPollEndsTheSessionsOfAnOrgThatStops(t *testing.T) {
 		}
 		return n
 	}
-	for range 2 {
-		if _, err := s.DB().Exec(`DELETE FROM server_settings WHERE key='org_poll_revision'`); err != nil {
-			t.Fatal(err)
-		}
-		if err := p.Poll(context.Background()); err != nil {
-			t.Fatal(err)
+	twice := func() {
+		t.Helper()
+		for range 2 {
+			if _, err := s.DB().Exec(`DELETE FROM server_settings WHERE key='org_poll_revision'`); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`); n != 0 {
-		t.Fatalf("%d sessions survived the suspension", n)
+	twice()
+	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`); n != 1 {
+		t.Fatalf("%d sessions after the suspension, want the one there was", n)
 	}
-	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.sessions_ended' AND object_id='org_a' AND reason_code='status=suspended,sessions=1' AND org_id IS NULL`); n != 1 {
+	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.stopped' AND object_id='org_a' AND reason_code='status=suspended,enabled=1' AND org_id IS NULL`); n != 1 {
 		t.Fatalf("%d audit rows for the suspension, want exactly 1 platform row", n)
+	}
+	dir.orgs[0].Status, dir.orgs[0].Revision = "deleted", 3
+	twice()
+	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`); n != 0 {
+		t.Fatalf("%d sessions survived the deletion", n)
+	}
+	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.sessions_ended' AND object_id='org_a' AND reason_code='status=deleted,sessions=1' AND org_id IS NULL`); n != 1 {
+		t.Fatalf("%d audit rows for the ended sessions, want exactly 1 platform row", n)
 	}
 }
 
-// deletion_scheduled keeps the org's export_only sessions and ends the rest.
-func TestPollKeepsExportOnlySessionsForDeletion(t *testing.T) {
+// Refresh reads the feed after it was asked: never a read that was already running, and callers
+// waiting behind one share the next.
+func TestRefreshSharesOneLaterRead(t *testing.T) {
+	s := open(t)
+	started, release := make(chan struct{}, 8), make(chan struct{})
+	var reads atomic.Int32
+	p := New(s.DB(), func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		reads.Add(1)
+		started <- struct{}{}
+		<-release
+		return nil, since, nil
+	})
+	done := make(chan error, 9)
+	go func() { done <- p.Poll(context.Background()) }()
+	<-started
+	for range 8 {
+		go func() { done <- p.Refresh(context.Background()) }()
+	}
+	time.Sleep(50 * time.Millisecond) // all eight have asked
+	close(release)
+	for range 9 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := reads.Load(); n != 2 {
+		t.Fatalf("%d reads, want the running one and one more for all eight", n)
+	}
+	if err := New(s.DB(), func(context.Context, int64) ([]suitedir.Org, int64, error) { return nil, 0, errors.New("down") }).Refresh(context.Background()); err == nil {
+		t.Fatal("a failed read passed for a refresh")
+	}
+}
+
+// deletion_scheduled keeps the org's sessions, export_only or not.
+func TestPollKeepsSessionsForDeletion(t *testing.T) {
 	s := open(t)
 	for _, q := range []string{
 		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
@@ -211,14 +257,14 @@ func TestPollKeepsExportOnlySessionsForDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	var left string
-	if err := s.DB().QueryRow(`SELECT COALESCE(MAX(id),'') FROM sessions WHERE user_id='usr_a'`).Scan(&left); err != nil || left != "ses_export" {
-		t.Fatalf("sessions left: %q %v, want only ses_export", left, err)
+	if err := s.DB().QueryRow(`SELECT CAST(COUNT(*) AS TEXT) FROM sessions WHERE user_id='usr_a'`).Scan(&left); err != nil || left != "2" {
+		t.Fatalf("sessions left: %q %v, want both", left, err)
 	}
 }
 
 // C4, no moves: a listing that puts a serving org in a cell this deployment does not serve
-// stops it here, and its sessions end as for a suspension.
-func TestPollEndsTheSessionsOfAnOrgMovedToAnotherCell(t *testing.T) {
+// stops it here, and its sessions stay as for a suspension.
+func TestPollStopsAnOrgMovedToAnotherCell(t *testing.T) {
 	s := open(t)
 	for _, q := range []string{
 		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
@@ -236,8 +282,8 @@ func TestPollEndsTheSessionsOfAnOrgMovedToAnotherCell(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := s.DB().QueryRow(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("%d sessions survived the move to another cell (%v)", n, err)
+	if err := s.DB().QueryRow(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("%d sessions after the move to another cell, want the one there was (%v)", n, err)
 	}
 }
 
@@ -271,8 +317,8 @@ func TestPollRefusesToMoveAnOrgBetweenServedCells(t *testing.T) {
 	if got := orgState(t, s, "org_a"); got != "active/eu/off/2" {
 		t.Fatalf("after the move: %s, want the org kept in eu and stopped", got)
 	}
-	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`); n != 0 {
-		t.Fatalf("%d sessions survived the move", n)
+	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`); n != 1 {
+		t.Fatalf("%d sessions after the move, want the one there was", n)
 	}
 	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.cell_move_refused' AND object_id='org_a' AND outcome='denied' AND reason_code='from=eu,to=us-east-2'`); n != 1 {
 		t.Fatalf("%d refusal audit rows, want 1", n)

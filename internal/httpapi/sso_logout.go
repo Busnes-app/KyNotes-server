@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -12,11 +13,12 @@ import (
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
+	"github.com/Busnes-app/kynotes-server/internal/orgsync"
 	"github.com/Busnes-app/kynotes-server/internal/sso"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
-func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Config) {
+func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Config, poller *orgsync.Poller) {
 	failures := newLimiter()
 	failures.db, failures.namespace = db, "logout-failures"
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
@@ -57,7 +59,18 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 			reject(w, r, 400, "invalid logout token")
 			return
 		}
-		if err = auth.ApplySSOLogout(r.Context(), db, c, settings.ClientID, RequestID(r), store.Fixed()); err != nil {
+		org, reason := logoutContext(values[0])
+		if reason == reasonOrgNotActive {
+			if err = refreshStoppedOrg(r.Context(), db, poller, settings.IssuerURL, c.Subject); err != nil {
+				w.Header().Set("Retry-After", "30")
+				WriteError(w, r, 503, "unavailable", "the organisation's status could not be read; send this again")
+				return
+			}
+			recordAuditOutcome(db, "", "auth.sso_logout", "", c.JWTID, "success", "org_not_active,kept", RequestID(r))
+			writeJSON(w, map[string]string{"status": "org_not_active"})
+			return
+		}
+		if err = auth.ApplySSOLogout(r.Context(), db, c, settings.ClientID, RequestID(r), store.Fixed(), reason == "sign_in_again"); err != nil {
 			if errors.Is(err, auth.ErrSSOLogoutRejected) {
 				WriteError(w, r, 400, "invalid_logout", "invalid logout token")
 			} else {
@@ -65,16 +78,62 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 			}
 			return
 		}
-		auditLogoutOrg(db, settings.IssuerURL, c.Subject, values[0], RequestID(r))
+		auditLogoutOrg(db, settings.IssuerURL, c.Subject, org, RequestID(r))
 		writeJSON(w, map[string]string{"status": "logged_out"})
 	})
 }
 
+// reasonOrgNotActive is KyIdentity's ky_reason for access that ends with the organisation's, not the
+// person's: suspended, deletion scheduled, or this app turned off. Nothing is revoked for it.
+const reasonOrgNotActive = "org_not_active"
+
+// logoutContext reads the org_id and ky_reason claims of a logout token whose signature is verified.
+func logoutContext(token string) (org, reason string) {
+	var claims struct {
+		OrgID  string `json:"org_id"`
+		Reason string `json:"ky_reason"`
+	}
+	if parts := strings.Split(token, "."); len(parts) == 3 {
+		if payload, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+			_ = json.Unmarshal(payload, &claims)
+		}
+	}
+	return claims.OrgID, claims.Reason
+}
+
+// refreshStoppedOrg makes sure a stop KyIdentity just announced is mirrored before the logout is
+// answered: from then on the org's sessions and devices answer 403 org_not_active, and are kept. A
+// late announcement finds the org active again and changes nothing. A single-tenant server mirrors
+// no org: there the person's own directory update pauses them.
+func refreshStoppedOrg(ctx context.Context, db *sql.DB, poller *orgsync.Poller, issuer, subject string) error {
+	tenancy, err := storage.TenancyOf(db)
+	if err != nil || !tenancy.Multi() {
+		return err
+	}
+	var state int
+	err = db.QueryRowContext(ctx, `SELECT `+storage.OrgState("u.org_id")+` FROM users u WHERE u.sso_issuer=? AND u.sso_subject=?`, issuer, subject).Scan(&state)
+	if err == nil && (state == storage.OrgStateStopped || state == storage.OrgStateDeleted) {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if poller == nil {
+		return errOrgUnknown
+	}
+	retake := yieldAdmission(ctx) // a large org's logouts wait here together: no slot while they do
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err = poller.Refresh(wait); err == nil && !retake() {
+		err = errAdmissionBusy
+	}
+	return err
+}
+
 // auditLogoutOrg: in multi mode a logout token whose org_id is missing or not the account's
 // still ends the sessions (logout only takes access away) and is audited auth.sso_org_mismatch
-// (tenancy spec, Back-channel logout). The token's signature is already verified; only its
-// org_id claim is read here.
-func auditLogoutOrg(db *sql.DB, issuer, subject, token, requestID string) {
+// (tenancy spec, Back-channel logout).
+func auditLogoutOrg(db *sql.DB, issuer, subject, org, requestID string) {
 	tenancy, err := storage.TenancyOf(db)
 	if err != nil || !tenancy.Multi() || subject == "" {
 		return
@@ -83,15 +142,7 @@ func auditLogoutOrg(db *sql.DB, issuer, subject, token, requestID string) {
 	if db.QueryRow(`SELECT org_id FROM users WHERE sso_issuer=? AND sso_subject=?`, issuer, subject).Scan(&account) != nil {
 		return
 	}
-	var claims struct {
-		OrgID string `json:"org_id"`
-	}
-	if parts := strings.Split(token, "."); len(parts) == 3 {
-		if payload, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
-			_ = json.Unmarshal(payload, &claims)
-		}
-	}
-	if claims.OrgID != account {
+	if org != account {
 		recordAuditOutcome(db, "", "auth.sso_org_mismatch", "", subject, "success", "logout_applied", requestID)
 	}
 }

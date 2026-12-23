@@ -33,7 +33,8 @@ type directoryUser struct {
 	ExternalID string          `json:"externalId"`
 	UserName   string          `json:"userName"`
 	Active     *bool           `json:"active"`
-	OrgID      string          `json:"org_id"` // multi mode: the account's org, inside the signed body
+	OrgID      string          `json:"org_id"`    // multi mode: the account's org, inside the signed body
+	Reason     string          `json:"ky_reason"` // why active is false; see pauses
 	Meta       struct {
 		Version string `json:"version"`
 	} `json:"meta"`
@@ -56,6 +57,13 @@ func (u directoryUser) revision(kind string) (int64, error) {
 		return 0, errors.New("unsupported event")
 	}
 	return n, nil
+}
+
+// pauses reports an update that ends the person's access only because their organisation, or everyone,
+// lost this app. They are refused as org_not_active and keep every session and device for the update
+// that lifts it. Any other reason, or none, ends access; so does a deletion.
+func (u directoryUser) pauses(kind string) bool {
+	return u.Active != nil && !*u.Active && u.Reason == reasonOrgNotActive && (kind == "user.updated" || kind == "user.created")
 }
 
 func (u directoryUser) localRole() string {
@@ -229,15 +237,21 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		if mismatch {
 			err = storage.RecordAuditOutcomeTx(tx, "", "sso.webhook_org_mismatch", "", u.ID, "success", "removal_applied,event="+event.ID, RequestID(r))
 		}
+		paused := u.pauses(event.Type)
 		var cutoff int64
-		if !*u.Active {
+		if !*u.Active && !paused {
 			cutoff = time.Now().Unix()
 		}
 		_, err = tx.Exec(`INSERT INTO sso_directory_state(issuer,subject,revision,digest,active,event_id,revoked_before) VALUES(?,?,?,?,?,?,?) ON CONFLICT(issuer,subject) DO UPDATE SET revision=excluded.revision,digest=excluded.digest,active=excluded.active,event_id=excluded.event_id,revoked_before=CASE WHEN sso_directory_state.revoked_before>excluded.revoked_before THEN sso_directory_state.revoked_before ELSE excluded.revoked_before END`, settings.IssuerURL, u.ID, revision, incoming, *u.Active, event.ID, cutoff)
-		if err == nil {
+		if err == nil && paused {
+			// Role, name and an account already disabled stay as they are; one not linked to this
+			// subject is not its business.
+			role, note = "kept", ",paused"
+			_, err = tx.Exec(`UPDATE users SET status=?,updated_at=? WHERE sso_issuer=? AND sso_subject=? AND status='active'`, storage.AccountPaused, time.Now().UTC().Format(time.RFC3339), settings.IssuerURL, u.ID)
+		} else if err == nil {
 			role, note, err = syncSingleUser(tx, cfg, settings.IssuerURL, &u)
 		}
-		if err == nil && !*u.Active {
+		if err == nil && !*u.Active && !paused {
 			now := time.Now().UTC().Format(time.RFC3339)
 			// The identity is not a credential and nothing un-revokes it; spare it.
 			for _, q := range []string{`UPDATE sessions SET revoked_at=? WHERE`, `UPDATE devices SET revoked_at=? WHERE platform<>'identity' AND`} {

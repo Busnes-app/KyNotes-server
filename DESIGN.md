@@ -630,6 +630,13 @@ covers older sid-less sessions for that subject, with the same issuance cutoff
 and a mirrored callback fence. Session-aware issuers must supply a sid.
 Verified tokens bypass the IP abuse bucket; malformed/unverifiable traffic alone
 consumes it. Logout audits retain the JWT ID and actual session/device counts.
+KyIdentity may say why in the token's `ky_reason` claim. `org_not_active` (the organisation was
+suspended, scheduled for deletion, or lost this app) revokes nothing: in multi mode the server reads
+the org directory before it answers, unless it already knows the org is stopped, and answers 503 when
+it can't, so the logout is sent again. Deliveries that wait together share one read that began after
+they arrived. `sign_in_again` (KyIdentity was restored from a backup) ends sessions and native devices
+as expired (`session_expired`), never as revoked. Without the claim, or with a value this server
+doesn't know, the logout revokes, also a session an earlier `org_not_active` kept.
 Key failures retry a changed discovery JWKS URI, with discovery attempts bounded
 to once per minute per configured issuer/client. Already-cancelled calls do not
 start shared work. Admitted login/logout metadata verification detaches caller
@@ -667,6 +674,12 @@ same transaction as revision, replay and audit. It preserves the user, ciphertex
 memberships and wrapped keys. Existing share links remain valid until expiry or
 separate revocation; deactivation does not revoke them. An unknown inactive subject
 needs only a tombstone.
+An inactive update whose signed body has `ky_reason` `org_not_active` (this app was turned off for the
+organisation, or for everyone) pauses the account instead (`users.status` `paused`,
+`storage.AccountPaused`): it is refused wherever a disabled one is, as 403 `org_not_active`, and its
+sessions, devices, role and due reminders stay. It writes no login-proof cutoff. The next active
+update lifts it; `access_ended`, no reason, an unknown one, or a deletion revokes as above, also from
+a pause. An account that is already disabled stays so.
 SQL triggers prevent local activation or OIDC auto-provisioning through a retained
 inactive tombstone. A higher active revision permits a fresh login; it never
 clears credential revocation. Directory role sets explicitly replace the local account role; only the app role
@@ -877,7 +890,8 @@ would stretch the 24 h; the next complete read lowers it), and during a restore 
 serves is pending, not stopped: its sessions, devices and share links answer 503 `unavailable` and
 are kept, along with its keys, and work again after the next complete read. A confirmed stop
 (suspended, disabled, another region) is still refused at once, however old the feed, and during a
-replay too. A restore marks every customer org `stale`: until the replay reads such an org it is
+replay too: its sessions and devices answer 403 `org_not_active` and are kept for its return. Only a
+deleted org's end: its sessions are removed and its native devices answer `device_revoked`. A restore marks every customer org `stale`: until the replay reads such an org it is
 pending as well, unless it is disabled or in another region. A blob route
 of the replicated profile checks the org again after its session check; an org that turned pending
 in between gets the same 503 there, and an upload stays live for the retry. Sign-in to

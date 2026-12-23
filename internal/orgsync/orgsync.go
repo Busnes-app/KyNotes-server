@@ -25,6 +25,7 @@ type Poller struct {
 	list  ListFunc
 	turn  chan struct{} // single flight: holding its one slot is running a poll
 	tried map[string]time.Time
+	read  time.Time // when the last poll that succeeded began; guarded by turn
 	now   func() time.Time
 }
 
@@ -54,7 +55,30 @@ func (p *Poller) Poll(ctx context.Context) error {
 	return p.poll(ctx)
 }
 
+// Refresh returns once a poll that began after the call has succeeded, so what the caller was just
+// told about an org is mirrored. Calls that wait behind one poll share it.
+func (p *Poller) Refresh(ctx context.Context) error {
+	asked := p.now()
+	if err := p.acquire(ctx); err != nil {
+		return err
+	}
+	defer p.release()
+	if p.read.After(asked) {
+		return nil
+	}
+	return p.poll(ctx)
+}
+
 func (p *Poller) poll(ctx context.Context) error {
+	began := p.now()
+	err := p.apply(ctx)
+	if err == nil {
+		p.read = began
+	}
+	return err
+}
+
+func (p *Poller) apply(ctx context.Context) error {
 	var since int64
 	if err := p.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(CAST(value AS BIGINT)),0) FROM server_settings WHERE key=?`, cursorKey).Scan(&since); err != nil {
 		return err
@@ -128,23 +152,23 @@ func (p *Poller) poll(ctx context.Context) error {
 		if err = tx.QueryRowContext(ctx, serves, o.ID).Scan(&after); err != nil {
 			return err
 		}
-		// An org that stops serving loses its sessions with the change, and the change is audited
-		// as a platform row. Devices, identities and envelopes stay, so a resume needs no
-		// re-linking (spec, Lifecycle, Suspended or deletion_scheduled).
+		// An org that stops serving is refused everywhere and keeps its sessions, devices,
+		// identities and envelopes, so a resume needs no new sign-in or re-linking (spec, Lifecycle).
 		if before == 1 && after == 0 {
-			// A deletion_scheduled org keeps its export_only sessions: a member who signed in to
-			// export just before the poll is not cut off (spec N11).
-			keep := "0"
-			if o.Status == "deletion_scheduled" {
-				keep = "1"
+			if err = storage.RecordAuditOutcomeTx(tx, "", "org.stopped", "", o.ID, "success", "status="+o.Status+",enabled="+strconv.Itoa(enabled), "org-poll"); err != nil {
+				return err
 			}
-			res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE org_id=?) AND NOT (export_only=1 AND ?='1')`, o.ID, keep)
+		}
+		// A deleted org's sessions end with the change, and its devices answer as revoked.
+		if o.Status == "deleted" {
+			res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id IN (SELECT u.id FROM users u JOIN orgs o ON o.id=u.org_id WHERE o.id=? AND o.status='deleted')`, o.ID)
 			if err != nil {
 				return err
 			}
-			n, _ := res.RowsAffected()
-			if err = storage.RecordAuditOutcomeTx(tx, "", "org.sessions_ended", "", o.ID, "success", "status="+o.Status+",sessions="+strconv.FormatInt(n, 10), "org-poll"); err != nil {
-				return err
+			if n, _ := res.RowsAffected(); n > 0 {
+				if err = storage.RecordAuditOutcomeTx(tx, "", "org.sessions_ended", "", o.ID, "success", "status="+o.Status+",sessions="+strconv.FormatInt(n, 10), "org-poll"); err != nil {
+					return err
+				}
 			}
 		}
 	}

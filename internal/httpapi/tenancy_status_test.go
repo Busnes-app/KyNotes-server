@@ -18,8 +18,9 @@ import (
 )
 
 // In multi mode an org that does not serve (suspended, disabled or in another region) is refused
-// on every credential at the next request: sessions answer 401, a native device 403 org_not_active,
-// which its app never takes for a revocation, and its share links 404. When it serves again, devices and links work with no re-linking (spec, Lifecycle).
+// on every credential at the next request: sessions and devices answer 403 org_not_active, which no
+// app takes for a revocation, and its share links 404. When it serves again, all of them work with
+// no new sign-in or re-linking (spec, Lifecycle).
 func TestStoppedOrgIsRefusedOnEveryCredential(t *testing.T) {
 	p := newPairClient(t, strings.Repeat("p", 32))
 	cid := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
@@ -60,7 +61,7 @@ func TestStoppedOrgIsRefusedOnEveryCredential(t *testing.T) {
 		out[2], _ = status(t, p.do(t, http.MethodGet, "/api/v1/share-links/"+sealed.Token, nil, false, false))
 		return out
 	}
-	serving, stopped := [3]int{200, 200, 200}, [3]int{401, 403, 404}
+	serving, stopped := [3]int{200, 200, 200}, [3]int{403, 403, 404}
 	set(`UPDATE orgs SET home_region='eu' WHERE id=?`)
 	if got := answers(); got != serving {
 		t.Fatalf("a serving org: %v", got)
@@ -119,9 +120,48 @@ func TestStoppedOrgsRemindersWait(t *testing.T) {
 	}
 }
 
-// Through the org poll: a suspension ends the org's sessions, so a device paired from an SSO
-// session (bound to it, as every QR SSO-derived device is) must be linked again after the resume,
-// while a native SSO device (its own 14 d / 30 d credential) works again with no re-linking.
+// The same for one person whose organisation lost this app; a disabled one's reminders are dropped.
+func TestAPausedPersonsRemindersWait(t *testing.T) {
+	t.Run("single", func(t *testing.T) { pausedReminders(t, false) })
+	t.Run("multi", func(t *testing.T) { pausedReminders(t, true) }) // on PostgreSQL, the claiming sender
+}
+
+func pausedReminders(t *testing.T, multi bool) {
+	p, _, sender := reminderServer(t)
+	ps := newPushService(t)
+	sender.Client = webpush.NewClient(ps.srv.Client().Transport)
+	sender.Allow = func(endpoint string) bool { return strings.HasPrefix(endpoint, ps.srv.URL+"/") }
+	addSubscription(t, p.db, p.id, "wps_live", ps.srv.URL+"/live")
+	now := time.Now().UTC().Truncate(time.Minute)
+	addReminder(t, p.db, p.id, strings.Repeat("a", 26), now)
+	if multi {
+		toMultiMode(t, p.db, "org_staff")
+	}
+	fire := func(status string) (pushed, left int) {
+		t.Helper()
+		if _, err := p.db.Exec(`UPDATE users SET status=? WHERE id=?`, status, p.id); err != nil {
+			t.Fatal(err)
+		}
+		if err := sender.Fire(context.Background(), p.db, now); err != nil {
+			t.Fatal(err)
+		}
+		return ps.count("/live"), count(t, p.db, `SELECT COUNT(*) FROM reminders`)
+	}
+	if pushed, left := fire(storage.AccountPaused); pushed != 0 || left != 1 {
+		t.Fatalf("paused: %d pushed, %d left", pushed, left)
+	}
+	if pushed, left := fire("active"); pushed != 1 || left != 0 {
+		t.Fatalf("resumed: %d pushed, %d left", pushed, left)
+	}
+	addReminder(t, p.db, p.id, strings.Repeat("b", 26), now)
+	if pushed, left := fire("disabled"); pushed != 1 || left != 0 {
+		t.Fatalf("disabled: %d pushed, %d left", pushed, left)
+	}
+}
+
+// Through the org poll: a suspension refuses the org's sessions and devices and ends none, so each
+// works again after the resume, also a device paired from an SSO session, which is bound to it. A
+// deletion ends them: a phone may then erase its copy.
 func TestSuspendAndResumeThroughThePoll(t *testing.T) {
 	p := newPairClient(t, strings.Repeat("p", 32))
 	var code int
@@ -162,14 +202,22 @@ func TestSuspendAndResumeThroughThePoll(t *testing.T) {
 		t.Fatal("devices refused while the org serves")
 	}
 	setStatus("suspended")
-	if device(p) != 401 || device(&ssoDevice) != 401 {
-		t.Fatal("a device served a suspended org")
+	session := func() int {
+		code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false))
+		return code
+	}
+	if got := [3]int{device(p), device(&ssoDevice), session()}; got != [3]int{403, 403, 403} {
+		t.Fatalf("a suspended org's native device, paired device and session: %v", got)
 	}
 	setStatus("active")
-	if got := device(p); got != 200 {
-		t.Fatalf("the password-paired device after the resume: %d", got)
+	if got := [3]int{device(p), device(&ssoDevice), session()}; got != [3]int{200, 200, 200} {
+		t.Fatalf("after the resume: %v", got)
 	}
-	if got := device(&ssoDevice); got != 401 {
-		t.Fatalf("the SSO-derived device outlived its ended session: %d", got)
+	setStatus("deleted")
+	if code, body := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil)); code != 401 || errorCode(t, body) != "device_revoked" {
+		t.Fatalf("a deleted org's native device: %d %s", code, body)
+	}
+	if got := [2]int{device(&ssoDevice), session()}; got != [2]int{401, 401} || count(t, p.db, `SELECT COUNT(*) FROM sessions`) != 0 {
+		t.Fatalf("a deleted org's paired device and session: %v", got)
 	}
 }

@@ -30,6 +30,17 @@ session support in discovery; KyNotes then requires a
 nonempty `sid` in every verified ID token. Other OIDC providers that do not
 advertise session support may use subject-wide logout.
 
+KyIdentity can add a `ky_reason` claim to the logout token:
+
+| `ky_reason` | KyNotes does |
+|---|---|
+| absent, or a value it doesn't know | revokes the sign-in; a phone app erases its copy |
+| `org_not_active` | revokes nothing. While the organisation isn't active, its people get 403 `org_not_active`; afterwards the same sign-ins work again. 503 with `Retry-After` if the organisation's status can't be read: send the logout again |
+| `sign_in_again` | ends the sign-in as expired; an app keeps its data and asks for a new sign-in |
+
+A single-tenant server keeps no organisation status. There `org_not_active` revokes nothing, and the
+directory update below decides who is refused.
+
 The receiver accepts only a POST with `application/x-www-form-urlencoded` and one
 body field named `logout_token`. The request body is limited to 64 KiB. Browser
 cookies, CSRF tokens and query-string tokens do not authorize this endpoint.
@@ -256,7 +267,12 @@ Disablement and deletion preserve the user row, ciphertext, memberships and
 wrapped keys. They revoke all current sessions and device credentials, including
 those originally obtained with a local password. Re-enabling requires a higher
 active revision and fresh login/device pairing; it never revives those credentials.
-Unknown inactive subjects retain a tombstone without creating a user. Local
+Unknown inactive subjects retain a tombstone without creating a user.
+An update with `"active": false` may carry `"ky_reason": "org_not_active"` in its signed body, when
+KyNotes is turned off for the organisation or for everyone. The account is then paused: every request
+answers 403 `org_not_active`, sign-in too, but nothing is revoked, and the next `"active": true`
+brings the same sign-ins back. `access_ended`, any other value or none revokes, also after a pause;
+`user.deleted` and `user.erased` always do. Local
 status edits and OIDC auto-provisioning cannot override an inactive tombstone.
 Previously issued share links remain valid until expiry (30 days at most for a sealed link) or
 until their owner revokes them under Settings → Share links;

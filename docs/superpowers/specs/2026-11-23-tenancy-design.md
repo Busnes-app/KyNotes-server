@@ -374,11 +374,12 @@ authorization is a join on `memberships` with the caller's user ID (for example
 
 - **`ResolveSession`** (`internal/auth/session.go:109-122`) and **`resolveDevice`**
   (`internal/auth/middleware.go:239-248`), in multi mode, join `orgs` on the user's `org_id` and refuse a
-  non-serving org: a session is deleted, as for an inactive account; a device answers `401`.
+  non-serving org: both answer `403 org_not_active` and are kept (open question 14); a deleted
+  org's session is deleted and its native device answers `401 device_revoked`.
   **One exception:** a session marked `export_only` is admitted while its org is
   `deletion_scheduled` (and in no other non-serving state), and then only on the N11 allowlist.
   Devices get no exception. `TestExportOnlySessionSurvives` makes ten allowed requests with such a
-  session and checks it still exists; the same session in a `suspended` org is deleted.
+  session and checks it still exists; the same session in a `suspended` org answers `403 org_not_active`.
   The `Session` and `Device` carry `OrgID`. Every route already passes through one of them
   (`AGENTS.md:185-196`: every served route is classified, `TestEveryServedRouteIsClassified`).
 - **Request-chosen IDs** are the cross-org surface. A handler that takes a user, container,
@@ -652,22 +653,17 @@ The org poll (N9) drives every transition, on the elected worker.
 
 ### Suspended or `deletion_scheduled`
 
-- In one transaction with its audit row: delete the org's sessions. When the new status is
-  `deletion_scheduled`, sessions marked `export_only` are kept, so a member who signed in for
-  export just before the poll is not cut off mid-export. `TestExportOnlySessionSurvives` also runs
-  the transition while such a session is open.
-- Devices, identities and envelopes are kept. Device credentials answer `401` while the org does
-  not serve (`resolveDevice`). **Correction (PR 4b, found in review):** a resume needs no
-  re-linking only for a device paired from a password session. A device paired from an SSO
-  session requires that live session on every request (`AGENTS.md`, "SSO-derived device
-  credentials require a live parent session"), so it ends with the sessions and must be linked
-  again; in multi mode that is every customer's device. Open question 14.
+- In one transaction with its audit row (`org.stopped`). Sessions, devices, identities and
+  envelopes are kept (owner decision, 23 Dec 2026, open question 14): every credential answers
+  `403 org_not_active` while the org does not serve, and works again on a resume until it expires.
+  An app never takes that answer for a revocation, so a phone keeps its data. A session marked
+  `export_only` is served during `deletion_scheduled` (Export).
 - Share links of the org's owners answer `404`. Reminders are not sent. GC does not sweep the
   org's blobs.
 - Nothing is deleted.
 - **`deletion_scheduled` with `export_only`**: the only way in (N11, Export).
 
-**Resumed**: everything above comes back except sessions, as in T.
+**Resumed**: everything above comes back.
 
 ### Export (`export_only`)
 
@@ -1029,7 +1025,7 @@ and KyMessages-Native's merged implementations:
 | Member of org A | Get a B member's public key, presence or mention | Co-members only (`teamkeys_routes.go:285`), membership-gated presence, members-only mentions |
 | Customer given `kynotes.admin` | Become an administrator | N6: staff org only, and administrator accounts open no notes |
 | Forged or replayed directory webhook | Create, move or erase an account | `syncauth` over the body with replay admission (`AGENTS.md:387-389`). Mismatched org: removals only. `user.erased` only for the account's own org. |
-| User of a suspended org | Keep working through a session, a device or a share link | Org status is read with the account on every request. Sessions are deleted, devices refused, links `404`. Window: one poll, about 60 s. |
+| User of a suspended org | Keep working through a session, a device or a share link | Org status is read with the account on every request. Sessions and devices are refused with `403 org_not_active` and kept, links `404`. Window: one poll, about 60 s. |
 | User during `deletion_scheduled` | Write under `export_only` | The route allowlist; every write outside it is `403` |
 | Former customer | Get data back by a restore | Tombstones and `erased_subjects` re-purge and re-erase at the first poll |
 | Two replicas | Send a reminder twice, run two purges, double a rate limit | One elected worker; reminder claims; limits in PostgreSQL (N12) |
@@ -1310,20 +1306,19 @@ Branch `feat/tenancy-build-4b`, stacked on PR 4a.
   It is a predicate on the recorded mode, not a join, so single mode's answers are unchanged (the
   golden).
 - **Credentials:** `ResolveSession` and `resolveDevice` (`internal/auth`) carry it: a stopped org's
-  session and device answer 401, as for an inactive account. **Links:** the public share-link
+  session and device answer 403 `org_not_active` (401 until 23 Dec 2026). **Links:** the public share-link
   read carries it for sealed links (`org_id`) and page links (the page's notebook's org): 404.
   **Workers:** `webpush.Fire` and GC's sweep (candidates and the in-transaction recheck) carry
   it, so reminders wait and blobs are not swept until a resume or a purge.
 - **Transition:** `orgsync.Poller.poll` compares each org's serving state before and after its
-  upsert; when it stops serving, the same transaction deletes the org's sessions and writes
-  `org.sessions_ended` (platform row, `status=...,sessions=N`). Devices, identities and envelopes
-  stay. The `export_only` exception waits for PR 4c.
-- **SSO-derived devices** end with the sessions (Lifecycle, "Suspended", correction):
-  `TestSuspendAndResumeThroughThePoll` suspends and resumes through the poller; the
-  password-paired device works again, the SSO-derived one stays refused. Open question 14.
+  upsert; when it stops serving, the same transaction writes `org.stopped` (platform row,
+  `status=...,enabled=...`). A deleted org's sessions are deleted with it (`org.sessions_ended`,
+  `status=deleted,sessions=N`). Devices, identities and envelopes stay.
+- `TestSuspendAndResumeThroughThePoll` suspends, resumes and deletes through the poller, with a
+  session, a native device and a device paired from an SSO session. Open question 14.
 - Tests: `TestStoppedOrgIsRefusedOnEveryCredential` (suspended, disabled and another region, then
   the resume), `TestStoppedOrgsRemindersWait`, `TestGCWaitsWhileTheBlobsOrgIsStopped`,
-  `TestPollEndsTheSessionsOfAnOrgThatStops` (one audit row over two polls).
+  `TestPollEndsOnlyADeletedOrgsSessions` (one audit row over two polls).
 
 ### PR 4c as built
 
@@ -1622,8 +1617,8 @@ multi startup or complete the native backup/object/runtime prerequisites.
       matters when an org is suspended because a member's credentials were stolen.
     - (b) Keep the sessions, refused while the org is stopped, so they and their devices work
       again on resume until they expire.
-    - **Recommend (a)**, as built: it is the safer default, and re-linking is one approval from a
-      signed-in browser. Owner question.
+    - **Answered (owner decision, 23 Dec 2026): (b).** A suspension must not make a phone erase its
+      data. A member whose credentials were stolen is disabled, which revokes them.
 
 
 

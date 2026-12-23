@@ -206,13 +206,23 @@ const (
 	OrgStateStopped = 0
 	OrgStateServes  = 1
 	OrgStatePending = 2
+	OrgStateDeleted = 3
 )
 
-// OrgState is SQL for what the org col names may do: OrgStateServes, OrgStatePending (OrgPending)
-// or OrgStateStopped.
+// OrgState is SQL for what the org col names may do: OrgStateServes, OrgStatePending (OrgPending),
+// OrgStateDeleted (for good: its credentials are revoked) or OrgStateStopped (they are kept).
 func OrgState(col string) string {
-	return `CASE WHEN ` + OrgServes(col) + ` THEN 1 WHEN ` + OrgPending(col) + ` THEN 2 ELSE 0 END`
+	return `CASE WHEN ` + OrgServes(col) + ` THEN 1 WHEN ` + OrgPending(col) + ` THEN 2 WHEN ` + orgDeleted(col) + ` THEN 3 ELSE 0 END`
 }
+
+func orgDeleted(col string) string {
+	return `EXISTS(SELECT 1 FROM orgs xo WHERE xo.id=` + col + ` AND xo.status='deleted')`
+}
+
+// AccountPaused is the users.status of an account whose organisation lost this app (KyIdentity's
+// ky_reason org_not_active). Nothing but 'active' is ever served, so it is refused wherever a
+// disabled account is, but as org_not_active, and its sessions and devices stay for its return.
+const AccountPaused = "paused"
 
 // OrgFeedReadKey is the server_settings row holding the database time, in unix seconds, of the
 // last org feed read that reached the end of KyIdentity's listing (orgsync). Every replica reads
