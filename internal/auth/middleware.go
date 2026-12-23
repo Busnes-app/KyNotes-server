@@ -466,22 +466,9 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	native := issuer != ""
 	d.Native = native
 	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
-	// A native device's refusal waits for its secret, so only its holder learns it was revoked. So does
-	// that of any device whose account is disabled or erased, or whose org is gone for good.
-	gone := accountEnded(status) || orgState == storage.OrgStateDeleted
-	if !native && !gone {
-		if !standing(status) || revoked != "" {
-			return Device{}, codeUnauthenticated
-		}
-		if ssoSessionID != "" {
-			if sID == "" || !SessionLive(sCreated, sExpires, sHard, sExportOnly == 1, multi, now) {
-				return Device{}, codeUnauthenticated
-			}
-		} else if multi {
-			// In multi-tenant mode every device must be a native SSO device or bound to a live SSO session.
-			return Device{}, codeUnauthenticated
-		}
-	}
+	// Whatever its state, a device that exists is judged only after the lockout and its secret: nobody else
+	// learns that state, from the answer or from its time. An unknown ID takes no lockout entry, or
+	// anybody could fill that table.
 	key := id + "\x00" + ClientIP(r)
 	if mutate {
 		if !lockout.Try(key, now) {
@@ -502,12 +489,21 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	if mutate {
 		lockout.Success(key)
 	}
-	if gone {
-		return Device{}, CodeDeviceRevoked
-	}
 	if native {
 		if code := nativeDeviceState(status, revoked, orgState, expires, hard, ssoIssuedAt, now); code != "" {
 			return Device{}, code
+		}
+	} else {
+		switch {
+		case accountEnded(status) || orgState == storage.OrgStateDeleted:
+			return Device{}, CodeDeviceRevoked
+		case !standing(status) || revoked != "":
+			return Device{}, codeUnauthenticated
+		case ssoSessionID != "" && (sID == "" || !SessionLive(sCreated, sExpires, sHard, sExportOnly == 1, multi, now)):
+			return Device{}, codeUnauthenticated
+		case ssoSessionID == "" && multi:
+			// In multi-tenant mode every device must be a native SSO device or bound to a live SSO session.
+			return Device{}, codeUnauthenticated
 		}
 	}
 	switch orgVerdict(status, orgState) {
@@ -554,17 +550,21 @@ func effectiveNativeLimits(expiresRaw, hardRaw string, issuedAt int64) (expires,
 }
 
 // nativeDeviceState is the verified-secret verdict on a native device: "" live, CodeDeviceRevoked
-// within the tombstone window of its revocation (or for a disabled account or an org whose purge has begun), CodeSessionExpired past
-// its idle or hard limit, and codeUnauthenticated once the tombstone has lapsed.
+// within the tombstone window of its revocation (or as long as its account is disabled or erased, or once
+// its org's purge has begun), CodeSessionExpired past its idle or hard limit, and codeUnauthenticated once
+// the tombstone has lapsed or for an account status this version doesn't know.
 func nativeDeviceState(status, revoked string, orgState int, expires, hard string, issuedAt int64, now time.Time) string {
+	if accountEnded(status) || orgState == storage.OrgStateDeleted {
+		return CodeDeviceRevoked
+	}
+	if !standing(status) {
+		return codeUnauthenticated
+	}
 	if revoked != "" {
 		at, err := time.Parse(time.RFC3339, revoked)
 		if err != nil || now.Sub(at) > NativeDeviceTombstone {
 			return codeUnauthenticated
 		}
-		return CodeDeviceRevoked
-	}
-	if !standing(status) || orgState == storage.OrgStateDeleted {
 		return CodeDeviceRevoked
 	}
 	e, h, ok := effectiveNativeLimits(expires, hard, issuedAt)

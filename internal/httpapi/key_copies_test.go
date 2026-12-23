@@ -720,4 +720,21 @@ func TestADisabledAccountsPairedPhoneErasesSelfHosted(t *testing.T) {
 		}
 		want(state, code)
 	}
+	// The same for a phone whose app signed in itself: a disabling or a role change by an administrator
+	// ends that sign-in as expired.
+	native := func() {
+		t.Helper()
+		if _, err := p.db.Exec(`UPDATE users SET status='active' WHERE id=?`, pairUser); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.db.Exec(`UPDATE devices SET sso_issuer='https://id.test',sso_issued_at=?,revoked_at='',expires_at=?,hard_expires_at=? WHERE user_id=? AND platform<>'identity'`,
+			time.Now().Unix(), time.Now().Add(auth.NativeDeviceIdle).UTC().Format(time.RFC3339), time.Now().Add(auth.NativeDeviceHard).UTC().Format(time.RFC3339), pairUser); err != nil {
+			t.Fatal(err)
+		}
+	}
+	native()
+	set("disabled")
+	want("native, disabled", "device_revoked")
+	set("active")
+	want("native, enabled again", "session_expired")
 }

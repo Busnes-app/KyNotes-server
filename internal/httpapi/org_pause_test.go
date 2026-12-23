@@ -390,7 +390,7 @@ func TestADirectoryUpdatePausesOrEndsAPerson(t *testing.T) {
 			ok200(t, "pause after the end", p.update("user.updated", 6, false, "org_not_active"))
 			p.revoked("paused after the end")
 			ok200(t, "back", p.update("user.updated", 7, true, nil))
-			p.revoked("the old sign-ins of a person who is back")
+			p.expired("the old sign-ins of a person who is back")
 		})
 	}
 }
@@ -429,7 +429,11 @@ func TestAStopForAnotherOrgPausesNobody(t *testing.T) {
 						t.Fatal(err)
 					}
 					ok200(t, "own activation", p.update("user.updated", 10, true, nil))
-					p.revoked("the old sign-ins after the return")
+					if name == "directory" { // it disabled the account, which is over
+						p.expired("the old sign-ins after the return")
+					} else {
+						p.revoked("the old sign-ins after the return")
+					}
 				})
 			}
 		}
@@ -472,6 +476,8 @@ func TestAPhonesWriteRechecksThePause(t *testing.T) {
 	}
 	for q, want := range map[string]error{
 		`UPDATE users SET status='` + storage.AccountPaused + `' WHERE sso_subject='ann'`: auth.ErrOrgStopped,
+		`UPDATE users SET status='disabled' WHERE sso_subject='ann'`:                      auth.ErrDeviceRevoked,
+		`UPDATE users SET status='unheard-of' WHERE sso_subject='ann'`:                    auth.ErrSessionInvalid,
 		`UPDATE orgs SET status='deleted' WHERE id='org_a'`:                               auth.ErrOrgStopped,
 		`UPDATE orgs SET status='deleted' WHERE id='org_a'; ` + orgAPurging:               auth.ErrDeviceRevoked,
 	} {
@@ -481,7 +487,7 @@ func TestAPhonesWriteRechecksThePause(t *testing.T) {
 		if _, err := tx.Exec(q); err != nil {
 			t.Fatal(err)
 		}
-		if err := auth.RecheckNativeDeviceTx(tx, device, time.Now()); !errors.Is(err, want) {
+		if err := auth.RecheckNativeDeviceTx(tx, device, time.Now()); err != want {
 			t.Errorf("%s: %v, want %v", q, err, want)
 		}
 		if _, err := tx.Exec(`ROLLBACK TO SAVEPOINT s`); err != nil {
@@ -967,7 +973,61 @@ func TestADisabledAccountsPhonesErase(t *testing.T) {
 		want("disabled, "+name+" with another secret", nativeCreds{ID: c.ID, Secret: c.Secret + "x"}, 401, "unauthenticated")
 	}
 	want("disabled, an unknown phone", nativeCreds{ID: "dev_unknown", Secret: linked.Secret}, 401, "unauthenticated")
+	ok200(t, "KyIdentity's logout for the disabled person", p.logoutFor(nil))
+	want("disabled and logged out", p.phone, 401, "device_revoked")
 
+	// A phone that was offline all the while keeps its copy and asks for a new sign-in.
 	ok200(t, "enable", p.update("user.updated", 4, true, nil))
 	want("enabled again, paired", linked, 401, "unauthenticated") // pairs again
+	want("enabled again, native", p.phone, 401, "session_expired")
+	// A role change ends sign-ins too, and says nothing about the person's copy. A phone that was itself
+	// removed is told so, whatever happens to its account later.
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(1100 * time.Millisecond))) // a sign-in started in the second of the disabling is refused
+	kept, removed := p.nativeLogin(t, "ann", delivered(false)), p.nativeLogin(t, "ann", delivered(false))
+	if res := p.asDevice(removed, "POST", "/api/v1/devices/self/revoke", ""); res.Code != 204 {
+		t.Fatalf("remove one phone: %d %s", res.Code, res.Body)
+	}
+	want("removed", removed, 401, "device_revoked")
+	ok200(t, "disable again", p.update("user.updated", 5, false, "access_ended"))
+	ok200(t, "enable again", p.update("user.updated", 6, true, nil))
+	want("removed, its account back", removed, 401, "device_revoked")
+	want("only disabled for a while", kept, 401, "session_expired")
+}
+
+// A status this version doesn't know refuses a native phone too, without telling it to erase.
+func TestAnUnknownStatusErasesNoPhone(t *testing.T) {
+	p := newPauseFixture(t)
+	for status, code := range map[string]string{"unheard-of": "unauthenticated", "": "unauthenticated", "erased": "device_revoked", "disabled": "device_revoked"} {
+		if _, err := p.db.Exec(`UPDATE users SET status=? WHERE sso_subject='ann'`, status); err != nil {
+			t.Fatal(err)
+		}
+		p.want("status "+status, 401, "unauthenticated", 401, code)
+	}
+	if _, err := p.db.Exec(`UPDATE users SET status='active' WHERE sso_subject='ann'`); err != nil {
+		t.Fatal(err)
+	}
+	p.works("active again")
+}
+
+// A sign-in kept because the organisation stopped is still found by its sid: after a restore KyIdentity
+// asks for a new one, which ends it as expired.
+func TestAPausedSignInIsFoundByItsSID(t *testing.T) {
+	p := newPauseFixture(t)
+	var phone string
+	if err := p.db.QueryRow(`SELECT sso_sid FROM devices WHERE id=?`, p.phone.ID).Scan(&phone); err != nil || phone == "" {
+		t.Fatalf("the phone's sid %q: %v", phone, err)
+	}
+	ok200(t, "pause", p.update("user.updated", 2, false, "org_not_active"))
+	for _, sid := range []string{"sid-browser", phone} {
+		ok200(t, "kept", p.logoutNaming("org_a", "", sid, "org_not_active"))
+	}
+	p.paused("kept")
+	for _, sid := range []string{"sid-browser", phone} {
+		ok200(t, "sign in again", p.logoutNaming("org_a", "", sid, "sign_in_again"))
+	}
+	if n := count(t, p.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+		t.Errorf("%d sessions and devices revoked", n)
+	}
+	ok200(t, "resume", p.update("user.updated", 3, true, nil))
+	p.expired("after the return")
 }

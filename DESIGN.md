@@ -702,7 +702,8 @@ mutation; stale or conflicting revisions and reused event IDs return 422.
 
 Inactive delivery disables a matching account and permanently revokes all its
 current sessions/device credentials, including locally authenticated ones, in the
-same transaction as revision, replay and audit. It preserves the user, ciphertext,
+same transaction as revision, replay and audit (a native sign-in ends as expired, `storage.EndDevicesTx`:
+only the disabled status itself tells a phone to erase). It preserves the user, ciphertext,
 memberships and wrapped keys. Existing share links remain valid until expiry or
 separate revocation; deactivation does not revoke them. An unknown inactive subject
 needs only a tombstone.

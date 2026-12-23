@@ -676,6 +676,10 @@
   (`TestAnAccountEditRollsBackWhenItsAuditCannotBeWritten`). An edit that keeps the role keeps the sessions
   (`TestLoweringAndRaisingARoleEndsTheOldSession`, `TestRaisingARoleEndsTheOldSessionAndCutsOffSSOProofs`,
   `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`).
+  A native sign-in ends as expired in both (`storage.EndDevicesTx`), also when KyIdentity's logout for the disabled
+  person follows: `device_revoked` lasts as long as the account is disabled, and a phone that was offline until it
+  is enabled again keeps its copy (`TestADisabledAccountsPhonesErase`). A removed device, a person's own
+  sign-out and the password and identity resets write `revoked_at`, on a native one too.
   Disabling takes access, not keys, and deletes no envelope
   (`TestDisablingAnAccountKeepsItsNotebookKeys`). Removing a device, an administrator password
   reset, account recovery and an identity reset delete the revoked devices' envelopes through

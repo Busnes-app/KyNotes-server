@@ -159,6 +159,11 @@ push reminders, and sends reminders without checking whether they have ended, so
 out can still get a push, an empty one, until the last old server is stopped.
 After the update, a browser with push reminders on gets none until KyNotes is next opened there while signed in.
 
+**Upgrading a multi-tenant install to the release that tells phones of a deleted organisation: no rolling update.**
+Stop every old KyNotes server, the one that runs the reminders included, before the first new one starts.
+An old server tells an organisation's phones to erase their copies as soon as the organisation is marked
+deleted, also when the final deletion hasn't begun.
+
 To roll back, stop
 the server, restore the backup directory, run both integrity checks, and start
 again. `copy-data-dir` copies the database without migrating it, so a copy made with the newer
