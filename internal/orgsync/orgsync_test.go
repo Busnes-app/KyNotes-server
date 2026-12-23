@@ -214,6 +214,34 @@ func TestPollEndsOnlyADeletedOrgsSessions(t *testing.T) {
 	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.sessions_ended' AND object_id='org_a' AND reason_code='status=deleted,sessions=1' AND org_id IS NULL`); n != 1 {
 		t.Fatalf("%d audit rows for the ended sessions, want exactly 1 platform row", n)
 	}
+	// Deleted is final, whatever a later entry says; a restored server (stale) asks again.
+	state := func() (status string, revision int64) {
+		t.Helper()
+		if err := s.DB().QueryRow(`SELECT status,revision FROM orgs WHERE id='org_a'`).Scan(&status, &revision); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for i, later := range []string{"active", "suspended", "deletion_scheduled"} {
+		dir.orgs[0].Status, dir.orgs[0].Revision = later, int64(4+i)
+		twice()
+		if status, _ := state(); status != "deleted" {
+			t.Fatalf("a later %q took the deletion back: %s", later, status)
+		}
+	}
+	dir.orgs[0].Status, dir.orgs[0].Revision = "deleted", 7
+	twice()
+	if status, revision := state(); status != "deleted" || revision != 7 {
+		t.Fatalf("deleted again: %s, revision %d", status, revision)
+	}
+	if _, err := s.DB().Exec(`UPDATE orgs SET status='stale',revision=0 WHERE id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	dir.orgs[0].Status, dir.orgs[0].Revision = "active", 8
+	twice()
+	if status, _ := state(); status != "active" {
+		t.Fatalf("a restored server did not take KyIdentity's answer: %s", status)
+	}
 }
 
 // Refresh reads the feed after it was asked: never a read that was already running, and callers

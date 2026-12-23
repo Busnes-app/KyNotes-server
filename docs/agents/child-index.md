@@ -192,10 +192,14 @@
   sweep and `webpush.Fire` carry it; a new credential path or worker over customer rows must too.
   A stopped org keeps its sessions and devices, which answer 403 `org_not_active` (`auth.orgVerdict`,
   one rule for both), and `orgsync` audits `org.stopped`; only a deleted org's sessions are removed
-  (`org.sessions_ended`) and its native devices answer `device_revoked`. The same 403 answers one person
+  (`org.sessions_ended`). `device_revoked` makes a phone erase its copy, so a deleted org's phones, native or
+  paired, answer it only once its purge has begun (`orgDeleted`: the committed fence, or `purged_at`); a restore or
+  a provider change ends a native sign-in with `expires_at`, never `revoked_at`. In single mode too, every phone
+  of a disabled account answers it (`accountEnded`), an unpaired one never
+  (`TestAPhoneLearnsOnlyFromTheFinalPurge`, `TestARestoreOrAProviderChangeErasesNoPhone`, `TestADisabledAccountsPhonesErase`). The same 403 answers one person
   paused by the directory (`storage.AccountPaused`): `users.status='active'` stays the test for serving.
   Nothing but the signed update changes a paused account's access, password or keys (`admin_routes.go`,
-  `auth/recover`; `TestAPasswordResetWaitsOutAPause`). An org deleted, or already purged, during an attachment
+  `auth/recover`; `TestAPasswordResetWaitsOutAPause`). An org whose purge begins, or is over, during an attachment
   request ends the credential there too (`errAccountEnded`); a missing row is never `org_not_active`.
   A stop pauses only accounts of the org it names (`logoutOrgOwn`, `TestAStopForAnotherOrgPausesNobody`), and one
   during an upload leaves the upload live (`writeOrgRefusal`).
@@ -217,7 +221,8 @@
   jobs that clean up content for good, carry `storage.OrgDeletes` instead, in the list and again in each delete's
   transaction: the same on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
   org since (`TestObjectGCWaitsForARecentDirectoryRead`, `TestObjectGCChecksTheReadAgainAtTheDelete`). `PurgeOrg`
-  needs that read and status `deleted` too, since a later listing can take a deletion back: `checkPurgeable` runs in
+  needs that read and status `deleted` too. `deleted` is final: `orgsync` lets no later listing change it, only a
+  restored `stale` org asks again. `checkPurgeable` runs in
   each of its transactions and before each stored file (`Objects.Purge`'s `may`); a stopped purge keeps its
   progress for the next run (`TestDeletedOrgsWaitForARecentDirectoryRead`, `TestPurgeStopsBetweenBatches`,
   `TestPurgeStopsBetweenStoredFiles`). Deletions that are part of serving (a delivered reminder) keep `OrgServes`. The replica blob backend (`replica_blobs.go`)
@@ -260,10 +265,11 @@
   objects over an hour old by provider time; each deletion re-reads the claim and that the org
   serves, under its session lock. The purge re-reads `deleted` before the prefix and at the mark. Verify
   `TestLatePutAfterPurge*` and `TestOrphanSweep*`.
-- Member erasure's `erasedDevices` step (an org's purge has none like it) first records the batch's native
-  devices in `ended_devices` (`recordEndedDevices`, same transaction, both statements ordered by ID):
+- The `devices` step, a purge's and member erasure's, first records the batch's phones, native and paired,
+  in `ended_devices` (`recordEndedDevices`, same transaction, both statements ordered by ID):
   secret hash and the day of the deletion (not of an earlier revocation), never an ID. `auth.lookupDevice` reads it only when the device row is missing;
-  `SweepSharedState` deletes it after `EndedDeviceKeep`. Verify `TestDeletedNativeDevicesLeaveOnlyAHashAndADay`,
+  `SweepSharedState` deletes it after `EndedDeviceKeep`. Verify `TestDeletedPhonesLeaveOnlyAHashAndADay`,
+  `TestAPurgeRecordsAPhoneSignedInMeanwhile`,
   `TestAPhoneLearnsItsAccountIsGoneAfterThePurge` and `TestSweepForgetsEndedDevicesAfterTheirTime` (PostgreSQL).
 - Member erasure uses `CleanupFor(db).AdvanceSeq` and `TombstoneComment`, one fresh sequence per
   retained comment so paginated sync delivers every deletion. Directory erasure runs only in multi
@@ -670,6 +676,10 @@
   (`TestAnAccountEditRollsBackWhenItsAuditCannotBeWritten`). An edit that keeps the role keeps the sessions
   (`TestLoweringAndRaisingARoleEndsTheOldSession`, `TestRaisingARoleEndsTheOldSessionAndCutsOffSSOProofs`,
   `TestAnEditThatKeepsTheRoleKeepsTheSession`, `TestARoleChangeRollsBackWhenItsSessionsCannotEnd`).
+  A native sign-in ends as expired in both (`storage.EndDevicesTx`), also when KyIdentity's logout for the disabled
+  person follows: `device_revoked` lasts as long as the account is disabled, and a phone that was offline until it
+  is enabled again keeps its copy (`TestADisabledAccountsPhonesErase`). A removed device, a person's own
+  sign-out and the password and identity resets write `revoked_at`, on a native one too.
   Disabling takes access, not keys, and deletes no envelope
   (`TestDisablingAnAccountKeepsItsNotebookKeys`). Removing a device, an administrator password
   reset, account recovery and an identity reset delete the revoked devices' envelopes through

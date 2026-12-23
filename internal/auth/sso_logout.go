@@ -89,7 +89,11 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
 	if _, err = tx.Exec(`DELETE FROM sso_device_key_setup WHERE device_id IN (SELECT id FROM devices WHERE revoked_at='' AND `+nativeScope+`)`, args[1:]...); err != nil {
 		return err
 	}
-	result, err = tx.Exec(`UPDATE devices SET `+end+` WHERE revoked_at='' AND `+nativeScope, args...)
+	// KyIdentity sends a logout for a disabled person too. Their native sign-in ends as expired like the
+	// disabling itself (storage.EndDevicesTx), or its app would erase its copy after they are enabled again.
+	const disabled = `user_id IN (SELECT id FROM users WHERE status='disabled')`
+	past := append([]any{now.Add(-time.Hour).Format(time.RFC3339)}, args[1:]...)
+	result, err = tx.Exec(`UPDATE devices SET expires_at=? WHERE revoked_at='' AND `+nativeScope+` AND `+disabled, past...)
 	if err != nil {
 		return err
 	}
@@ -97,6 +101,15 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
 	if err != nil {
 		return err
 	}
+	result, err = tx.Exec(`UPDATE devices SET `+end+` WHERE revoked_at='' AND `+nativeScope+` AND NOT `+disabled, args...)
+	if err != nil {
+		return err
+	}
+	ended, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	native += ended
 	// A push subscription carries the scope columns too, for a sign-in whose session has already expired.
 	if _, err = tx.Exec(`DELETE FROM web_push_subscriptions WHERE sso_issuer<>'' AND `+scope, args[1:]...); err != nil {
 		return err

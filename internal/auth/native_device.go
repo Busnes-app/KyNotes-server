@@ -104,6 +104,10 @@ var ErrOrgStopped = errors.New("org no longer serves")
 // standing: the account keeps its sessions and devices. A disabled one has lost them.
 func standing(status string) bool { return status == "active" || status == storage.AccountPaused }
 
+// accountEnded: the account was disabled or removed on purpose, or erased. A status it doesn't know is
+// neither standing nor ended: refused, but no phone is told to erase.
+func accountEnded(status string) bool { return status == "disabled" || status == "erased" }
+
 // RecheckNativeDeviceTx repeats, inside a write transaction, what RequireDevice admitted: a logout or
 // revocation, or the org's stop, can commit between the middleware and the write. It returns the
 // same verdict the middleware would (nativeDeviceState, then the org's), so the app wipes the right tier.

@@ -189,7 +189,7 @@ func pausedReminders(t *testing.T, multi bool) {
 
 // Through the org poll: a suspension refuses the org's sessions and devices and ends none, so each
 // works again after the resume, also a device paired from an SSO session, which is bound to it. A
-// deletion ends them: a phone may then erase its copy.
+// deletion ends the sessions, and once its purge begins the devices: a phone may then erase its copy.
 func TestSuspendAndResumeThroughThePoll(t *testing.T) {
 	p := newPairClient(t, strings.Repeat("p", 32))
 	var code int
@@ -241,14 +241,26 @@ func TestSuspendAndResumeThroughThePoll(t *testing.T) {
 	if got := [3]int{device(p), device(&ssoDevice), session()}; got != [3]int{200, 200, 200} {
 		t.Fatalf("after the resume: %v", got)
 	}
-	// A deleted org is final by itself, also for a device whose session is still there.
+	// A purge that has begun is final by itself, also for a device whose session is still there.
+	purging := func(q string) {
+		t.Helper()
+		if _, err := p.db.Exec(q, "purge_fence:"+storage.DefaultOrgID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := p.db.Exec(`UPDATE orgs SET status='deleted' WHERE id=?`, storage.DefaultOrgID); err != nil {
 		t.Fatal(err)
 	}
-	if code, body := status(t, ssoDevice.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil)); code != 401 || errorCode(t, body) != "unauthenticated" {
-		t.Fatalf("a deleted org's paired device with its session: %d %s", code, body)
+	purging(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1','t')`)
+	if code, body := status(t, ssoDevice.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil)); code != 401 || errorCode(t, body) != "device_revoked" {
+		t.Fatalf("a purged org's paired device with its session: %d %s", code, body)
 	}
+	purging(`DELETE FROM server_settings WHERE key=?`)
 	setStatus("deleted")
+	if code, body := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil)); code != 403 || errorCode(t, body) != "org_not_active" {
+		t.Fatalf("a deleted org's native device before the purge: %d %s", code, body)
+	}
+	purging(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1','t')`)
 	if code, body := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil)); code != 401 || errorCode(t, body) != "device_revoked" {
 		t.Fatalf("a deleted org's native device: %d %s", code, body)
 	}
