@@ -386,7 +386,8 @@ function App() {
   const [checking, setChecking] = useState(true);
   const [signedOut, setSignedOut] = useState(false);
   // The session check could not get an answer (503, offline): not a sign-out. Bumping attempt retries in place.
-  const [unreachable, setUnreachable] = useState(false);
+  // "paused": the server answered that the organization isn't active; the session is kept for its return.
+  const [unreachable, setUnreachable] = useState<false | "outage" | "paused">(false);
   const [attempt, setAttempt] = useState(0);
   // A sign-out whose server step is running ("pending") or could not finish ("failed", 503 or offline):
   // the keys and the signed-in view are already gone, but the session still works, so the page says so.
@@ -496,7 +497,7 @@ function App() {
         // A sign-out may still be open, and which session this is can't be told: keep the notes closed.
         if (pending.length) return void setEnding("failed");
         // Any other failure (503, offline) keeps the key and shows no sign-in page, so nothing starts a sign-in.
-        setUnreachable(true);
+        setUnreachable(error instanceof APIRequestError && error.code === "org_not_active" ? "paused" : "outage");
       })
       .catch(() => setSessionUser(null))
       .finally(() => setChecking(false));
@@ -556,7 +557,7 @@ function App() {
     setAttempt((n) => n + 1);
   };
   if (ending) return <SignOutUnfinished pending={ending === "pending"} onRetry={retrySignOut} />;
-  if (unreachable) return <Unreachable onRetry={() => { setUnreachable(false); setChecking(true); setAttempt((n) => n + 1); }} />;
+  if (unreachable) return <Unreachable paused={unreachable === "paused"} onRetry={() => { setUnreachable(false); setChecking(true); setAttempt((n) => n + 1); }} />;
   // Keys first: someone leaving a shared computer loses the cached key, the open notes and every other
   // tab's view at once, even when the server can't be reached. Waiting changes are never dropped
   // silently: they stay sealed in this browser, and sign-out says so first.
@@ -724,12 +725,13 @@ function SharedNote() {
   );
 }
 
-/** The start-up session check got no answer: nothing is signed out, so offer a retry, not the sign-in page. */
-function Unreachable({ onRetry }: { onRetry: () => void }) {
+/** The start-up session check got no answer, or the organization is paused: nothing is signed out, so
+ * offer a retry, not the sign-in page. */
+function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void }) {
   return (
-    <AuthScreen tagline={`Can’t reach ${names.notes} right now.`}>
+    <AuthScreen tagline={paused ? `Your organization isn’t active in ${names.notes} right now.` : `Can’t reach ${names.notes} right now.`}>
       <div className="ky-auth-card">
-        <p role="alert">Your key and any unsent edits stay in this browser.</p>
+        <p role="alert">{paused && "Ask your organization’s administrator. "}Your key and any unsent edits stay in this browser.</p>
         <button type="button" className="ky-auth-submit" onClick={onRetry}>
           Try again
         </button>

@@ -31,6 +31,34 @@ test("a stalled read of the waiting changes holds a sign-out only briefly", asyn
   }
 });
 
+// A start-up check the server refuses because the organization is paused says so; no answer says that
+// Notes can't be reached. Neither is a sign-out: Try again opens the notes once the check is answered.
+test("opening Notes while the organization is paused says so and signs nobody out", async ({ browser }) => {
+  const owner = await person(browser);
+  const page = owner.page;
+  const context = page.context();
+  try {
+    await ensureSetup(browser);
+    await signIn(page, OWNER.username, OWNER.password);
+    const before = await sessionOf(page);
+    for (const [status, code, text] of [[403, "org_not_active", /^Your organization isn’t active in .+ right now\.$/], [503, "unavailable", /^Can’t reach .+ right now\.$/]] as const) {
+      await context.route("**/api/v1/auth/session", (route) => route.fulfill({ status, json: { error: { code, message: "refused" } } }));
+      await page.reload();
+      await expect(page.getByText(text)).toBeVisible();
+      await expect(page.getByText("Ask your organization’s administrator.")).toHaveCount(code === "org_not_active" ? 1 : 0);
+      await expect(page.getByText(/Your key and any unsent edits stay in this browser\./)).toBeVisible();
+      await expect(page.getByLabel("Username")).toHaveCount(0);
+      await context.unroute("**/api/v1/auth/session");
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(page.locator("#notebook-navigation")).toBeVisible();
+      expect(await sessionOf(page)).toEqual(before);
+    }
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
 // Keys-first sign-out while the server is down: the person is told about the waiting edit first,
 // every tab closes its notes, a reload keeps "Not signed out yet", and after recovery the edit is sent.
 test("sign-out during an outage keeps a waiting edit and sends it after the next sign-in", async ({ browser }) => {
