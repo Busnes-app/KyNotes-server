@@ -167,9 +167,14 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 				return false, err
 			}
 		}
-		// A deleted org's sessions end with the change, and its devices answer as revoked.
+		// A deleted org's sessions and push subscriptions end with the change, and its devices answer as
+		// revoked.
 		if o.Status == "deleted" {
-			res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id IN (SELECT u.id FROM users u JOIN orgs o ON o.id=u.org_id WHERE o.id=? AND o.status='deleted')`, o.ID)
+			const members = `user_id IN (SELECT u.id FROM users u JOIN orgs o ON o.id=u.org_id WHERE o.id=? AND o.status='deleted')`
+			if _, err := tx.ExecContext(ctx, `DELETE FROM web_push_subscriptions WHERE `+members, o.ID); err != nil {
+				return false, err
+			}
+			res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE `+members, o.ID)
 			if err != nil {
 				return false, err
 			}

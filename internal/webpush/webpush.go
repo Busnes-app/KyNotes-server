@@ -225,7 +225,10 @@ func (s *Sender) Fire(ctx context.Context, db *sql.DB, now time.Time) error {
 	return nil
 }
 
-// pushUser reports whether every subscription failed transiently (worth a retry).
+// pushUser reports whether every subscription it could still send to failed transiently (worth a retry).
+// Each send takes up to Timeout, so it asks again right before each whether the subscription is still
+// there, its account active and its org served: whatever ends a sign-in deletes its subscription. No lock
+// or transaction is held over the request, so one already on its way still arrives. It is empty.
 func (s *Sender) pushUser(ctx context.Context, db *sql.DB, user string, now time.Time) (bool, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id,endpoint FROM web_push_subscriptions WHERE user_id=? AND ends_at>? ORDER BY id`, user, now.UTC().Format(time.RFC3339))
 	if err != nil {
@@ -246,6 +249,13 @@ func (s *Sender) pushUser(ctx context.Context, db *sql.DB, user string, now time
 	}
 	retry := len(subs) > 0
 	for _, sub := range subs {
+		var live int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM web_push_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.endpoint=? AND s.ends_at>? AND u.status='active' AND `+storage.OrgServes("u.org_id"), sub[0], user, sub[1], now.UTC().Format(time.RFC3339)).Scan(&live); err != nil {
+			return false, err
+		}
+		if live == 0 {
+			continue
+		}
 		switch s.send(ctx, sub[1], now) {
 		case delivered:
 			retry = false

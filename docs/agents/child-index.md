@@ -597,7 +597,8 @@
   `secrets/vapid.key`; `Fire` once a minute from `internal/app`, drained before SQLite closes). A
   subscription belongs to its sign-in (migration 0045): the PUT rechecks the session in its transaction and
   binds the row to it, `ends_at` is 30 days after the sign-in, and whatever ends an account's sign-ins calls
-  `storage.EndPushTx` in the same transaction; a new such path must too (`push_sign_in_test.go`). Never send a
+  `storage.EndPushTx` in the same transaction; a new such path must too (`push_sign_in_test.go`), as the org poll
+  does for a deleted org. `pushUser` asks again right before each send. Never send a
   payload or log/audit an endpoint URL. Verify `TestReminder*`, `TestSubscriptionsRefuse*`,
   `TestServiceWorkerReachesEmbeddedFile`, `TestReminderRowsAreEverydayOnly`, `go test ./internal/webpush`,
   `npm test` (reminderPush, taskDates) and `web/e2e/task-dates.e2e.ts` (push subscribe is stubbed there).
