@@ -1162,18 +1162,18 @@
   module calls those API functions; queue
   replacements go through `replaceQueuedSave` (compare-and-set). `api.ts`
   `serverGeneration` turns malformed server generations into `undefined`. The first mint re-seals the shown name and says so.
-  Rollback rule: `KeyState` also keeps the highest `shared`/`generation` the server reported (add-only,
-  persisted by `syncContainerKeys` before use); `writeKey`/`readKeys` require that floor and
+  Rollback rule: the floor is what accepted keys prove (`provenFloor` of `KeyState.mark`); generations a
+  server only reports are never stored or merged into it; `writeKey`/`readKeys` require that floor and
   `guardContainer` applies it, `main.tsx` passes it only through `floorFor`, a thin lookup for every
   container (no loaded floor, no key; `ensureFloor` before first use; every server container read
   passes the observer (`web/src/observe.ts`: list, current, create, admin team list/create), which
-  raises the stored and in-memory floor before the row is used, and `observe.test.ts` fails if
+  loads the stored floor into memory before the row is used, and `observe.test.ts` fails if
   `main.tsx` imports a raw container fetcher; the in-memory floor is one tab-wide store
   (`web/src/floors.ts`, add-only, cleared on sign-out) that every component and key decision reads at
-  decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors`
+  decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors-2`
   BroadcastChannel (`{containerID, shared, generation}`, numbers only) and other tabs merge it add-only
-  into a floor they already hold after validating the ID pattern and non-negative safe integers, and `syncContainerKeys` raises it through `onFloor` before any
-  envelope fetch and again the moment `rotate` succeeds; the post-mint ring opens from the accepted
+  into a floor they already hold after validating the ID pattern and non-negative safe integers, and `syncContainerKeys` passes it through `onFloor` before any
+  envelope fetch and again once a minted key is opened; the post-mint ring opens from the accepted
   rows, never a re-fetch, so a pass that later throws still pauses writes), and a lower report is plan
   `rollback`: writes paused. `kind`/`teamId` are server claims for layout only and
   decide no key; every notebook gets a key pass. `keyring.test.ts` fails if a key module reads them.
@@ -1181,7 +1181,7 @@
   pass then stops before upload (plan `untrusted`). A pass that stops on a pin it could not keep
   (declined, unsaved or conflicting) re-opens against the stored pins (`persistedOnly`) and returns, and
   saves key memory from, only that; if a first-contact pin is still unstored it returns only held keys
-  matching the stored digests and re-saves the prior key memory with the raised floor, so a refused
+  matching the stored digests and re-saves the prior key memory, so a refused
   sender's key is never adopted or remembered and `keyStateSaved` reports that save.
   Server: containers report `sharedGeneration`; every content write and name change needs
   `X-Kynotes-Key-Scheme: shared-v2` (409 otherwise); meta `PATCH` must carry the current `keyGeneration` and checks role

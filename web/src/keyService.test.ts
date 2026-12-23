@@ -4,7 +4,7 @@ import { bytesToHex } from "@noble/ciphers/utils.js";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { base64, sha256, type KeyRef } from "./crypto";
 import type { PublicIdentity } from "./identity";
-import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
+import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, provenFloor, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
 import { confirmFingerprintChange, displayName, isPinConfirmation, type PinChange, type PinConfirmation, type Pins } from "./pins";
 
@@ -345,43 +345,60 @@ const vault = (u: User): PinStore => ({
 describe("sharing-state rollback", () => {
   beforeEach(async () => { await clearAllDeviceKeys(); await openVault("me"); });
 
-  it("never writes, or reads below the first key, once this device has seen the notebook keyed, even after a reload", async () => {
+  it("never writes, or reads below the first key, once this device accepted a key of the notebook, even after a reload", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
     const { state, api } = server([owner, editor]);
     const ownerStore = memoryStore();
     await syncContainerKeys(api, cnt, as(owner), ownerStore, never);
     const seen = await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
-    expect(writeKey(seen.container, seen.ring, seen.known)).toEqual({ key: seen.ring.get(2), generation: 2 });
+    expect(writeKey(seen.container, seen.ring, provenFloor(seen.known))).toEqual({ key: seen.ring.get(2), generation: 2 });
     // The server now reports the notebook as never shared (legacy metadata).
     state.shared = 0;
     for (const who of [editor, owner]) {
       const store = who === editor ? vault(editor) : ownerStore;
       const after = await syncContainerKeys(api, cnt, as(who), store, never);
       expect(after.plan).toEqual({ kind: "rollback" });
-      expect(writeKey(after.container, after.ring, after.known)).toBeUndefined();
-      expect(readKeys(after.container, after.ring, 1, after.known)).toEqual([]);
+      expect(writeKey(after.container, after.ring, provenFloor(after.known))).toBeUndefined();
+      expect(readKeys(after.container, after.ring, 1, provenFloor(after.known))).toEqual([]);
     }
     // A steward is not tricked into minting a "first" key or uploading anything.
     expect(api.rotate).toHaveBeenCalledOnce();
     expect(api.putEnvelopes).not.toHaveBeenCalled();
     // Reload: only what storage kept.
     const known = await getKeyState("me", editor.member.userId, cnt);
-    expect(known).toMatchObject({ shared: 2, generation: 2 });
-    expect(writeKey({ id: cnt, keyGeneration: 2, sharedGeneration: 0 }, seen.ring, known)).toBeUndefined();
+    expect(known.mark).toBe(2);
+    expect(writeKey({ id: cnt, keyGeneration: 2, sharedGeneration: 0 }, seen.ring, provenFloor(known))).toBeUndefined();
   });
 
   it("refuses a lowered key generation, persisted across a reload", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
     const { state, api } = server([owner, editor]);
-    await syncContainerKeys(api, cnt, as(owner), memoryStore(), never);
-    state.generation = 3; // a removal: this device sees generation 3
+    const store = memoryStore();
+    await syncContainerKeys(api, cnt, as(owner), store, never);
+    await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
+    state.generation = 3; // a removal: the owner's browser mints generation 4, and this device takes its key
+    await syncContainerKeys(api, cnt, as(owner), store, never);
     await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
     state.generation = 2; // a colluding server rolls back to a generation a removed member holds
     const after = await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
     expect(after.plan).toEqual({ kind: "rollback" });
     expect(after.ring.get(2)).toBeDefined();
-    expect(writeKey(after.container, after.ring, after.known)).toBeUndefined();
-    expect(writeKey(after.container, after.ring, await getKeyState("me", editor.member.userId, cnt))).toBeUndefined();
+    expect(writeKey(after.container, after.ring, provenFloor(after.known))).toBeUndefined();
+    expect(writeKey(after.container, after.ring, provenFloor(await getKeyState("me", editor.member.userId, cnt)))).toBeUndefined();
+  });
+
+  it("keeps the notebook open after a report that was far too high", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
+    const { state, api } = server([owner, editor]);
+    await syncContainerKeys(api, cnt, as(owner), memoryStore(), never);
+    await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
+    Object.assign(state, { generation: 4_000_000_000, shared: 4_000_000_000 });
+    const wrong = await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
+    expect(writeKey(wrong.container, wrong.ring, provenFloor(wrong.known))).toBeUndefined();
+    Object.assign(state, { generation: 2, shared: 2 });
+    const right = await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
+    expect(right.plan).toEqual({ kind: "idle" });
+    expect(writeKey(right.container, right.ring, provenFloor(right.known))?.generation).toBe(2);
   });
 });
 
@@ -466,7 +483,7 @@ describe("keys from a refused first-contact sender", () => {
     expect(results[winner].ring.get(2)).toEqual(keys[winner]);
     // The loser returns no key for the generation, so nothing could be written with it.
     expect(results[loser].ring.get(2)).toBeUndefined();
-    expect(writeKey(results[loser].container, results[loser].ring, results[loser].known)).toBeUndefined();
+    expect(writeKey(results[loser].container, results[loser].ring, provenFloor(results[loser].known))).toBeUndefined();
     // Only the winner's key digest is remembered.
     const stored = await getKeyState("me", editor.member.userId, cnt);
     expect(stored.digests[2]).toBe(bytesToHex(sha256(keys[winner])));
@@ -508,37 +525,28 @@ describe("a pass that fails after raising the floor", () => {
     expect(mergeFloor(undefined, { shared: 2, generation: 2 })).toMatchObject({ shared: 2, generation: 2 });
   });
 
-  it.each<[string, { id: string; keyGeneration: number; sharedGeneration: number }, KeyState]>([
-    ["a rotation", { id: cnt, keyGeneration: 2, sharedGeneration: 2 }, { mark: 2, digests: {}, shared: 2, generation: 2 }],
-    ["first sharing", { id: cnt, keyGeneration: 1, sharedGeneration: 0 }, { mark: 0, digests: {} }],
-  ])("hands the raised floor to memory before the envelope fetch fails (%s)", async (_name, old, prior) => {
+  it("hands the stored floor to memory before the envelope fetch fails, whatever the server reports", async () => {
     const editor = user("editor", "c", "editor");
-    const raised = { id: cnt, keyGeneration: 3, sharedGeneration: old.sharedGeneration || 3 };
     const api: KeyAPI = {
-      container: async () => raised,
+      container: async () => ({ id: cnt, keyGeneration: 9, sharedGeneration: 9 }),
       envelopes: async () => { throw new Error("offline"); },
       members: async () => [editor.member], userIdentity: async () => editor.public,
       stepUp: vi.fn(async () => {}), putEnvelopes: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 3 })),
     };
-    let memory: KeyFloor = { shared: prior.shared, generation: prior.generation };
-    const ring = new Map([[2, newContainerKey()]]);
-    // A never-shared notebook has no write key even before (the login key never seals).
-    expect(writeKey(old, ring, memory)).toEqual(old.sharedGeneration ? { key: ring.get(2), generation: 2 } : undefined);
-    await expect(syncContainerKeys(api, cnt, as(editor), memoryStore({}, prior), never, ring, (id, floor) => { expect(id).toBe(cnt); memory = mergeFloor(memory, floor); })).rejects.toThrow("offline");
-    expect(memory).toMatchObject({ generation: 3, shared: raised.sharedGeneration });
-    // The open notebook still holds the old container: nothing may be written under its key or the login key.
-    expect(writeKey(old, ring, memory)).toBeUndefined();
+    let memory: KeyFloor = {};
+    await expect(syncContainerKeys(api, cnt, as(editor), memoryStore({}, { mark: 3, digests: {} }), never, undefined, (id, floor) => { expect(id).toBe(cnt); memory = mergeFloor(memory, floor); })).rejects.toThrow("offline");
+    expect(memory).toEqual({ shared: 1, generation: 3 });
   });
 });
 
 describe("a mint the server accepted", () => {
   const afterMint = (api: KeyAPI): KeyAPI => ({ ...api, envelopes: async (id) => { if (vi.mocked(api.rotate).mock.calls.length) throw new Error("offline"); return api.envelopes(id); } });
-  const check = async (api: KeyAPI, store: ReturnType<typeof memoryStore>, owner: User, old: { id: string; keyGeneration: number; sharedGeneration: number }, generation: number, shared: number) => {
-    let memory: KeyFloor = { shared: store.known().shared, generation: store.known().generation };
+  const check = async (api: KeyAPI, store: ReturnType<typeof memoryStore>, owner: User, old: { id: string; keyGeneration: number; sharedGeneration: number }, generation: number) => {
+    let memory: KeyFloor = provenFloor(store.known());
     const result = await syncContainerKeys(afterMint(api), cnt, as(owner), store, never, undefined, (_id, floor) => { memory = mergeFloor(memory, floor); });
     expect(result.minted).toBe(true);
-    expect(store.known()).toMatchObject({ shared, generation, mark: generation });
-    expect(memory).toMatchObject({ shared, generation });
+    expect(store.known().mark).toBe(generation);
+    expect(memory).toEqual({ shared: 1, generation });
     expect(writeKey(old, result.ring, memory)).toBeUndefined();
     // The minted key is this browser's own and stays usable without a re-fetch.
     expect(writeKey(result.container, result.ring, memory)?.generation).toBe(generation);
@@ -547,7 +555,7 @@ describe("a mint the server accepted", () => {
   it("raises and publishes the floor with no post-mint fetch (first sharing)", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
     const { api } = server([owner, editor]);
-    await check(api, memoryStore(), owner, { id: cnt, keyGeneration: 1, sharedGeneration: 0 }, 2, 2);
+    await check(api, memoryStore(), owner, { id: cnt, keyGeneration: 1, sharedGeneration: 0 }, 2);
   });
 
   it("raises and publishes the floor with no post-mint fetch (re-mint after a removal)", async () => {
@@ -557,7 +565,7 @@ describe("a mint the server accepted", () => {
     await syncContainerKeys(api, cnt, as(owner), store, never);
     state.generation += 1;
     vi.mocked(api.rotate).mockClear();
-    await check(api, store, owner, { id: cnt, keyGeneration: 3, sharedGeneration: 2 }, 4, 2);
+    await check(api, store, owner, { id: cnt, keyGeneration: 3, sharedGeneration: 2 }, 4);
   });
 });
 
@@ -623,7 +631,8 @@ describe("inviteWithKeys", () => {
       [true, as(owner, false), target, "cannot-wrap"],
       [true, { userId: owner.member.userId, canWrap: true, recoverable: true }, target, "cannot-wrap"],
       [true, as(owner), { container: team, ring: new Map([[1, teamKey]]), floor: {} }, "no-keys"],
-      [true, as(owner), { container: { ...team, keyGeneration: 1, sharedGeneration: 0 }, ring: new Map([[1, teamKey]]), floor: {} }, "no-keys"],
+      // This device accepted a key for generation 2, so an unkeyed report is an older state.
+      [true, as(owner), { container: { ...team, keyGeneration: 1, sharedGeneration: 0 }, ring: new Map([[1, teamKey]]), floor: {} }, "rollback"],
       // The tab has not loaded this notebook's floor yet.
       [true, as(owner), { ...target, floor: undefined }, "no-keys"],
       // The held key is not the one this device accepted for the generation, or none was recorded.
@@ -637,7 +646,7 @@ describe("inviteWithKeys", () => {
     }
     // A never-shared team has no container key, even when this device recorded one for its generation.
     const { api, calls } = inviteAPI(true);
-    const recorded = memoryStore({}, { mark: 1, digests: { 1: bytesToHex(sha256(teamKey)) } });
+    const recorded = memoryStore({}, { mark: 0, digests: { 1: bytesToHex(sha256(teamKey)) } });
     expect((await inviteWithKeys(api, { container: { ...team, keyGeneration: 1, sharedGeneration: 0 }, ring: new Map([[1, teamKey]]), floor: {} }, invited, as(owner), recorded, never)).keys).toBe("no-keys");
     expect(calls).toEqual([{ envelopes: [] }]);
   });
@@ -645,17 +654,17 @@ describe("inviteWithKeys", () => {
   it("sends no keys for a team this device saw at a later sharing state; relabelling it personal changes nothing", async () => {
     const { api, calls } = inviteAPI();
     // The server rolled the generation back.
-    expect((await inviteWithKeys(api, { container: team, ring: target.ring, floor: {} }, invited, as(owner), memoryStore({}, { ...known, shared: 2, generation: 3 }), never)).keys).toBe("rollback");
+    expect((await inviteWithKeys(api, { container: team, ring: target.ring, floor: {} }, invited, as(owner), memoryStore({}, { ...known, mark: 3 }), never)).keys).toBe("rollback");
     expect(calls).toEqual([{ envelopes: [] }]);
     expect(api.stepUp).not.toHaveBeenCalled();
     // Relabelled personal, no teamId, same generations: kind decides nothing, so the keys are sealed as for the team.
     const relabelled = inviteAPI();
-    expect((await inviteWithKeys(relabelled.api, { container: { ...team, kind: "workbook" }, ring: target.ring, floor: {} }, invited, as(owner), memoryStore({}, { ...known, shared: 2, generation: 2 }), never)).keys).toBe("sealed");
+    expect((await inviteWithKeys(relabelled.api, { container: { ...team, kind: "workbook" }, ring: target.ring, floor: {} }, invited, as(owner), memoryStore({}, { ...known, mark: 2 }), never)).keys).toBe("sealed");
   });
 
   it("also honours this tab's in-memory floor when storage lags behind it", async () => {
     const { api, calls } = inviteAPI();
-    // The stored floor never caught up (a failed save); the tab saw generation 3.
+    // The stored floor never caught up (a failed save); the tab accepted generation 3.
     expect((await inviteWithKeys(api, { ...target, floor: { shared: 2, generation: 3 } }, invited, as(owner), keyed(), never)).keys).toBe("rollback");
     expect(calls).toEqual([{ envelopes: [] }]);
     expect(api.stepUp).not.toHaveBeenCalled();

@@ -272,13 +272,14 @@ that generation is a refused conflict. Pins are trust-on-first-use and
 add-only: replacing one needs an explicit confirmation showing both
 fingerprints, and a decline is remembered for the session, per member and key.
 A pin write that conflicts with a pin another pass stored meanwhile writes
-nothing and stops that pass before any envelope is uploaded. Each device also
-keeps, add-only per container, the highest `sharedGeneration` and
-`keyGeneration` the server ever reported; key choices use the higher shared
-generation, and a lower report pauses writes ("The server reported an older key
-state for this notebook than this device has seen"), so a server cannot roll a
-shared notebook back to an older generation. This applies to
-every container. Relabelling a notebook as personal or team changes nothing, because `kind` and `teamId` never decide keys. A team's first key is minted for every member with an identity; members without one are wrapped by a later sweep.
+nothing and stops that pass before any envelope is uploaded. That high-water mark
+is also the floor for what the server reports: a `keyGeneration` below it, or no
+key at all once the device accepted one, pauses writes ("The server reported an
+older key state for this notebook than this device has a key for"), so a server cannot
+roll a notebook back to a generation older than a key the device holds. A generation the
+server only reports is never remembered; the next report replaces it. A device with a
+post-quantum identity accepts an envelope of the older kinds only below the mark, as history.
+This applies to every container. Relabelling a notebook as personal or team changes nothing, because `kind` and `teamId` never decide keys. A team's first key is minted for every member with an identity; members without one are wrapped by a later sweep.
 
 Content (pages, sections, groups, comments, attachment bytes and metadata, notebook names) is
 sealed as `0x02 ‖ nonce(12) ‖ AES-256-GCM(subkey, nonce, plaintext, AAD)`, with

@@ -43,12 +43,8 @@ describe("floors across tabs", () => {
     a.raiseFloorIn(cnt, { shared: 2, generation: 2 });
     expect(b.floorOf(cnt)).toBeUndefined();
     // Held as a minimum: a lower stored floor loading later still comes out at the peer's floor.
-    b.publishFloor(cnt, { shared: 0, generation: 1 }, true);
+    b.raiseFloorIn(cnt, { shared: 0, generation: 1 });
     expect(b.floorOf(cnt)).toMatchObject({ shared: 2, generation: 2 });
-    // Unreadable storage keeps an unloaded container unknown, minimum or not.
-    a.raiseFloorIn(`cnt_${"b".repeat(26)}`, { shared: 3, generation: 3 });
-    b.publishFloor(`cnt_${"b".repeat(26)}`, { shared: 0, generation: 0 }, false);
-    expect(b.floorOf(`cnt_${"b".repeat(26)}`)).toBeUndefined();
     vi.stubGlobal("BroadcastChannel", undefined);
     const alone = await tab();
     alone.raiseFloorIn(cnt, { shared: 1, generation: 1 });
@@ -65,7 +61,7 @@ describe("floors across tabs", () => {
     // A message for a container not loaded yet is held as a minimum: also generations only.
     const other = `cnt_${"c".repeat(26)}`;
     FakeChannel.open[0].postMessage({ containerID: other, shared: 4, generation: 4, closed: 4 });
-    b.publishFloor(other, { shared: 1, generation: 1 }, true);
+    b.raiseFloorIn(other, { shared: 1, generation: 1 });
     expect(b.floorOf(other)).toEqual({ shared: 4, generation: 4 });
   });
 

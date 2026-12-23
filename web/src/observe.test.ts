@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { newContainerKey, writeKey, type KeyFloor } from "./keyring";
+import { newContainerKey, writeKey, type KeyState } from "./keyring";
 import { clearFloors, floorOf, raiseFloorIn } from "./floors";
 import { createKeyed, NOT_CREATED, observeContainer, type FloorSink } from "./observe";
 import { clearAllDeviceKeys, getKeyState, openVault, storeKeyState } from "./storage";
@@ -9,54 +9,38 @@ vi.stubGlobal("localStorage", { getItem: () => null, removeItem: () => undefined
 const cnt = `cnt_${"a".repeat(26)}`, me = `usr_${"b".repeat(26)}`;
 
 /** main.tsx's wiring: the vault's key memory; floors go to the tab-wide store. */
-const sink = (load: (id: string) => Promise<KeyFloor> = (id) => getKeyState("me", me, id)): FloorSink => ({
-  load,
-  save: (id, state) => storeKeyState("me", me, id, state),
-});
+const sink = (load: (id: string) => Promise<KeyState> = (id) => getKeyState("me", me, id)): FloorSink => ({ load });
 
 describe("observeContainer", () => {
   beforeEach(async () => { clearFloors(); await clearAllDeviceKeys(); await openVault("me"); });
 
-  it("raises the stored and in-memory floor when a name refresh sees a generation with no key", async () => {
-    const old = { id: cnt, keyGeneration: 2, sharedGeneration: 2 };
-    await storeKeyState("me", me, cnt, { mark: 2, digests: {}, shared: 2, generation: 2 });
-    raiseFloorIn(cnt, { shared: 2, generation: 2 });
-    const ring = new Map([[2, newContainerKey()]]);
-    expect(writeKey(old, ring, floorOf(cnt)!)).toBeDefined();
-    await observeContainer(sink(), { ...old, keyGeneration: 3 });
-    expect(await getKeyState("me", me, cnt)).toMatchObject({ shared: 2, generation: 3, mark: 2 });
-    expect(floorOf(cnt)).toMatchObject({ shared: 2, generation: 3 });
-    expect(writeKey(old, ring, floorOf(cnt)!)).toBeUndefined();
-  });
-
-  it("never lowers a floor, and an unkeyed report after a keyed one pauses writes", async () => {
-    await storeKeyState("me", me, cnt, { mark: 0, digests: {}, shared: 4, generation: 5 });
+  it("loads the stored floor before a row is used, so an unkeyed or lower report pauses writes", async () => {
+    await storeKeyState("me", me, cnt, { mark: 5, digests: {} });
     await observeContainer(sink(), { id: cnt, keyGeneration: 1, sharedGeneration: 0 });
-    expect(floorOf(cnt)).toMatchObject({ shared: 4, generation: 5 });
-    expect(await getKeyState("me", me, cnt)).toMatchObject({ shared: 4, generation: 5 });
-    await observeContainer(sink(), { id: "other", keyGeneration: 2, sharedGeneration: 2 });
-    expect(writeKey({ id: "other", keyGeneration: 1, sharedGeneration: 0 }, new Map(), floorOf("other")!)).toBeUndefined();
+    expect(floorOf(cnt)).toEqual({ shared: 1, generation: 5 });
+    const ring = new Map([[4, newContainerKey()], [5, newContainerKey()]]);
+    expect(writeKey({ id: cnt, keyGeneration: 4, sharedGeneration: 2 }, ring, floorOf(cnt)!)).toBeUndefined();
+    expect(writeKey({ id: cnt, keyGeneration: 5, sharedGeneration: 0 }, ring, floorOf(cnt)!)).toBeUndefined();
+    expect(writeKey({ id: cnt, keyGeneration: 5, sharedGeneration: 2 }, ring, floorOf(cnt)!)?.generation).toBe(5);
   });
 
-  it("raises memory when storage cannot be read, but leaves an unknown floor unknown", async () => {
-    const failing = async (): Promise<KeyFloor> => { throw new Error("no storage"); };
-    raiseFloorIn(cnt, { shared: 2, generation: 2 });
+  it("a report raises nothing: one that is far too high closes the notebook only until the next one", async () => {
+    await storeKeyState("me", me, cnt, { mark: 2, digests: {} });
+    const ring = new Map([[2, newContainerKey()]]);
+    const wrong = await observeContainer(sink(), { id: cnt, keyGeneration: 4_000_000_000, sharedGeneration: 4_000_000_000 });
+    expect(writeKey(wrong, ring, floorOf(cnt)!)).toBeUndefined();
+    expect(await getKeyState("me", me, cnt)).toEqual({ mark: 2, digests: {} });
+    const right = await observeContainer(sink(), { id: cnt, keyGeneration: 2, sharedGeneration: 2 });
+    expect(writeKey(right, ring, floorOf(cnt)!)?.generation).toBe(2);
+  });
+
+  it("leaves the floor as it is when storage cannot be read, and an unknown one unknown", async () => {
+    const failing = async (): Promise<KeyState> => { throw new Error("no storage"); };
+    raiseFloorIn(cnt, { shared: 1, generation: 2 });
     await observeContainer(sink(failing), { id: cnt, keyGeneration: 3, sharedGeneration: 2 });
-    expect(floorOf(cnt)).toMatchObject({ generation: 3 });
+    expect(floorOf(cnt)).toEqual({ shared: 1, generation: 2 });
     await observeContainer(sink(failing), { id: "other", keyGeneration: 3, sharedGeneration: 2 });
     expect(floorOf("other")).toBeUndefined();
-    // Persisted anyway, add-only.
-    expect(await getKeyState("me", me, "other")).toMatchObject({ shared: 2, generation: 3 });
-  });
-
-  it("an admin list that sees first sharing leaves the workspace's stale unshared copy without a write key", async () => {
-    // The workspace loaded the team container unshared and still holds that object: never-shared, so no write key.
-    const held = { id: cnt, keyGeneration: 1, sharedGeneration: 0 };
-    await observeContainer(sink(), held);
-    expect(writeKey(held, new Map(), floorOf(cnt)!)).toBeUndefined();
-    // The admin page (its own component, the same tab-wide store) lists the team as shared.
-    await observeContainer(sink(), { id: cnt, kind: "team", ownerUserId: me, keyGeneration: 2, sharedGeneration: 2 });
-    expect(writeKey(held, new Map(), floorOf(cnt)!)).toBeUndefined();
   });
 
   it("keeps exactly one floor map: main.tsx reads floors only through floors.ts", () => {

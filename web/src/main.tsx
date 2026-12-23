@@ -75,7 +75,7 @@ import { sameBytes } from "./teamKeys";
 import { currentCopy, identityStatus, recoverable, rewrapIdentity, settlePasswordIdentity, settleSSOIdentity, unfinishedReset, type HeldIdentity, type IdentityRecord, type IdentityStatus, type IdentityStore, type PublicIdentity } from "./identity";
 import { LinkRequests, LinkStatus, LinkThisBrowser, type Status as LinkRefusal } from "./components/DeviceLink";
 import { linkRefusal } from "./linkFlow";
-import { keysAllowed, memberKeyStatus, NO_FLOOR, ownCopyKeys, type KeyFloor, type MemberKeyStatus, openFirst, readKeys, reminderIDKey, WAITING_GENERATION, waitingKey, writeKey, type Keyring, type Member, type MemberKey, type ReportedContainer } from "./keyring";
+import { keysAllowed, memberKeyStatus, NO_FLOOR, ownCopyKeys, type KeyFloor, type MemberKeyStatus, openFirst, provenFloor, readKeys, reminderIDKey, WAITING_GENERATION, waitingKey, writeKey, type Keyring, type Member, type MemberKey, type ReportedContainer } from "./keyring";
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type InviteKeys, type KeyAPI, type KeySync, type PinStore } from "./keyService";
 import { attachmentStep, liveUploadRows, noteConflictMessage, notSaved, readyToSend, sealAttachment, uploadOver, uploadRefusal, type AttachmentFile } from "./drain";
 import { mentionedUserIDs } from "./mentions";
@@ -317,7 +317,7 @@ type PlainComment = {
 /** page: the page it was listed for and is bound to. */
 type PlainAttachment = { id: string; name: string; type: string; size: number; keyGeneration?: number; page: string };
 type QueueEntry = { note: Note; container: Container };
-const ROLLBACK = "The server reported an older key state for this notebook than this device has seen; writes are paused.";
+const ROLLBACK = "The server reported an older key state for this notebook than this device has a key for; writes are paused.";
 const OLDER_META = "The server sent an older copy of a notebook's encrypted name than this device has seen (from before its encryption upgrade); it is not shown. Rename the notebook to replace it.";
 const NOT_KEYED = "The notebook was created, but its key is not set up yet. Open it again to finish.";
 const NO_KEY_HERE = "This browser does not hold your encryption key, so it cannot create a notebook. Link it, or restore your key with your recovery code, in Settings.";
@@ -1161,8 +1161,7 @@ function Workspace({
   const [rings, setRings] = useState(ringsRef.current);
   const putRing = (containerID: string, ring: Keyring) => { ringsRef.current = { ...ringsRef.current, [containerID]: ring }; setRings(ringsRef.current); };
   const noKeys: Keyring = new Map();
-  // The sharing state this device has seen per team container (KeyState floor, persisted by the key
-  // pass). Every key choice below goes through it, so a server cannot roll a keyed notebook back to
+  // The sharing state this device's accepted keys prove per container (provenFloor of its KeyState). Every key choice below goes through it, so a server cannot roll a keyed notebook back to
   // unkeyed or an older generation. A team container whose floor is not loaded gets no key.
   // The tab-wide store (floors.ts): subscribed for re-rendering, read by floorFor at decision time.
   useFloors();
@@ -1174,8 +1173,8 @@ function Workspace({
     const known = floorFor(container);
     if (known) return known;
     const loaded = await pinStore.loadKeyState(container.id);
-    raiseFloorIn(container.id, loaded);
-    return loaded;
+    raiseFloorIn(container.id, provenFloor(loaded));
+    return provenFloor(loaded);
   }
   /** Keys a server row may be read with: its own generation's container key, never a default. */
   const readKeysFor = (container: Container, generation: number | undefined) => {
@@ -1367,8 +1366,8 @@ function Workspace({
   // Hosted (owner D8): keys move only with colleagues whose fingerprint this user compared. ponytail:
   // confirmed pins only; the D7 key-transparency proof plugs in here as a second KeyVerifier.
   const verify = auth.user.tenancy === "multi" ? confirmedPins(() => getVerified(auth.username, auth.user.id)) : undefined;
-  // Every server container read passes the observer (observe.ts), which raises the tab-wide floors.
-  const floorSink: FloorSink = { load: pinStore.loadKeyState, save: pinStore.saveKeyState };
+  // Every server container read passes the observer (observe.ts), which loads the tab-wide floors.
+  const floorSink: FloorSink = { load: pinStore.loadKeyState };
   const fingerprintOf = (publicKey: string) => fingerprint(publicKey).catch(() => "unreadable key");
   // Pins are per user, so a decline covers every notebook; a different new key asks again.
   const declineID = (change: PinChange) => `${change.member.userId}:${change.member.identity?.publicKey ?? ""}`;
@@ -1426,7 +1425,7 @@ function Workspace({
       const result = await syncContainerKeys(keyAPI, container.id, { userId: auth.user.id, identity: await heldIdentity(), canWrap: share || (!auth.sso && (!background || auth.authSecret !== "")), recoverable: recoverable(liveRef.current), verify }, pinStore, confirmChanged, ringsRef.current[container.id], raiseFloorIn);
       putRing(container.id, result.ring);
       for (const member of result.members) colleagueNames.current[member.userId] = member.username;
-      raiseFloorIn(container.id, result.known);
+      raiseFloorIn(container.id, provenFloor(result.known));
       let next = { ...container, keyGeneration: result.container.keyGeneration, sharedGeneration: result.container.sharedGeneration };
       setItems((value) => value.map((entry) => (entry.id === next.id ? { ...entry, keyGeneration: next.keyGeneration, sharedGeneration: next.sharedGeneration } : entry)));
       let renamed = "";
@@ -1892,20 +1891,20 @@ function Workspace({
         try {
           let keyed: Container = item;
           // Team containers: this device's sharing floor first, so a server reporting "never shared" still gets the shared rules.
-          const floor = await pinStore.loadKeyState(item.id);
-          raiseFloorIn(item.id, floor);
-          if (floor.objects === 2) migrated.current.add(item.id);
+          const known = await pinStore.loadKeyState(item.id);
+          raiseFloorIn(item.id, provenFloor(known));
+          if (known.objects === 2) migrated.current.add(item.id);
           // Shared names need their keys. This pass only reads: it never steps up, wraps, rotates
           // or asks about a changed key. A steward's sharing waits until the notebook is opened.
           // ponytail: a full key pass per shared notebook on every list load (members, one identity
           // fetch per member, all envelopes). Upgrade: a batch route returning this user's envelopes
           // and member identities for every container in one call.
-          if (item.sharedGeneration > 0 || (floor.shared ?? 0) > 0) {
+          if (item.sharedGeneration > 0 || known.mark > 0) {
             const result = await serialized(item.id, async () => {
               const pass = await syncContainerKeys(listed, item.id, { userId: auth.user.id, identity, canWrap: false, recoverable: false, verify }, pinStore, () => false, ringsRef.current[item.id], raiseFloorIn);
               putRing(item.id, pass.ring);
               for (const member of pass.members) colleagueNames.current[member.userId] = member.username;
-              raiseFloorIn(item.id, pass.known);
+              raiseFloorIn(item.id, provenFloor(pass.known));
               return pass;
             });
             if (result.plan.kind !== "pins-unsaved" && result.fresh.length) unannounced.current[item.id] = [...(unannounced.current[item.id] ?? []), ...result.fresh];

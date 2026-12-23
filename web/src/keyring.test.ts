@@ -1,7 +1,7 @@
 import { generatePQIdentityReady as generateIdentity } from "./pqIdentity";
 import { beforeAll, describe, expect, it } from "vitest";
 import { asContentKey, base64, decryptNote, encryptNote, type KeyRef } from "./crypto";
-import { guardContainer, mergeFloor, memberKeyStatus, keysAllowed, NO_FLOOR, ownCopyKeys, raiseFloor, newContainerKey, openFirst, openKeyring, planSweep, readKeys, sealFor, WAITING_GENERATION, waitingKey, writeKey, type Envelope, type KeyFloor, type Me, type MemberKey } from "./keyring";
+import { guardContainer, mergeFloor, memberKeyStatus, keysAllowed, NO_FLOOR, ownCopyKeys, provenFloor, newContainerKey, openFirst, openKeyring, planSweep, readKeys, sealFor, WAITING_GENERATION, waitingKey, writeKey, type Envelope, type KeyFloor, type Me, type MemberKey } from "./keyring";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import vectors from "../../testdata/protocol/envelope_vectors.json";
 import { AUTH_ENVELOPE_ALG, wrapEnvelopeForVector, ENVELOPE_ALG, LEGACY_ENVELOPE_ALG } from "./teamKeys";
@@ -374,21 +374,19 @@ describe("main.tsx key wiring", () => {
 describe("sharing-state rollback", () => {
   const k3 = newContainerKey();
   const ring = new Map([[3, k3]]);
-  const seen = raiseFloor({}, { id: cnt, keyGeneration: 3, sharedGeneration: 2 });
+  const seen = provenFloor({ mark: 3 });
 
-  it("remembers the highest generations reported, and never lowers them", async () => {
-    expect(seen).toEqual({ shared: 2, generation: 3 });
-    expect(raiseFloor(seen, { id: cnt, keyGeneration: 1, sharedGeneration: 0 })).toEqual(seen);
-    expect(raiseFloor(seen, { id: cnt, keyGeneration: 5, sharedGeneration: 2 })).toEqual({ shared: 2, generation: 5 });
+  it("proves only what an accepted key shows: a key exists, and its generation is at least the mark", async () => {
+    expect(seen).toEqual({ shared: 1, generation: 3 });
+    expect(provenFloor({ mark: 0 })).toEqual({});
   });
 
-  it("refuses every write when the server reports a seen-keyed notebook as unkeyed; reads keep the floor", async () => {
+  it("refuses every write when the server reports a notebook with an accepted key as unkeyed; its key still reads", async () => {
     const unkeyed = { id: cnt, keyGeneration: 3, sharedGeneration: 0 };
     expect(guardContainer(unkeyed, seen).rollback).toBe(true);
     expect(writeKey(unkeyed, ring, seen)).toBeUndefined();
-    // Reads keep the floor's first keyed generation: the current one opens with its key, older ones with none.
     expect(readKeys(unkeyed, ring, 3, seen)).toEqual([k3]);
-    expect(readKeys(unkeyed, new Map([[1, k3]]), 1, seen)).toEqual([]);
+    expect(readKeys(unkeyed, ring, 1, seen)).toEqual([]);
   });
 
   it("refuses a lowered key generation, so nothing is sealed under an older key", async () => {

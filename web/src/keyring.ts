@@ -33,19 +33,19 @@ export type OpenedKeyring = { ring: Keyring; pins: Pins; fresh: MemberKey[]; cha
 /**
  * What this device remembers per container: the highest generation it accepted from itself or a
  * current steward, the SHA-256 (hex) of every key it accepted (a different key for a known
- * generation is refused even after a reload), the floor, and objects: 2 once it saw the content
- * migration marker (v1 refused from then on). All of it only rises.
+ * generation is refused even after a reload), and objects: 2 once it saw the content
+ * migration marker (v1 refused from then on). All of it only rises. The generations a server merely
+ * reports are never kept: one that is too high would close the notebook for good.
  */
-export type KeyState = KeyFloor & { mark: number; digests: Record<number, string>; objects?: 2 };
-/** The highest sharedGeneration and keyGeneration this device has seen for a container; absent is 0. Only rises. */
+export type KeyState = { mark: number; digests: Record<number, string>; objects?: 2 };
+/** The lowest sharedGeneration and keyGeneration this device believes for a container (provenFloor); absent is 0. Only rises. */
 export type KeyFloor = { shared?: number; generation?: number };
 
 /** For containers this device never tracks (a container this tab has not loaded a floor for). */
 export const NO_FLOOR: KeyFloor = {};
 
-/** floor raised by what the server reports now: the value to persist before using the container. */
-export const raiseFloor = <T extends KeyFloor>(floor: T, container: KeyedContainer): T =>
-  ({ ...floor, shared: Math.max(floor.shared ?? 0, container.sharedGeneration), generation: Math.max(floor.generation ?? 0, container.keyGeneration) });
+/** The floor the accepted keys prove: the notebook has a key, and its generation is at least the mark. */
+export const provenFloor = ({ mark }: Pick<KeyState, "mark">): KeyFloor => (mark > 0 ? { shared: 1, generation: mark } : {});
 
 /** Add-only merge of a floor into this device's in-memory one: no field ever falls. Only the two generations survive. */
 export const mergeFloor = <T extends KeyFloor>(floor: KeyFloor | undefined, next: T): T =>
@@ -53,9 +53,8 @@ export const mergeFloor = <T extends KeyFloor>(floor: KeyFloor | undefined, next
 
 /**
  * The one choke point for a server-reported container: sharing state never goes backwards on
- * this device. rollback is true when the server reports a lower sharedGeneration or
- * keyGeneration than this device has seen; nothing may be written then (writeKey), and reads
- * use the higher sharedGeneration, so a keyed container never reads a row below its first key.
+ * this device. rollback is true when the server reports a lower keyGeneration than one this device
+ * accepted a key for, or no key at all after one; nothing may be written then (writeKey).
  */
 export function guardContainer<C extends KeyedContainer>(container: C, floor: KeyFloor): { container: C; rollback: boolean } {
   const shared = floor.shared ?? 0, generation = floor.generation ?? 0;
@@ -69,7 +68,7 @@ export type ReportedContainer = KeyedContainer & { kind: string; teamId?: string
 
 /**
  * Whether this device may hand out any key for the container now: not while the server reports an
- * older sharing state than this device has seen. kind and teamId are server claims and decide nothing.
+ * older sharing state than this device holds a key for. kind and teamId are server claims and decide nothing.
  */
 export function keysAllowed(container: KeyedContainer, floor: KeyFloor): boolean {
   return !guardContainer(container, floor).rollback;
@@ -123,15 +122,18 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
   const open = async (alg: string, envelope: Uint8Array, generation: number, sender: Uint8Array) => {
     try { return asContentKey(await unwrapEnvelope(alg, envelope, me.privateKey, containerID, generation, me.deviceId, sender, me.orgId ?? "")); } catch { return undefined; }
   };
-  // Pass 1: self and current stewards; these alone raise the mark.
+  // Pass 1: self and current stewards; these alone raise the mark. For a PQ identity its v4 rows go first.
+  const pq = isPQPublic(me.publicKey);
+  const rows = pq ? [...envelopes.filter((row) => row.alg === ENVELOPE_ALG), ...envelopes.filter((row) => row.alg !== ENVELOPE_ALG)] : envelopes;
   const deferred: Array<{ alg: string; envelope: Uint8Array; generation: number }> = [];
-  for (const row of envelopes) {
+  for (const row of rows) {
     // v3 is sealed today; v2 rows written before it still open.
     if (row.deviceId !== me.deviceId || (row.alg !== ENVELOPE_ALG && row.alg !== AUTH_ENVELOPE_ALG && row.alg !== LEGACY_ENVELOPE_ALG)) continue;
     // A PQ identity opens classical rows only as history. Accepting one at the
     // write generation would let a future break of the retained classical key
-    // downgrade new writes, even though v4 itself cannot be forged.
-    if (isPQPublic(me.publicKey) && row.alg !== ENVELOPE_ALG && row.keyGeneration >= (known.generation ?? 0)) continue;
+    // downgrade new writes, even though v4 itself cannot be forged. Below the mark it
+    // can never be the write key, whatever generation the server reports.
+    if (pq && row.alg !== ENVELOPE_ALG && row.keyGeneration >= known.mark) continue;
     try {
       const envelope = fromBase64(row.envelope);
       const sender = envelopeSender(row.alg, envelope);
@@ -199,7 +201,7 @@ export const reminderIDKey = (identity: Pick<Identity, "privateKey">): Uint8Arra
 
 /**
  * The one key a server row may be read with: the container key of the row's own generation, at or
- * above the first keyed generation (the higher of the server's report and this device's floor).
+ * above the first keyed generation the server reports, and none while it reports none after a key was accepted.
  * A missing, malformed, waiting or older generation gets no key; nothing else is ever tried.
  */
 export function readKeys(container: Pick<KeyedContainer, "sharedGeneration">, ring: Keyring, generation: number | undefined, floor: KeyFloor): KeyRef[] {

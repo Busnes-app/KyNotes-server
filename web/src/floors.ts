@@ -18,12 +18,13 @@ const merge = (containerID: string, floor: KeyFloor) => {
 };
 
 /**
- * Other tabs of this origin hear every raise: numbers only, nothing secret. A message is a server
- * claim relayed by a peer: validated here and merged add-only. For a container this tab has not
+ * Other tabs of this origin hear every raise: numbers only, nothing secret. A message is another
+ * tab's proven floor: validated here and merged add-only, in memory only. For a container this tab has not
  * loaded it is kept as a minimum applied when the stored floor loads; it never makes a floor known.
  * A forged one can at most raise a floor (denial of service, never a key).
  */
-const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("kynotes-floors");
+const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("kynotes-floors-2");
+// -2: a tab still running an older build sends generations a server only reported on kynotes-floors.
 const containerIDPattern = /^cnt_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 if (channel) channel.onmessage = (event: MessageEvent) => {
@@ -41,10 +42,6 @@ export function raiseFloorIn(containerID: string, floor: KeyFloor): void {
   merge(containerID, floor);
   const { shared = 0, generation = 0 } = floors[containerID];
   channel?.postMessage({ containerID, shared, generation });
-}
-/** loaded false (storage unreadable): only a floor this tab already holds may rise; unknown stays unknown. */
-export function publishFloor(containerID: string, floor: KeyFloor, loaded: boolean): void {
-  if (loaded || floors[containerID]) raiseFloorIn(containerID, floor);
 }
 export function clearFloors(): void {
   floors = {};
