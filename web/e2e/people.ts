@@ -35,6 +35,9 @@ export async function withDialog(who: Person, dialog: Dialog, action: () => Prom
   await expect.poll(async () => { await expect(stepUpPrompt(who.page)).toBeHidden(); return who.expected.length; }, { message: `dialog not shown: ${dialog.text}` }).toBe(0);
 }
 
+/** Every edit of the open page is on the server. Any one PUT may carry an earlier state: an autosave can start before the edit. */
+export const saved = (page: Page) => expect(page.locator(".save-state .ky-status")).toHaveText("Saved to server", { timeout: 15_000 });
+
 /** Shows the notebook tree: always in view on desktop; on phones, under the Notes tab once Notes is current. */
 export async function openNotebooks(page: Page) {
   const tree = page.locator("#notebook-tree");

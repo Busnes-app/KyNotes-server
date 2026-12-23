@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { ensureSetup, backToNotes, OWNER, person, signIn, withDialog, openNotebooks, openSettings } from "./people";
+import { ensureSetup, backToNotes, OWNER, person, saved, signIn, withDialog, openNotebooks, openSettings } from "./people";
 
 // Owner answers Q10 (Delete notebook) and Q11 (share links name their page in the browser that made them).
 const objectSave = (page: Page) => page.waitForResponse((response) => response.request().method() === "PUT" && /\/api\/v1\/objects\/obj_/.test(response.url()) && response.ok(), { timeout: 15_000 });
@@ -21,9 +21,8 @@ test("Share links name their page, and an owner deletes a notebook by typing its
     const created = objectSave(page);
     await page.getByRole("button", { name: "New page", exact: true }).click();
     await created;
-    const titled = objectSave(page);
     await page.locator(".title-input").fill("Shared plan");
-    await titled;
+    await saved(page);
     const texted = objectSave(page);
     await page.getByRole("toolbar", { name: "Page tools" }).getByRole("button", { name: "Heading 2" }).click();
     await page.keyboard.type("Words to share");

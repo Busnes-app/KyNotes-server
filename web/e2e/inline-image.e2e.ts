@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
+import { ensureSetup, OWNER, person, saved, signIn, withDialog, openNotebooks } from "./people";
 
 const NOTEBOOK = "Inline image E2E";
 const TITLE = "Pictured page";
@@ -23,9 +23,8 @@ test("an inline image shows once the page's attachment list arrives, however lat
     await page.getByRole("button", { name: "New page" }).click();
     const cid = /#\/([^/?]+)/.exec(page.url())?.[1];
     await created;
-    const titled = objectSave(page);
     await page.locator(".title-input").fill(TITLE);
-    await titled;
+    await saved(page);
     await page.getByRole("button", { name: "Add text" }).click();
     await page.locator(".bn-editor").first().click();
     const pictured = objectSave(page);

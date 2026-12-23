@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { expect, test, type Page, type Request } from "@playwright/test";
-import { ensureSetup, OWNER, person, signIn, withDialog, openNotebooks } from "./people";
+import { ensureSetup, OWNER, person, saved, signIn, withDialog, openNotebooks } from "./people";
 
 const NOTEBOOK = "Export E2E";
 const BODY = "Plaintext only in this browser";
@@ -42,9 +42,8 @@ test("a notebook exports as Markdown and attachments, decrypted only in the brow
     const created = objectSave(page);
     await page.getByRole("button", { name: "New page" }).click();
     await created;
-    const titled = objectSave(page);
     await page.locator(".title-input").fill("Exported page");
-    await titled;
+    await saved(page);
     const written = objectSave(page);
     // New pages are canvas pages: a text box, then typing.
     await page.getByRole("button", { name: "Add text" }).click();
