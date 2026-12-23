@@ -151,6 +151,10 @@ func TestAPairedDeviceSignsItselfOut(t *testing.T) {
 	if !revoked(t, p, phone) || revoked(t, p, tablet) || envelopes(t, p, phone, only) != 1 || envelopes(t, p, phone, both) != 0 || envelopes(t, p, tablet, both) != 1 {
 		t.Fatalf("revoked=%v tablet=%v only=%d both(phone)=%d both(tablet)=%d", revoked(t, p, phone), revoked(t, p, tablet), envelopes(t, p, phone, only), envelopes(t, p, phone, both), envelopes(t, p, tablet, both))
 	}
+	var selected int
+	if err := p.db.QueryRow(`SELECT COUNT(*) FROM device_containers WHERE device_id=?`, phone).Scan(&selected); err != nil || selected != 0 {
+		t.Fatalf("the phone still selects %d notebooks (%v)", selected, err)
+	}
 	var reason string
 	if err := p.db.QueryRow(`SELECT reason_code FROM audit_events WHERE event='device.revoke' AND actor_device_id=?`, phone).Scan(&reason); err != nil || reason != "self,keys_kept=1" {
 		t.Fatalf("audit reason=%q %v", reason, err)

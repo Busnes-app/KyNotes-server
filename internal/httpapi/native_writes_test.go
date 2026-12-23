@@ -793,7 +793,7 @@ func TestAPhoneStoppedBeforeTheCommitWritesNothing(t *testing.T) {
 		method, _, _ := strings.Cut(route, " ")
 		_, covered := writes[route]
 		elsewhere := []string{"PUT /api/v1/me/identity", "POST /api/v1/auth/sso/keyring-binding", "POST /api/auth/sso/keyring-binding", "POST /api/v1/uploads/{id}/finalize", // below
-			selfRevoke} // refuses nobody: TestAPhoneSignsItselfOutWhilePaused
+			selfRevoke} // below; a pause doesn't refuse it: TestAPhoneSignsItselfOutWhilePaused
 		if method != "GET" && method != "HEAD" && !covered && !slices.Contains(elsewhere, route) {
 			t.Errorf("%s has no case here", route)
 		}
@@ -893,6 +893,15 @@ func TestAPhoneStoppedBeforeTheCommitWritesNothing(t *testing.T) {
 			t.Fatalf("%s %s afterwards: %d %s", step[0], step[1], res.Code, res.Body)
 		}
 	}
+	// A sign-out whose device was removed meanwhile is done: the removal stays as it was, and is not audited again.
+	signOut, path, _ := strings.Cut(selfRevoke, " ")
+	const removed = "2026-01-02T03:04:05Z"
+	res := racing(first, newContentRequest(signOut, path, "", nil), `UPDATE devices SET revoked_at='`+removed+`' WHERE id='`+first.ID+`'`)
+	var revokedAt string
+	var audits int
+	if err := f.db.QueryRow(`SELECT revoked_at,(SELECT COUNT(*) FROM audit_events WHERE event='device.revoke' AND actor_device_id=devices.id) FROM devices WHERE id=?`, first.ID).Scan(&revokedAt, &audits); err != nil || res.Code != 204 || revokedAt != removed || audits != 0 {
+		t.Errorf("signing out a removed device: %d %s, revoked at %s, %d audits (%v)", res.Code, res.Body, revokedAt, audits, err)
+	}
 	// Admitted again, each request does what it was for: none of the refusals above was about the request.
 	for _, route := range []string{"PUT /api/v1/objects/{id}", "PATCH /api/v1/uploads/{id}", "POST /api/v1/containers/{id}/key-rotations", "DELETE /api/v1/comments/{id}", "DELETE /api/v1/objects/{id}/attachments/{attachmentId}"} {
 		method, _, _ := strings.Cut(route, " ")
@@ -902,7 +911,7 @@ func TestAPhoneStoppedBeforeTheCommitWritesNothing(t *testing.T) {
 			t.Errorf("%s afterwards: %d %s", route, res.Code, res.Body)
 		}
 	}
-	res := racing(p.nativeCreds, newContentRequest("POST", "/api/v1/uploads/"+n.upload+"/finalize", `{"metadataCiphertext":"","keyGeneration":2}`, nil), stops[0].stop)
+	res = racing(p.nativeCreds, newContentRequest("POST", "/api/v1/uploads/"+n.upload+"/finalize", `{"metadataCiphertext":"","keyGeneration":2}`, nil), stops[0].stop)
 	var attachments int
 	if err := f.db.QueryRow(`SELECT COUNT(*) FROM attachments`).Scan(&attachments); err != nil || attachments != 1 || authErrorCode(t, res) != "device_revoked" {
 		t.Errorf("finalize: %d %s, %d attachments (%v)", res.Code, res.Body, attachments, err)
