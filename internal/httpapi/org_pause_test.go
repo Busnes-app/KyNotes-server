@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -240,6 +241,54 @@ func TestAStopNotKnownHereExpiresTheSignIn(t *testing.T) {
 	}
 	if kept, err := logoutAlreadyRefused(t.Context(), p.db, oidcverify.LogoutClaims{Issuer: p.settings.Load().IssuerURL, Subject: "ann"}); kept || !errors.Is(err, errOrgUnknown) {
 		t.Errorf("status unknown: kept %t, %v", kept, err)
+	}
+}
+
+// A single-tenant server knows no organisation status: the person alone decides. A linked device goes by
+// its session, so it is refused without being revoked, and an app keeps its copy.
+func TestAStopInSingleModeGoesByThePerson(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		f := newLogoutFixture(t)
+		settings := f.settings.Load()
+		settings.HMACSecret = strings.Repeat("s", 32)
+		if err := f.settings.Save(settings); err != nil {
+			t.Fatal(err)
+		}
+		f.restartRouter()
+		update := func(version int64, active bool) {
+			t.Helper()
+			body := directoryPayload("alice", "alice", version, active)
+			if !active {
+				body["ky_reason"] = "org_not_active"
+			}
+			ok200(t, "update", sendDirectory(t, f.router, "/sync/events", settings.HMACSecret, fmt.Sprintf("evt-single-%d", version), "user.updated", body))
+		}
+		cookies := f.login("alice", "sid-a")
+		var linked struct{ DeviceID, DeviceSecret string }
+		if res := f.register(f.pairing(cookies)); res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &linked) != nil {
+			t.Fatalf("link a device: %d %s", res.Code, res.Body)
+		}
+		answers := func() (browser, device int, code string) {
+			res := f.asDevice(nativeCreds{ID: linked.DeviceID, Secret: linked.DeviceSecret}, "GET", "/device-protected", "")
+			return f.protected(cookies), res.Code, authErrorCode(t, res)
+		}
+		if paused {
+			update(2, false)
+		}
+		claims := f.logoutClaims("single", "alice", "sid-a")
+		claims["ky_reason"] = "org_not_active"
+		ok200(t, "logout", f.logout(f.sign("logout+jwt", claims)))
+		wantBrowser, wantDevice, wantCode := 401, 401, "unauthenticated"
+		if paused {
+			update(3, true)
+			wantBrowser, wantDevice, wantCode = 204, 204, ""
+		}
+		if browser, device, code := answers(); browser != wantBrowser || device != wantDevice || code != wantCode {
+			t.Errorf("paused first %t: browser %d, device %d %q", paused, browser, device, code)
+		}
+		if n := count(t, f.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+			t.Errorf("paused first %t: %d sessions and devices revoked", paused, n)
+		}
 	}
 }
 
