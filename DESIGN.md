@@ -965,7 +965,7 @@ as-built section for the wire and accounting contracts and executable checks.
 Recorded PostgreSQL multi mode uses durable, database-clock rate limits and generation-bound
 lockouts, one-use expiring PKCE rows and membership-filtered presence. Single-tenant SQLite
 keeps the memory implementations, blob paths and physical cleanup layout. Failed shared-state
-access denies admission and never creates a fresh memory allowance. Pending SSO rows bind
+access denies admission (503, not a limit reached) and never creates a fresh memory allowance. Pending SSO rows bind
 settings by hash without copying the issuer client or directory secret.
 
 `worker.Run` elects through one pinned PostgreSQL session lock and cancels jobs when its

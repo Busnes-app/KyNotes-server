@@ -78,6 +78,9 @@ test("sign-out during an outage keeps a waiting edit and sends it after the next
     await signIn(page, OWNER.username, OWNER.password);
     await page.goto("/" + hash);
     expect((await sent).status()).toBe(200);
+    // The edit is sent while the notebook still loads: reload the open page, not the load.
+    await expect(page.locator(".title-input")).toHaveValue("Written during the outage");
+    expect(await page.evaluate(() => location.hash)).toBe(hash);
     await page.reload();
     await expect(page.locator(".title-input")).toHaveValue("Written during the outage");
     expect(owner.unexpected).toEqual([]);

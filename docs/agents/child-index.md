@@ -549,7 +549,9 @@
   (`flushUntilStable`, at most 5 rounds); otherwise the page stays open and dirty, the error
   says why, and a refused hash navigation restores the URL with `replaceState`. An address that changes
   within the notebook still loading (`lateHash`) is followed once the load is done, before the
-  app writes its own; a later pick drops it (`web/e2e/notebook-load.e2e.ts`). A notebook switch clears
+  app writes its own; a later pick drops it. The app writes its address over another notebook address
+  only when it has read that one (`seenHash`): one whose `hashchange` is still queued is newer. Any
+  new code that writes a notebook address sets `seenHash` too (`web/e2e/notebook-load.e2e.ts`). A notebook switch clears
   the previous notebook's state, drops superseded loads and reapplies versions saved during
   the read (`carryAll` for pages, `carryVersions` for sections and groups; `writeObject`
   records every write made during a load). Verify `order.test.ts`, `pages.test.ts`, and `notes.test.ts`.
@@ -933,6 +935,10 @@
   records that address with `auth.WithClientIP`; every lockout keys on `auth.ClientIP`
   (`TestLoginLockoutKeysOnTrustedForwardedClient`). A full lockout table drops all but
   live locks before shedding a new key (`TestLockoutFloodOfCountsAdmitsFreshKey`).
+  A limit or lockout the database can't count is not one reached: `limiter.allow` returns the error and
+  `Lockout.Err` tells it apart, and both, like a failed account lookup on a password route, answer
+  `writeUnavailable` (503, `Retry-After`) with the reserved attempt handed back, never 429 or 401
+  (`TestAnOutageIsNoWrongPassword`, `TestALimitThatCantBeCountedIsNotReached`).
 - Office networks (`internal/httpapi/exempt_networks.go`, ky-primitives `netallow`): `ratelimit.exempt_networks`
   (`KYNOTES_RATELIMIT_EXEMPT_NETWORKS`, refused at startup when invalid, too broad or loopback) plus the
   `server_settings` key `rate_limit_exempt_networks` (GET admin, PUT step-up + CSRF at
