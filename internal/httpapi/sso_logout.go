@@ -25,7 +25,10 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
 	reject := func(w http.ResponseWriter, r *http.Request, status int, message string) {
 		limit := cfg.RateLimit.LoginPerMinute
-		if !failures.allow(rateLimitClientIP(r, cfg.Server.BehindProxy, proxies), float64(limit)/60, limit, time.Now()) {
+		if ok, err := failures.allow(rateLimitClientIP(r, cfg.Server.BehindProxy, proxies), float64(limit)/60, limit, time.Now()); err != nil {
+			writeUnavailable(w, r, "rate_limit", err)
+			return
+		} else if !ok {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "invalid logout requests rate limited")
 			return

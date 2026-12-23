@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A database that can't answer is no longer taken for a limit reached or a wrong password. While PostgreSQL restarts, sign-in, recovery, step-up, password changes, the Krotri app sign-in and the back-channel logout used to answer 429 or 401, and a paired device could get 401. They now answer 503 `unavailable` with `Retry-After`, are logged, and the attempt isn't counted. An app sign-in whose one-use code is already spent still gets `restart_sign_in`.
+
 - Opening the address of a page while its notebook was still loading (a link, a bookmark, or the Back button right after signing in) now opens that page. The app ignored the change and then replaced the address with the notebook's, so the page stayed closed, also after a reload.
 
 - Multi-tenant: the clean-up of stored files that nothing uses any more, and the removal of a deleted organisation's data, now need a complete read of the organisation directory from KyIdentity within the last hour, checked again before each deletion. A removal that has begun stops when the deletion is taken back or the answer gets too old, and goes on after the next one. During an outage KyNotes keeps serving on the last answer for 24 hours, and until now this clean-up ran as long, so an organisation suspended meanwhile could lose files for good before KyNotes heard of it; the removal didn't look at the answer's age at all. What is due is deleted once KyIdentity answers again, and after the update to this version nothing is until its first answer. Serving and single-tenant servers are unchanged. No schema or configuration change.

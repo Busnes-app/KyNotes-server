@@ -30,18 +30,19 @@ type limiter struct {
 
 func newLimiter() *limiter { return &limiter{buckets: make(map[string]bucket)} }
 
-func (l *limiter) allow(key string, rate float64, burst int, now time.Time) bool {
+// allow spends one request of key's budget. An error means the database could not answer: the caller
+// refuses with writeUnavailable, not as a limit reached.
+func (l *limiter) allow(key string, rate float64, burst int, now time.Time) (bool, error) {
 	shared, err := storage.SharedMode(l.db)
 	if err != nil {
-		return false
+		return false, err
 	}
 	if shared {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		ok, err := storage.AllowRate(ctx, l.db, l.namespace, key, burst, rate)
-		return err == nil && ok
+		return storage.AllowRate(ctx, l.db, l.namespace, key, burst, rate)
 	}
-	return l.allowLocal(key, rate, burst, now)
+	return l.allowLocal(key, rate, burst, now), nil
 }
 
 func (l *limiter) allowChallenge(ctx context.Context, tx *sql.Tx, key string, rate float64, burst int) bool {
@@ -184,15 +185,27 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 		// per-account bucket still apply.
 		officeExempt := false
 		if identity == ip && (label == "login" || label == "oidc" || label == "sso-route" || label == "auth") {
-			if addr, ok := exempt.office(r, cfg.Server.BehindProxy, proxies); ok && l.allow(label+"\x00office", officeBudget/60.0, officeBudget, time.Now().UTC()) {
-				exempt.list.Load().Exempt(addr) // counted only when the per-IP bucket was skipped
-				officeExempt = true
+			if addr, ok := exempt.office(r, cfg.Server.BehindProxy, proxies); ok {
+				allowed, err := l.allow(label+"\x00office", officeBudget/60.0, officeBudget, time.Now().UTC())
+				if err != nil {
+					writeUnavailable(w, r, "rate_limit", err)
+					return
+				}
+				if allowed {
+					exempt.list.Load().Exempt(addr) // counted only when the per-IP bucket was skipped
+					officeExempt = true
+				}
 			}
 		}
-		if label != "" && !officeExempt && !l.allow(label+"\x00"+identity, refill, limit, time.Now().UTC()) {
-			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(1/refill))))
-			WriteError(w, r, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
-			return
+		if label != "" && !officeExempt {
+			if allowed, err := l.allow(label+"\x00"+identity, refill, limit, time.Now().UTC()); err != nil {
+				writeUnavailable(w, r, "rate_limit", err)
+				return
+			} else if !allowed {
+				w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(1/refill))))
+				WriteError(w, r, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
+				return
+			}
 		}
 		// SSO step-up challenges are minted by whatever route asked for one: their own bucket at the login rate.
 		challenge := float64(cfg.RateLimit.LoginPerMinute) / 60
