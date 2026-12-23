@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -558,5 +560,73 @@ func TestAClaimGoesByTheOrgNotTheNotebook(t *testing.T) {
 			t.Errorf("%s: %v, want %v", c.status, err, c.want)
 		}
 		tx.Rollback()
+	}
+}
+
+// A phone whose account was erased is still told so once its row is gone, and nobody without its secret
+// is. One whose whole organisation was closed gets a plain 401 then and keeps its copy.
+func TestAPhoneLearnsItsAccountIsGoneAfterThePurge(t *testing.T) {
+	noObjects := func(context.Context, string, func(context.Context) error) error { return nil }
+	for name, remove := range map[string]func(p *pauseFixture) error{
+		"organisation deleted": func(p *pauseFixture) error {
+			if _, err := p.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key=?`, storage.OrgFeedReadKey); err != nil {
+				return err
+			}
+			if _, err := p.db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_a'`); err != nil {
+				return err
+			}
+			return storage.PurgeDeletedOrgs(t.Context(), p.db, noObjects)
+		},
+		"person erased": func(p *pauseFixture) error {
+			ok200(t, "erase", p.update("user.erased", 5, false, nil))
+			return storage.EraseMembers(t.Context(), p.db)
+		},
+		// The record's time starts at the deletion, so the next sweep leaves it.
+		"person erased long after the phone was revoked": func(p *pauseFixture) error {
+			if _, err := p.db.Exec(`UPDATE devices SET revoked_at='2020-01-31T23:59:59Z'`); err != nil {
+				return err
+			}
+			ok200(t, "erase", p.update("user.erased", 5, false, nil))
+			if err := storage.EraseMembers(t.Context(), p.db); err != nil || !storage.OnPostgresTest() {
+				return err
+			}
+			return storage.SweepSharedState(t.Context(), p.db)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPauseFixture(t)
+			sum := sha256.Sum256([]byte(p.phone.Secret))
+			if _, err := p.db.Exec(`INSERT INTO ended_devices(secret_hash,ended_on) VALUES(?,'2026-12-01')`, "sha256:"+hex.EncodeToString(sum[:])); err != nil {
+				t.Fatal(err)
+			}
+			p.works("a live device with an old record") // as after restoring a backup
+			if _, err := p.db.Exec(`DELETE FROM ended_devices`); err != nil {
+				t.Fatal(err)
+			}
+			if err := remove(p); err != nil {
+				t.Fatal(err)
+			}
+			if n := count(t, p.db, `SELECT count(*) FROM devices`); n != 0 {
+				t.Fatalf("%d devices left", n)
+			}
+			if name == "organisation deleted" {
+				if res := p.asDevice(p.phone, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "unauthenticated" {
+					t.Errorf("a phone of a closed organisation: %d %s", res.Code, res.Body)
+				}
+			} else {
+				p.revoked("after the purge")
+			}
+			stranger := p.phone
+			stranger.Secret += "x"
+			if res := p.asDevice(stranger, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "unauthenticated" {
+				t.Errorf("another secret: %d %s", res.Code, res.Body)
+			}
+			if _, err := p.db.Exec(`ALTER TABLE ended_devices RENAME TO away`); err != nil {
+				t.Fatal(err)
+			}
+			if res := p.asDevice(p.phone, "GET", "/device-protected", ""); res.Code != 503 {
+				t.Errorf("unreadable record: %d %s", res.Code, res.Body)
+			}
+		})
 	}
 }
