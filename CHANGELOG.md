@@ -4,6 +4,8 @@
 
 - Opening the address of a page in the very moment its notebook finished loading now opens that page too. The app could write the notebook's address over the new one before the browser had reported the change, and the page stayed closed, also after a reload.
 
+- The button that sets up a notebook's keys said "confirm with undefined" for people who sign in with single sign-on, and the browser tab was titled "undefined" while Notes was open. Both now show the product's name, in the Ky and the Krotri build. UI only; no API, schema or configuration change.
+
 - Opening the address of a page while its notebook was still loading (a link, a bookmark, or the Back button right after signing in) now opens that page. The app ignored the change and then replaced the address with the notebook's, so the page stayed closed, also after a reload.
 
 - Multi-tenant: the clean-up of stored files that nothing uses any more, and the removal of a deleted organisation's data, now need a complete read of the organisation directory from KyIdentity within the last hour, checked again before each deletion. A removal that has begun stops when the deletion is taken back or the answer gets too old, and goes on after the next one. During an outage KyNotes keeps serving on the last answer for 24 hours, and until now this clean-up ran as long, so an organisation suspended meanwhile could lose files for good before KyNotes heard of it; the removal didn't look at the answer's age at all. What is due is deleted once KyIdentity answers again, and after the update to this version nothing is until its first answer. Serving and single-tenant servers are unchanged. No schema or configuration change.
