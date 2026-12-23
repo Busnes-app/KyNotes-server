@@ -345,9 +345,10 @@ func TestReminderPushFiresOnceAndDropsGoneSubscriptions(t *testing.T) {
 	ps := newPushService(t)
 	sender.Client = webpush.NewClient(ps.srv.Client().Transport)
 	sender.Allow = func(endpoint string) bool { return strings.HasPrefix(endpoint, ps.srv.URL+"/") }
-	ps.codes["/gone"] = http.StatusGone
+	ps.codes["/gone"], ps.codes["/busy"] = http.StatusGone, http.StatusServiceUnavailable // one busy browser asks for no retry
 	addSubscription(t, p.db, p.id, "wps_live", ps.srv.URL+"/live")
 	addSubscription(t, p.db, p.id, "wps_gone", ps.srv.URL+"/gone")
+	addSubscription(t, p.db, p.id, "wps_busy", ps.srv.URL+"/busy")
 	now := time.Now().UTC().Truncate(time.Minute)
 	addReminder(t, p.db, p.id, strings.Repeat("a", 26), now)
 	addReminder(t, p.db, p.id, strings.Repeat("b", 26), now.Add(-time.Minute))

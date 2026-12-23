@@ -141,13 +141,31 @@ func TestAKyIdentityLogoutEndsItsPush(t *testing.T) {
 	}
 }
 
-// The logout of a stopped organisation keeps the sign-ins, and the push with them.
+// The logout of a stopped organisation keeps the push, also by the sid alone once the session's row is
+// gone: the subscription still names the sign-in. While the organisation is active it ends it.
 func TestAStoppedOrgsLogoutKeepsItsPush(t *testing.T) {
-	p := newPushFixture(t)
-	p.at("suspended", true)
-	ok200(t, "logout", p.logoutNaming("org_a", "ann", "sid-browser", "org_not_active"))
-	if !p.subscribed() {
-		t.Error("the logout of a stopped organisation ended the push")
+	for _, c := range []struct{ name, subject, sid string }{
+		{"this sign-in", "ann", "sid-browser"},
+		{"by sid alone", "", "sid-browser"},
+		{"every sign-in", "ann", ""},
+	} {
+		for _, expired := range []bool{false, true} {
+			for _, status := range []string{"suspended", "active"} {
+				t.Run(fmt.Sprintf("%s, expired %t, %s", c.name, expired, status), func(t *testing.T) {
+					p := newPushFixture(t)
+					if expired {
+						if _, err := p.db.Exec(`DELETE FROM sessions`); err != nil {
+							t.Fatal(err)
+						}
+					}
+					p.at(status, true)
+					ok200(t, "logout", p.logoutNaming("org_a", c.subject, c.sid, "org_not_active"))
+					if p.subscribed() != (status == "suspended") {
+						t.Errorf("subscribed %t after the logout", p.subscribed())
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -300,5 +318,85 @@ func TestPushEndsThirtyDaysAfterTheSignIn(t *testing.T) {
 		if code, out := status(t, p.do(t, http.MethodPut, pushPath, []byte(fmt.Sprintf(`{"endpoint":"https://fcm.googleapis.com/%d"}`, i)), true, false)); code != http.StatusNoContent {
 			t.Errorf("subscription %d beside ended ones: %d %s", i, code, out)
 		}
+	}
+}
+
+// A sign-out, a removal or a pause between two sends of one reminder stops the rest. A pause also keeps
+// the reminder for the return.
+func TestPushAsksAgainBeforeEachSend(t *testing.T) {
+	for _, c := range []struct {
+		name, change string
+		second, kept int
+	}{
+		{"nothing changes", `UPDATE users SET updated_at=updated_at`, 1, 0},
+		{"the second signs out", `DELETE FROM web_push_subscriptions WHERE id='wps_b'`, 0, 0},
+		{"the person is disabled", `UPDATE users SET status='disabled'`, 0, 0},
+		{"the person is paused", `UPDATE users SET status='` + storage.AccountPaused + `'`, 0, 1},
+		{"the org isn't served any more", `UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`, 0, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, _, sender := reminderServer(t)
+			ps := newPushService(t)
+			sender.Client = webpush.NewClient(ps.srv.Client().Transport)
+			sender.Allow = func(endpoint string) bool { return strings.HasPrefix(endpoint, ps.srv.URL+"/") }
+			addSubscription(t, p.db, p.id, "wps_a", ps.srv.URL+"/a")
+			addSubscription(t, p.db, p.id, "wps_b", ps.srv.URL+"/b")
+			now := time.Now()
+			addReminder(t, p.db, p.id, reminderID, now.Add(-time.Second))
+			ps.onPush = func() {
+				if _, err := p.db.Exec(c.change); err != nil {
+					t.Error(err)
+				}
+			}
+			if err := sender.Fire(t.Context(), p.db, now); err != nil {
+				t.Fatal(err)
+			}
+			if ps.count("/a") != 1 || ps.count("/b") != c.second {
+				t.Errorf("pushes: first %d, second %d, want 1 and %d", ps.count("/a"), ps.count("/b"), c.second)
+			}
+			if n := count(t, p.db, `SELECT count(*) FROM reminders`); n != c.kept {
+				t.Errorf("%d reminders left, want %d", n, c.kept)
+			}
+		})
+	}
+}
+
+// A reminder is kept for a retry only if a send was tried and each one tried failed for a moment. Someone
+// disabled after the round began has none tried, so theirs goes.
+func TestSkippedPushesAreNoFailure(t *testing.T) {
+	p, _, sender := reminderServer(t)
+	later := (&pairClient{db: p.db, url: p.url}).addUser(t, "later")
+	first, second := p, later
+	if second.id < first.id { // Fire takes them by ID
+		first, second = second, first
+	}
+	ps := newPushService(t)
+	sender.Client = webpush.NewClient(ps.srv.Client().Transport)
+	sender.Allow = func(endpoint string) bool { return strings.HasPrefix(endpoint, ps.srv.URL+"/") }
+	ps.codes["/busy"] = http.StatusServiceUnavailable
+	addSubscription(t, p.db, first.id, "wps_a", ps.srv.URL+"/busy")
+	addSubscription(t, p.db, first.id, "wps_b", ps.srv.URL+"/skipped")
+	addSubscription(t, p.db, second.id, "wps_c", ps.srv.URL+"/skipped2")
+	now := time.Now()
+	addReminder(t, p.db, first.id, strings.Repeat("a", 26), now.Add(-time.Second))
+	addReminder(t, p.db, second.id, strings.Repeat("b", 26), now.Add(-time.Second))
+	ps.onPush = func() {
+		for _, q := range []string{`DELETE FROM web_push_subscriptions WHERE id='wps_b'`, `UPDATE users SET status='disabled' WHERE id='` + second.id + `'`} {
+			if _, err := p.db.Exec(q); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := sender.Fire(t.Context(), p.db, now); err != nil {
+		t.Fatal(err)
+	}
+	if ps.count("/busy") != 1 || ps.count("/skipped") != 0 || ps.count("/skipped2") != 0 {
+		t.Errorf("pushes: %v, want one to /busy", ps.hits)
+	}
+	if n := count(t, p.db, `SELECT count(*) FROM reminders WHERE user_id=?`, first.id); n != 1 {
+		t.Errorf("%d reminders left where the one send failed for a moment, want 1", n)
+	}
+	if n := count(t, p.db, `SELECT count(*) FROM reminders WHERE user_id=?`, second.id); n != 0 {
+		t.Errorf("%d reminders left where nothing was sent, want 0", n)
 	}
 }

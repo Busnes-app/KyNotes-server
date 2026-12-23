@@ -222,7 +222,7 @@ transport remains open question 3. Do not substitute a SQLite capsule or a priva
    ```
 
 The command refuses an uninitialized, older/newer or single-mode target without migrating it.
-One transaction revokes web sessions, paired devices, share/sealed links and pending invitations;
+One transaction revokes web sessions with their browser push, paired devices, share/sealed links and pending invitations;
 keeps encryption identities; turns scheduled deposits off; makes customer orgs stale at revision
 zero; clears old grants, directory cursors, replica ephemeral state and probe pointers; and
 records a platform audit. It also writes the replay gate described above. Erasure fences, permanent store ID, keys and sealed recovery pairing

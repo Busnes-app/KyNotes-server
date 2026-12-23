@@ -597,7 +597,8 @@
   `secrets/vapid.key`; `Fire` once a minute from `internal/app`, drained before SQLite closes). A
   subscription belongs to its sign-in (migration 0045): the PUT rechecks the session in its transaction and
   binds the row to it, `ends_at` is 30 days after the sign-in, and whatever ends an account's sign-ins calls
-  `storage.EndPushTx` in the same transaction; a new such path must too (`push_sign_in_test.go`). Never send a
+  `storage.EndPushTx` in the same transaction; a new such path must too (`push_sign_in_test.go`), as the org poll
+  does for a deleted org. `pushUser` asks again right before each send. Never send a
   payload or log/audit an endpoint URL. Verify `TestReminder*`, `TestSubscriptionsRefuse*`,
   `TestServiceWorkerReachesEmbeddedFile`, `TestReminderRowsAreEverydayOnly`, `go test ./internal/webpush`,
   `npm test` (reminderPush, taskDates) and `web/e2e/task-dates.e2e.ts` (push subscribe is stubbed there).
@@ -800,7 +801,7 @@
   CSRF and step-up checks gate mutations, and export requires an audit write. The CLI
   owns the same data-directory lock as the server, except `deposit`/`backup-drill`, which
   go through `admin.sock` when the server runs; `restore --in --to` is the only
-  custodian-share/capsule-open entry point; in one transaction it revokes restored sessions,
+  custodian-share/capsule-open entry point; in one transaction it revokes restored sessions and their browser push,
   paired devices (identities stay), share links and sealed share links, and deletes pending
   invitations. Legacy local plaintext commands are `copy-data-dir` (`--out` absent or empty and
   outside the data directory; opens the database unmigrated, so a pre-upgrade copy keeps its schema,
