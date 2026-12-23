@@ -644,11 +644,13 @@ and a mirrored callback fence. Session-aware issuers must supply a sid.
 Verified tokens bypass the IP abuse bucket; malformed/unverifiable traffic alone
 consumes it. Logout audits retain the JWT ID and actual session/device counts.
 KyIdentity may say why in the token's `ky_reason` claim. `org_not_active` (the organisation was
-suspended, scheduled for deletion, or lost this app) revokes nothing: in multi mode the server reads
+suspended, scheduled for deletion, or lost this app) never revokes: in multi mode the server reads
 the org directory before it answers, unless it already knows the org is stopped, and answers 503 when
 it can't, so the logout is sent again. Deliveries that wait together share one read that began after
-they arrived. `sign_in_again` (KyIdentity was restored from a backup) ends sessions and native devices
-as expired (`session_expired`), never as revoked. Without the claim, or with a value this server
+they arrived. The sign-ins are kept only if this server then refuses them already, because the org or
+the person is off here. If both still look active, the person's own update is late or lost, and the
+logout ends the sign-in it names as expired, with its fence. `sign_in_again` (KyIdentity was restored
+from a backup) ends sessions and native devices as expired (`session_expired`), never as revoked. Without the claim, or with a value this server
 doesn't know, the logout revokes, also a session an earlier `org_not_active` kept. In multi mode a stop
 whose `org_id` is missing or not the account's own pauses nobody, in a logout or a directory update:
 it revokes, audited as the mismatch it is.

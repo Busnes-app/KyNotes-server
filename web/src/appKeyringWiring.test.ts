@@ -84,7 +84,7 @@ describe("hosted keyring wiring", () => {
     const check = main.slice(main.indexOf("openSession()\n      .then("), main.indexOf("}, [attempt]);"));
     // Only the session request's own failure counts: an error after it still falls to the sign-in page.
     // With no sign-out asked for, the key and the notes stay: only a 401 or a sign-out the person asked for wipes the key.
-    expect(check).toContain("else if (keyKept()?.kind === \"hosted\") keepKey(null);\n          });\n        }\n        early.current?.close();\n        // A sign-out may still be open, and which session this is can't be told: keep the notes closed.\n        if (pending.length) return void setEnding(\"failed\");\n        // Any other failure (503, offline) keeps the key and shows no sign-in page, so nothing starts a sign-in.\n        setUnreachable(true);\n      })\n      .catch(() => setSessionUser(null))");
+    expect(check).toContain("else if (keyKept()?.kind === \"hosted\") keepKey(null);\n          });\n        }\n        early.current?.close();\n        // A sign-out may still be open, and which session this is can't be told: keep the notes closed.\n        if (pending.length) return void setEnding(\"failed\");\n        // Any other failure (503, offline) keeps the key and shows no sign-in page, so nothing starts a sign-in.\n        setUnreachable(error instanceof APIRequestError && error.code === \"org_not_active\" ? \"paused\" : \"outage\");\n      })\n      .catch(() => setSessionUser(null))");
     // Sign-out, its finish and a 401: never an outage, nor an address.
     expect((main.match(/forgetKeyring\(\)/g) ?? []).length).toBe(3);
     expect(main.indexOf("if (unreachable) return <Unreachable")).toBeGreaterThan(main.indexOf("if (checking) return"));

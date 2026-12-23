@@ -752,8 +752,9 @@
 - Migration `0016_sso_logout.sql` binds users by issuer/subject and SSO sessions
   by issuer/client/subject/sid/issued-at. The canonical back-channel logout POST
   uses `oidcverify@v0.7.0`; replay admission, pending-callback fences, session/device
-  revocation and audit commit together. `ky_reason` `org_not_active` revokes nothing and waits for
-  `orgsync.Poller.Refresh`; `sign_in_again` expires instead of revoking (`org_pause_test.go`).
+  revocation and audit commit together. `ky_reason` `org_not_active` waits for
+  `orgsync.Poller.Refresh`, then keeps the sign-ins if the org or the person is off here, else expires
+  them (`logoutAlreadyRefused`, `TestAStopNotKnownHereExpiresTheSignIn`); `sign_in_again` expires instead of revoking (`org_pause_test.go`).
   Audit names the JWT ID and counts sessions
   and devices actually revoked. Verified tokens bypass IP abuse throttling; only
   malformed/unverifiable requests consume that bucket. Logout with both sid/sub
