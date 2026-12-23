@@ -120,6 +120,7 @@ func TestAKyIdentityLogoutEndsItsPush(t *testing.T) {
 		{"this sign-in, by sid alone", "", "sid-browser", nil, true},
 		{"every sign-in", "ann", "", nil, true},
 		{"sign in again", "ann", "sid-browser", "sign_in_again", true},
+		{"a stop that isn't known here", "ann", "sid-browser", "org_not_active", true},
 		{"another sign-in", "ann", "sid-other", nil, false},
 		{"another person", "bob", "", nil, false},
 	} {
@@ -137,6 +138,16 @@ func TestAKyIdentityLogoutEndsItsPush(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The logout of a stopped organisation keeps the sign-ins, and the push with them.
+func TestAStoppedOrgsLogoutKeepsItsPush(t *testing.T) {
+	p := newPushFixture(t)
+	p.at("suspended", true)
+	ok200(t, "logout", p.logoutNaming("org_a", "ann", "sid-browser", "org_not_active"))
+	if !p.subscribed() {
+		t.Error("the logout of a stopped organisation ended the push")
 	}
 }
 

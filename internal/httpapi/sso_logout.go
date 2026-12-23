@@ -152,6 +152,9 @@ func logoutAlreadyRefused(ctx context.Context, db *sql.DB, c oidcverify.LogoutCl
 	return err == nil && accounts > 0 && served == 0, err
 }
 
+// orgAskWait bounds how long a logout waits for its org's status; a test may set it.
+var orgAskWait = 5 * time.Second
+
 // refreshStoppedOrg makes sure a stop KyIdentity just announced is mirrored before the logout is
 // answered: from then on the org's sessions and devices answer 403 org_not_active, and are kept. A
 // single-tenant server mirrors no org: there the person's own directory update pauses them.
@@ -175,7 +178,7 @@ func refreshStoppedOrg(ctx context.Context, db *sql.DB, poller *orgsync.Poller, 
 		return errOrgUnknown
 	}
 	retake := yieldAdmission(ctx) // a large org's logouts wait here together: no slot while they do
-	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	wait, cancel := context.WithTimeout(ctx, orgAskWait)
 	defer cancel()
 	if err = poller.Refresh(wait); err == nil && !retake() {
 		err = errAdmissionBusy

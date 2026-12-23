@@ -217,13 +217,18 @@ func TestRefreshSharesOneLaterRead(t *testing.T) {
 		<-release
 		return nil, since, nil
 	})
+	asked := make(chan struct{}, 99)
+	p.now = func() time.Time { defer func() { asked <- struct{}{} }(); return time.Now() }
 	done := make(chan error, 9)
 	go func() { done <- p.Poll(context.Background()) }()
 	<-started
+	<-asked // the running poll noted its start
 	for range 8 {
 		go func() { done <- p.Refresh(context.Background()) }()
 	}
-	time.Sleep(50 * time.Millisecond) // all eight have asked
+	for range 8 {
+		<-asked // each call notes when it asked, and waits behind the poll
+	}
 	close(release)
 	for range 9 {
 		if err := <-done; err != nil {
