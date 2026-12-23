@@ -38,6 +38,9 @@ KyIdentity can add a `ky_reason` claim to the logout token:
 | `org_not_active` | revokes nothing. While the organisation isn't active, its people get 403 `org_not_active`; afterwards the same sign-ins work again. 503 with `Retry-After` if the organisation's status can't be read: send the logout again |
 | `sign_in_again` | ends the sign-in as expired; an app keeps its data and asks for a new sign-in |
 
+`org_not_active` counts only when the token's `org_id` is the account's own organisation. With another
+`org_id`, or none, the logout revokes, as any logout does.
+
 A single-tenant server keeps no organisation status. There `org_not_active` revokes nothing, and the
 directory update below decides who is refused.
 
@@ -271,7 +274,8 @@ Unknown inactive subjects retain a tombstone without creating a user.
 An update with `"active": false` may carry `"ky_reason": "org_not_active"` in its signed body, when
 KyNotes is turned off for the organisation or for everyone. The account is then paused: every request
 answers 403 `org_not_active`, sign-in too, but nothing is revoked, and the next `"active": true`
-brings the same sign-ins back. `access_ended`, any other value or none revokes, also after a pause;
+brings the same sign-ins back. In a multi-tenant install that holds only when the body's `org_id` is the
+account's own; otherwise the update revokes. `access_ended`, any other value or none revokes, also after a pause;
 `user.deleted` and `user.erased` always do. During a pause an administrator can't change the
 account's role or status or reset its password (409 `account_paused`), and the person's own recovery
 code waits, unspent.

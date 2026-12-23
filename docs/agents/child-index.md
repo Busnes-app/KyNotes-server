@@ -188,6 +188,8 @@
   Nothing but the signed update changes a paused account's access, password or keys (`admin_routes.go`,
   `auth/recover`; `TestAPasswordResetWaitsOutAPause`). An org deleted, or already purged, during an attachment
   request ends the credential there too (`errAccountEnded`); a missing row is never `org_not_active`.
+  A stop pauses only accounts of the org it names (`logoutOrgOwn`, `TestAStopForAnotherOrgPausesNobody`), and one
+  during an upload leaves the upload live (`writeOrgRefusal`).
   Verify `TestStoppedOrgIsRefusedOnEveryCredential`, `TestStoppedOrgsRemindersWait`,
   `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsOnlyADeletedOrgsSessions`, `TestSuspendAndResumeThroughThePoll`,
   `TestAPausedPersonsRemindersWait`.

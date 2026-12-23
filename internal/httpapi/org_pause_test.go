@@ -107,8 +107,19 @@ var logoutSerial atomic.Int64
 
 func (p *pauseFixture) logoutFor(reason any) *httptest.ResponseRecorder {
 	p.t.Helper()
-	claims := p.logoutClaims(fmt.Sprintf("jti-pause-%d", logoutSerial.Add(1)), "ann", "")
-	claims["org_id"] = "org_a"
+	return p.logoutNaming("org_a", "ann", "", reason)
+}
+
+// logoutNaming sends a logout token for an org, a subject and a sid; "" leaves the claim out.
+func (p *pauseFixture) logoutNaming(org, subject, sid string, reason any) *httptest.ResponseRecorder {
+	p.t.Helper()
+	claims := p.logoutClaims(fmt.Sprintf("jti-pause-%d", logoutSerial.Add(1)), subject, sid)
+	if org != "" {
+		claims["org_id"] = org
+	}
+	if subject == "" {
+		delete(claims, "sub")
+	}
 	if reason != nil {
 		claims["ky_reason"] = reason
 	}
@@ -118,8 +129,15 @@ func (p *pauseFixture) logoutFor(reason any) *httptest.ResponseRecorder {
 // update sends the person's directory update; reason nil leaves ky_reason out.
 func (p *pauseFixture) update(kind string, version int64, active bool, reason any) *httptest.ResponseRecorder {
 	p.t.Helper()
+	return p.updateNaming("org_a", kind, version, active, reason)
+}
+
+func (p *pauseFixture) updateNaming(org, kind string, version int64, active bool, reason any) *httptest.ResponseRecorder {
+	p.t.Helper()
 	body := directoryPayload("ann", "ann", version, active)
-	body["org_id"] = "org_a"
+	if org != "" {
+		body["org_id"] = org
+	}
 	if reason != nil {
 		body["ky_reason"] = reason
 	}
@@ -233,6 +251,59 @@ func TestADirectoryUpdatePausesOrEndsAPerson(t *testing.T) {
 			p.revoked("the old sign-ins of a person who is back")
 		})
 	}
+}
+
+// A stop pauses only the accounts of the organisation it names. One that names another, or none,
+// takes the way every mismatch takes: a logout and a removal end the sign-ins, and nothing in it
+// gives access back, also not to a person who is paused.
+func TestAStopForAnotherOrgPausesNobody(t *testing.T) {
+	audits := func(p *pauseFixture) int {
+		return count(t, p.db, `SELECT count(*) FROM audit_events WHERE event IN ('auth.sso_org_mismatch','sso.webhook_org_mismatch')`)
+	}
+	for _, org := range []string{"org_b", ""} {
+		for _, paused := range []bool{false, true} {
+			for name, send := range map[string]func(p *pauseFixture) *httptest.ResponseRecorder{
+				"logout": func(p *pauseFixture) *httptest.ResponseRecorder {
+					return p.logoutNaming(org, "ann", "", "org_not_active")
+				},
+				"directory": func(p *pauseFixture) *httptest.ResponseRecorder {
+					return p.updateNaming(org, "user.updated", 9, false, "org_not_active")
+				},
+			} {
+				t.Run(fmt.Sprintf("%s, org %q, paused %t", name, org, paused), func(t *testing.T) {
+					p := newPauseFixture(t)
+					if paused {
+						ok200(t, "pause", p.update("user.updated", 2, false, "org_not_active"))
+						ok200(t, "another org's activation", p.updateNaming(org, "user.updated", 3, true, nil))
+						p.paused("after another org's activation")
+					}
+					before := audits(p)
+					ok200(t, name, send(p))
+					p.revoked("a stop for another org")
+					if n := audits(p); n != before+1 {
+						t.Errorf("%d mismatches audited, want 1", n-before)
+					}
+					if _, err := p.db.Exec(`UPDATE orgs SET status='active',enabled=1 WHERE id='org_a'`); err != nil {
+						t.Fatal(err)
+					}
+					ok200(t, "own activation", p.update("user.updated", 10, true, nil))
+					p.revoked("the old sign-ins after the return")
+				})
+			}
+		}
+	}
+	// Without a subject the token names the accounts of its sid.
+	p := newPauseFixture(t)
+	ok200(t, "own sid", p.logoutNaming("org_a", "", "sid-browser", "org_not_active"))
+	p.works("a late stop of the own org, by sid")
+	ok200(t, "another org's sid", p.logoutNaming("org_b", "", "sid-browser", "org_not_active"))
+	p.want("another org's stop, by sid", 401, "unauthenticated", 204, "")
+	var sid string
+	if err := p.db.QueryRow(`SELECT sso_sid FROM devices WHERE id=?`, p.phone.ID).Scan(&sid); err != nil || sid == "" {
+		t.Fatalf("the phone's sid %q (%v)", sid, err)
+	}
+	ok200(t, "another org's sid on the phone", p.logoutNaming("org_b", "", sid, "org_not_active"))
+	p.revoked("another org's stop, by the phone's sid")
 }
 
 // An account an administrator disabled here is not lifted into a pause by the directory.

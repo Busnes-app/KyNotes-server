@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/oidcverify"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/orgsync"
@@ -60,8 +61,15 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 			return
 		}
 		org, reason := logoutContext(values[0])
-		if reason == reasonOrgNotActive {
-			if err = refreshStoppedOrg(r.Context(), db, poller, settings.IssuerURL, c.Subject); err != nil {
+		stop := reason == reasonOrgNotActive
+		if stop { // another org's stop, or one that names none, is not the account's: it revokes like any logout
+			stop, err = logoutOrgOwn(r.Context(), db, c, org)
+		}
+		if stop || err != nil {
+			if err == nil {
+				err = refreshStoppedOrg(r.Context(), db, poller, settings.IssuerURL, c.Subject)
+			}
+			if err != nil {
 				w.Header().Set("Retry-After", "30")
 				WriteError(w, r, 503, "unavailable", "the organisation's status could not be read; send this again")
 				return
@@ -99,6 +107,23 @@ func logoutContext(token string) (org, reason string) {
 		}
 	}
 	return claims.OrgID, claims.Reason
+}
+
+// logoutOrgOwn reports whether org is the org of every account the token names, by subject or, without
+// one, by the sid of its sign-ins. Every account has an org, so a token that names none never matches
+// one. Single mode has no orgs: it always is.
+func logoutOrgOwn(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, org string) (bool, error) {
+	tenancy, err := storage.TenancyOf(db)
+	if err != nil || !tenancy.Multi() {
+		return err == nil, err
+	}
+	named, value := `sso_subject=?2`, c.Subject
+	if c.Subject == "" {
+		named, value = `id IN (SELECT user_id FROM sessions WHERE sso_issuer=?1 AND sso_sid=?2 UNION SELECT user_id FROM devices WHERE sso_issuer=?1 AND sso_sid=?2)`, c.SessionID
+	}
+	var others int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE sso_issuer=?1 AND org_id<>?3 AND `+named, c.Issuer, value, org).Scan(&others)
+	return err == nil && others == 0, err
 }
 
 // refreshStoppedOrg makes sure a stop KyIdentity just announced is mirrored before the logout is

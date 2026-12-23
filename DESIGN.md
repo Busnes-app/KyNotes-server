@@ -642,7 +642,9 @@ the org directory before it answers, unless it already knows the org is stopped,
 it can't, so the logout is sent again. Deliveries that wait together share one read that began after
 they arrived. `sign_in_again` (KyIdentity was restored from a backup) ends sessions and native devices
 as expired (`session_expired`), never as revoked. Without the claim, or with a value this server
-doesn't know, the logout revokes, also a session an earlier `org_not_active` kept.
+doesn't know, the logout revokes, also a session an earlier `org_not_active` kept. In multi mode a stop
+whose `org_id` is missing or not the account's own pauses nobody, in a logout or a directory update:
+it revokes, audited as the mismatch it is.
 Key failures retry a changed discovery JWKS URI, with discovery attempts bounded
 to once per minute per configured issuer/client. Already-cancelled calls do not
 start shared work. Admitted login/logout metadata verification detaches caller

@@ -108,6 +108,16 @@ func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
 	WriteError(w, r, 500, "internal", "internal server error")
 }
 
+// writeOrgRefusal answers a step refused for the org's state and reports whether it did. Nothing was
+// stored, and the caller leaves the upload as it is, so it goes on once the org is served again.
+func writeOrgRefusal(w http.ResponseWriter, r *http.Request, err error) bool {
+	if !errors.Is(err, auth.ErrOrgUnknown) && !errors.Is(err, auth.ErrOrgStopped) && !errors.Is(err, errAccountEnded) {
+		return false
+	}
+	writeBlobError(w, r, err)
+	return true
+}
+
 func requestBlobs(r *http.Request, backend blobstore.Backend) (blobstore.Backend, func()) {
 	resolver, ok := backend.(*replicaBlobs)
 	if !ok {

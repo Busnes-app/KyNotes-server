@@ -237,7 +237,7 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		if mismatch {
 			err = storage.RecordAuditOutcomeTx(tx, "", "sso.webhook_org_mismatch", "", u.ID, "success", "removal_applied,event="+event.ID, RequestID(r))
 		}
-		paused := u.pauses(event.Type)
+		paused := u.pauses(event.Type) && !mismatch // another org's stop is not this account's: a plain removal
 		var cutoff int64
 		if !*u.Active && !paused {
 			cutoff = time.Now().Unix()
