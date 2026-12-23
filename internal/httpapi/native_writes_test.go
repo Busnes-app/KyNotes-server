@@ -274,6 +274,74 @@ func TestAPhoneAndTheBrowserShareTheNotebooks(t *testing.T) {
 	}
 }
 
+// A person who has worked only in the browser signs in on a phone: it finds the notebook without
+// anybody selecting it, gets the key sealed to the person's identity, reads and writes, and the browser
+// reads that. Once the phone is removed in the browser, it is told so and reaches nothing.
+func TestAPhoneSignedInLaterWorksUntilItIsRemoved(t *testing.T) {
+	f := nativeApp(t, nil)
+	web := f.phone(t, "alice") // only its browser and the identity are used
+	browser := func(method, path, body string, headers map[string]string) (made struct{ ID string }) {
+		t.Helper()
+		res := web.inBrowser(method, path, body, headers)
+		if res.Code == 403 && authErrorCode(t, res) == "sso_step_up_required" {
+			var asked struct{ Error struct{ Challenge string } }
+			_ = json.Unmarshal(res.Body.Bytes(), &asked)
+			// What the person's confirmation in KyIdentity records.
+			if _, err := f.db.Exec(`UPDATE sso_stepup SET verified=1,proof_sid='sid-alice',proof_iat=? WHERE id=?`, time.Now().Unix(), asked.Error.Challenge); err != nil {
+				t.Fatal(err)
+			}
+			res = web.inBrowser(method, path, body, map[string]string{"X-Kynotes-Step-Up": asked.Error.Challenge})
+		}
+		if res.Code != 200 {
+			t.Fatalf("browser %s %s: %d %s", method, path, res.Code, res.Body)
+		}
+		_ = json.Unmarshal(res.Body.Bytes(), &made)
+		return made
+	}
+	book := browser("POST", "/api/v1/containers", `{"kind":"workbook"}`, nil).ID
+	browser("POST", "/api/v1/containers/"+book+"/key-rotations", string(rotationBody(1, envJSON(web.identity, 2, 1))), nil)
+	page := browser("POST", "/api/v1/containers/"+book+"/objects", `{"kind":"note"}`, nil).ID
+	browser("PUT", "/api/v1/objects/"+page, "from the web", saveHeaders(2, 0))
+
+	p := &phone{logoutFixture: f, nativeCreds: f.nativeLogin(t, "alice", delivered(true)), browser: web.browser}
+	p.want(t, 200, "POST", deviceBindingPath, "", nil)
+	var identity struct{ DeviceID string }
+	p.json(t, &identity, "GET", "/api/v1/me/identity", "", nil)
+	if identity.DeviceID != web.identity || p.ID == web.ID {
+		t.Fatalf("identity %q on phone %s, want %q on a second phone", identity.DeviceID, p.ID, web.identity)
+	}
+	for path, want := range map[string]string{
+		"/api/v1/containers": book, "/api/v1/containers/" + book + "/changes": page,
+		"/api/v1/containers/" + book + "/envelopes": identity.DeviceID, "/api/v1/objects/" + page: "from the web",
+	} {
+		if res := p.want(t, 200, "GET", path, "", nil); !strings.Contains(res.Body.String(), want) {
+			t.Errorf("GET %s: %s, want %s", path, res.Body, want)
+		}
+	}
+	p.want(t, 200, "PUT", "/api/v1/objects/"+page, "from the phone", saveHeaders(2, 1))
+	var made struct{ ID string }
+	p.json(t, &made, "POST", "/api/v1/containers/"+book+"/objects", `{"kind":"note"}`, nil)
+	p.want(t, 200, "PUT", "/api/v1/objects/"+made.ID, "new on the phone", saveHeaders(2, 0))
+	inBrowser := func(id, want string) {
+		t.Helper()
+		if res := web.inBrowser("GET", "/api/v1/objects/"+id, "", nil); res.Code != 200 || res.Body.String() != want {
+			t.Errorf("the browser reads %d %s, want %s", res.Code, res.Body, want)
+		}
+	}
+	inBrowser(page, "from the phone")
+	inBrowser(made.ID, "new on the phone")
+
+	if res := web.inBrowser("DELETE", "/api/v1/devices/"+p.ID, "", nil); res.Code != 204 {
+		t.Fatalf("removing the phone: %d %s", res.Code, res.Body)
+	}
+	for _, c := range [][2]string{{"GET", "/api/v1/containers"}, {"GET", "/api/v1/containers/" + book + "/envelopes"}, {"GET", "/api/v1/objects/" + page}, {"PUT", "/api/v1/objects/" + page}, {"POST", "/api/v1/containers"}} {
+		if res := p.want(t, 401, c[0], c[1], `{"kind":"workbook"}`, saveHeaders(2, 2)); authErrorCode(t, res) != "device_revoked" {
+			t.Errorf("a removed phone's %s %s: %s", c[0], c[1], res.Body)
+		}
+	}
+	inBrowser(page, "from the phone") // and the person keeps everything
+}
+
 // Every served route but the allowed ones refuses a phone, and none of the allowed ones but the
 // reads of selected notebooks takes a device paired by QR code.
 func TestAPhoneReachesOnlyItsOwnRoutes(t *testing.T) {
