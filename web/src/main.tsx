@@ -1367,7 +1367,7 @@ function Workspace({
   // confirmed pins only; the D7 key-transparency proof plugs in here as a second KeyVerifier.
   const verify = auth.user.tenancy === "multi" ? confirmedPins(() => getVerified(auth.username, auth.user.id)) : undefined;
   // Every server container read passes the observer (observe.ts), which loads the tab-wide floors.
-  const floorSink: FloorSink = { load: pinStore.loadKeyState };
+  const floorSink: FloorSink = { load: pinStore.loadKeyState, save: pinStore.saveKeyState };
   const fingerprintOf = (publicKey: string) => fingerprint(publicKey).catch(() => "unreadable key");
   // Pins are per user, so a decline covers every notebook; a different new key asks again.
   const declineID = (change: PinChange) => `${change.member.userId}:${change.member.identity?.publicKey ?? ""}`;

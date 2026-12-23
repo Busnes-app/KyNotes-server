@@ -28,11 +28,11 @@ const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastCh
 const containerIDPattern = /^cnt_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 if (channel) channel.onmessage = (event: MessageEvent) => {
-  const { containerID, shared, generation } = (event.data ?? {}) as Record<string, unknown>;
+  const { containerID, shared, generation, retired = 0 } = (event.data ?? {}) as Record<string, unknown>;
   if (typeof containerID !== "string" || !containerIDPattern.test(containerID)) return;
-  if (!count(shared) || !count(generation)) return;
-  if (floors[containerID]) merge(containerID, { shared, generation });
-  else pending[containerID] = mergeFloor(pending[containerID], { shared, generation });
+  if (!count(shared) || !count(generation) || !count(retired)) return;
+  if (floors[containerID]) merge(containerID, { shared, generation, retired });
+  else pending[containerID] = mergeFloor(pending[containerID], { shared, generation, retired });
 };
 
 /** undefined: not loaded in this tab, so no key. */
@@ -40,8 +40,8 @@ export const floorOf = (containerID: string): KeyFloor | undefined => floors[con
 /** Raises this tab's floor, then tells the others. */
 export function raiseFloorIn(containerID: string, floor: KeyFloor): void {
   merge(containerID, floor);
-  const { shared = 0, generation = 0 } = floors[containerID];
-  channel?.postMessage({ containerID, shared, generation });
+  const { shared = 0, generation = 0, retired = 0 } = floors[containerID];
+  channel?.postMessage({ containerID, shared, generation, retired });
 }
 export function clearFloors(): void {
   floors = {};

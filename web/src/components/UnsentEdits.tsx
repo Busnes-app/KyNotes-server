@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { decryptObject, type KeyRef } from "../crypto";
 import { downloadFile } from "../download";
-import { openFirst } from "../keyring";
+import { openFirst, type KeyState } from "../keyring";
 import { listContainers } from "../observe";
-import { deleteNote, getKeyState, pendingSaves, replaceQueuedSave, type PendingSave } from "../storage";
+import { deleteNote, getKeyState, pendingSaves, replaceQueuedSave, storeKeyState, type PendingSave } from "../storage";
 import { exportUnsent, previousKeyEdits, unsentEdits } from "../stuckEdits";
 
 /**
@@ -21,7 +21,7 @@ export function UnsentEdits({ username, userID, keysFor, waitingHeld }: { userna
   const open = (item: PendingSave) => openFirst(keysFor(item), (key) => decryptObject(key, item.containerID, item.id, item.payload, true));
   async function find(): Promise<{ lost: PendingSave[]; previous: PendingSave[] }> {
     // Through the observer, like every container read: this device's floor is loaded first.
-    const sink = { load: (id: string) => getKeyState(username, userID, id) };
+    const sink = { load: (id: string) => getKeyState(username, userID, id), save: (id: string, state: KeyState) => storeKeyState(username, userID, id, state) };
     const live = await listContainers(sink).then((list) => new Set(list.map((entry) => entry.id)), () => undefined);
     const queued = (await pendingSaves().catch(() => [])).filter((item) => item.owner === userID);
     const lost = unsentEdits(queued, live, userID);

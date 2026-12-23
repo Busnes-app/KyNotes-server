@@ -1,21 +1,28 @@
 import { containers, createContainer } from "./api";
 import { raiseFloorIn } from "./floors";
-import { provenFloor, type KeyState } from "./keyring";
+import { provenFloor, retiredBy, type KeyState } from "./keyring";
 
 /** This device's key memory; its floor goes to the tab-wide store (floors.ts). */
-export type FloorSink = { load: (containerID: string) => Promise<KeyState> };
+export type FloorSink = {
+  load: (containerID: string) => Promise<KeyState>;
+  save: (containerID: string, state: KeyState) => Promise<boolean>;
+};
 
 /**
  * Every container row the server sends passes here before anyone uses it: this device's stored
- * floor is in memory first. The generations the row reports are only a claim and raise nothing.
- * Storage that can't be read leaves the floor as this tab holds it; unknown stays unknown.
+ * floor is in memory first. The generations the row reports are only a claim and raise nothing; but a
+ * higher one retires this device's own (retiredBy), here and in storage. Storage that can't be read
+ * leaves the floor as this tab holds it; unknown stays unknown.
  */
-export async function observeContainer<C extends { id: string }>(sink: FloorSink, container: C): Promise<C> {
+export async function observeContainer<C extends { id: string; keyGeneration: number }>(sink: FloorSink, container: C): Promise<C> {
   const stored = await sink.load(container.id).catch(() => undefined);
-  if (stored) raiseFloorIn(container.id, provenFloor(stored));
+  if (!stored) return container;
+  const retired = retiredBy(container.keyGeneration, stored);
+  raiseFloorIn(container.id, provenFloor({ ...stored, retired: Math.max(stored.retired ?? 0, retired ?? 0) }));
+  if (retired && retired > (stored.retired ?? 0)) await sink.save(container.id, { mark: 0, digests: {}, retired }).catch(() => false);
   return container;
 }
-export const observeContainers = <C extends { id: string }>(sink: FloorSink, list: C[]) => Promise.all(list.map((entry) => observeContainer(sink, entry)));
+export const observeContainers = <C extends { id: string; keyGeneration: number }>(sink: FloorSink, list: C[]) => Promise.all(list.map((entry) => observeContainer(sink, entry)));
 
 // The only callers of the raw container fetchers; every other module imports these instead (observe.test.ts).
 export const listContainers = async (sink: FloorSink) => observeContainers(sink, await containers());

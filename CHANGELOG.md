@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A browser now remembers a notebook's key generation only from a key it has accepted, not from what the server reports. One wrong number can no longer keep a notebook read-only: the next correct answer opens it again. An envelope of an older encryption kind is accepted only for generations before the newest accepted key.
+- A browser now remembers a notebook's key generation only from a key it has accepted, not from what the server reports. One wrong number can no longer close a notebook for good. Once the server has named a newer generation, a browser writes nothing more with its older key; the next key, which an owner's or administrator's browser makes by itself, opens the notebook for writing again. An envelope of an older encryption kind is accepted only for generations before the newest accepted key.
 
 - With Notes open in two tabs, a file one tab finished uploading, or started again, no longer stays listed as uploading or waiting in the other until a reload. When the server ends an upload because a chunk doesn't fit it, it removes the received part only after it has recorded that; while the database can't answer, it answers 503 and the upload can go on. No API route, configuration or schema change.
 

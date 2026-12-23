@@ -65,11 +65,23 @@ describe("floors across tabs", () => {
     expect(b.floorOf(other)).toEqual({ shared: 4, generation: 4 });
   });
 
-  it("the floor store reads and forwards only shared and generation", () => {
+  it("a retired generation reaches the other tabs, loaded or not", async () => {
+    vi.stubGlobal("BroadcastChannel", FakeChannel);
+    const [a, b, c] = [await tab(), await tab(), await tab()];
+    b.raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    a.raiseFloorIn(cnt, { shared: 1, generation: 2, retired: 2 });
+    c.raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    for (const one of [a, b, c]) expect(one.floorOf(cnt)).toEqual({ shared: 1, generation: 2, retired: 2 });
+    FakeChannel.open[0].postMessage({ containerID: cnt, shared: 1, generation: 2, retired: "9" });
+    b.raiseFloorIn(cnt, { shared: 1, generation: 2, retired: 1 });
+    expect(b.floorOf(cnt)?.retired).toBe(2);
+  });
+
+  it("the floor store reads and forwards only the generations", () => {
     const source = import.meta.glob<string>("./floors.ts", { query: "?raw", import: "default", eager: true })["./floors.ts"];
     const code = source.replace(/\/\*[^]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-    // Every floor field it destructures, builds or posts: the two generations and the container ID.
+    // Every floor field it destructures, builds or posts: the generations and the container ID.
     expect(code).not.toMatch(/\bclosed\b|\breopened\b|\.\.\.(?:floor|next|event\.data|data)\b/);
-    expect(code).toContain("const { containerID, shared, generation } = (event.data ?? {}) as Record<string, unknown>;");
+    expect(code).toContain("const { containerID, shared, generation, retired = 0 } = (event.data ?? {}) as Record<string, unknown>;");
   });
 });

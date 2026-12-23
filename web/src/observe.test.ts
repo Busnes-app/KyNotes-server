@@ -9,7 +9,7 @@ vi.stubGlobal("localStorage", { getItem: () => null, removeItem: () => undefined
 const cnt = `cnt_${"a".repeat(26)}`, me = `usr_${"b".repeat(26)}`;
 
 /** main.tsx's wiring: the vault's key memory; floors go to the tab-wide store. */
-const sink = (load: (id: string) => Promise<KeyState> = (id) => getKeyState("me", me, id)): FloorSink => ({ load });
+const sink = (load: (id: string) => Promise<KeyState> = (id) => getKeyState("me", me, id)): FloorSink => ({ load, save: (id, state) => storeKeyState("me", me, id, state) });
 
 describe("observeContainer", () => {
   beforeEach(async () => { clearFloors(); await clearAllDeviceKeys(); await openVault("me"); });
@@ -24,14 +24,27 @@ describe("observeContainer", () => {
     expect(writeKey({ id: cnt, keyGeneration: 5, sharedGeneration: 2 }, ring, floorOf(cnt)!)?.generation).toBe(5);
   });
 
-  it("a report raises nothing: one that is far too high closes the notebook only until the next one", async () => {
+  it("a higher report raises nothing but retires this device's own generation, also after a reload", async () => {
     await storeKeyState("me", me, cnt, { mark: 2, digests: {} });
     const ring = new Map([[2, newContainerKey()]]);
     const wrong = await observeContainer(sink(), { id: cnt, keyGeneration: 4_000_000_000, sharedGeneration: 4_000_000_000 });
     expect(writeKey(wrong, ring, floorOf(cnt)!)).toBeUndefined();
-    expect(await getKeyState("me", me, cnt)).toEqual({ mark: 2, digests: {} });
+    expect(await getKeyState("me", me, cnt)).toEqual({ mark: 2, digests: {}, retired: 2 });
+    clearFloors();
     const right = await observeContainer(sink(), { id: cnt, keyGeneration: 2, sharedGeneration: 2 });
-    expect(writeKey(right, ring, floorOf(cnt)!)?.generation).toBe(2);
+    expect(floorOf(cnt)).toEqual({ shared: 1, generation: 2, retired: 2 });
+    expect(writeKey(right, ring, floorOf(cnt)!)).toBeUndefined();
+    // The next key, once a steward made it, opens writing: the wrong number was never kept.
+    await storeKeyState("me", me, cnt, { mark: 3, digests: {} });
+    const next = await observeContainer(sink(), { id: cnt, keyGeneration: 3, sharedGeneration: 2 });
+    expect(writeKey(next, new Map([[3, newContainerKey()]]), floorOf(cnt)!)?.generation).toBe(3);
+  });
+
+  it("keeps the retired generation in this tab where it cannot be stored", async () => {
+    await storeKeyState("me", me, cnt, { mark: 2, digests: {} });
+    await observeContainer({ ...sink(), save: async () => { throw new Error("no storage"); } }, { id: cnt, keyGeneration: 3, sharedGeneration: 2 });
+    await observeContainer(sink(), { id: cnt, keyGeneration: 2, sharedGeneration: 2 });
+    expect(floorOf(cnt)?.retired).toBe(2);
   });
 
   it("leaves the floor as it is when storage cannot be read, and an unknown one unknown", async () => {

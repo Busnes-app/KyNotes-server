@@ -6,6 +6,7 @@ import { base64, sha256, type KeyRef } from "./crypto";
 import type { PublicIdentity } from "./identity";
 import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, provenFloor, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
+import { observeContainer } from "./observe";
 import { confirmFingerprintChange, displayName, isPinConfirmation, type PinChange, type PinConfirmation, type Pins } from "./pins";
 
 import { clearAllDeviceKeys, getKeyState, getPins, storeConfirmedPin, openVault, storeKeyState, storePins, type PinsStored } from "./storage";
@@ -66,7 +67,7 @@ const memoryStore = (initial: Pins = {}, known: KeyState = { mark: 0, digests: {
     confirm: vi.fn(async (confirmation: PinConfirmation, expected: string | undefined) => { if (!isPinConfirmation(confirmation) || pins[confirmation.userId] !== expected) return false; pins = { ...pins, [confirmation.userId]: confirmation.key }; verified = { ...verified, [confirmation.userId]: confirmation.key }; return true; }),
     verified: async () => verified,
     loadKeyState: async () => state,
-    saveKeyState: vi.fn(async (_cid: string, next: KeyState) => { state = next; return true; }),
+    saveKeyState: vi.fn(async (_cid: string, next: KeyState) => { state = { ...state, ...next, mark: Math.max(state.mark, next.mark), digests: { ...next.digests, ...state.digests } }; return true; }),
     get: () => pins,
     known: () => state,
   } satisfies PinStore & Record<string, unknown>;
@@ -387,18 +388,30 @@ describe("sharing-state rollback", () => {
     expect(writeKey(after.container, after.ring, provenFloor(await getKeyState("me", editor.member.userId, cnt)))).toBeUndefined();
   });
 
-  it("keeps the notebook open after a report that was far too high", async () => {
+  it.each([["the real next one", 3], ["one far too high", 4_000_000_000]])("after a higher generation, %s, writes nothing under the old key until a steward makes the next one", async (_name, reported) => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
     const { state, api } = server([owner, editor]);
-    await syncContainerKeys(api, cnt, as(owner), memoryStore(), never);
-    await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
-    Object.assign(state, { generation: 4_000_000_000, shared: 4_000_000_000 });
-    const wrong = await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
-    expect(writeKey(wrong.container, wrong.ring, provenFloor(wrong.known))).toBeUndefined();
-    Object.assign(state, { generation: 2, shared: 2 });
-    const right = await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
-    expect(right.plan).toEqual({ kind: "idle" });
-    expect(writeKey(right.container, right.ring, provenFloor(right.known))?.generation).toBe(2);
+    const stores = { owner: memoryStore(), editor: vault(editor) };
+    /** As main.tsx: every container row passes the observer first. */
+    const listed = async (who: "owner" | "editor") => observeContainer({ load: stores[who].loadKeyState, save: stores[who].saveKeyState }, await api.container(cnt));
+    const sync = (who: "owner" | "editor") => syncContainerKeys({ ...api, container: () => listed(who) }, cnt, as(who === "owner" ? owner : editor), stores[who], never);
+    await sync("owner");
+    const seen = await sync("editor");
+    expect(writeKey(seen.container, seen.ring, provenFloor(seen.known))?.generation).toBe(2);
+    // The server names a higher generation and then the old one again, whose key a removed member may hold.
+    state.generation = reported;
+    await sync("editor");
+    await listed("owner");
+    state.generation = 2;
+    const after = await sync("editor");
+    expect(after.plan).toEqual({ kind: "idle" });
+    expect(after.ring.get(2)).toBeDefined(); // still reads
+    expect(writeKey(after.container, after.ring, provenFloor(after.known))).toBeUndefined();
+    // The owner's browser doesn't wrap the old key either: it makes the next one, for everybody.
+    const minted = await sync("owner");
+    expect(minted).toMatchObject({ minted: true, container: { keyGeneration: 3 } });
+    const open = await sync("editor");
+    expect(writeKey(open.container, open.ring, provenFloor(open.known))).toEqual({ key: minted.ring.get(3), generation: 3 });
   });
 });
 

@@ -146,7 +146,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // planSweep itself is idle for a caller who is not a steward with an identity.
     const plan = (opened: OpenedKeyring, rows: Envelope[] = envelopes): SweepPlan => {
       if (!me) return { kind: "idle" };
-      const next = planSweep({ container, me: caller.userId, members, envelopes: rows, ring: opened.ring, recoverable: caller.recoverable });
+      const next = planSweep({ container, me: caller.userId, members, envelopes: rows, ring: opened.ring, recoverable: caller.recoverable, retired: known.retired });
       const grants = next.kind === "wrap" ? next.grants.filter((grant) => !opened.conflicts.includes(grant.generation)) : [];
       const work: SweepPlan = next.kind !== "wrap" ? next : grants.length ? { kind: "wrap", grants } : { kind: "idle" };
       // A caller that may not wrap only reports the work; a refused first key writes nothing, so it is still explained.
@@ -281,7 +281,7 @@ export type InviteAPI = Pick<KeyAPI, "userIdentity" | "stepUp"> & {
  * sealed: the invitation carries the team's current key. Otherwise it went out without keys, and
  * a steward's sweep shares them after the invitee joins:
  * - cannot-wrap: this browser has no identity, or the session is single sign-on.
- * - rollback: the server reports an older sharing state than this device holds a key for (keysAllowed).
+ * - rollback: the server reports an older sharing state than this device holds a key for, or a generation it holds retired (keysAllowed).
  * - no-keys: this browser holds no current shared key for the team that this device accepted
  *   (stored digest), or this tab has not loaded the team's floor yet.
  * - no-identity: the invitee's key is not visible (no identity, or no shared notebook with you).

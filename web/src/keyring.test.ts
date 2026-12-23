@@ -381,6 +381,19 @@ describe("sharing-state rollback", () => {
     expect(provenFloor({ mark: 0 })).toEqual({});
   });
 
+  it("writes and hands out nothing at a retired generation, and a steward's sweep makes the next key", async () => {
+    const retired = provenFloor({ mark: 3, retired: 3 }), at = { id: cnt, keyGeneration: 3, sharedGeneration: 2 };
+    expect(writeKey(at, ring, seen)?.generation).toBe(3);
+    expect(writeKey(at, ring, retired)).toBeUndefined();
+    expect(keysAllowed(at, retired)).toBe(false);
+    expect(readKeys(at, ring, 3, retired)).toEqual([k3]);
+    const me = person("owner", "b", "owner"), envelopes = [await seal(me.member, 3, k3, me.held)];
+    const base = { container: at, recoverable: true, me: me.member.userId, members: [me.member], envelopes, ring };
+    expect(planSweep(base).kind).toBe("idle");
+    expect(planSweep({ ...base, retired: 3 })).toEqual({ kind: "mint", recipients: [me.member] });
+    expect(planSweep({ ...base, retired: 2 }).kind).toBe("idle");
+  });
+
   it("refuses every write when the server reports a notebook with an accepted key as unkeyed; its key still reads", async () => {
     const unkeyed = { id: cnt, keyGeneration: 3, sharedGeneration: 0 };
     expect(guardContainer(unkeyed, seen).rollback).toBe(true);

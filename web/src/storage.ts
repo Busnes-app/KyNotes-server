@@ -494,16 +494,18 @@ export async function getKeyState(username: string, userID: string, containerID:
   const record = await readRecord(username);
   const state = record && statesOf(record, userID)[containerID];
   // Only the current fields: what an older build stored besides (the generations a server reported, a closure) is ignored.
-  return state ? { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}) } : { mark: 0, digests: {} };
+  return state ? { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(state.retired ? { retired: state.retired } : {}) } : { mark: 0, digests: {} };
 }
 
-/** Merges key memory: the mark only rises and a stored digest is never replaced. False means it is not kept. */
+/** Merges key memory: the mark and the retired generation only rise and a stored digest is never replaced. False means it is not kept. */
 export async function storeKeyState(username: string, userID: string, containerID: string, state: KeyState): Promise<boolean> {
   return updateRecord(username, (record) => {
     const byContainer = statesOf(record, userID);
     const prior: KeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
+    const retired = Math.max(prior.retired ?? 0, state.retired ?? 0);
     const next: KeyState = {
       mark: Math.max(prior.mark, state.mark),
+      ...(retired ? { retired } : {}),
       digests: { ...state.digests, ...prior.digests },
       // The migration marker, once seen, stays.
       ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),

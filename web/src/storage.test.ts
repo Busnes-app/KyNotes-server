@@ -159,6 +159,11 @@ describe("pin and key-mark writes never downgrade", () => {
     expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {} })).toBe(true);
     expect(await getKeyState("alice", userID, cnt)).toMatchObject({ mark: 3, objects: 2 });
   });
+  it("keeps the highest retired generation", async () => {
+    await openVault("alice");
+    for (const retired of [2, 1, undefined]) expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {}, retired })).toBe(true);
+    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 3, digests: {}, retired: 2 });
+  });
   it("key memory keeps only the mark and digests", async () => {
     await openVault("alice");
     await storeKeyState("alice", "usr_0123456789abcdefghjkmnpqrs", cnt, { mark: 2, digests: { 2: "aa" }, shared: 2, generation: 2, closed: 2, reopened: true } as KeyState);
