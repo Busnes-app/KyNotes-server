@@ -253,7 +253,7 @@
   `TestLatePutAfterPurge*` and `TestOrphanSweep*`.
 - Member erasure's `erasedDevices` step (an org's purge has none like it) first records the batch's native
   devices in `ended_devices` (`recordEndedDevices`, same transaction, both statements ordered by ID):
-  secret hash and day, never an ID. `auth.lookupDevice` reads it only when the device row is missing;
+  secret hash and the day of the deletion (not of an earlier revocation), never an ID. `auth.lookupDevice` reads it only when the device row is missing;
   `SweepSharedState` deletes it after `EndedDeviceKeep`. Verify `TestDeletedNativeDevicesLeaveOnlyAHashAndADay`,
   `TestAPhoneLearnsItsAccountIsGoneAfterThePurge` and `TestSweepForgetsEndedDevicesAfterTheirTime` (PostgreSQL).
 - Member erasure uses `CleanupFor(db).AdvanceSeq` and `TombstoneComment`, one fresh sequence per

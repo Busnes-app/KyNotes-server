@@ -338,10 +338,10 @@ const EndedDeviceKeep = 100 * 24 * time.Hour
 
 const day = "2006-01-02"
 
-// recordEndedDevices keeps the secret hashes of the native devices a batch is about to delete, with the
-// day they were revoked, else today's.
+// recordEndedDevices keeps the secret hashes of the native devices a batch is about to delete, with
+// the day of the deletion: the time until a record goes starts there, however long ago a device was revoked.
 func recordEndedDevices(ctx context.Context, tx *sql.Tx, batch string, args []any) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO ended_devices(secret_hash,ended_on) SELECT secret_hash,CASE WHEN revoked_at<>'' THEN substr(revoked_at,1,10) ELSE ? END FROM devices WHERE sso_issuer<>'' AND `+batch+` ON CONFLICT(secret_hash) DO NOTHING`, append([]any{time.Now().UTC().Format(day)}, args...)...)
+	_, err := tx.ExecContext(ctx, `INSERT INTO ended_devices(secret_hash,ended_on) SELECT secret_hash,? FROM devices WHERE sso_issuer<>'' AND `+batch+` ON CONFLICT(secret_hash) DO NOTHING`, append([]any{time.Now().UTC().Format(day)}, args...)...)
 	return err
 }
 
