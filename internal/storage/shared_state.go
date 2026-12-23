@@ -154,7 +154,7 @@ func SweepSharedState(ctx context.Context, db *sql.DB) error {
 	}
 	type sweepStmt struct {
 		q      string
-		cutoff int64
+		cutoff any
 	}
 	var stmts []sweepStmt
 	if IsPostgres(db) {
@@ -240,6 +240,10 @@ WHERE p.org_id=d.org_id AND p.digest=d.digest AND p.lease_id=d.lease_id AND p.ex
 			},
 		}
 	}
+	stmts = append(stmts, sweepStmt{
+		q:      `DELETE FROM ended_devices WHERE secret_hash IN (SELECT secret_hash FROM ended_devices WHERE ended_on<?1 LIMIT ?2)`,
+		cutoff: time.Unix(nowSec, 0).UTC().Add(-EndedDeviceKeep).Format(day),
+	})
 	for _, s := range stmts {
 		for {
 			res, err := db.ExecContext(atomicCtx, s.q, s.cutoff, sharedStateSweepBatch)

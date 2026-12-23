@@ -25,6 +25,13 @@ func writeInternal(w http.ResponseWriter, r *http.Request, event string, err err
 	writeLogged(w, r, http.StatusInternalServerError, "internal", "internal server error", event, err)
 }
 
+// writeUnavailable is the answer when the database could not: 503 and a retry, never a limit
+// reached or a wrong password.
+func writeUnavailable(w http.ResponseWriter, r *http.Request, event string, err error) {
+	w.Header().Set("Retry-After", "5")
+	writeLogged(w, r, http.StatusServiceUnavailable, "unavailable", "temporarily unavailable, try again shortly", event, err)
+}
+
 type ErrorBody struct {
 	Error ErrorDetail `json:"error"`
 }

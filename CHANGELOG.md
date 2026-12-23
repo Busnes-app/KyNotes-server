@@ -4,6 +4,9 @@
 
 - While an organization is suspended, opening Notes in a browser that is still signed in now says that the organization isn’t active and to ask its administrator. It said that the server can’t be reached. Try again still continues where you were once the organization is active again. UI only; no API, schema or configuration change.
 
+- Multi-tenant: a phone that connects only after its account was completely deleted ("Delete everything") is now told so (`device_revoked`) and erases its copy; before, it got a plain 401 once the server had removed its record. For 100 days the server keeps the hash of the phone's random secret and the day of the deletion, and nothing that names a device, a person or an organisation. A phone of a closed organisation still gets the plain 401 after the removal and keeps its copy, and so does one removed before this update. Adds one small table (migration 0044, SQLite and PostgreSQL); no configuration change.
+
+- A database that can't answer is no longer taken for a limit reached or a wrong password. While PostgreSQL restarts, sign-in, recovery, step-up, password changes, the Krotri app sign-in and the back-channel logout used to answer 429 or 401, and a paired device could get 401. They now answer 503 `unavailable` with `Retry-After`, are logged, and the attempt isn't counted. An app sign-in whose one-use code is already spent still gets `restart_sign_in`.
 - Opening the address of a page in the very moment its notebook finished loading now opens that page too. The app could write the notebook's address over the new one before the browser had reported the change, and the page stayed closed, also after a reload.
 
 - The button that sets up a notebook's keys said "confirm with undefined" for people who sign in with single sign-on, and the browser tab was titled "undefined" while Notes was open. Both now show the product's name, in the Ky and the Krotri build. UI only; no API, schema or configuration change.

@@ -251,6 +251,11 @@
   objects over an hour old by provider time; each deletion re-reads the claim and that the org
   serves, under its session lock. The purge re-reads `deleted` before the prefix and at the mark. Verify
   `TestLatePutAfterPurge*` and `TestOrphanSweep*`.
+- Member erasure's `erasedDevices` step (an org's purge has none like it) first records the batch's native
+  devices in `ended_devices` (`recordEndedDevices`, same transaction, both statements ordered by ID):
+  secret hash and the day of the deletion (not of an earlier revocation), never an ID. `auth.lookupDevice` reads it only when the device row is missing;
+  `SweepSharedState` deletes it after `EndedDeviceKeep`. Verify `TestDeletedNativeDevicesLeaveOnlyAHashAndADay`,
+  `TestAPhoneLearnsItsAccountIsGoneAfterThePurge` and `TestSweepForgetsEndedDevicesAfterTheirTime` (PostgreSQL).
 - Member erasure uses `CleanupFor(db).AdvanceSeq` and `TombstoneComment`, one fresh sequence per
   retained comment so paginated sync delivers every deletion. Directory erasure runs only in multi
   mode; single mode refuses `user.erased`. Verify `TestMultiModeDirectoryKeepsAccountsInTheirOrg`.
@@ -930,6 +935,10 @@
   records that address with `auth.WithClientIP`; every lockout keys on `auth.ClientIP`
   (`TestLoginLockoutKeysOnTrustedForwardedClient`). A full lockout table drops all but
   live locks before shedding a new key (`TestLockoutFloodOfCountsAdmitsFreshKey`).
+  A limit or lockout the database can't count is not one reached: `limiter.allow` returns the error and
+  `Lockout.Err` tells it apart, and both, like a failed account lookup on a password route, answer
+  `writeUnavailable` (503, `Retry-After`) with the reserved attempt handed back, never 429 or 401
+  (`TestAnOutageIsNoWrongPassword`, `TestALimitThatCantBeCountedIsNotReached`).
 - Office networks (`internal/httpapi/exempt_networks.go`, ky-primitives `netallow`): `ratelimit.exempt_networks`
   (`KYNOTES_RATELIMIT_EXEMPT_NETWORKS`, refused at startup when invalid, too broad or loopback) plus the
   `server_settings` key `rate_limit_exempt_networks` (GET admin, PUT step-up + CSRF at
