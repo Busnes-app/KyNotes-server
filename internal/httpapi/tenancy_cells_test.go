@@ -51,7 +51,7 @@ func TestAnOrgOfAnotherCellIsRefusedEverywhere(t *testing.T) {
 			out[2], _ = status(t, p.do(t, http.MethodGet, "/api/v1/share-links/"+sealed.Token, nil, false, false))
 			return out
 		}
-		serving, refused := [3]int{200, 200, 200}, [3]int{401, 401, 404}
+		serving, refused := [3]int{200, 200, 200}, [3]int{401, 403, 404}
 		for _, c := range []struct {
 			cells []string
 			want  [3]int

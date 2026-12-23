@@ -256,56 +256,42 @@ func RequireDevice(db *sql.DB, next http.Handler) http.Handler {
 	})
 }
 
+// RequireEither admits a device or an everyday session. A request with device headers is the
+// device's alone: one that fails is refused, also when a cookie came with it.
 func RequireEither(db *sql.DB, next http.Handler) http.Handler {
+	device, session := RequireDevice(db, next), RequireSession(db, next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Kynotes-Device-Id") != "" || r.Header.Get("X-Kynotes-Device-Secret") != "" {
-			d, code := resolveDevice(db, r)
-			if code == "" {
-				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), deviceKey{}, d)))
-				return
-			}
-			// A native device's verified revocation, expiry or a database fault is its own answer.
-			if code != codeUnauthenticated {
-				writeDeviceFailure(w, code)
-				return
-			}
-		}
-		s, ctx, err := ResolveSessionCached(db, r, time.Now().UTC())
-		if err != nil {
-			sessionFailure(w, err)
+		if HasDeviceHeaders(r) {
+			device.ServeHTTP(w, r)
 			return
 		}
-		if refuseExportOnly(w, r, s) || refuseChangedSession(w, r, s) || refuseSession(w, s, KindEveryday) {
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionKey{}, s)))
+		session.ServeHTTP(w, r)
 	})
 }
 
 // Device failure codes. Only a native SSO device (devices.sso_issuer<>”), and only after its
 // secret verified, gets a code other than codeUnauthenticated, but for codeUnavailable, which any
-// device gets only after its secret verified: nothing else tells a caller which device IDs exist. A database fault is codeInternal, a 500 and never a 401, so a transient outage
-// cannot make an app wipe its key.
+// device gets after its secret verified, or when the store failed: nothing else tells a caller
+// which device IDs exist. Only CodeDeviceRevoked makes an app wipe its key: a stopped org, an
+// outage and an expired sign-in never answer it.
 const (
 	codeUnauthenticated = "unauthenticated"
 	CodeDeviceRevoked   = "device_revoked"
 	CodeSessionExpired  = "session_expired"
-	codeInternal        = "internal"
-	codeUnavailable     = "unavailable" // the org is pending: 503, the device stays
+	CodeOrgNotActive    = "org_not_active" // the org is stopped: 403, the device stays
+	codeUnavailable     = "unavailable"    // the org is pending or the store failed: 503, the device stays
 )
 
 func writeDeviceFailure(w http.ResponseWriter, code string) {
 	switch code {
-	case codeInternal:
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "internal", "message": "internal server error", "requestId": w.Header().Get("X-Request-Id")}})
 	case codeUnavailable:
 		SessionUnavailable(w)
 	case CodeDeviceRevoked:
 		WriteAuthError(w, code, "this device was signed out")
 	case CodeSessionExpired:
 		WriteAuthError(w, code, "sign in again")
+	case CodeOrgNotActive:
+		WriteAuthError(w, code, "this organisation is not active here")
 	default:
 		unauthenticated(w)
 	}
@@ -335,7 +321,7 @@ func WriteAuthError(w http.ResponseWriter, code, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	status := http.StatusUnauthorized
 	switch code {
-	case "forbidden", "step_up_required", "admin_account", "export_only":
+	case "forbidden", "step_up_required", "admin_account", "export_only", CodeOrgNotActive:
 		status = http.StatusForbidden
 	case "password_change_required", "session_changed":
 		status = http.StatusConflict
@@ -350,9 +336,9 @@ func WriteAuthError(w http.ResponseWriter, code, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": message, "requestId": w.Header().Get("X-Request-Id")}})
 }
 
-// HasDeviceHeaders reports whether the request carries paired-device credentials.
+// HasDeviceHeaders reports whether the request carries a device credential, or half of one.
 func HasDeviceHeaders(r *http.Request) bool {
-	return r.Header.Get("X-Kynotes-Device-Id") != "" && r.Header.Get("X-Kynotes-Device-Secret") != ""
+	return r.Header.Get("X-Kynotes-Device-Id") != "" || r.Header.Get("X-Kynotes-Device-Secret") != ""
 }
 
 // CheckDevice validates a paired-device credential for intake priority without updating lockouts or last_seen_at.
@@ -386,22 +372,22 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	var stored, status, revoked, issuer, expires, hard, ssoSessionID, mode string
 	var sID, sCreated, sExpires, sHard string
 	var ssoIssuedAt int64
-	var sExportOnly, pending int
-	// A device of a pending org (storage.OrgPending) is read too, and refused with codeUnavailable
-	// once its secret checks out: kept, never answered as signed out.
-	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.sso_issued_at,d.expires_at,d.hard_expires_at,d.sso_session_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),COALESCE(s.id,''),COALESCE(s.created_at,''),COALESCE(s.expires_at,''),COALESCE(s.hard_expires_at,''),COALESCE(s.export_only,0),CASE WHEN `+storage.OrgServes("u.org_id")+` THEN 0 ELSE 1 END FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' LEFT JOIN sessions s ON s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' WHERE d.id=? AND d.platform<>'identity' AND (`+storage.OrgServes("u.org_id")+` OR `+storage.OrgPending("u.org_id")+`)`, id).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &ssoIssuedAt, &expires, &hard, &ssoSessionID, &mode, &sID, &sCreated, &sExpires, &sHard, &sExportOnly, &pending)
+	var sExportOnly, orgState int
+	// The org's state is judged once the secret checks out: a device of a pending or stopped org is
+	// kept, and a native one is told so rather than answered as signed out.
+	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.sso_issued_at,d.expires_at,d.hard_expires_at,d.sso_session_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),COALESCE(s.id,''),COALESCE(s.created_at,''),COALESCE(s.expires_at,''),COALESCE(s.hard_expires_at,''),COALESCE(s.export_only,0),`+storage.OrgState("u.org_id")+` FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' LEFT JOIN sessions s ON s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' WHERE d.id=? AND d.platform<>'identity'`, id).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &ssoIssuedAt, &expires, &hard, &ssoSessionID, &mode, &sID, &sCreated, &sExpires, &sHard, &sExportOnly, &orgState)
 	if errors.Is(e, sql.ErrNoRows) {
 		return Device{}, codeUnauthenticated
 	}
 	if e != nil {
-		return Device{}, codeInternal
+		return Device{}, codeUnavailable
 	}
 	native := issuer != ""
 	d.Native = native
 	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
 	// A native device's refusal waits for its secret, so only its holder learns it was revoked.
 	if !native {
-		if status != "active" || revoked != "" {
+		if status != "active" || revoked != "" || orgState == storage.OrgStateStopped {
 			return Device{}, codeUnauthenticated
 		}
 		if ssoSessionID != "" {
@@ -436,8 +422,12 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 			return Device{}, code
 		}
 	}
-	if pending == 1 {
+	switch orgState {
+	case storage.OrgStateServes:
+	case storage.OrgStatePending:
 		return Device{}, codeUnavailable
+	default:
+		return Device{}, CodeOrgNotActive
 	}
 	if mutate {
 		_, _ = db.ExecContext(storage.AtomicWrite(context.Background()), `UPDATE devices SET last_seen_at=? WHERE id=?`, now.Format(time.RFC3339), d.ID)

@@ -371,7 +371,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 			}
 			return storage.RecordAuditOutcomeTx(tx, s.UserID, "identity.create", "", deviceID, "success", "wrap="+in.WrapAlg+","+proof, RequestID(r))
 		})
-		if errors.Is(err, auth.ErrSessionInvalid) {
+		if errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, auth.ErrOrgStopped) || errors.Is(err, auth.ErrOrgUnknown) {
 			writeIdentityError(w, r, err)
 			return
 		}
@@ -526,10 +526,8 @@ func writeIdentityError(w http.ResponseWriter, r *http.Request, err error) bool 
 	switch {
 	case err == nil:
 		return false
-	case errors.Is(err, auth.ErrDeviceRevoked):
-		auth.WriteAuthError(w, auth.CodeDeviceRevoked, "this device was signed out")
-	case errors.Is(err, auth.ErrDeviceExpired):
-		auth.WriteAuthError(w, auth.CodeSessionExpired, "sign in again")
+	case errors.Is(err, auth.ErrDeviceRevoked), errors.Is(err, auth.ErrDeviceExpired), errors.Is(err, auth.ErrOrgStopped), errors.Is(err, auth.ErrOrgUnknown):
+		return writeTeamKeyError(w, r, err)
 	case errors.Is(err, auth.ErrSessionInvalid):
 		auth.WriteAuthError(w, "unauthenticated", "authentication required")
 	case errors.Is(err, auth.ErrStepUpInvalid):
