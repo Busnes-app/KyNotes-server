@@ -156,8 +156,12 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 				return e
 			}
 			var generation, shared int64
-			if e := tx.QueryRow(`SELECT key_generation,shared_generation FROM containers WHERE id=?`, cid).Scan(&generation, &shared); e != nil {
+			var kind string
+			if e := tx.QueryRow(`SELECT key_generation,shared_generation,kind FROM containers WHERE id=?`, cid).Scan(&generation, &shared, &kind); e != nil {
 				return e
+			}
+			if s.DeviceID != "" && kind == "team" {
+				return errNeedsBrowser // a team itself, unlike its notebooks, is managed in the browser
 			}
 			if !current {
 				return errStaleClient
@@ -193,16 +197,19 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			// blank: this user created it, still stewards it, and it was never keyed or named and holds
 			// nothing (no rows of any kind, no invitations, no child notebooks; a team has no other active
 			// member). Its creator may undo a failed creation at any time: there is nothing to lose.
-			var role string
+			var role, kind string
 			var blank bool
-			if e := tx.QueryRow(`SELECT m.role,c.owner_user_id=m.user_id AND m.role IN ('owner','admin') AND c.shared_generation=0 AND c.meta_version=0`+
+			if e := tx.QueryRow(`SELECT m.role,c.kind,c.owner_user_id=m.user_id AND m.role IN ('owner','admin') AND c.shared_generation=0 AND c.meta_version=0`+
 				` AND NOT EXISTS(SELECT 1 FROM objects WHERE container_id=c.id) AND NOT EXISTS(SELECT 1 FROM comments WHERE container_id=c.id)`+
 				` AND NOT EXISTS(SELECT 1 FROM attachments WHERE container_id=c.id) AND NOT EXISTS(SELECT 1 FROM upload_sessions WHERE container_id=c.id)`+
 				` AND NOT EXISTS(SELECT 1 FROM key_envelopes WHERE container_id=c.id) AND NOT EXISTS(SELECT 1 FROM invitations WHERE container_id=c.id)`+
 				` AND NOT EXISTS(SELECT 1 FROM containers t WHERE t.team_id=c.id AND t.deleted_at='')`+
 				` AND (c.kind<>'team' OR NOT EXISTS(SELECT 1 FROM memberships o WHERE o.container_id=c.id AND o.user_id<>m.user_id AND o.revoked_at=''))`+
-				` FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, s.UserID).Scan(&role, &blank); e != nil {
+				` FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, s.UserID).Scan(&role, &kind, &blank); e != nil {
 				return e
+			}
+			if s.DeviceID != "" && kind == "team" {
+				return errNeedsBrowser
 			}
 			if !blank && role != "owner" {
 				return errInsufficientRole

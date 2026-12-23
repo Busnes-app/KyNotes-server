@@ -642,6 +642,34 @@ func TestAPhoneMakesOnlyAFirstKey(t *testing.T) {
 		}
 	}
 
+	// The team's own name, and the team itself while it is still empty: the browser's to change.
+	exec(`UPDATE containers SET shared_generation=1,key_generation=1 WHERE id=?`, team)
+	rename := `{"metaCiphertext":"bmFtZQ==","baseVersion":0,"keyGeneration":1}`
+	state := func() (version int64, deleted string) {
+		t.Helper()
+		if err := f.db.QueryRow(`SELECT meta_version,deleted_at FROM containers WHERE id=?`, team).Scan(&version, &deleted); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if res := alice.call("PATCH", "/api/v1/containers/"+team, rename, nil); res.Code != 403 || authErrorCode(t, res) != "forbidden" {
+		t.Errorf("naming a team: %d %s", res.Code, res.Body)
+	}
+	empty := alice.create(t)
+	exec(`UPDATE containers SET kind='team' WHERE id=?`, empty)
+	if res := alice.call("DELETE", "/api/v1/containers/"+empty, "", nil); res.Code != 403 || authErrorCode(t, res) != "forbidden" {
+		t.Errorf("deleting a team: %d %s", res.Code, res.Body)
+	}
+	if version, deleted := state(); version != 0 || deleted != "" {
+		t.Errorf("the team changed: version %d, deleted %q", version, deleted)
+	}
+	if res := alice.inBrowser("PATCH", "/api/v1/containers/"+team, rename, nil); res.Code != 200 {
+		t.Errorf("naming a team in the browser: %d %s", res.Code, res.Body)
+	}
+	if res := alice.inBrowser("DELETE", "/api/v1/containers/"+empty, "", nil); res.Code != 204 {
+		t.Errorf("deleting an empty team in the browser: %d %s", res.Code, res.Body)
+	}
+
 	// The phone and the browser, or two phones, at once: one key is made, the other is told it moved.
 	race := alice.create(t)
 	codes := make(chan int, 2)
