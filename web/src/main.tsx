@@ -1500,6 +1500,8 @@ function Workspace({
   const loadingContainerID = useRef<string | undefined>(undefined);
   // The address changed inside the notebook while it was loading: it is followed once the load is done.
   const lateHash = useRef(false);
+  // The address this app last read or wrote. Another notebook address is newer: its hashchange is still queued.
+  const seenHash = useRef(location.hash);
   const loads = useMemo(loadGate, []);
   // Versions saved while a load reads; the load's fresh list would otherwise drop them.
   const loadCarried = useRef(new Map<string, { version: number; updatedAt?: string }>());
@@ -1702,6 +1704,7 @@ function Workspace({
     };
     follow();
     window.addEventListener("hashchange", follow);
+    seenHash.current = location.hash; // no hashchange was heard before now
     return () => window.removeEventListener("hashchange", follow);
   }, []);
   // Read, not a dependency: a hash change to another page also flips the view, and re-running then would write the old page back.
@@ -1711,7 +1714,10 @@ function Workspace({
     // Leaving Settings by a nav row adds an entry, so Back returns to the tab.
     if (view !== "workspace" || !settingsTabOf(location.hash)) return;
     if (queueMode || !selected) history.pushState(null, "", location.pathname + location.search);
-    else location.hash = formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id });
+    else {
+      location.hash = formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id });
+      seenHash.current = location.hash;
+    }
   }, [view]);
   useEffect(() => {
     // A Settings hash whose hashchange is still queued is not ours to overwrite.
@@ -1719,21 +1725,29 @@ function Workspace({
     const next = formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id });
     if (location.hash === next) return;
     // Normalizing an empty or unparseable hash must not add a history entry.
-    if (parseRoute(location.hash).container) location.hash = next;
-    else history.replaceState(null, "", next);
+    if (!parseRoute(location.hash).container) history.replaceState(null, "", next);
+    else if (location.hash === seenHash.current) location.hash = next;
+    else return;
+    seenHash.current = location.hash;
   }, [queueMode, loadingContainer, selected?.id, sectionID, selectedNote?.id]);
   useEffect(() => {
     const follow = () => void (async () => {
+      seenHash.current = location.hash;
       // A pasted invitation link: out of the address bar, into the banner.
       const link = takeInviteLink(location, history, sessionStore());
       if (link) { setInvitation(link); return; }
       const route = parseRoute(location.hash);
       const container = items.find((item) => item.id === route.container);
-      if (route.container && route.container === loadingContainerID.current) { lateHash.current = true; return; }
+      // The finished load is not rendered yet while loadingContainer still holds here.
+      if (route.container && route.container === (loadingContainerID.current ?? (loadingContainer ? selected?.id : undefined))) { lateHash.current = true; return; }
       // Our own hash writes match the current state and stop here.
       if (!container || (container.id === selected?.id && route.section === sectionID && route.page === selectedNote?.id)) return;
       // A refused leave keeps the open page, so the URL goes back to it without a history entry.
-      const stay = () => selected && history.replaceState(null, "", formatRoute({ container: selected.id, section: sectionID, page: selectedNoteRef.current?.id }));
+      const stay = () => {
+        if (!selected) return;
+        history.replaceState(null, "", formatRoute({ container: selected.id, section: sectionID, page: selectedNoteRef.current?.id }));
+        seenHash.current = location.hash;
+      };
       if (container.id !== selected?.id) { if (!(await selectContainer(container, route))) stay(); return; }
       const page = notes.find((note) => note.id === route.page);
       if (route.page !== selectedNoteRef.current?.id && !(await flushOpenPage())) { stay(); return; }
