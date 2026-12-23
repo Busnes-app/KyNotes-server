@@ -68,20 +68,23 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 		if stop { // another org's stop, or one that names none, is not the account's: it revokes like any logout
 			stop, err = logoutOrgOwn(r.Context(), db, c, org)
 		}
-		if stop || err != nil {
-			if err == nil {
-				err = refreshStoppedOrg(r.Context(), db, poller, settings.IssuerURL, c.Subject)
+		keep := false
+		if stop && err == nil {
+			if err = refreshStoppedOrg(r.Context(), db, poller, settings.IssuerURL, c.Subject); err == nil {
+				keep, err = logoutAlreadyRefused(r.Context(), db, c)
 			}
-			if err != nil {
-				w.Header().Set("Retry-After", "30")
-				WriteError(w, r, 503, "unavailable", "the organisation's status could not be read; send this again")
-				return
-			}
+		}
+		if err != nil {
+			w.Header().Set("Retry-After", "30")
+			WriteError(w, r, 503, "unavailable", "the organisation's status could not be read; send this again")
+			return
+		}
+		if keep {
 			recordAuditOutcome(db, "", "auth.sso_logout", "", c.JWTID, "success", "org_not_active,kept", RequestID(r))
 			writeJSON(w, map[string]string{"status": "org_not_active"})
 			return
 		}
-		if err = auth.ApplySSOLogout(r.Context(), db, c, settings.ClientID, RequestID(r), store.Fixed(), reason == "sign_in_again"); err != nil {
+		if err = auth.ApplySSOLogout(r.Context(), db, c, settings.ClientID, RequestID(r), store.Fixed(), stop || reason == "sign_in_again"); err != nil {
 			if errors.Is(err, auth.ErrSSOLogoutRejected) {
 				WriteError(w, r, 400, "invalid_logout", "invalid logout token")
 			} else {
@@ -95,7 +98,8 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 }
 
 // reasonOrgNotActive is KyIdentity's ky_reason for access that ends with the organisation's, not the
-// person's: suspended, deletion scheduled, or this app turned off. Nothing is revoked for it.
+// person's: suspended, deletion scheduled, or this app turned off. Nothing is revoked for it: the
+// sign-ins are kept if this server refuses them already (logoutAlreadyRefused), else they expire.
 const reasonOrgNotActive = "org_not_active"
 
 // logoutContext reads the org_id and ky_reason claims of a logout token whose signature is verified.
@@ -130,10 +134,30 @@ func logoutOrgOwn(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, or
 	return err == nil && others == 0, err
 }
 
+// logoutAlreadyRefused reports whether the org or the person an org_not_active logout names is refused
+// here anyway, so their sign-ins can wait for the return. If both still look active, the person's own
+// update is late or lost, and keeping the sign-in would keep it working.
+func logoutAlreadyRefused(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims) (bool, error) {
+	named, args := `u.sso_subject=?`, []any{c.Issuer, c.Subject}
+	if c.Subject == "" {
+		named = `u.id IN (SELECT user_id FROM sessions WHERE sso_issuer=? AND sso_sid=? UNION SELECT user_id FROM devices WHERE sso_issuer=? AND sso_sid=?)`
+		args = []any{c.Issuer, c.Issuer, c.SessionID, c.Issuer, c.SessionID}
+	}
+	var accounts, unknown, served int
+	err := db.QueryRowContext(ctx, `SELECT count(*),COALESCE(SUM(CASE WHEN a.org=2 THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN a.org=1 AND a.status='active' THEN 1 ELSE 0 END),0)
+ FROM (SELECT u.status AS status,`+storage.OrgState("u.org_id")+` AS org FROM users u WHERE u.sso_issuer=? AND `+named+`) a`, args...).Scan(&accounts, &unknown, &served)
+	if err == nil && unknown > 0 {
+		err = errOrgUnknown
+	}
+	return err == nil && accounts > 0 && served == 0, err
+}
+
+// orgAskWait bounds how long a logout waits for its org's status; a test may set it.
+var orgAskWait = 5 * time.Second
+
 // refreshStoppedOrg makes sure a stop KyIdentity just announced is mirrored before the logout is
 // answered: from then on the org's sessions and devices answer 403 org_not_active, and are kept. A
-// late announcement finds the org active again and changes nothing. A single-tenant server mirrors
-// no org: there the person's own directory update pauses them.
+// single-tenant server mirrors no org: there the person's own directory update pauses them.
 func refreshStoppedOrg(ctx context.Context, db *sql.DB, poller *orgsync.Poller, issuer, subject string) error {
 	tenancy, err := storage.TenancyOf(db)
 	if err != nil || !tenancy.Multi() {
@@ -154,7 +178,7 @@ func refreshStoppedOrg(ctx context.Context, db *sql.DB, poller *orgsync.Poller, 
 		return errOrgUnknown
 	}
 	retake := yieldAdmission(ctx) // a large org's logouts wait here together: no slot while they do
-	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	wait, cancel := context.WithTimeout(ctx, orgAskWait)
 	defer cancel()
 	if err = poller.Refresh(wait); err == nil && !retake() {
 		err = errAdmissionBusy

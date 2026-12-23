@@ -4,17 +4,20 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/oidcverify"
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/orgsync"
@@ -100,6 +103,12 @@ func (p *pauseFixture) paused(when string) {
 	p.t.Helper()
 	p.want(when, 403, "org_not_active", 403, "org_not_active")
 }
+
+// expired: the sign-ins are over, but a phone keeps its copy and asks for a new one.
+func (p *pauseFixture) expired(when string) {
+	p.t.Helper()
+	p.want(when, 401, "unauthenticated", 401, "session_expired")
+}
 func (p *pauseFixture) revoked(when string) {
 	p.t.Helper()
 	p.want(when, 401, "unauthenticated", 401, "device_revoked")
@@ -177,11 +186,110 @@ func TestALogoutForAStoppedOrgKeepsEverySignIn(t *testing.T) {
 			}
 			p.works("resumed")
 			ok200(t, "a late logout", p.logoutFor("org_not_active"))
-			p.works("a late delivery after the resume")
+			p.expired("a late delivery after the resume")
 			// The person's own access ends later: the same logout comes without the reason.
 			ok200(t, "the second logout", p.logoutFor(nil))
 			p.revoked("the second logout")
 		})
+	}
+}
+
+// The app is turned off for a person, and their own update is late or lost: the org and the person still
+// look active here. The logout then ends the sign-in it names, as expired, so that nothing goes on
+// working and no phone erases its copy.
+func TestAStopNotKnownHereExpiresTheSignIn(t *testing.T) {
+	phoneSID := func(p *pauseFixture) (sid string) {
+		if err := p.db.QueryRow(`SELECT sso_sid FROM devices WHERE id=?`, p.phone.ID).Scan(&sid); err != nil || sid == "" {
+			t.Fatalf("the phone's sid %q (%v)", sid, err)
+		}
+		return sid
+	}
+	for name, sids := range map[string]func(p *pauseFixture) [][2]string{
+		"by subject":         func(*pauseFixture) [][2]string { return [][2]string{{"ann", ""}} },
+		"by subject and sid": func(p *pauseFixture) [][2]string { return [][2]string{{"ann", "sid-browser"}, {"ann", phoneSID(p)}} },
+		"by sid":             func(p *pauseFixture) [][2]string { return [][2]string{{"", "sid-browser"}, {"", phoneSID(p)}} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPauseFixture(t)
+			for _, s := range sids(p) {
+				ok200(t, "logout", p.logoutNaming("org_a", s[0], s[1], "org_not_active"))
+			}
+			p.expired("the person's update is missing")
+			if n := count(t, p.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+				t.Errorf("%d sessions and devices revoked", n)
+			}
+			ok200(t, "the late update", p.update("user.updated", 2, false, "org_not_active"))
+			if res := p.asDevice(p.phone, "GET", "/device-protected", ""); authErrorCode(t, res) == "device_revoked" {
+				t.Errorf("the phone would erase: %d %s", res.Code, res.Body)
+			}
+			ok200(t, "back", p.update("user.updated", 3, true, nil))
+			p.expired("the old sign-ins after the return")
+
+			q := newPauseFixture(t) // the update came first: everything is kept
+			ok200(t, "pause", q.update("user.updated", 2, false, "org_not_active"))
+			for _, s := range sids(q) {
+				ok200(t, "logout", q.logoutNaming("org_a", s[0], s[1], "org_not_active"))
+			}
+			q.paused("the logout after the update")
+			ok200(t, "resume", q.update("user.updated", 3, true, nil))
+			q.works("resumed")
+		})
+	}
+	// An organisation whose status can't be judged yet, as during a restore, is not a stopped one.
+	p := newPauseFixture(t)
+	if _, err := p.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1','t')`, storage.RestoreReplayKey); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := logoutAlreadyRefused(t.Context(), p.db, oidcverify.LogoutClaims{Issuer: p.settings.Load().IssuerURL, Subject: "ann"}); kept || !errors.Is(err, errOrgUnknown) {
+		t.Errorf("status unknown: kept %t, %v", kept, err)
+	}
+}
+
+// A single-tenant server knows no organisation status: the person alone decides. A linked device goes by
+// its session, so it is refused without being revoked, and an app keeps its copy.
+func TestAStopInSingleModeGoesByThePerson(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		f := newLogoutFixture(t)
+		settings := f.settings.Load()
+		settings.HMACSecret = strings.Repeat("s", 32)
+		if err := f.settings.Save(settings); err != nil {
+			t.Fatal(err)
+		}
+		f.restartRouter()
+		update := func(version int64, active bool) {
+			t.Helper()
+			body := directoryPayload("alice", "alice", version, active)
+			if !active {
+				body["ky_reason"] = "org_not_active"
+			}
+			ok200(t, "update", sendDirectory(t, f.router, "/sync/events", settings.HMACSecret, fmt.Sprintf("evt-single-%d", version), "user.updated", body))
+		}
+		cookies := f.login("alice", "sid-a")
+		var linked struct{ DeviceID, DeviceSecret string }
+		if res := f.register(f.pairing(cookies)); res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &linked) != nil {
+			t.Fatalf("link a device: %d %s", res.Code, res.Body)
+		}
+		answers := func() (browser, device int, code string) {
+			res := f.asDevice(nativeCreds{ID: linked.DeviceID, Secret: linked.DeviceSecret}, "GET", "/device-protected", "")
+			return f.protected(cookies), res.Code, authErrorCode(t, res)
+		}
+		if paused {
+			update(2, false)
+		}
+		claims := f.logoutClaims("single", "alice", "sid-a")
+		claims["ky_reason"] = "org_not_active"
+		ok200(t, "logout", f.logout(f.sign("logout+jwt", claims)))
+		wantBrowser, wantDevice, wantCode := 401, 401, "unauthenticated"
+		if paused {
+			update(3, true)
+			wantBrowser, wantDevice, wantCode = 204, 204, ""
+		}
+		if browser, device, code := answers(); browser != wantBrowser || device != wantDevice || code != wantCode {
+			t.Errorf("paused first %t: browser %d, device %d %q", paused, browser, device, code)
+		}
+		if n := count(t, f.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+			t.Errorf("paused first %t: %d sessions and devices revoked", paused, n)
+		}
 	}
 }
 
@@ -297,7 +405,7 @@ func TestAStopForAnotherOrgPausesNobody(t *testing.T) {
 	// Without a subject the token names the accounts of its sid.
 	p := newPauseFixture(t)
 	ok200(t, "own sid", p.logoutNaming("org_a", "", "sid-browser", "org_not_active"))
-	p.works("a late stop of the own org, by sid")
+	p.want("a late stop of the own org, by sid", 401, "unauthenticated", 204, "")
 	ok200(t, "another org's sid", p.logoutNaming("org_b", "", "sid-browser", "org_not_active"))
 	p.want("another org's stop, by sid", 401, "unauthenticated", 204, "")
 	var sid string
@@ -349,9 +457,33 @@ func TestAPhonesWriteRechecksThePause(t *testing.T) {
 	}
 }
 
+// waiting returns once n goroutines wait in function. It fails the test after a minute.
+func waiting(t *testing.T, n int, function string) {
+	t.Helper()
+	buf := make([]byte, 8<<20)
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		found := 0
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			state, stack, _ := strings.Cut(g, "\n")
+			frame, _, _ := strings.Cut(stack, "\n")
+			if strings.Contains(state, "[select") && strings.Contains(frame, function+"(") {
+				found++
+			}
+		}
+		if found == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d calls wait in %s, want %d", found, function, n)
+		}
+	}
+}
+
 // Every caller waiting for the org's status gives its slot back, and a whole org's logouts share
 // the reads: a big suspension neither blocks the server nor asks KyIdentity once per sign-in.
 func TestManyLogoutsOfAStoppedOrgShareTheRead(t *testing.T) {
+	defer func(w time.Duration) { orgAskWait = w }(orgAskWait)
+	orgAskWait = 2 * time.Minute // the events below decide, not the machine's speed
 	p := newPauseFixture(t)
 	p.at("suspended", true)
 	const n = 24
@@ -362,22 +494,32 @@ func TestManyLogoutsOfAStoppedOrgShareTheRead(t *testing.T) {
 		requests[i] = httptest.NewRequest("POST", logoutPath, strings.NewReader(url.Values{"logout_token": {p.sign("logout+jwt", claims)}}.Encode()))
 		requests[i].Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	p.mu.Lock() // the first read waits in KyIdentity until every logout has arrived
+	p.mu.Lock() // the first read waits in KyIdentity until every other logout waits behind it
+	answer := sync.OnceFunc(p.mu.Unlock)
+	defer answer()
+	before := p.reads.Load()
 	var wg sync.WaitGroup
 	codes := make([]int, n)
 	for i := range requests {
 		wg.Go(func() { codes[i] = p.send(requests[i]).Code })
+		if i == 0 {
+			for deadline := time.Now().Add(time.Minute); p.reads.Load() == before; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the first logout asked for no read")
+				}
+			}
+		}
 	}
-	time.Sleep(300 * time.Millisecond)
-	p.mu.Unlock()
+	waiting(t, n-1, "orgsync.(*Poller).acquire")
+	answer()
 	wg.Wait()
 	for i, code := range codes {
 		if code != 200 {
 			t.Errorf("logout %d: %d", i, code)
 		}
 	}
-	if reads := p.reads.Load(); reads > 3 {
-		t.Errorf("%d reads for %d logouts of one org", reads, n)
+	if reads := p.reads.Load() - before; reads != 2 {
+		t.Errorf("%d reads for %d logouts of one org, want the first one's and one for the rest", reads, n)
 	}
 	p.paused("after the burst")
 }
