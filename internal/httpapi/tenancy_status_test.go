@@ -153,8 +153,36 @@ func pausedReminders(t *testing.T, multi bool) {
 	if pushed, left := fire("active"); pushed != 1 || left != 0 {
 		t.Fatalf("resumed: %d pushed, %d left", pushed, left)
 	}
+	// A pause, or the org's stop, that commits after the reminder was picked: it isn't dropped either.
+	for i, q := range []string{`UPDATE users SET status='` + storage.AccountPaused + `'`, `UPDATE orgs SET status='suspended'`} {
+		if i == 1 && !multi {
+			continue
+		}
+		addReminder(t, p.db, p.id, strings.Repeat("c", 26), now)
+		ps.onPush = func() {
+			if _, err := p.db.Exec(q); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, left := fire("active"); left != 1 {
+			t.Fatalf("%s while sending: %d left", q, left)
+		}
+		ps.onPush = nil
+		if _, err := p.db.Exec(`UPDATE orgs SET status='active'`); err != nil {
+			t.Fatal(err)
+		}
+		if storage.IsPostgres(p.db) { // the claim ran out
+			if _, err := p.db.Exec(`UPDATE reminders SET claimed_until=0`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, left := fire("active"); left != 0 {
+			t.Fatalf("%s, then resumed: %d left", q, left)
+		}
+	}
+	pushedBefore := ps.count("/live")
 	addReminder(t, p.db, p.id, strings.Repeat("b", 26), now)
-	if pushed, left := fire("disabled"); pushed != 1 || left != 0 {
+	if pushed, left := fire("disabled"); pushed != pushedBefore || left != 0 {
 		t.Fatalf("disabled: %d pushed, %d left", pushed, left)
 	}
 }

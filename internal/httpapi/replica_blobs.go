@@ -61,7 +61,7 @@ func prepareBlobOpen(backend blobstore.Backend) error {
 }
 
 // orgAdmits reads one row of a storage.OrgState and then dest. A pending org is auth.ErrOrgUnknown, which
-// writeBlobError answers 503; a stopped one, or no row, is refused.
+// writeBlobError answers 503; a deleted one is errOrgDeleted; a stopped one, or no row, is refused.
 func orgAdmits(row *sql.Row, refused error, dest ...any) error {
 	var state int
 	err := row.Scan(append([]any{&state}, dest...)...)
@@ -72,15 +72,20 @@ func orgAdmits(row *sql.Row, refused error, dest ...any) error {
 		return err
 	case state == storage.OrgStatePending:
 		return auth.ErrOrgUnknown
+	case state == storage.OrgStateDeleted:
+		return errOrgDeleted
 	case state != storage.OrgStateServes:
 		return refused
 	}
 	return nil
 }
 
+// errOrgDeleted: the org was deleted since the credential was checked, which ends every credential.
+var errOrgDeleted = errors.New("org deleted")
+
 // writeBlobError answers a failed blob step: 503 with Retry-After while the org is pending, as the
 // session check answers it, so nothing is lost and the request can be repeated; 403 once it is
-// stopped; otherwise 500.
+// stopped; the credential's own 401 once it is deleted; otherwise 500.
 func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, auth.ErrOrgUnknown) {
 		auth.SessionUnavailable(w)
@@ -88,6 +93,14 @@ func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	if errors.Is(err, auth.ErrOrgStopped) {
 		auth.WriteAuthError(w, auth.CodeOrgNotActive, "this organisation is not active here")
+		return
+	}
+	if errors.Is(err, errOrgDeleted) {
+		if d, ok := auth.DeviceFromContext(r); ok && d.Native {
+			auth.WriteAuthError(w, auth.CodeDeviceRevoked, "this device was signed out")
+		} else {
+			auth.SessionFailure(w, auth.ErrSignedOut)
+		}
 		return
 	}
 	WriteError(w, r, 500, "internal", "internal server error")

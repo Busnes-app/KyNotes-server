@@ -167,7 +167,8 @@ func (s *Sender) send(ctx context.Context, endpoint string, now time.Time) outco
 }
 
 // remindable is SQL over u: the account's due reminders are handled now. While its org is stopped, or
-// this app is off for it (storage.AccountPaused), they wait.
+// this app is off for it (storage.AccountPaused), they wait. Read again where they are deleted: a
+// pause or a stop may have committed since they were picked.
 var remindable = `(u.status<>'` + storage.AccountPaused + `' AND ` + storage.OrgServes("u.org_id") + `)`
 
 // Fire sends one empty push to every subscription of each active account with a reminder due at
@@ -217,7 +218,7 @@ func (s *Sender) Fire(ctx context.Context, db *sql.DB, now time.Time) error {
 		if oldest, err := time.Parse(time.RFC3339, d.oldest); keep && err == nil && now.Sub(oldest) < retryFor {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, `DELETE FROM reminders WHERE user_id=? AND at<=?`, d.user, cutoff); err != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM reminders WHERE user_id=? AND at<=? AND EXISTS(SELECT 1 FROM users u WHERE u.id=reminders.user_id AND `+remindable+`)`, d.user, cutoff); err != nil {
 			return err
 		}
 	}
@@ -340,7 +341,7 @@ func (s *Sender) fireClaimed(ctx context.Context, db *sql.DB, now time.Time) err
 		if at, err := time.Parse(time.RFC3339, oldest); keep && err == nil && now.Sub(at) < retryFor {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, `DELETE FROM reminders WHERE user_id=? AND claim_token=?`, user, token); err != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM reminders WHERE user_id=? AND claim_token=? AND EXISTS(SELECT 1 FROM users u WHERE u.id=reminders.user_id AND `+remindable+`)`, user, token); err != nil {
 			return err
 		}
 	}

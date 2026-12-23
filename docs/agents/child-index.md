@@ -185,6 +185,9 @@
   one rule for both), and `orgsync` audits `org.stopped`; only a deleted org's sessions are removed
   (`org.sessions_ended`) and its native devices answer `device_revoked`. The same 403 answers one person
   paused by the directory (`storage.AccountPaused`): `users.status='active'` stays the test for serving.
+  Nothing but the signed update changes a paused account's access, password or keys (`admin_routes.go`,
+  `auth/recover`; `TestAPasswordResetWaitsOutAPause`). An org deleted during an attachment request answers
+  as the credential's own check (`errOrgDeleted`).
   Verify `TestStoppedOrgIsRefusedOnEveryCredential`, `TestStoppedOrgsRemindersWait`,
   `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsOnlyADeletedOrgsSessions`, `TestSuspendAndResumeThroughThePoll`,
   `TestAPausedPersonsRemindersWait`.

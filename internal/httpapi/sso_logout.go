@@ -112,6 +112,9 @@ func refreshStoppedOrg(ctx context.Context, db *sql.DB, poller *orgsync.Poller, 
 	}
 	var state int
 	err = db.QueryRowContext(ctx, `SELECT `+storage.OrgState("u.org_id")+` FROM users u WHERE u.sso_issuer=? AND u.sso_subject=?`, issuer, subject).Scan(&state)
+	// An org already known as stopped needs no read. KyIdentity delivers one logout at a time per app,
+	// so each of a big org's would cost its own. If the org was deleted meanwhile, the next poll says
+	// so within about a minute, and the logouts of a deletion carry no reason: they revoke.
 	if err == nil && (state == storage.OrgStateStopped || state == storage.OrgStateDeleted) {
 		return nil
 	}

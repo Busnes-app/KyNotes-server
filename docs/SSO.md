@@ -272,8 +272,17 @@ An update with `"active": false` may carry `"ky_reason": "org_not_active"` in it
 KyNotes is turned off for the organisation or for everyone. The account is then paused: every request
 answers 403 `org_not_active`, sign-in too, but nothing is revoked, and the next `"active": true`
 brings the same sign-ins back. `access_ended`, any other value or none revokes, also after a pause;
-`user.deleted` and `user.erased` always do. Local
-status edits and OIDC auto-provisioning cannot override an inactive tombstone.
+`user.deleted` and `user.erased` always do. During a pause an administrator can't change the
+account's role or status or reset its password (409 `account_paused`), and the person's own recovery
+code waits, unspent.
+
+Turn KyNotes off for an organisation, or for everyone, only once every KyNotes replica runs a version
+that knows the `paused` status, and let KyIdentity send `ky_reason` only after that. An older version
+takes a paused person for a disabled one: it signs them out, and their phones erase their copies. For
+the same reason, go back to an older version only while nobody is paused: turn KyNotes on again first
+and check that this returns 0: `SELECT count(*) FROM users WHERE status='paused'`.
+
+Local status edits and OIDC auto-provisioning cannot override an inactive tombstone.
 Previously issued share links remain valid until expiry (30 days at most for a sealed link) or
 until their owner revokes them under Settings → Share links;
 directory deactivation does not revoke them. These links continue to provide

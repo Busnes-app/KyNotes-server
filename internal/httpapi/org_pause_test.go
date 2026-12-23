@@ -339,7 +339,8 @@ func TestALogoutWaitingForAnOrgHoldsNoSlot(t *testing.T) {
 }
 
 // The console sends an account's status back with every edit: a paused one stays paused and keeps
-// its sign-ins, and an edit can't pause anyone or lift a pause into a disable by accident.
+// its sign-ins. An edit can't pause anyone, and can't lift a pause, disable the person or change
+// their role under it.
 func TestAnAdministratorsEditKeepsAPause(t *testing.T) {
 	actor, target := roleChange(t)
 	if _, err := target.db.Exec(`UPDATE users SET status=? WHERE id=?`, storage.AccountPaused, target.id); err != nil {
@@ -351,7 +352,12 @@ func TestAnAdministratorsEditKeepsAPause(t *testing.T) {
 	if code, out := setAccount(t, actor, target.id, "admin", storage.AccountPaused, "5"); code != 204 {
 		t.Fatalf("a quota edit: %d %s", code, out)
 	}
-	if n := count(t, target.db, `SELECT count(*) FROM users u JOIN sessions s ON s.user_id=u.id AND s.revoked_at='' WHERE u.status='paused' AND u.quota_bytes=5`); n != 1 {
+	for _, c := range [][2]string{{"admin", "active"}, {"admin", "disabled"}, {"user", storage.AccountPaused}, {"user", "active"}} {
+		if code, out := setAccount(t, actor, target.id, c[0], c[1], "6"); code != 409 || errorCode(t, out) != "account_paused" {
+			t.Errorf("role %s, status %s: %d %s", c[0], c[1], code, out)
+		}
+	}
+	if n := count(t, target.db, `SELECT count(*) FROM users u JOIN sessions s ON s.user_id=u.id AND s.revoked_at='' WHERE u.status='paused' AND u.role='admin' AND u.quota_bytes=5`); n != 1 {
 		t.Fatalf("%d paused accounts with their session and the new quota", n)
 	}
 	if code, out := status(t, target.do(t, http.MethodPatch, "/api/v1/admin/users/"+actor.id, []byte(`{}`), true, false)); code != 403 || errorCode(t, out) != "org_not_active" {
@@ -365,5 +371,96 @@ func TestAnAdministratorsEditKeepsAPause(t *testing.T) {
 	}
 	if code := adminRead(t, target); code != 200 {
 		t.Fatalf("resumed: %d", code)
+	}
+}
+
+// A pause takes no key and no sign-in away: an administrator's password reset is refused, and the
+// person's own recovery waits, its code unspent.
+func TestAPasswordResetWaitsOutAPause(t *testing.T) {
+	p, notebook := pairedOnly(t)
+	p.createIdentity(t)
+	admin := p.addAdmin(t, "ops")
+	admin.stepUp(t)
+	recovery, hash, err := auth.NewRecoveryCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.db.Exec(`UPDATE users SET recovery_hash=?,password_admin_known=0,status=? WHERE id=?`, hash, storage.AccountPaused, pairUser); err != nil {
+		t.Fatal(err)
+	}
+	secret := `"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"MDEyMzQ1Njc4OWFiY2RlZg==","iterations":600000}`
+	reset := func() (int, string) {
+		return status(t, admin.do(t, http.MethodPost, "/api/v1/admin/users/"+pairUser+"/password", []byte("{"+secret), true, false))
+	}
+	recoverWith := func(code string) (int, string) {
+		return status(t, p.do(t, http.MethodPost, "/api/v1/auth/recover", []byte(`{"username":"pair","recoveryCode":`+quote(code)+`,`+secret), false, false))
+	}
+	kept := func() string {
+		var sessions, devices, wraps int
+		var hash, recovery string
+		if err := p.db.QueryRow(`SELECT auth_secret_hash,recovery_hash,(SELECT count(*) FROM sessions WHERE user_id=u.id AND revoked_at=''),(SELECT count(*) FROM devices WHERE user_id=u.id AND revoked_at=''),(SELECT count(*) FROM user_identities WHERE user_id=u.id AND length(wrapped_private_key)>0) FROM users u WHERE id=?`, pairUser).Scan(&hash, &recovery, &sessions, &devices, &wraps); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(hash, recovery, sessions, devices, wraps, envelopes(t, p, p.deviceID, notebook))
+	}
+	before := kept()
+	if code, out := reset(); code != 409 || errorCode(t, out) != "account_paused" {
+		t.Errorf("reset: %d %s", code, out)
+	}
+	if code, out := recoverWith(recovery); code != 403 || errorCode(t, out) != "org_not_active" {
+		t.Errorf("recovery: %d %s", code, out)
+	}
+	if code, out := recoverWith(recovery + "x"); code != 401 {
+		t.Errorf("a wrong code: %d %s", code, out)
+	}
+	if after := kept(); after != before {
+		t.Errorf("the pause changed %s to %s", before, after)
+	}
+	if _, err := p.db.Exec(`UPDATE users SET status='active' WHERE id=?`, pairUser); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := recoverWith(recovery); code != 200 {
+		t.Errorf("recovery after the pause: %d %s", code, out)
+	}
+	if code, out := reset(); code != 204 {
+		t.Errorf("reset after the pause: %d %s", code, out)
+	}
+}
+
+// An organisation deleted between the credential check and the attachment answers as the credential's
+// own check would: only that tells a phone to erase. A stopped one still answers org_not_active.
+func TestAnOrgDeletedUnderAnAttachmentEndsTheCredential(t *testing.T) {
+	p := newPauseFixture(t)
+	for _, c := range []struct {
+		status, browser, phone string
+		code                   int
+	}{{"suspended", "org_not_active", "org_not_active", 403}, {"deleted", "unauthenticated", "device_revoked", 401}} {
+		h := auth.RequireEither(p.db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, err := p.db.Exec(`UPDATE orgs SET status=? WHERE id='org_a'`, c.status); err != nil {
+				t.Error(err)
+			}
+			blobs, done := requestBlobs(r, &replicaBlobs{db: p.db})
+			defer done()
+			writeBlobError(w, r, prepareBlobOpen(blobs))
+		}))
+		for who, want := range map[string]string{"browser": c.browser, "phone": c.phone} {
+			if _, err := p.db.Exec(`UPDATE orgs SET status='active' WHERE id='org_a'`); err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			if who == "phone" {
+				r.Header.Set("X-Kynotes-Device-Id", p.phone.ID)
+				r.Header.Set("X-Kynotes-Device-Secret", p.phone.Secret)
+			} else {
+				for _, cookie := range p.cookies {
+					r.AddCookie(cookie)
+				}
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			if rec.Code != c.code || errorCode(t, rec.Body.String()) != want {
+				t.Errorf("%s, %s: %d %s, want %d %s", c.status, who, rec.Code, rec.Body, c.code, want)
+			}
+		}
 	}
 }

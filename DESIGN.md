@@ -684,7 +684,10 @@ An inactive update whose signed body has `ky_reason` `org_not_active` (this app 
 organisation, or for everyone) pauses the account instead (`users.status` `paused`,
 `storage.AccountPaused`): it is refused wherever a disabled one is, as 403 `org_not_active`, and its
 sessions, devices, role and due reminders stay. It writes no login-proof cutoff. The next active
-update lifts it; `access_ended`, no reason, an unknown one, or a deletion revokes as above, also from
+update lifts it, and only that: until then an administrator can't change the account's role or status or
+reset its password (409 `account_paused`), and its recovery code answers 403 `org_not_active`, unspent.
+A replica older than this status reads it as disabled, so KyIdentity may send the reason only once every
+replica knows it, and a rollback waits until nobody is paused (`docs/SSO.md`). `access_ended`, no reason, an unknown one, or a deletion revokes as above, also from
 a pause. An account that is already disabled stays so.
 SQL triggers prevent local activation or OIDC auto-provisioning through a retained
 inactive tombstone. A higher active revision permits a fresh login; it never
