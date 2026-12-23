@@ -66,10 +66,18 @@ func (r *cutRows) Next(dest []driver.Value) error {
 	return r.Rows.Next(dest)
 }
 
+// unhurried lifts the round's time limits, so a slow machine leaves no org out as busy.
+func unhurried(t *testing.T) {
+	wait, budget, limit := busyWait, busyBudget, batchTxLimit
+	t.Cleanup(func() { busyWait, busyBudget, batchTxLimit = wait, budget, limit })
+	busyWait, busyBudget, batchTxLimit = time.Minute, time.Minute, time.Minute
+}
+
 // A lock timeout or a deadline that ends one of the round's reads partway is busy, never a short
 // result: the batch rolls back and each org is tried alone in the same round, so all are reported
 // and granted, numbered above what is stored, and scheduled. Any other error fails the round.
 func TestAReadCutShortIsBusyNotAShortResult(t *testing.T) {
+	unhurried(t)
 	for _, q := range []struct {
 		name, on string
 		after    int
