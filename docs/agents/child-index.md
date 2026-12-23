@@ -534,7 +534,8 @@
   404, 410, or a status that is neither pending nor finalized) goes up once more from the kept ciphertext
   as a new upload; a refusal (`uploadRefusal`) says why and waits for Retry, and only the rest is
   retried every 15 seconds. After `putUpload` a job changes only through `replaceUpload`, so a cancelled
-  one never comes back. Verify `drain.test.ts`, `storage.test.ts`, `web/e2e/attachment-retry.e2e.ts`. Inline
+  one never comes back. A row whose upload another tab finished, replaced or cancelled goes
+  (`liveUploadRows`, on each pass). Verify `drain.test.ts`, `storage.test.ts`, `web/e2e/attachment-retry.e2e.ts`. Inline
   images use encrypted attachment payloads and attachment-backed image blocks.
   BlockNote resolves each `attachment://` URL once, so `resolveFileUrl` waits for the open
   page's attachment list (`pageAttachments`, reset on page open, settled when the list loads or

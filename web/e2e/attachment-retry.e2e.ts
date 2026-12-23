@@ -104,9 +104,43 @@ test("an upload the server ended goes up anew, a refused one waits for Retry, an
     expect(await kept(page)).toBe(0);
     await expect(row).toHaveCount(0);
 
+    // A second tab finishes what this one is sending, or waits to send again: the row here goes too.
+    const other = await page.context().newPage();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let sent = "";
+    await page.route("**/api/v1/uploads/*", async (route) => {
+      if (route.request().method() === "PATCH") {
+        sent = route.request().url().split("/").pop()!;
+        await held;
+      }
+      await route.continue();
+    });
+    await picker.setInputFiles(file("replaced.txt"));
+    await expect.poll(() => sent).not.toBe("");
+    expect(await endUpload(page, sent)).toBe(204);
+    await other.goto("/");
+    await expect.poll(() => kept(page)).toBe(0);
+    await expect(row).toHaveCount(1);
+    release();
+    await expect(row).toHaveCount(0, { timeout: 3_000 });
+    await expect(picker).toBeEnabled();
+    await page.unroute("**/api/v1/uploads/*");
+    await other.goto("about:blank");
+
+    await page.route("**/api/v1/uploads/*", (route) => route.request().method() === "PATCH" ? route.fulfill({ status: 503 }) : route.continue());
+    await picker.setInputFiles(file("elsewhere.txt"));
+    await expect(row).toContainText("elsewhere.txt");
+    await expect(row.getByRole("button", { name: "Retry" })).toBeVisible();
+    await other.goto("/");
+    await expect.poll(() => kept(page)).toBe(0);
+    await expect(row).toHaveCount(0, { timeout: PASS });
+    await page.unroute("**/api/v1/uploads/*");
+    await other.close();
+
     await page.reload();
     await page.locator(".note-row", { hasText: "Files" }).first().click();
-    await expect(page.locator(".attachment-row strong")).toHaveText(["ended.txt", "refused.txt"]);
+    await expect(page.locator(".attachment-row strong")).toHaveText(["ended.txt", "refused.txt", "replaced.txt", "elsewhere.txt"]);
     expect(owner.unexpected).toEqual([]);
   } finally {
     await page.context().close();

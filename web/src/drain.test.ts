@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { APIRequestError } from "./api";
 import { base64, decryptAttachment, decryptObject, encryptAttachment, encryptAttachmentMetadata, encryptNote, hkdfSha256, type KeyRef } from "./crypto";
-import { attachmentStep, NOT_SAVED, noteConflictMessage, notSaved, queuedSaveStep, readyToSend, uploadOver, uploadRefusal } from "./drain";
+import { attachmentStep, liveUploadRows, NOT_SAVED, noteConflictMessage, notSaved, queuedSaveStep, readyToSend, uploadOver, uploadRefusal } from "./drain";
 import { newContainerKey, WAITING_GENERATION, waitingKey, writeKey, type KeyFloor, type KeyedContainer, type Keyring } from "./keyring";
 import type { PendingSave, PendingUpload } from "./storage";
 import { generateIdentity } from "./teamKeys";
@@ -123,6 +123,11 @@ describe("save failure messages", () => {
 });
 
 describe("a failed upload", () => {
+  it("keeps its row only while this browser keeps it or this tab sends it", () => {
+    const rows = { kept: 1, sending: 2, elsewhere: 3 };
+    expect(liveUploadRows(rows, [{ uploadId: "kept" } as PendingUpload], new Set(["sending"]))).toEqual({ kept: 1, sending: 2 });
+    expect(liveUploadRows(rows, Object.keys(rows).map((uploadId) => ({ uploadId }) as PendingUpload), new Set())).toBe(rows);
+  });
   const answer = (status: number, code?: string) => new APIRequestError("x", { error: { code } }, status);
   it("goes up anew only when the server has given it up", () => {
     for (const error of [answer(410, "gone"), answer(404, "not_found")]) expect(uploadOver(error)).toBe(true);

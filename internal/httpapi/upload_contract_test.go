@@ -715,6 +715,41 @@ func TestAFinishedUploadIsNeitherCancelledNorOverQuota(t *testing.T) {
 	}
 }
 
+// A refusal that can't be recorded changes nothing: the upload stays live with its chunks, answers 503
+// and goes on once the database is back.
+func TestARefusalThatIsNotRecordedKeepsTheChunks(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		quota  int
+		refuse func(u *uploadClient, id string) *http.Response
+	}{
+		{"over quota", 1, func(u *uploadClient, id string) *http.Response {
+			return u.do(t, http.MethodPost, "/api/v1/uploads/"+id+"/finalize", []byte(`{"metadataCiphertext":"","keyGeneration":1}`), true)
+		}},
+		{"an empty chunk", 0, func(u *uploadClient, id string) *http.Response { return u.chunk(t, id, 1, "") }},
+	} {
+		u := newUploadClient(t)
+		id := u.upload(t, 4, []byte("abcd"))
+		if code, out := status(t, u.chunk(t, id, 0, "abcd")); code != 200 {
+			t.Fatalf("chunk: %d %s", code, out)
+		}
+		if _, err := u.db.Exec(`UPDATE users SET quota_bytes=?`, c.quota); err != nil {
+			t.Fatal(err)
+		}
+		refuseTrigger(t, u.db, "no_end", "BEFORE UPDATE OF status", "upload_sessions", "NEW.status='failed'", "database away")
+		if code, out := status(t, c.refuse(u, id)); code != http.StatusServiceUnavailable {
+			t.Errorf("%s: %d %s", c.name, code, out)
+		}
+		dropTrigger(t, u.db, "no_end", "upload_sessions")
+		if _, err := u.db.Exec(`UPDATE users SET quota_bytes=0`); err != nil {
+			t.Fatal(err)
+		}
+		if code := u.finalize(t, id); code != http.StatusOK {
+			t.Errorf("%s, finalize afterwards: %d", c.name, code)
+		}
+	}
+}
+
 // A database that can't say whether an upload exists isn't "not found": the browser takes that for its end.
 func TestAnUploadIsNotMissingWhileTheDatabaseIsAway(t *testing.T) {
 	w := httptest.NewRecorder()

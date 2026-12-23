@@ -50,6 +50,12 @@ export async function attachmentStep(job: PendingUpload, container: KeyedContain
 /** Whether the server has given up a pending upload (cancelled, expired or cleaned up): its kept ciphertext can only go up as a new one. */
 export const uploadOver = (error: unknown) => error instanceof APIRequestError && (error.status === 410 || error.status === 404);
 
+/** The upload rows still worth showing: those this browser still keeps or this tab is sending. Another tab may have finished, replaced or cancelled the rest. */
+export function liveUploadRows<T>(rows: Record<string, T>, kept: PendingUpload[], sending: ReadonlySet<string>): Record<string, T> {
+  const live = Object.entries(rows).filter(([id]) => sending.has(id) || kept.some((job) => job.uploadId === id));
+  return live.length === Object.keys(rows).length ? rows : Object.fromEntries(live);
+}
+
 /** Why the server refused an upload for good, so that only the person's Retry sends it again; undefined for what waiting can solve (an outage, a pause, missing keys). */
 export function uploadRefusal(error: unknown): string | undefined {
   if (!(error instanceof APIRequestError)) return undefined;
