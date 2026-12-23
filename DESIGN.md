@@ -933,13 +933,16 @@ transactions of at most 500 rows, children before parents, behind a `platform.or
 audit row that must be written first; it then sets `orgs.purged_at` and records
 `platform.org_deleted` with the row counts. The org row stays as a tombstone. A purge killed
 between batches finishes on its next run. It runs in multi mode only, on the elected worker. The
-device rows go too, but in the same transaction `ended_devices` (migration 0044) keeps, for each native
-device, the hash of its secret and the day it ended: no device, person or org. A phone that connects
-only after the purge is still told `device_revoked` and erases its copy; a device whose row exists is
-judged by that row alone. The elected worker deletes a record after 100 days
-(`storage.EndedDeviceKeep`), which outlives every native sign-in. A member's Delete everything (below)
-removes that member's devices the same way. Phones removed before migration 0044, or by an older
-replica during its rollout, get a plain 401.
+device rows go too: a phone gets `device_revoked` until then, and a plain 401 afterwards, on which it
+keeps its copy.
+
+A member's Delete everything (below) removes that member's devices as well, but in the same
+transaction `ended_devices` (migration 0044) keeps, for each native device, the hash of its secret and
+the day it ended: no device, person or org. A phone that connects only afterwards is still told
+`device_revoked` and erases its copy; a device whose row exists is judged by that row alone. The
+elected worker deletes a record after 100 days (`storage.EndedDeviceKeep`), which outlives every
+native sign-in. Phones removed before migration 0044, or by an older replica during its rollout, get
+a plain 401.
 
 ## Tenancy amendment, PR 4d-2 (Delete everything for a member)
 

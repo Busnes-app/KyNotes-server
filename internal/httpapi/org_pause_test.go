@@ -563,8 +563,8 @@ func TestAClaimGoesByTheOrgNotTheNotebook(t *testing.T) {
 	}
 }
 
-// A phone whose account or organisation was deleted is still told so once its row is gone, and nobody
-// without its secret is.
+// A phone whose account was erased is still told so once its row is gone, and nobody without its secret
+// is. One whose whole organisation was closed gets a plain 401 then and keeps its copy.
 func TestAPhoneLearnsItsAccountIsGoneAfterThePurge(t *testing.T) {
 	noObjects := func(context.Context, string, func(context.Context) error) error { return nil }
 	for name, remove := range map[string]func(p *pauseFixture) error{
@@ -598,7 +598,13 @@ func TestAPhoneLearnsItsAccountIsGoneAfterThePurge(t *testing.T) {
 			if n := count(t, p.db, `SELECT count(*) FROM devices`); n != 0 {
 				t.Fatalf("%d devices left", n)
 			}
-			p.revoked("after the purge")
+			if name == "organisation deleted" {
+				if res := p.asDevice(p.phone, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "unauthenticated" {
+					t.Errorf("a phone of a closed organisation: %d %s", res.Code, res.Body)
+				}
+			} else {
+				p.revoked("after the purge")
+			}
 			stranger := p.phone
 			stranger.Secret += "x"
 			if res := p.asDevice(stranger, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "unauthenticated" {

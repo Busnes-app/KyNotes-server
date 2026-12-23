@@ -415,8 +415,8 @@ func TestEraseMembersKilledBetweenBatchesFinishesNextRun(t *testing.T) {
 	}
 }
 
-// Deleting an org or a member keeps, for each native device, its secret's hash and the day it ended,
-// and nothing else: no device, person or org.
+// Erasing a member keeps, for each native device, its secret's hash and the day it ended, and nothing
+// else: no device, person or org. Purging a whole org keeps nothing.
 func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 	for name, run := range map[string]func(*Store) error{
 		"org":    func(s *Store) error { return PurgeDeletedOrgs(context.Background(), s.db, noObjects) },
@@ -454,6 +454,9 @@ func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 					return nil
 				}
 				err := s.db.QueryRow(`SELECT (SELECT count(*) FROM ended_devices),4-(SELECT count(*) FROM devices WHERE sso_issuer='iss')`).Scan(&kept, &gone)
+				if name == "org" {
+					gone = 0
+				}
 				if err == nil && kept != gone {
 					t.Errorf("%d devices gone, %d recorded", gone, kept)
 				}
@@ -479,7 +482,11 @@ func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 				}
 				got[hash] = on
 			}
-			if want := map[string]string{"sha256:live": today, "sha256:live-2": today, "sha256:revoked": "2026-11-30"}; !maps.Equal(got, want) {
+			want := map[string]string{"sha256:live": today, "sha256:live-2": today, "sha256:revoked": "2026-11-30"}
+			if name == "org" {
+				want = nil
+			}
+			if !maps.Equal(got, want) {
 				t.Errorf("recorded %v, want %v", got, want)
 			}
 		})

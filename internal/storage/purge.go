@@ -283,7 +283,7 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 		key = "(" + key + ")"
 	}
 	order := ""
-	if step.table == "devices" {
+	if step == erasedDevices {
 		order = " ORDER BY id" // recordEndedDevices and the delete take the same batch
 	}
 	batch := key + ` IN (SELECT ` + step.key + ` FROM ` + step.table + ` WHERE ` + step.scope + order + ` LIMIT ` + fmt.Sprint(purgeBatch) + `)`
@@ -301,7 +301,7 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 		if check != nil {
 			err = check(ctx, tx, org)
 		}
-		if err == nil && step.table == "devices" {
+		if err == nil && step == erasedDevices {
 			err = recordEndedDevices(ctx, tx, batch, args)
 		}
 		var res sql.Result
@@ -345,7 +345,7 @@ func recordEndedDevices(ctx context.Context, tx *sql.Tx, batch string, args []an
 	return err
 }
 
-// DeviceEnded reports whether secretHash is a native device's whose row went with its account or org.
+// DeviceEnded reports whether secretHash is a native device's whose row went with its erased account.
 func DeviceEnded(ctx context.Context, db *sql.DB, secretHash string) (bool, error) {
 	var n int
 	err := db.QueryRowContext(ctx, `SELECT count(*) FROM ended_devices WHERE secret_hash=?`, secretHash).Scan(&n)
@@ -359,6 +359,10 @@ const (
 	ownedContainers = `(SELECT id FROM containers WHERE owner_user_id=?)`
 	ownedObjects    = `(SELECT o.id FROM objects o JOIN containers c ON c.id=o.container_id WHERE c.owner_user_id=?)`
 )
+
+// erasedDevices is the step that takes an erased member's devices, whose phones still learn it
+// (recordEndedDevices). A deleted org's purge records nothing: those phones keep their copy.
+var erasedDevices = purgeStep{"devices", "id", "user_id=?"}
 
 // eraseSteps are steps 4 and 5 of a member's Delete everything, by the member's ID: the
 // notebooks it still owns (no other approved member took them over), children first, then its
@@ -403,7 +407,7 @@ var eraseSteps = []purgeStep{
 	{"device_containers", "device_id,container_id", "device_id IN (SELECT id FROM devices WHERE user_id=?)"},
 	{"invitation_envelopes", "invitation_id,container_id", "device_id IN (SELECT id FROM devices WHERE user_id=?)"},
 	{"user_identities", "user_id", "user_id=?"},
-	{"devices", "id", "user_id=?"},
+	erasedDevices,
 	{"memberships", "id", "user_id=?"},
 }
 
