@@ -128,7 +128,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 			}
 			_, more, err := storage.RunObjectGCSlice(ctx, store.DB(), stores, now, parse(c.GC.Retention), time.Now().Add(gcSlice))
 			return more, err
-		}, purge: func(ctx context.Context, org string) error {
+		}, purge: func(ctx context.Context, org string, may func(context.Context) error) error {
 			if err := holds(ctx); err != nil {
 				return err
 			}
@@ -136,7 +136,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 			if err != nil {
 				return err
 			}
-			return objects.Purge(ctx)
+			return objects.Purge(ctx, may)
 		},
 		backup: func(ctx context.Context, now time.Time) error {
 			if err := holds(ctx); err != nil {

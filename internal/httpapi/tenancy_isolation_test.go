@@ -135,6 +135,7 @@ func toMultiMode(t *testing.T, db *sql.DB, staffOrg string) {
 		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
 		`INSERT INTO server_settings(key,value,updated_at) VALUES('staff_org_id','` + staffOrg + `','t'),('region','local','t'),('cell:local','','t')`,
 		`INSERT INTO orgs(id,status,home_region) VALUES('` + staffOrg + `','active','local') ON CONFLICT(id) DO NOTHING`,
+		`UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key='` + storage.OrgFeedReadKey + `'`, // as a complete poll leaves it
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)

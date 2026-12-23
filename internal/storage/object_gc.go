@@ -193,7 +193,7 @@ func idList(ctx context.Context, db *sql.DB, q string, args ...any) ([]string, e
 }
 
 func dueBlobs(ctx context.Context, db *sql.DB, cut string) ([]gcBlob, error) {
-	rows, err := db.QueryContext(ctx, `SELECT org_id,digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` ORDER BY unreferenced_since,org_id,digest LIMIT ?`, cut, objectGCBatch)
+	rows, err := db.QueryContext(ctx, `SELECT org_id,digest FROM blobs b WHERE unreferenced_since!='' AND unreferenced_since<? AND `+OrgDeletes("b.org_id")+` AND `+orgUnreferenced+` ORDER BY unreferenced_since,org_id,digest LIMIT ?`, cut, objectGCBatch)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +215,7 @@ func dueBlobs(ctx context.Context, db *sql.DB, cut string) ([]gcBlob, error) {
 
 // sweepOrg marks one org's newly unreferenced blobs and clears marks of referenced ones, under
 // the org's write lock only (the install-wide lock would stall every org's writes), then sweeps
-// its orphans if it serves. done is false when the budget stopped it early.
+// its orphans if they may go (OrgDeletes). done is false when the budget stopped it early.
 func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark string, cutoff time.Time, budget int) (int, bool, error) {
 	scoped := OrgWrite(ctx, org)
 	if _, err := db.ExecContext(scoped, `UPDATE blobs AS b SET unreferenced_since='' WHERE b.org_id=? AND unreferenced_since!='' AND NOT (`+orgUnreferenced+`)`, org); err != nil {
@@ -225,7 +225,7 @@ func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark st
 		return 0, true, err
 	}
 	var serving int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgServes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgDeletes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
 		return 0, true, err
 	}
 	return sweepOrgOrphans(ctx, db, stores, org, cutoff, budget)
@@ -236,14 +236,14 @@ func sweepOrg(ctx context.Context, db *sql.DB, stores ObjectStores, org, mark st
 // publish-to-claim window (plus MaxProviderSkew), so no admitted PUT or pending claim is swept.
 const OrphanAge = time.Hour
 
-// SweepOrphanObjects deletes serving orgs' objects that no row claims, at most objectGCBatch:
+// SweepOrphanObjects deletes objects that no row claims, where that may be (OrgDeletes), at most objectGCBatch:
 // see sweepOrgOrphans. The elected worker runs it org by org inside RunObjectGCSlice.
 func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (int, error) {
 	var now int64
 	if err := db.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&now); err != nil {
 		return 0, err
 	}
-	orgs, err := idList(ctx, db, `SELECT id FROM orgs o WHERE `+OrgServes("o.id")+` ORDER BY id`)
+	orgs, err := idList(ctx, db, `SELECT id FROM orgs o WHERE `+OrgDeletes("o.id")+` ORDER BY id`)
 	if err != nil {
 		return 0, err
 	}
@@ -260,8 +260,8 @@ func SweepOrphanObjects(ctx context.Context, db *sql.DB, stores ObjectStores) (i
 // sweepOrgOrphans deletes one org's objects that no row claims: a blob whose delete failed after
 // its commit, or one a late PUT wrote after GC or an erasure deleted it, and the parts of an
 // upload with no pending session. One query per kind reads the org's claims; only objects
-// unclaimed there are candidates. Each deletion is admitted under its session lock (the org
-// still serves, no claim), so a writer that holds the lock claims first and an org stopped after
+// unclaimed there are candidates. Each deletion is admitted under its session lock (OrgDeletes
+// again, no claim), so a writer that holds the lock claims first and an org stopped after
 // the listing keeps its objects. Unknown provider age never deletes. It tries at most budget
 // candidates, with no soft deadline: one listing serves up to budget deletions, and the caller's
 // hard limit still bounds it. done is false if any candidate is left.
@@ -341,14 +341,14 @@ func dropOrphan(ctx context.Context, db *sql.DB, org, lock, claimed, id string, 
 	}
 	defer lease.Release()
 	// Admit under the lock, in a short transaction (N3) that serialises with the org poll's
-	// status write: the org still serves and nothing claims the object. No I/O holds N3.
+	// status write: the org's content may still go (OrgDeletes) and nothing claims the object. No I/O holds N3.
 	tx, err := lease.Begin(org)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 	var serving, n int
-	if err := tx.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgServes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
+	if err := tx.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id=? AND `+OrgDeletes("o.id"), org).Scan(&serving); err != nil || serving == 0 {
 		return false, err
 	}
 	if err := tx.QueryRow(claimed, org, id).Scan(&n); err != nil || n != 0 {
@@ -376,7 +376,7 @@ func sweepObject(ctx context.Context, db *sql.DB, stores ObjectStores, org, dige
 	}
 	defer tx.Rollback()
 	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE org_id=? AND digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgServes("b.org_id")+` AND `+orgUnreferenced+` AND NOT EXISTS(SELECT 1 FROM replica_blob_publishes p WHERE p.org_id=b.org_id AND p.digest=b.digest AND p.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`, org, digest, cut).Scan(&n); err != nil || n == 0 {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs b WHERE org_id=? AND digest=? AND unreferenced_since!='' AND unreferenced_since<? AND `+OrgDeletes("b.org_id")+` AND `+orgUnreferenced+` AND NOT EXISTS(SELECT 1 FROM replica_blob_publishes p WHERE p.org_id=b.org_id AND p.digest=b.digest AND p.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`, org, digest, cut).Scan(&n); err != nil || n == 0 {
 		return false, err
 	}
 	// Tombstones older than the mark still hold the blob's foreign key.

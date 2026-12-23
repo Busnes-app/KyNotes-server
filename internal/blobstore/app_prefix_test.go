@@ -67,8 +67,8 @@ func sharedBucketPurge(t *testing.T, client *shareds3.Client) {
 	legacy := "cells/eu/orgs/org_a/blobs/" + digest[:2] + "/" + digest[2:4] + "/" + digest
 	t.Cleanup(func() {
 		ctx := context.Background() // t.Context is already cancelled here
-		_ = drive.Purge(ctx)
-		_ = notes.Purge(ctx)
+		_ = drive.Purge(ctx, nil)
+		_ = notes.Purge(ctx, nil)
 		_ = client.DeleteAllVersions(ctx, legacy)
 	})
 	for _, store := range []*blobstore.Objects{notes, drive} {
@@ -82,7 +82,7 @@ func sharedBucketPurge(t *testing.T, client *shareds3.Client) {
 	if _, err := client.Put(t.Context(), legacy, bytes.NewReader(body), int64(len(body))); err != nil {
 		t.Fatal(err)
 	}
-	if err := notes.Purge(t.Context()); err != nil {
+	if err := notes.Purge(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists, err := notes.Stat(t.Context(), digest); err != nil || exists {

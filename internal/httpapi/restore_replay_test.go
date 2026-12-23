@@ -67,7 +67,7 @@ func TestRestoreAfterPurgeReplaysBeforeServing(t *testing.T) {
 	if _, err := backup.BackupPostgres(ctx, p.db, key, &archive); err != nil {
 		t.Fatal(err)
 	}
-	noObjects := func(context.Context, string) error { return nil }
+	noObjects := func(context.Context, string, func(context.Context) error) error { return nil }
 	if _, err := p.db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_gone'`); err != nil {
 		t.Fatal(err)
 	}

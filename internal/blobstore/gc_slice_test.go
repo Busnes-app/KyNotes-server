@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	shareds3 "github.com/Busnes-app/ky-primitives/s3"
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
+	"github.com/Busnes-app/kynotes-server/internal/orgsync"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
@@ -273,5 +276,240 @@ func TestObjectGCReturnsASliceError(t *testing.T) {
 	_, err := storage.RunObjectGC(ctx, db, stores(t, db, client), time.Now(), time.Hour)
 	if err == nil || ctx.Err() != nil {
 		t.Fatalf("wrapper retried instead of returning the slice error: %v", err)
+	}
+}
+
+// feedReadAge makes the last complete org feed read age old, by the database's clock.
+func feedReadAge(t *testing.T, db *sql.DB, age time.Duration) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()-? AS TEXT) WHERE key=?`, int64(age.Seconds()), storage.OrgFeedReadKey); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two hours into an outage an org still serves, but GC deletes nothing of it: KyIdentity may have
+// stopped it since. The next complete read lets GC run, and an org it reports suspended keeps its
+// objects. The staff org's do not wait.
+func TestObjectGCWaitsForARecentDirectoryRead(t *testing.T) {
+	db := runtimeDatabase(t)
+	fixture, client := newObjectFixture(t)
+	now, st := time.Now(), stores(t, db, client)
+	if _, err := db.Exec(`INSERT INTO orgs(id,status,home_region) VALUES('org_staff','active','eu')`); err != nil {
+		t.Fatal(err)
+	}
+	type object struct{ org, digest string }
+	objects := []object{
+		{"org_a", putBlob(t, db, client, "org_a", []byte("due a"), now)}, {"org_a", putOrphan(t, fixture, client, "org_a", "orphan a")},
+		{"org_b", putBlob(t, db, client, "org_b", []byte("due b"), now)}, {"org_b", putOrphan(t, fixture, client, "org_b", "orphan b")},
+		{"org_staff", putBlob(t, db, client, "org_staff", []byte("due staff"), now)}, {"org_staff", putOrphan(t, fixture, client, "org_staff", "orphan staff")},
+	}
+	pass := func(when, want string) {
+		t.Helper()
+		if _, err := storage.RunObjectGC(t.Context(), db, st, now, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.SweepOrphanObjects(t.Context(), db, st); err != nil {
+			t.Fatal(err)
+		}
+		var left []string
+		for _, o := range objects {
+			if objectExists(t, client, o.org, o.digest) {
+				left = append(left, o.org)
+			}
+		}
+		if got := strings.Join(left, " "); got != want {
+			t.Errorf("%s: objects left %q, want %q", when, got, want)
+		}
+	}
+	feedReadAge(t, db, 2*time.Hour)
+	var serves int
+	if err := db.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id IN ('org_a','org_b') AND ` + storage.OrgServes("o.id")).Scan(&serves); err != nil || serves != 2 {
+		t.Fatalf("two hours into an outage %d of 2 orgs serve (%v)", serves, err)
+	}
+	pass("two hours into an outage", "org_a org_a org_b org_b")
+	if _, err := db.Exec(`UPDATE orgs SET status='suspended' WHERE id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	feedReadAge(t, db, 0)
+	pass("after the next complete read", "org_b org_b")
+}
+
+// The first start of a database without the stamp serves while KyIdentity can't be reached, but
+// neither GC nor a purge deletes anything until a poll has read the whole listing.
+func TestAFirstStartDeletesNothingBeforeKyIdentityAnswers(t *testing.T) {
+	db := unpolledDatabase(t)
+	fixture, client := newObjectFixture(t)
+	now, st := time.Now(), stores(t, db, client)
+	due, orphan := putBlob(t, db, client, "org_a", []byte("due"), now), putOrphan(t, fixture, client, "org_a", "orphan")
+	if _, err := db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	jobs := func() (left []string) {
+		t.Helper()
+		if _, err := storage.RunObjectGC(t.Context(), db, st, now, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.SweepOrphanObjects(t.Context(), db, st); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.PurgeDeletedOrgs(t.Context(), db, purgeWith(st)); err != nil {
+			t.Fatal(err)
+		}
+		for name, digest := range map[string]string{"due": due, "orphan": orphan} {
+			if objectExists(t, client, "org_a", digest) {
+				left = append(left, name)
+			}
+		}
+		var people int
+		if err := db.QueryRow(`SELECT count(*) FROM users WHERE org_id='org_b'`).Scan(&people); err != nil {
+			t.Fatal(err)
+		}
+		if people > 0 {
+			left = append(left, "org_b")
+		}
+		slices.Sort(left)
+		return left
+	}
+	unreachable := orgsync.New(db, func(context.Context, int64) ([]suitedir.Org, int64, error) { return nil, 0, errors.New("unreachable") })
+	if err := unreachable.Poll(t.Context()); err == nil {
+		t.Fatal("the poll succeeded")
+	}
+	var serves int
+	if err := db.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id='org_a' AND ` + storage.OrgServes("o.id")).Scan(&serves); err != nil || serves != 1 {
+		t.Fatalf("org_a does not serve before the first poll (%v)", err)
+	}
+	if left := jobs(); !slices.Equal(left, []string{"due", "org_b", "orphan"}) {
+		t.Fatalf("before KyIdentity answered only %v are left", left)
+	}
+	answering := orgsync.New(db, func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		if since >= 2 {
+			return nil, 2, nil
+		}
+		return []suitedir.Org{{ID: "org_a", Status: "active", Revision: 1, HomeRegion: "eu", Enabled: true}, {ID: "org_b", Status: "deleted", Revision: 2, HomeRegion: "us-east-2"}}, 2, nil
+	})
+	if err := answering.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if left := jobs(); len(left) != 0 {
+		t.Fatalf("after a complete poll %v are left", left)
+	}
+}
+
+// The read can become too old between the list and a delete, so each delete checks it again.
+func TestObjectGCChecksTheReadAgainAtTheDelete(t *testing.T) {
+	db := runtimeDatabase(t)
+	fixture, client := newObjectFixture(t)
+	now, st := time.Now(), stores(t, db, client)
+	due, orphan := putBlob(t, db, client, "org_a", []byte("due"), now), putOrphan(t, fixture, client, "org_a", "orphan")
+	// The store is opened after the list was made, before the delete is admitted.
+	opened := 0
+	ageing := func(ctx context.Context, org string) (*blobstore.Objects, error) {
+		opened++
+		feedReadAge(t, db, storage.OrgDeleteFeedMaxAge+time.Minute)
+		return st(ctx, org)
+	}
+	for _, job := range []func() (int, error){
+		func() (int, error) { return storage.RunObjectGC(t.Context(), db, ageing, now, time.Hour) },
+		func() (int, error) { return storage.SweepOrphanObjects(t.Context(), db, ageing) },
+	} {
+		feedReadAge(t, db, 0)
+		before := opened
+		if n, err := job(); err != nil || n != 0 || opened == before {
+			t.Errorf("deleted %d (%v) with %d stores opened, want none deleted after a list", n, err, opened-before)
+		}
+	}
+	if !objectExists(t, client, "org_a", due) || !blobRow(t, db, "org_a", due) || !objectExists(t, client, "org_a", orphan) {
+		t.Error("an object went although the read was too old by then")
+	}
+}
+
+// A later listing can take an org's deletion back, so its purge waits for a read within the hour,
+// checked before each org, and for the end of a restore replay.
+func TestDeletedOrgsWaitForARecentDirectoryRead(t *testing.T) {
+	db := runtimeDatabase(t)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE orgs SET status='deleted' WHERE id IN ('org_a','org_b')`)
+	var purged []string
+	during := func() {}
+	purge := func(want string) {
+		t.Helper()
+		purged = nil
+		if err := storage.PurgeDeletedOrgs(t.Context(), db, func(_ context.Context, org string, _ func(context.Context) error) error {
+			purged = append(purged, org)
+			during()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var users []string
+		for _, id := range []string{"usr_a", "usr_b"} {
+			var n int
+			if err := db.QueryRow(`SELECT count(*) FROM users WHERE id=?`, id).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n == 1 {
+				users = append(users, id)
+			}
+		}
+		if got := fmt.Sprint(purged, users); got != want {
+			t.Errorf("purged and people left: %s, want %s", got, want)
+		}
+	}
+	feedReadAge(t, db, storage.OrgDeleteFeedMaxAge+time.Minute)
+	purge("[] [usr_a usr_b]")
+	feedReadAge(t, db, 0)
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'pending','t')`, storage.RestoreReplayKey)
+	purge("[] [usr_a usr_b]")
+	exec(`DELETE FROM server_settings WHERE key=?`, storage.RestoreReplayKey)
+	// The read becomes too old while the first org is purged: the second waits.
+	during = func() { feedReadAge(t, db, storage.OrgDeleteFeedMaxAge+time.Minute) }
+	purge("[org_a] [usr_b]")
+	during = func() {}
+	exec(`UPDATE orgs SET status='active' WHERE id='org_b'`) // the next listing takes its deletion back
+	feedReadAge(t, db, 0)
+	purge("[org_a] [usr_b]") // org_a again, for the late-PUT window
+}
+
+// The purge of a deleted org's stored files asks again before each one.
+func TestPurgeStopsBetweenStoredFiles(t *testing.T) {
+	db := runtimeDatabase(t)
+	fixture, client := newObjectFixture(t)
+	st := stores(t, db, client)
+	for _, body := range []string{"one", "two", "three"} {
+		putBlob(t, db, client, "org_b", []byte(body), time.Now())
+	}
+	if _, err := db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	purge := func(ctx context.Context, org string, may func(context.Context) error) error {
+		s, err := st(ctx, org)
+		if err != nil {
+			return err
+		}
+		return s.Purge(ctx, func(ctx context.Context) error {
+			if asked++; asked == 2 {
+				feedReadAge(t, db, storage.OrgDeleteFeedMaxAge+time.Minute)
+			}
+			return may(ctx)
+		})
+	}
+	if err := storage.PurgeDeletedOrgs(t.Context(), db, purge); err != nil {
+		t.Fatal(err)
+	}
+	if left := orgKeys(fixture, "org_b"); asked != 2 || len(left) != 2 {
+		t.Fatalf("asked %d times, %d files left, want 2 and 2", asked, len(left))
+	}
+	feedReadAge(t, db, 0)
+	if err := storage.PurgeDeletedOrgs(t.Context(), db, purge); err != nil {
+		t.Fatal(err)
+	}
+	if left := orgKeys(fixture, "org_b"); len(left) != 0 {
+		t.Fatalf("%d files left after the next complete read", len(left))
 	}
 }
