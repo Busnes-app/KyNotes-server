@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	shareds3 "github.com/Busnes-app/ky-primitives/s3"
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
+	"github.com/Busnes-app/kynotes-server/internal/orgsync"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
@@ -329,6 +332,67 @@ func TestObjectGCWaitsForARecentDirectoryRead(t *testing.T) {
 	}
 	feedReadAge(t, db, 0)
 	pass("after the next complete read", "org_b org_b")
+}
+
+// The first start of a database without the stamp serves while KyIdentity can't be reached, but
+// neither GC nor a purge deletes anything until a poll has read the whole listing.
+func TestAFirstStartDeletesNothingBeforeKyIdentityAnswers(t *testing.T) {
+	db := unpolledDatabase(t)
+	fixture, client := newObjectFixture(t)
+	now, st := time.Now(), stores(t, db, client)
+	due, orphan := putBlob(t, db, client, "org_a", []byte("due"), now), putOrphan(t, fixture, client, "org_a", "orphan")
+	if _, err := db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	jobs := func() (left []string) {
+		t.Helper()
+		if _, err := storage.RunObjectGC(t.Context(), db, st, now, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.SweepOrphanObjects(t.Context(), db, st); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.PurgeDeletedOrgs(t.Context(), db, purgeWith(st)); err != nil {
+			t.Fatal(err)
+		}
+		for name, digest := range map[string]string{"due": due, "orphan": orphan} {
+			if objectExists(t, client, "org_a", digest) {
+				left = append(left, name)
+			}
+		}
+		var people int
+		if err := db.QueryRow(`SELECT count(*) FROM users WHERE org_id='org_b'`).Scan(&people); err != nil {
+			t.Fatal(err)
+		}
+		if people > 0 {
+			left = append(left, "org_b")
+		}
+		slices.Sort(left)
+		return left
+	}
+	unreachable := orgsync.New(db, func(context.Context, int64) ([]suitedir.Org, int64, error) { return nil, 0, errors.New("unreachable") })
+	if err := unreachable.Poll(t.Context()); err == nil {
+		t.Fatal("the poll succeeded")
+	}
+	var serves int
+	if err := db.QueryRow(`SELECT count(*) FROM orgs o WHERE o.id='org_a' AND ` + storage.OrgServes("o.id")).Scan(&serves); err != nil || serves != 1 {
+		t.Fatalf("org_a does not serve before the first poll (%v)", err)
+	}
+	if left := jobs(); !slices.Equal(left, []string{"due", "org_b", "orphan"}) {
+		t.Fatalf("before KyIdentity answered only %v are left", left)
+	}
+	answering := orgsync.New(db, func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		if since >= 2 {
+			return nil, 2, nil
+		}
+		return []suitedir.Org{{ID: "org_a", Status: "active", Revision: 1, HomeRegion: "eu", Enabled: true}, {ID: "org_b", Status: "deleted", Revision: 2, HomeRegion: "us-east-2"}}, 2, nil
+	})
+	if err := answering.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if left := jobs(); len(left) != 0 {
+		t.Fatalf("after a complete poll %v are left", left)
+	}
 }
 
 // The read can become too old between the list and a delete, so each delete checks it again.

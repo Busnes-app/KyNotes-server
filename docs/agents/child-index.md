@@ -193,8 +193,9 @@
   (`auth.ErrOrgUnknown`), device (`codeUnavailable`) or share link of one answers 503 and is kept;
   `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
   for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one
-  standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once and never
-  refreshes it. Workers keep `OrgServes`, so they wait. Object GC and the orphan sweep, the
+  standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once, a second
+  past `OrgDeleteFeedMaxAge` (serving starts, nothing is deleted before the first poll:
+  `TestAFirstStartDeletesNothingBeforeKyIdentityAnswers`), and never refreshes it. Workers keep `OrgServes`, so they wait. Object GC and the orphan sweep, the
   jobs that clean up content for good, carry `storage.OrgDeletes` instead, in the list and again in each delete's
   transaction: the same on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
   org since (`TestObjectGCWaitsForARecentDirectoryRead`, `TestObjectGCChecksTheReadAgainAtTheDelete`). `PurgeOrg`

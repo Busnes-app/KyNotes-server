@@ -862,7 +862,8 @@ The org mirror is only as current as its last complete read. `server_settings` k
 `org_feed_read_at` holds the database time of the last poll that read the feed to its end (an
 empty listing counts; a failed poll or a page cut short does not move it). It is one row shared by
 every replica and read on the database clock, so a replica's clock step changes nothing. Open seeds
-it once, so an upgrade does not lock anyone out before the first poll. The jobs
+it once, so an upgrade does not lock anyone out before the first poll, but with a time just past the
+hour below: orgs serve for the other 23 hours, and nothing is deleted before KyIdentity has answered. The jobs
 that clean up or purge content for good, object GC and the purge of a deleted organisation, need a read within
 the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects, and a later
 listing can take a deletion back. The purge checks both in every transaction and before each stored file, and a

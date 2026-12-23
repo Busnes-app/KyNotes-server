@@ -19,7 +19,16 @@ import (
 
 // runtimeDatabase is a multi-mode PostgreSQL install serving org_a and org_b in region eu,
 // each with one user, notebook and page.
+// Its org feed was just read.
 func runtimeDatabase(t *testing.T) *sql.DB {
+	t.Helper()
+	db := unpolledDatabase(t)
+	feedReadAge(t, db, 0)
+	return db
+}
+
+// unpolledDatabase is runtimeDatabase before the first poll: the feed's stamp is the one Open seeds.
+func unpolledDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	db := identityDatabase(t)
 	for _, q := range []string{

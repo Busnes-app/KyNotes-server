@@ -231,11 +231,11 @@ func orgFeedReadWithin(age time.Duration) string {
 		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))`
 }
 
-// seedOrgFeedRead stamps the feed as read now if it never was: a database from before the stamp,
-// or a new one, gets OrgFeedMaxAge from its first start rather than refusing every org until the
-// first poll.
+// seedOrgFeedRead stamps a feed that was never read: a database from before the stamp, or a new
+// one, serves from its first start rather than refusing every org until the first poll. The stamp
+// is just past OrgDeleteFeedMaxAge, so nothing is deleted for good before KyIdentity has answered.
 func seedOrgFeedRead(tx *sql.Tx) error {
-	_, err := tx.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('`+OrgFeedReadKey+`',CAST(unixepoch() AS TEXT),?) ON CONFLICT(key) DO NOTHING`, time.Now().UTC().Format(time.RFC3339))
+	_, err := tx.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('`+OrgFeedReadKey+`',CAST(unixepoch()-`+strconv.Itoa(int(OrgDeleteFeedMaxAge.Seconds())+1)+` AS TEXT),?) ON CONFLICT(key) DO NOTHING`, time.Now().UTC().Format(time.RFC3339))
 	return err
 }
 

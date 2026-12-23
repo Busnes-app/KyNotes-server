@@ -9,8 +9,8 @@ import (
 )
 
 // The feed stamp is seeded when a store opens without one (a new database, or one from before the
-// stamp), so an upgrade does not refuse every org before its first poll; an existing stamp,
-// however old, is never refreshed by opening.
+// stamp), so an upgrade does not refuse every org before its first poll, but too old to delete
+// anything for good; an existing stamp, however old, is never refreshed by opening.
 func TestOpenSeedsTheFeedStampButNeverRefreshesIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.sqlite")
 	reopen := func() *Store {
@@ -37,11 +37,12 @@ func TestOpenSeedsTheFeedStampButNeverRefreshesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	// The seed lands during Open: no earlier than just before it (SQLite's clock is this
-	// machine's), no later than the first read after it.
+	// The seed is taken during Open, just past OrgDeleteFeedMaxAge: no earlier than that long before
+	// it (SQLite's clock is this machine's), no later than that long before the first read after it.
+	const past = int64(OrgDeleteFeedMaxAge/time.Second) + 1
 	before := time.Now().Unix() - 1
 	s = reopen()
-	if at, now := stamp(s); at < before || at > now {
+	if at, now := stamp(s); at < before-past || at > now-past {
 		t.Fatalf("an upgraded store's stamp %d, database time %d", at, now)
 	}
 	if _, err := s.DB().Exec(`UPDATE server_settings SET value='1000' WHERE key=?`, OrgFeedReadKey); err != nil {

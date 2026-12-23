@@ -116,6 +116,14 @@ func everyValue(t *testing.T, s *Store, skip ...string) map[string]string {
 	return out
 }
 
+// feedJustRead stamps a complete org feed read, as a poll does: without one nothing is purged or collected.
+func feedJustRead(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key=?`, OrgFeedReadKey); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func purgeFixture(t *testing.T) (*Store, []string, map[string]string) {
 	t.Helper()
 	s := openFresh(t)
@@ -124,6 +132,7 @@ func purgeFixture(t *testing.T) (*Store, []string, map[string]string) {
 			t.Fatal(err)
 		}
 	}
+	feedJustRead(t, s.db)
 	seedPurgeOrg(t, s, "org_a", "aaa")
 	bIDs := seedPurgeOrg(t, s, "org_b", "bbb")
 	before := everyValue(t, s)
