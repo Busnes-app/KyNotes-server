@@ -241,6 +241,13 @@ func TestSuspendAndResumeThroughThePoll(t *testing.T) {
 	if got := [3]int{device(p), device(&ssoDevice), session()}; got != [3]int{200, 200, 200} {
 		t.Fatalf("after the resume: %v", got)
 	}
+	// A deleted org is final by itself, also for a device whose session is still there.
+	if _, err := p.db.Exec(`UPDATE orgs SET status='deleted' WHERE id=?`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := status(t, ssoDevice.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil)); code != 401 || errorCode(t, body) != "unauthenticated" {
+		t.Fatalf("a deleted org's paired device with its session: %d %s", code, body)
+	}
 	setStatus("deleted")
 	if code, body := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/sync/pending", nil)); code != 401 || errorCode(t, body) != "device_revoked" {
 		t.Fatalf("a deleted org's native device: %d %s", code, body)
