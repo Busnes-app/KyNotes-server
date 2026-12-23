@@ -129,7 +129,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 	pqUpgradeRoutes(mux, db)
 	// A native device reads only a keyring/1 identity: its key sits under a 256-bit subkey no one can
 	// guess offline. Any other copy (a password one) is never sent to a device credential.
-	deviceIdentity := requireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	deviceIdentity := auth.RequireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d, _ := auth.DeviceFromContext(r)
 		identity, err := loadIdentity(db, d.UserID, false)
 		if err != nil {
@@ -271,12 +271,10 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		var orgID string
 		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			// Recovery or a password change may have committed since the middleware ran.
-			if isDevice {
-				if err := auth.RecheckNativeDeviceTx(tx, device, time.Now().UTC()); err != nil {
+			if !isDevice { // requestOrgTx rechecked the device
+				if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
 					return err
 				}
-			} else if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
-				return err
 			}
 			if err := tx.QueryRow(`SELECT org_id FROM users WHERE id=?`, s.UserID).Scan(&orgID); err != nil {
 				return err

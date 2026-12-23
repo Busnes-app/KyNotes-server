@@ -1,3 +1,4 @@
+import { APIRequestError } from "./api";
 import { base64, decryptAttachment, decryptAttachmentMetadata, encryptAttachment, encryptAttachmentMetadata, encryptNote, fromBase64, openObject, type KeyRef } from "./crypto";
 import { openFirst, ownCopyKeys, type KeyedContainer, type KeyFloor, type Keyring, type WriteKey } from "./keyring";
 import type { PendingSave, PendingUpload } from "./storage";
@@ -44,6 +45,18 @@ export async function attachmentStep(job: PendingUpload, container: KeyedContain
   const plaintext = await openFirst(keys, (key) => decryptAttachment(key, job.containerID, job.objectID, job.payload, true));
   const file = await openFirst(keys, (key) => decryptAttachmentMetadata(key, job.containerID, job.objectID, fromBase64(job.metadataCiphertext), true));
   return { kind: "reseal", plaintext, file };
+}
+
+/** Whether the server has given up a pending upload (cancelled, expired or cleaned up): its kept ciphertext can only go up as a new one. */
+export const uploadOver = (error: unknown) => error instanceof APIRequestError && (error.status === 410 || error.status === 404);
+
+/** Why the server refused an upload for good, so that only the person's Retry sends it again; undefined for what waiting can solve (an outage, a pause, missing keys). */
+export function uploadRefusal(error: unknown): string | undefined {
+  if (!(error instanceof APIRequestError)) return undefined;
+  if (error.status === 403) return error.code === "forbidden" ? "You can no longer edit this notebook." : undefined;
+  if (error.status === 404) return "Its page or notebook no longer exists, or you are no longer a member.";
+  if (error.status === 413) return error.code === "quota_exceeded" ? "There is not enough storage left." : "The file is too large.";
+  return error.status === 400 || error.status === 410 || error.status === 422 ? "The server could not store the file." : undefined;
 }
 
 /** A failed queue write: the edit is kept nowhere but this tab. */

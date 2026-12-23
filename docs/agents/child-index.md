@@ -14,8 +14,17 @@
   tests; password/OIDC login, password change, step-up, recover, device, pairing, and upload
   endpoints use in-memory token buckets. Upload retries are byte-checked, and preview uploads remain
   content-addressed without creating an attachment row. Chunks read their body before taking a
-  per-session lock (`lockUpload`); chunk and finalize re-check an editor-or-higher role
-  (`checkUploader`) and the 24-hour session cap (`uploadLive`). `quotaExceeded` charges object
+  per-session lock (`lockUpload`; in multi mode the upload's `storage.SessionLock`), which finalize and
+  cancel take too; chunk and finalize re-check an editor-or-higher role (`checkUploader`), the 24-hour
+  session cap (`uploadLive`) and, in their transaction, that the upload is still pending
+  (`checkPending`, 410; `TestAChunkOfAnEndedUploadIsNotCounted`, `TestCancelAndFinalizeTakeTurnsWithChunks`).
+  Cancel and an over-quota finalize end only a pending upload and drop its file only when they did
+  (`TestAFinishedUploadIsNeitherCancelledNorOverQuota`). A 404 there means no such upload, never a
+  database error (`writeNoUpload`, 503): the browser takes it for the upload's end.
+  Every content change passes `checkRole` (membership, role, live notebook; `checkPage` and
+  `checkUploader` include it) inside the transaction that stores it, never only before it
+  (`TestAMemberRemovedOrDemotedBeforeTheCommitWritesNothing`, PostgreSQL). Attachment reads need a live
+  attachment and notebook (`TestADeletedAttachmentIsNoLongerServed`). `quotaExceeded` charges object
   saves, upload starts and finalizes to the target container's owner and team, counting live
   pending sessions. Admin settings/users,
   audit metadata, team membership, and encrypted comment reads/writes are
@@ -40,9 +49,9 @@
   for anything but an existing everyday account, on insert and re-point. Upgrade keeps mixed administrators' content and drops their grant. Every path
   that creates an administrator sets `account_kind='admin'`. Verify `TestAccountKinds*`,
   `TestMixedAdminsKeepTheirNotesAndDropAdmin`, `TestAdminCreatesATeamForAnEverydayOwner`.
-- Account kinds in `internal/auth` (default-deny): `RequireSession`, `RequireEither` and device
-  credentials admit everyday accounts only (`403 admin_account`); `RequireAdmin`/`RequireStepUp` admit
-  admin accounts only; `RequireAccount` (session, logout, logout-all, password change, step-ups) admits
+- Account kinds in `internal/auth` (default-deny): `RequireSession`, `RequireEither`,
+  `RequireSessionOrNative` (native devices: `verification.md`) and device credentials admit everyday
+  accounts only (`403 admin_account`); `RequireAdmin`/`RequireStepUp` admit admin accounts only; `RequireAccount` (session, logout, logout-all, password change, step-ups) admits
   both; `RequireEveryday` serves only `GET /me/identity`. A password session on a password someone else
   set (`password_admin_known`) gets `409 password_change_required` everywhere but those account routes
   and the identity read. A new route needs a class: route functions register on `RouteMux`, `buildRoutes`
@@ -214,7 +223,7 @@
   `TestPurgeStopsBetweenStoredFiles`). Deletions that are part of serving (a delivered reminder) keep `OrgServes`. The replica blob backend (`replica_blobs.go`)
   rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
   with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
-  upload failed; a stop stays that route's refusal. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
+  upload failed; a stop is `auth.ErrOrgStopped` (403 `org_not_active`, the upload stays live too). Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
   `TestReplicasShareTheFeedStamp`, `TestAnOldFeedMakesServingOrgsPendingNotStopped`,
   `TestACompleteReadLowersAStampFromTheFuture`, `TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest` (PostgreSQL),
   `TestAnOldOrgFeedWaitsAndKeepsEveryCredential`, `TestSignInWaitsWhileTheOrgCannotBeChecked`.
@@ -521,7 +530,11 @@
   and `ink.test.ts`.
   Encrypted section anchors for comments remain. Attachment payloads and metadata are encrypted in the
   browser, and pending chunked uploads are persisted in the IndexedDB vault for
-  reload recovery, with visible progress, retry, and cancel controls. Inline
+  reload recovery, with visible progress, retry, and cancel controls. One the server ended (`uploadOver`:
+  404, 410, or a status that is neither pending nor finalized) goes up once more from the kept ciphertext
+  as a new upload; a refusal (`uploadRefusal`) says why and waits for Retry, and only the rest is
+  retried every 15 seconds. After `putUpload` a job changes only through `replaceUpload`, so a cancelled
+  one never comes back. Verify `drain.test.ts`, `storage.test.ts`, `web/e2e/attachment-retry.e2e.ts`. Inline
   images use encrypted attachment payloads and attachment-backed image blocks.
   BlockNote resolves each `attachment://` URL once, so `resolveFileUrl` waits for the open
   page's attachment list (`pageAttachments`, reset on page open, settled when the list loads or

@@ -538,8 +538,14 @@ The API should be organized around these resource groups:
 
 Authenticated endpoints must distinguish web sessions from device credentials.
 Operations that mint or destroy key envelopes require a web session and any
-required step-up authentication. A paired device may retrieve only the
-envelope sealed for that device.
+required step-up authentication, with one exception: a device from the hosted
+native sign-in may make the first key of a notebook that only its person is in.
+A device paired by QR code may retrieve only the envelope sealed for that device
+and reads only its selected notebooks. A native device reads and writes the
+content its person may, and retrieves the envelopes sealed for itself or for
+that person's identity. Members, sharing, devices and accounts need a web session,
+except that either kind of device can sign itself out (`POST /api/v1/devices/self/revoke`),
+also while its organization or its person is paused.
 
 ## 10. Deployment and operations
 
@@ -555,7 +561,10 @@ Self-hosting requirements:
 - Configurable per-user and per-team quotas.
 - Default 25 MB maximum attachment size.
 - Audit records for authentication, device enrollment/revocation, sharing,
-  recovery, and administrative changes.
+  recovery, the deletion of notebooks and comments, and administrative changes.
+  Saving a page or writing a comment leaves no audit record, from the browser or
+  a phone: there would be one every few seconds, and together they would record
+  a person's working habits.
 - Rate limits for login, pairing, uploads, and notifications.
 
 Administrators use administrator accounts, which are separate from everyday accounts for good: they
@@ -889,8 +898,8 @@ later PR adds. Single mode never polls.
 ## Tenancy amendment, PR 4b (org status on every credential)
 
 In multi mode an org that does not serve (not active, disabled, or homed in another region) is
-refused at the next request: its sessions and device credentials answer 401, its share links
-404, its reminders are not sent and GC does not sweep its blobs. Nothing is deleted, and devices,
+refused at the next request: its sessions and QR-paired devices answer 401, a device from the native
+sign-in answers 403 `org_not_active` (401 `device_revoked` would erase the app), its share links 404, its reminders are not sent and GC does not sweep its blobs. Nothing is deleted, and devices,
 identities and envelopes are kept, so a resume needs no re-linking. When the org mirror sees an
 org stop serving, the same transaction deletes its sessions and records a platform audit row.
 Single mode is unchanged.

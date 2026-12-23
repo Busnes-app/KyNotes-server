@@ -70,7 +70,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		query := `SELECT c.id,c.base_version,c.current_version,c.ciphertext_bytes,c.key_generation,c.created_at,c.resolved_at FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.object_id=? AND m.revoked_at='' ORDER BY c.created_at`
 		args := []any{uid, oid}
-		if d, ok := auth.DeviceFromContext(r); ok {
+		if d, ok := auth.SelectingDevice(r); ok {
 			var selected int
 			if db.QueryRow(`SELECT COUNT(*) FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? JOIN device_containers dc ON dc.container_id=o.container_id AND dc.device_id=? WHERE o.id=? AND m.revoked_at=''`, uid, d.ID, oid).Scan(&selected) != nil || selected == 0 {
 				WriteError(w, r, 404, "not_found", "not found")
@@ -111,7 +111,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		query := `SELECT c.blob_digest,c.ciphertext_bytes FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.id=? AND m.revoked_at=''`
 		args := []any{uid, r.PathValue("id")}
-		if d, ok := auth.DeviceFromContext(r); ok {
+		if d, ok := auth.SelectingDevice(r); ok {
 			query = `SELECT c.blob_digest,c.ciphertext_bytes FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? JOIN device_containers dc ON dc.container_id=c.container_id AND dc.device_id=? WHERE c.id=? AND m.revoked_at=''`
 			args = []any{uid, d.ID, r.PathValue("id")}
 		}
@@ -139,26 +139,26 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		w.Header().Set("Content-Type", "application/octet-stream")
 		http.ServeContent(w, r, "", time.Time{}, f)
 	})))
-	mux.Handle("POST /api/v1/conflicts/{id}/resolve", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/conflicts/{id}/resolve", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		if ids.Validate("cfl", r.PathValue("id")) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
-			var cid, role string
-			if e := tx.QueryRow(`SELECT c.container_id,m.role FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.id=? AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&cid, &role); e != nil {
+			var cid string
+			if e := tx.QueryRow(`SELECT container_id FROM conflicts WHERE id=?`, r.PathValue("id")).Scan(&cid); e != nil {
 				return e
 			}
-			if role != "owner" && role != "admin" && role != "editor" {
-				return errInsufficientRole
+			if e := checkRole(tx, cid, s.UserID, canEdit); e != nil {
+				return e
 			}
 			var seq int64
 			if e := tx.QueryRow(`UPDATE containers SET change_seq=change_seq+1,updated_at=? WHERE id=? RETURNING change_seq`, now, cid).Scan(&seq); e != nil {
@@ -172,26 +172,29 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("DELETE /api/v1/objects/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /api/v1/objects/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
 		var cid, role string
 		if ids.Validate("obj", oid) != nil || db.QueryRow(`SELECT o.container_id,m.role FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? WHERE o.id=? AND m.revoked_at=''`, s.UserID, oid).Scan(&cid, &role) != nil {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role != "owner" && role != "admin" && role != "editor" {
+		if !canEdit(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		if e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+			if e := checkRole(tx, cid, s.UserID, canEdit); e != nil {
+				return e
+			}
 			var seq int64
 			if e := tx.QueryRow(`UPDATE containers SET change_seq=change_seq+1,updated_at=? WHERE id=? RETURNING change_seq`, now, cid).Scan(&seq); e != nil {
 				return e
@@ -217,7 +220,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			_, e := tx.Exec(`DELETE FROM object_versions WHERE object_id=?`, oid)
 			return e
 		}); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeTeamKeyError(w, r, e)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -242,7 +245,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if d, ok := auth.DeviceFromContext(r); ok {
+		if d, ok := auth.SelectingDevice(r); ok {
 			var selected int
 			if db.QueryRow(`SELECT COUNT(*) FROM device_containers WHERE device_id=? AND container_id=?`, d.ID, cid).Scan(&selected) != nil || selected == 0 {
 				WriteError(w, r, 404, "not_found", "not found")
@@ -274,14 +277,14 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		w.Header().Set("X-Kynotes-Saved-At", savedAt)
 		_, _ = io.Copy(w, f)
 	})))
-	mux.Handle("PUT /api/v1/objects/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("PUT /api/v1/objects/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
 		if ids.Validate("obj", oid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -293,7 +296,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role != "owner" && role != "admin" && role != "editor" {
+		if !canEdit(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
@@ -392,7 +395,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		now := time.Now().UTC().Format(time.RFC3339)
 		tx, e := blobBegin(r, db, blobs)
 		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeTeamKeyError(w, r, e)
 			return
 		}
 		// A save refused here (a change committed between the check above and this transaction, or a
@@ -407,10 +410,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			writeTeamKeyError(w, r, e)
 			return
 		}
-		if e = tx.QueryRow(`SELECT role FROM memberships WHERE container_id=? AND user_id=? AND revoked_at=''`, cid, s.UserID).Scan(&role); e == nil && role != "owner" && role != "admin" && role != "editor" {
-			e = errInsufficientRole
-		}
-		if e != nil {
+		if e = checkRole(tx, cid, s.UserID, canEdit); e != nil {
 			refuse()
 			writeTeamKeyError(w, r, e)
 			return

@@ -497,6 +497,12 @@ func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID strin
 		return "", false, r.Context(), nil
 	}
 	now := time.Now().UTC()
+	// As on its route (auth.RequireEither), a request with a live device credential is the device's.
+	if !admin && auth.HasDeviceHeaders(r) {
+		if d, ok := auth.CheckDevice(db, r, now); ok {
+			return d.UserID, true, r.Context(), nil
+		}
+	}
 	if auth.HasSessionCookie(r) {
 		session, ctx, err := auth.CheckSessionWithContext(db, r, now)
 		if err == nil {
@@ -512,11 +518,6 @@ func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID strin
 		}
 		if admin && !auth.SignedOut(err) {
 			return "", false, r.Context(), err
-		}
-	}
-	if !admin && auth.HasDeviceHeaders(r) {
-		if d, ok := auth.CheckDevice(db, r, now); ok {
-			return d.UserID, true, r.Context(), nil
 		}
 	}
 	return "", false, r.Context(), nil

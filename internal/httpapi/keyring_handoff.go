@@ -111,6 +111,10 @@ func registerKeyringBinding(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
+		if errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, auth.ErrOrgStopped) || errors.Is(err, auth.ErrOrgUnknown) {
+			writeTeamKeyError(w, r, err)
+			return
+		}
 		if err != nil {
 			writeInternal(w, r, "sso.keyring_binding", err)
 			return
@@ -133,7 +137,7 @@ func registerKeyringBinding(mux RouteMux, db *sql.DB, cfg config.Config) {
 		reply(w, r, raw, err)
 	}))
 	// A native app holds no cookie: its device credential is the proof, and sends no CSRF token.
-	claimDevice := requireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	claimDevice := auth.RequireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		d, _ := auth.DeviceFromContext(r)
 		limit := cfg.RateLimit.LoginPerMinute
@@ -163,18 +167,6 @@ func registerKeyringBinding(mux RouteMux, db *sql.DB, cfg config.Config) {
 	mux.Handle("POST /api/auth/sso/keyring-binding", dispatch)
 }
 
-// requireNativeDevice admits only a device a native SSO sign-in minted; a paired device of a
-// single-mode install gets the generic 401 like any other caller.
-func requireNativeDevice(db *sql.DB, next http.Handler) http.Handler {
-	return auth.RequireDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if d, _ := auth.DeviceFromContext(r); !d.Native {
-			auth.WriteAuthError(w, "unauthenticated", "authentication required")
-			return
-		}
-		next.ServeHTTP(w, r)
-	}))
-}
-
 type keyringSetupKey struct{}
 
 // keyringFirstWrite lets the insert-only first keyring/1 identity write skip the step-up when the
@@ -195,7 +187,7 @@ func keyringFirstWrite(db *sql.DB, stepUp, write http.Handler) http.Handler {
 		}
 		stepUp.ServeHTTP(w, r)
 	}))
-	device := requireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	device := auth.RequireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d, _ := auth.DeviceFromContext(r)
 		allowed, ok := keyringAllowed(w, r, db, `SELECT COUNT(*) FROM sso_device_key_setup WHERE device_id=? AND expires_at>?`, d.ID)
 		if !ok {

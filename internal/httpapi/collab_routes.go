@@ -21,11 +21,9 @@ import (
 // MaxCommentBytes caps one comment's ciphertext (owner decision Q7).
 const MaxCommentBytes = 64 << 10
 
-var errCommentPageGone = errors.New("comment page deleted")
-
 func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
-	mux.Handle("GET /api/v1/containers/{id}/members", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, _ := auth.SessionFromContext(r)
+	mux.Handle("GET /api/v1/containers/{id}/members", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		var role string
 		if db.QueryRow(`SELECT role FROM memberships WHERE container_id=? AND user_id=? AND revoked_at=''`, cid, s.UserID).Scan(&role) != nil {
@@ -275,12 +273,12 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("POST /api/v1/objects/{id}/comments", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/objects/{id}/comments", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
 		if ids.Validate("obj", oid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -292,7 +290,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role == "viewer" {
+		if !canComment(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
@@ -328,11 +326,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 				return e
 			}
 			// Again inside the write: a page deleted meanwhile has dropped its comments and takes no new one.
-			var live int
-			if e := tx.QueryRow(`SELECT COUNT(*) FROM objects WHERE id=? AND deleted_at=''`, oid).Scan(&live); e != nil || live == 0 {
-				if e == nil {
-					e = errCommentPageGone
-				}
+			if _, e := checkPage(tx, oid, s.UserID, canComment); e != nil {
 				return e
 			}
 			// Comments are stored writes like any other: charged to the notebook owner's and team's quota.
@@ -371,16 +365,12 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
 			return
 		}
-		if errors.Is(e, errCommentPageGone) {
-			WriteError(w, r, 404, "not_found", "not found")
-			return
-		}
 		if writeTeamKeyError(w, r, e) {
 			return
 		}
 		writeJSON(w, map[string]string{"id": id})
 	})))
-	mux.Handle("DELETE /api/v1/comments/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /api/v1/comments/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -390,17 +380,17 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
-			var cid, author, role, deleted string
+			var cid, author, deleted string
 			// A server administrator has no notebook authority. A current approved member
 			// may delete its own comment; notebook owners/admins may delete any comment.
-			err := tx.QueryRow(`SELECT c.container_id,c.author_user_id,m.role,c.deleted_at FROM comments c JOIN containers n ON n.id=c.container_id AND n.deleted_at='' JOIN objects o ON o.id=c.object_id AND o.deleted_at='' JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? AND m.revoked_at='' AND m.approved=1 WHERE c.id=?`, s.UserID, id).Scan(&cid, &author, &role, &deleted)
+			err := tx.QueryRow(`SELECT c.container_id,c.author_user_id,c.deleted_at FROM comments c JOIN containers n ON n.id=c.container_id AND n.deleted_at='' JOIN objects o ON o.id=c.object_id AND o.deleted_at='' JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? AND m.revoked_at='' AND m.approved=1 WHERE c.id=?`, s.UserID, id).Scan(&cid, &author, &deleted)
 			if err != nil {
 				return err
 			}
-			if author != s.UserID && !isSteward(role) {
-				return errInsufficientRole
+			if err := checkRole(tx, cid, s.UserID, func(role string) bool { return author == s.UserID || isSteward(role) }); err != nil {
+				return err
 			}
 			if deleted != "" {
 				return nil
@@ -419,15 +409,15 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			if _, err := tx.Exec(`DELETE FROM mentions WHERE comment_id=?`, id); err != nil {
 				return err
 			}
-			return cleanup.Fill(tx, "comment", id, cid, s.UserID, RequestID(r), now)
+			return cleanup.Fill(tx, "comment", id, cid, s.UserID, RequestID(r), auditReason(r, ""), now)
 		})
 		if writeTeamKeyError(w, r, err) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("GET /api/v1/objects/{id}/comments", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, _ := auth.SessionFromContext(r)
+	mux.Handle("GET /api/v1/objects/{id}/comments", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
 		rows, err := db.Query(`SELECT c.id,c.author_user_id,u.username,c.body_ciphertext,c.key_generation,c.created_at FROM comments c JOIN users u ON u.id=c.author_user_id JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? AND m.revoked_at='' WHERE c.object_id=? AND c.deleted_at='' ORDER BY c.created_at`, s.UserID, oid)
 		if err != nil {

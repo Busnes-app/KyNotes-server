@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { APIRequestError } from "./api";
 import { base64, decryptAttachment, decryptObject, encryptAttachment, encryptAttachmentMetadata, encryptNote, hkdfSha256, type KeyRef } from "./crypto";
-import { attachmentStep, NOT_SAVED, noteConflictMessage, notSaved, queuedSaveStep, readyToSend } from "./drain";
+import { attachmentStep, NOT_SAVED, noteConflictMessage, notSaved, queuedSaveStep, readyToSend, uploadOver, uploadRefusal } from "./drain";
 import { newContainerKey, WAITING_GENERATION, waitingKey, writeKey, type KeyFloor, type KeyedContainer, type Keyring } from "./keyring";
 import type { PendingSave, PendingUpload } from "./storage";
 import { generateIdentity } from "./teamKeys";
@@ -121,14 +122,29 @@ describe("save failure messages", () => {
   });
 });
 
+describe("a failed upload", () => {
+  const answer = (status: number, code?: string) => new APIRequestError("x", { error: { code } }, status);
+  it("goes up anew only when the server has given it up", () => {
+    for (const error of [answer(410, "gone"), answer(404, "not_found")]) expect(uploadOver(error)).toBe(true);
+    for (const error of [new TypeError("Failed to fetch"), answer(401), answer(403, "forbidden"), answer(409), answer(413, "quota_exceeded"), answer(422), answer(503, "unavailable")]) expect(uploadOver(error)).toBe(false);
+  });
+  it("waits for Retry once refused for good, and goes on by itself after an outage, a pause or missing keys", () => {
+    for (const error of [answer(400), answer(403, "forbidden"), answer(404), answer(410), answer(413, "payload_too_large"), answer(422, "digest_mismatch")]) expect(uploadRefusal(error)).toBeTruthy();
+    expect(uploadRefusal(answer(413, "quota_exceeded"))).toMatch(/storage/);
+    for (const error of [new TypeError("Failed to fetch"), new Error("keys"), answer(401, "unauthenticated"), answer(403, "org_not_active"), answer(403, "csrf_failed"), answer(409), answer(429), answer(500), answer(503, "unavailable")]) expect(uploadRefusal(error)).toBeUndefined();
+  });
+});
+
 describe("pending upload provenance", () => {
   it("only the attach flow creates a pending upload, from a file the user picked", () => {
     const sources = import.meta.glob<string>(["./**/*.{ts,tsx}", "!./**/*.test.{ts,tsx}", "!./ky-ui/**"], { query: "?raw", import: "default", eager: true });
     const writers = Object.entries(sources).filter(([, text]) => /\bputUpload\(/.test(text)).map(([name]) => name);
     expect(writers.sort()).toEqual(["./main.tsx", "./storage.ts"]);
     const main = sources["./main.tsx"];
-    // sealUpload stores what it just sealed; the chunk loop only advances nextChunk on that job.
-    expect(main.match(/\bputUpload\([^;]*;/g)).toEqual(["putUpload(job);", "putUpload({ ...job, nextChunk });"]);
+    // sealUpload stores what it just sealed; after that only the upload's ID and progress change.
+    expect(main.match(/\bputUpload\([^;]*;/g)).toEqual(["putUpload(job);"]);
+    expect(main.match(/\breplaceUpload\([^)]*\)/g)).toEqual(["replaceUpload(job, next)", "replaceUpload(job, { ...job, nextChunk })"]);
+    expect(main).toMatch(/const next = \{ \.\.\.job, uploadId: upload\.uploadId, chunkBytes: upload\.chunkBytes, nextChunk: upload\.nextChunk \};\n\s*if \(!\(await replaceUpload\(job, next\)\)/);
     expect(main).toMatch(/const sealed = await sealAttachment\(write, container\.id, objectID, plaintext, file\);\n.*\n\s*const job = \{[^}]*\.\.\.sealed,/);
     // sealUpload's plaintext: the user's picked file, or a re-seal of this browser's own pending upload.
     const plaintexts = [...main.matchAll(/\bsealUpload\(\w+, [\w.]+, [\w.]+, ([^,]+?), /g)].map((match) => match[1]);

@@ -289,14 +289,22 @@ func blobExec(r *http.Request, db *sql.DB, backend blobstore.Backend, q string, 
 	}
 	return db.ExecContext(storage.OrgWrite(r.Context(), credentialOrg(r)), q, args...)
 }
-func blobBegin(r *http.Request, db *sql.DB, backend blobstore.Backend) (*sql.Tx, error) {
+func blobBegin(r *http.Request, db *sql.DB, backend blobstore.Backend) (tx *sql.Tx, err error) {
 	if b, ok := backend.(*requestObjects); ok {
-		return b.begin()
+		tx, err = b.begin()
+	} else if !storage.IsPostgres(db) {
+		tx, err = db.Begin()
+	} else {
+		tx, err = db.BeginTx(storage.OrgWrite(r.Context(), credentialOrg(r)), nil)
 	}
-	if !storage.IsPostgres(db) {
-		return db.Begin()
+	if err != nil {
+		return nil, err
 	}
-	return db.BeginTx(storage.OrgWrite(r.Context(), credentialOrg(r)), nil)
+	if err = admitTx(r, tx); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
 }
 func blobTransaction(r *http.Request, db *sql.DB, backend blobstore.Backend, fn func(*sql.Tx) error) error {
 	tx, err := blobBegin(r, db, backend)

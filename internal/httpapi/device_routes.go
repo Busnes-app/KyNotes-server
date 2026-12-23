@@ -119,7 +119,11 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		query := `SELECT id,device_id,key_generation,alg,envelope,created_at FROM key_envelopes WHERE container_id=?`
 		args := []any{cid}
-		if isDevice {
+		if isDevice && device.Native {
+			// Its own copies and those of the person's identity, never another device's.
+			query = `SELECT k.id,k.device_id,k.key_generation,k.alg,k.envelope,k.created_at FROM key_envelopes k JOIN devices d ON d.id=k.device_id AND d.user_id=? AND (d.id=? OR d.platform='identity') WHERE k.container_id=?`
+			args = []any{uid, device.ID, cid}
+		} else if isDevice {
 			var selected int
 			if db.QueryRow(`SELECT COUNT(*) FROM device_containers WHERE device_id=? AND container_id=?`, device.ID, cid).Scan(&selected) != nil || selected == 0 {
 				WriteError(w, r, 404, "not_found", "not found")
@@ -214,7 +218,6 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		auditID, _ := ids.Mint("aud")
 		var kept int
 		// The org's writer lock makes every removal that could count the same copies take turns, two
 		// members of one shared notebook included: a notebook, its members and every device its keys
@@ -224,22 +227,8 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			if e := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE id=? AND user_id=? AND platform<>'identity'`, id, s.UserID).Scan(&n); e != nil || n == 0 {
 				return sql.ErrNoRows
 			}
-			if _, e := tx.Exec(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), id); e != nil {
-				return e
-			}
-			// Its envelopes go, except the last copy of a notebook key: a removed only device keeps it.
 			var e error
-			if kept, e = deleteEnvelopesKeepingLastTx(tx, oneDevice(id), oneDevice(id)); e != nil {
-				return e
-			}
-			if _, e := tx.Exec(`DELETE FROM device_containers WHERE device_id=?`, id); e != nil {
-				return e
-			}
-			reason := ""
-			if kept > 0 {
-				reason = "keys_kept=" + strconv.Itoa(kept)
-			}
-			_, e = tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,actor_device_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+storage.AuditOrgSQL+`)`, auditID, s.UserID, "device.revoke", "", "", time.Now().UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), "success", s.UserID, id, RequestID(r), reason, s.UserID)
+			kept, e = revokeDeviceTx(tx, r, s.UserID, id, "")
 			return e
 		})
 		if e == sql.ErrNoRows {
@@ -251,6 +240,24 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		sayKeptKeys(w, kept)
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	// A device's own sign-out. It takes no recheck in the transaction: whatever committed in between,
+	// the device ends, and one that ended already is left as it is.
+	mux.Handle("POST /api/v1/devices/self/revoke", auth.RequireDeviceSignOut(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d, _ := auth.DeviceFromContext(r)
+		e := dbTxContext(storage.OrgWrite(context.WithoutCancel(r.Context()), d.OrgID), db, func(tx *sql.Tx) error {
+			var live int
+			if e := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE id=? AND revoked_at=''`, d.ID).Scan(&live); e != nil || live == 0 {
+				return e
+			}
+			_, e := revokeDeviceTx(tx, r, d.UserID, d.ID, "self")
+			return e
+		})
+		if e != nil {
+			WriteError(w, r, 500, "internal", "internal server error")
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	mux.Handle("POST /api/v1/devices/pairing-token", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -386,4 +393,31 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		writeJSON(w, map[string]string{"deviceId": deviceID, "deviceSecret": secret, "fingerprint": hex.EncodeToString(fp[:])})
 	}))
+}
+
+// revokeDeviceTx ends one of userID's devices and audits it. Its envelopes go, except the last copy of
+// a notebook key: a removed only device keeps it. It returns how many notebooks kept a copy.
+func revokeDeviceTx(tx *sql.Tx, r *http.Request, userID, id, reason string) (kept int, err error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err = tx.Exec(`UPDATE devices SET revoked_at=? WHERE id=?`, now, id); err != nil {
+		return 0, err
+	}
+	if kept, err = deleteEnvelopesKeepingLastTx(tx, oneDevice(id), oneDevice(id)); err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec(`DELETE FROM device_containers WHERE device_id=?`, id); err != nil {
+		return 0, err
+	}
+	if kept > 0 {
+		if reason != "" {
+			reason += ","
+		}
+		reason += "keys_kept=" + strconv.Itoa(kept)
+	}
+	auditID, err := ids.Mint("aud")
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,actor_device_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+storage.AuditOrgSQL+`)`, auditID, userID, "device.revoke", "", "", now, now, "success", userID, id, RequestID(r), reason, userID)
+	return kept, err
 }

@@ -665,6 +665,7 @@ func TestAnOrgDeletedUnderAnAttachmentEndsTheCredential(t *testing.T) {
 				writeBlobError(w, r, prepareBlobOpen(blobs))
 			}))
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Pattern = "GET /api/v1/attachments/{id}" // a route a phone may use, as the mux names it
 			if who == "phone" {
 				r.Header.Set("X-Kynotes-Device-Id", p.phone.ID)
 				r.Header.Set("X-Kynotes-Device-Secret", p.phone.Secret)

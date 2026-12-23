@@ -154,7 +154,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 			if !changed {
 				return sql.ErrNoRows
 			}
-			return cleanup.Fill(tx, "sealed_share_link", id, "", s.UserID, RequestID(r), now)
+			return cleanup.Fill(tx, "sealed_share_link", id, "", s.UserID, RequestID(r), "", now)
 		})
 		if errors.Is(err, sql.ErrNoRows) {
 			WriteError(w, r, 404, "not_found", "not found")

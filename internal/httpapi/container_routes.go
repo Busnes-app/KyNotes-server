@@ -19,7 +19,7 @@ var errDeleteReauth = errors.New("re-authentication required")
 func ContainerRoutes(mux RouteMux, db *sql.DB) {
 	mux.Handle("GET /api/v1/containers", auth.RequireEither(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		uid, _ := auth.CredentialUserID(r)
-		device, isDevice := auth.DeviceFromContext(r)
+		device, isDevice := auth.SelectingDevice(r)
 		query := `SELECT c.id,c.kind,c.team_id,c.meta_ciphertext,c.meta_version,c.change_seq,c.key_generation,c.shared_generation FROM containers c JOIN memberships m ON m.container_id=c.id WHERE m.user_id=? AND m.revoked_at='' AND c.deleted_at=''`
 		args := []any{uid}
 		if isDevice {
@@ -50,12 +50,12 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		}
 		writeJSON(w, out)
 	})))
-	mux.Handle("POST /api/v1/containers", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/containers", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		var in struct {
 			Kind   string `json:"kind"`
 			Meta   string `json:"metaCiphertext"`
@@ -68,6 +68,10 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		// A notebook has no name until its first key exists: the owner's browser seals it then.
 		if in.Meta != "" {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
+			return
+		}
+		if s.DeviceID != "" && (in.Kind == "team" || in.TeamID != "") {
+			writeTeamKeyError(w, r, errNeedsBrowser) // a team's members and keys are managed in the browser
 			return
 		}
 		if in.TeamID != "" {
@@ -113,15 +117,15 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		if writeTeamKeyError(w, r, e) {
 			return
 		}
-		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), s.OrgID), db, s.UserID, "container.create", id, "", "success", "", RequestID(r))
+		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), s.OrgID), db, s.UserID, "container.create", id, "", "success", auditReason(r, ""), RequestID(r))
 		writeJSON(w, map[string]any{"id": id, "kind": in.Kind, "teamId": in.TeamID, "metaCiphertext": "", "metaVersion": 0, "changeSeq": 1, "keyGeneration": 1, "sharedGeneration": 0})
 	})))
-	mux.Handle("PATCH /api/v1/containers/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("PATCH /api/v1/containers/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		if ids.Validate("cnt", cid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -148,13 +152,16 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		// Every check runs in the write transaction: a rename, rotation or removal
 		// committed after the request arrived must refuse this write, not be overwritten.
 		if e = requestOrgTx(db, r, func(tx *sql.Tx) error {
-			var role string
-			var generation, shared int64
-			if e := tx.QueryRow(`SELECT m.role,c.key_generation,c.shared_generation FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, s.UserID).Scan(&role, &generation, &shared); e != nil {
+			if e := checkRole(tx, cid, s.UserID, canEdit); e != nil {
 				return e
 			}
-			if role != "owner" && role != "admin" && role != "editor" {
-				return errInsufficientRole
+			var generation, shared int64
+			var kind string
+			if e := tx.QueryRow(`SELECT key_generation,shared_generation,kind FROM containers WHERE id=?`, cid).Scan(&generation, &shared, &kind); e != nil {
+				return e
+			}
+			if s.DeviceID != "" && kind == "team" {
+				return errNeedsBrowser // a team itself, unlike its notebooks, is managed in the browser
 			}
 			if !current {
 				return errStaleClient
@@ -175,12 +182,12 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		}
 		writeJSON(w, map[string]any{"metaVersion": in.BaseVersion + 1, "changeSeq": seq})
 	})))
-	mux.Handle("DELETE /api/v1/containers/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /api/v1/containers/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		if ids.Validate("cnt", cid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -190,16 +197,19 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			// blank: this user created it, still stewards it, and it was never keyed or named and holds
 			// nothing (no rows of any kind, no invitations, no child notebooks; a team has no other active
 			// member). Its creator may undo a failed creation at any time: there is nothing to lose.
-			var role string
+			var role, kind string
 			var blank bool
-			if e := tx.QueryRow(`SELECT m.role,c.owner_user_id=m.user_id AND m.role IN ('owner','admin') AND c.shared_generation=0 AND c.meta_version=0`+
+			if e := tx.QueryRow(`SELECT m.role,c.kind,c.owner_user_id=m.user_id AND m.role IN ('owner','admin') AND c.shared_generation=0 AND c.meta_version=0`+
 				` AND NOT EXISTS(SELECT 1 FROM objects WHERE container_id=c.id) AND NOT EXISTS(SELECT 1 FROM comments WHERE container_id=c.id)`+
 				` AND NOT EXISTS(SELECT 1 FROM attachments WHERE container_id=c.id) AND NOT EXISTS(SELECT 1 FROM upload_sessions WHERE container_id=c.id)`+
 				` AND NOT EXISTS(SELECT 1 FROM key_envelopes WHERE container_id=c.id) AND NOT EXISTS(SELECT 1 FROM invitations WHERE container_id=c.id)`+
 				` AND NOT EXISTS(SELECT 1 FROM containers t WHERE t.team_id=c.id AND t.deleted_at='')`+
 				` AND (c.kind<>'team' OR NOT EXISTS(SELECT 1 FROM memberships o WHERE o.container_id=c.id AND o.user_id<>m.user_id AND o.revoked_at=''))`+
-				` FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, s.UserID).Scan(&role, &blank); e != nil {
+				` FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, s.UserID).Scan(&role, &kind, &blank); e != nil {
 				return e
+			}
+			if s.DeviceID != "" && kind == "team" {
+				return errNeedsBrowser
 			}
 			if !blank && role != "owner" {
 				return errInsufficientRole
@@ -232,7 +242,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 					return e
 				}
 			}
-			return storage.RecordAuditOutcomeTx(tx, s.UserID, "container.delete", cid, "", "success", reason, RequestID(r))
+			return storage.RecordAuditOutcomeTx(tx, s.UserID, "container.delete", cid, "", "success", auditReason(r, reason), RequestID(r))
 		})
 		if errors.Is(e, errDeleteReauth) {
 			WriteError(w, r, 403, "forbidden", "re-authentication required")
@@ -243,12 +253,12 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("POST /api/v1/containers/{id}/objects", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/containers/{id}/objects", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		if ids.Validate("cnt", cid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -259,7 +269,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role != "owner" && role != "admin" && role != "editor" {
+		if !canEdit(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
@@ -278,7 +288,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			if err != nil {
 				return err
 			}
-			if role != "owner" && role != "admin" && role != "editor" {
+			if !canEdit(role) {
 				return errInsufficientRole
 			}
 			if e := tx.QueryRow(`UPDATE containers SET change_seq=change_seq+1,updated_at=? WHERE id=? AND deleted_at='' RETURNING change_seq`, now, cid).Scan(&seq); e != nil {
@@ -302,10 +312,37 @@ func credentialOrg(r *http.Request) string {
 }
 
 func requestOrgTx(db *sql.DB, r *http.Request, fn func(*sql.Tx) error) error {
-	if !storage.IsPostgres(db) {
-		return dbTx(db, fn)
+	admitted := func(tx *sql.Tx) error {
+		if err := admitTx(r, tx); err != nil {
+			return err
+		}
+		return fn(tx)
 	}
-	return dbTxContext(storage.OrgWrite(r.Context(), credentialOrg(r)), db, fn)
+	if !storage.IsPostgres(db) {
+		return dbTx(db, admitted)
+	}
+	return dbTxContext(storage.OrgWrite(r.Context(), credentialOrg(r)), db, admitted)
+}
+
+// admitTx repeats a native device's admission first thing in a write transaction: a sign-out, a
+// disabled account or a stopped org can commit after its middleware ran.
+func admitTx(r *http.Request, tx *sql.Tx) error {
+	if d, ok := auth.DeviceFromContext(r); ok && d.Native {
+		return auth.RecheckNativeDeviceTx(tx, d, time.Now().UTC())
+	}
+	return nil
+}
+
+// auditReason adds the native device that acted to an audit reason; a session's is unchanged.
+func auditReason(r *http.Request, reason string) string {
+	c, _ := auth.CallerFromContext(r)
+	if c.DeviceID == "" {
+		return reason
+	}
+	if reason != "" {
+		reason += ","
+	}
+	return reason + "device=" + c.DeviceID
 }
 
 func dbTx(db *sql.DB, fn func(*sql.Tx) error) error {

@@ -77,9 +77,9 @@ import { LinkRequests, LinkStatus, LinkThisBrowser, type Status as LinkRefusal }
 import { linkRefusal } from "./linkFlow";
 import { keysAllowed, memberKeyStatus, NO_FLOOR, ownCopyKeys, type KeyFloor, type MemberKeyStatus, openFirst, readKeys, reminderIDKey, WAITING_GENERATION, waitingKey, writeKey, type Keyring, type Member, type MemberKey, type ReportedContainer } from "./keyring";
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type InviteKeys, type KeyAPI, type KeySync, type PinStore } from "./keyService";
-import { attachmentStep, noteConflictMessage, notSaved, readyToSend, sealAttachment, type AttachmentFile } from "./drain";
+import { attachmentStep, noteConflictMessage, notSaved, readyToSend, sealAttachment, uploadOver, uploadRefusal, type AttachmentFile } from "./drain";
 import { mentionedUserIDs } from "./mentions";
-import { KeysWaitingError, sendComment, sendContainerName, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource } from "./outbound";
+import { KeysWaitingError, sendComment, sendContainerName, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
 import { dropInvite, finalRefusal, inviteLink, keyRequestText, pendingInvite, sessionStore, takeInviteLink } from "./invitations";
 import { PinnedKeys } from "./components/PinnedKeys";
 import { UnsentEdits } from "./components/UnsentEdits";
@@ -153,6 +153,7 @@ import {
   pendingUploads,
   putNote,
   putUpload,
+  replaceUpload,
   queueSave,
   rememberAfter,
   replaceQueuedSave,
@@ -1120,8 +1121,11 @@ function Workspace({
   const [attachmentSources, setAttachmentSources] = useState<Record<string, string>>({});
   // Object URLs resolveFileUrl made for the open page's editor, revoked when the page closes.
   const resolvedURLs = useRef<string[]>([]);
-  const [uploadProgress, setUploadProgress] = useState<Record<string, { name: string; uploaded: number; total: number; failed?: boolean }>>({});
+  const [uploadProgress, setUploadProgress] = useState<Record<string, { name: string; uploaded: number; total: number; failed?: "waiting" | "refused" }>>({});
   const cancelledUploads = useRef(new Set<string>());
+  /** Uploads this tab is sending now, and those the server refused, which wait for Retry. */
+  const sendingUploads = useRef(new Set<string>());
+  const refusedUploads = useRef(new Set<string>());
   const [commentText, setCommentText] = useState("");
   const [commentSection, setCommentSection] = useState("");
   // A draft comment belongs to its page: opening another page must not carry it there.
@@ -1333,7 +1337,7 @@ function Workspace({
   }
   async function currentContainer(id: string): Promise<Container> {
     const found = (await listContainers(floorSink)).find((entry) => entry.id === id);
-    if (!found) throw new Error("Notebook not found");
+    if (!found) throw new APIRequestError("Notebook not found", { error: { code: "not_found" } }, 404);
     return found;
   }
   const keyAPI: KeyAPI = {
@@ -3128,54 +3132,91 @@ function Workspace({
     setUploadProgress((value) => { const rest = { ...value }; delete rest[job.uploadId]; return rest; });
     return next;
   }
-  async function uploadPending(job: PendingUpload, tries = 0): Promise<{ id: string; keyGeneration: number }> {
-    if (tries > 1) throw new KeysWaitingError();
-    // Only this account's own upload: another's could be finalized, misattributed, in a notebook both share.
-    if (job.owner !== auth.user.id) throw new Error("This upload belongs to another account.");
-    // Before the first chunk: the job must still be sealed for this notebook's current key and floor.
-    const container = await syncKeys(await currentContainer(job.containerID), true);
-    const step = await attachmentStep(job, container, floorFor(container), writeKeyFor(container), ringsRef.current[container.id] ?? noKeys, waitingRef.current);
-    if (step.kind === "wait") throw new KeysWaitingError();
-    if (step.kind === "reseal") return uploadPending(await resealUpload(job, container, step.plaintext, step.file), tries + 1);
-    const sealed = { container, generation: job.keyGeneration };
+  /** Sends the kept ciphertext of an upload the server has given up as a new upload, unless it was cancelled meanwhile. */
+  async function restartUpload(job: PendingUpload, sealed: Sealed): Promise<PendingUpload> {
+    if (cancelledUploads.current.has(job.uploadId)) throw new Error("Upload cancelled");
+    const upload = await sendUploadStart(sealed, job.payload.byteLength, await digestSha256Hex(job.payload));
+    const next = { ...job, uploadId: upload.uploadId, chunkBytes: upload.chunkBytes, nextChunk: upload.nextChunk };
+    if (!(await replaceUpload(job, next)) || cancelledUploads.current.has(job.uploadId)) {
+      await clearUpload(auth.user.id, next.uploadId);
+      await deleteUpload(next.uploadId).catch(() => undefined);
+      throw new Error("Upload cancelled");
+    }
+    setUploadProgress((value) => { const rest = { ...value }; delete rest[job.uploadId]; return rest; });
+    return next;
+  }
+  /** Streams what the server lacks of job and finalizes it. */
+  async function sendPending(job: PendingUpload, sealed: Sealed) {
+    const unlessCancelled = () => { if (cancelledUploads.current.has(job.uploadId)) throw new Error("Upload cancelled"); };
     const status = await uploadStatus(job.uploadId);
+    unlessCancelled();
+    if (status.status !== "pending" && status.status !== "finalized") throw new APIRequestError("The upload has ended.", { error: { code: "gone" } }, 410);
     let nextChunk = status.nextChunk;
     let offset = nextChunk * job.chunkBytes;
     setUploadProgress((value) => ({ ...value, [job.uploadId]: { name: job.name, uploaded: status.receivedBytes, total: job.payload.byteLength } }));
     while (offset < job.payload.byteLength) {
-      if (cancelledUploads.current.has(job.uploadId)) throw new Error("Upload cancelled");
       const chunk = job.payload.slice(offset, offset + job.chunkBytes);
       const result = await sendUploadChunk(sealed, job.uploadId, nextChunk, chunk);
       nextChunk = result.nextChunk;
       offset += chunk.byteLength;
-      await putUpload({ ...job, nextChunk });
+      await replaceUpload(job, { ...job, nextChunk });
+      unlessCancelled();
       setUploadProgress((value) => ({ ...value, [job.uploadId]: { name: job.name, uploaded: result.receivedBytes, total: job.payload.byteLength } }));
     }
-    let finalized: Awaited<ReturnType<typeof sendUploadFinal>>;
+    return sendUploadFinal(sealed, job.uploadId, job.metadataCiphertext);
+  }
+  async function uploadPending(job: PendingUpload, tries = 0, restarted = false): Promise<{ id: string; keyGeneration: number }> {
+    // Only this account's own upload: another's could be finalized, misattributed, in a notebook both share.
+    if (job.owner !== auth.user.id) throw new Error("This upload belongs to another account.");
+    sendingUploads.current.add(job.uploadId);
     try {
-      finalized = await sendUploadFinal(sealed, job.uploadId, job.metadataCiphertext);
+      if (tries > 1) throw new KeysWaitingError();
+      // Before the first chunk: the job must still be sealed for this notebook's current key and floor.
+      const container = await syncKeys(await currentContainer(job.containerID), true);
+      const step = await attachmentStep(job, container, floorFor(container), writeKeyFor(container), ringsRef.current[container.id] ?? noKeys, waitingRef.current);
+      if (step.kind === "wait") throw new KeysWaitingError();
+      if (step.kind === "reseal") return await uploadPending(await resealUpload(job, container, step.plaintext, step.file), tries + 1, restarted);
+      const sealed = { container, generation: job.keyGeneration };
+      let finalized: Awaited<ReturnType<typeof sendPending>>;
+      try {
+        finalized = await sendPending(job, sealed);
+      } catch (error) {
+        // The key generation moved during the upload: the next attempt re-reads it and re-seals first.
+        if (error instanceof APIRequestError && error.code === "already_exists") return await uploadPending(job, tries + 1, restarted);
+        if (restarted || !uploadOver(error)) throw error;
+        return await uploadPending(await restartUpload(job, sealed), tries, true);
+      }
+      await attachToObject(job.objectID, finalized.attachmentId, job.objectVersion);
+      await clearUpload(auth.user.id, job.uploadId);
+      setUploadProgress((value) => { const next = { ...value }; delete next[job.uploadId]; return next; });
+      return { id: finalized.attachmentId, keyGeneration: job.keyGeneration };
     } catch (error) {
-      if (!(error instanceof APIRequestError && error.code === "already_exists")) throw error;
-      // The key generation moved during the upload: the next attempt re-reads it and re-seals first.
-      return uploadPending(job, tries + 1);
+      await uploadFailed(job, error);
+      throw error;
+    } finally {
+      sendingUploads.current.delete(job.uploadId);
     }
-    await attachToObject(job.objectID, finalized.attachmentId, job.objectVersion);
-    await clearUpload(auth.user.id, job.uploadId);
-    setUploadProgress((value) => { const next = { ...value }; delete next[job.uploadId]; return next; });
-    return { id: finalized.attachmentId, keyGeneration: job.keyGeneration };
+  }
+  /** Says why job isn't uploaded, and whether it goes on by itself; an upload no longer kept (cancelled, or replaced by a new one) says nothing. */
+  async function uploadFailed(job: PendingUpload, error: unknown) {
+    const kept = await pendingUploads(auth.user.id).catch(() => []);
+    if (cancelledUploads.current.has(job.uploadId) || !kept.some((entry) => entry.uploadId === job.uploadId)) return;
+    const refusal = uploadRefusal(error);
+    if (refusal) refusedUploads.current.add(job.uploadId);
+    setUploadProgress((value) => ({ ...value, [job.uploadId]: { name: job.name, uploaded: 0, total: job.payload.byteLength, failed: refusal ? "refused" : "waiting" } }));
+    setError(refusal ? `Attachment not uploaded: ${job.name}. ${refusal}` : `Attachment waiting to resume: ${job.name}`);
   }
   async function resumeUploads() {
     if (drainingUploads.current) return;
     drainingUploads.current = true;
     try {
       for (const job of await pendingUploads(auth.user.id)) {
+        // One this tab is sending needs no second sender, and a refused one waits for Retry.
+        if (sendingUploads.current.has(job.uploadId) || refusedUploads.current.has(job.uploadId)) continue;
         try {
           await uploadPending(job);
           setError(`Attachment uploaded: ${job.name}`);
-        } catch {
-          setUploadProgress((value) => ({ ...value, [job.uploadId]: { name: job.name, uploaded: 0, total: job.payload.byteLength, failed: true } }));
-          setError(`Attachment waiting to resume: ${job.name}`);
-        }
+        } catch { /* uploadFailed said why. */ }
       }
     } catch { /* IndexedDB is optional until the browser supports it. */ }
     finally { drainingUploads.current = false; }
@@ -3187,10 +3228,15 @@ function Workspace({
     setUploadProgress((value) => { const next = { ...value }; delete next[uploadId]; return next; });
   }
   async function retryAttachmentUpload(uploadId: string) {
+    if (sendingUploads.current.has(uploadId)) return;
     cancelledUploads.current.delete(uploadId);
+    refusedUploads.current.delete(uploadId);
     const job = (await pendingUploads(auth.user.id)).find((entry) => entry.uploadId === uploadId);
     if (!job) return;
-    try { await uploadPending(job); } catch { setError(`Attachment waiting to resume: ${job.name}`); }
+    try {
+      await uploadPending(job);
+      setError(`Attachment uploaded: ${job.name}`);
+    } catch { /* uploadFailed said why. */ }
   }
   async function uploadAttachment(file: File): Promise<PlainAttachment> {
     if (!selected || !selectedNote) throw new Error("Select a note first");
@@ -3862,7 +3908,7 @@ function Workspace({
                   <summary><span>Attachments</span>{attachmentsForNote.length > 0 && <span className="page-panel-count">{attachmentsForNote.length}</span>}<NavIcon name="chevron" /></summary>
                   {Object.entries(uploadProgress).map(([uploadId, progress]) => (
                     <div className="upload-row" key={uploadId}>
-                      <span>{progress.name} · {progress.failed ? "waiting to retry" : `${Math.round(progress.uploaded / Math.max(progress.total, 1) * 100)}%`}</span>
+                      <span>{progress.name} · {progress.failed ? (progress.failed === "refused" ? "not uploaded" : "waiting to retry") : `${Math.round(progress.uploaded / Math.max(progress.total, 1) * 100)}%`}</span>
                       <div className="upload-actions">
                         {progress.failed && <button className="quiet" onClick={() => void retryAttachmentUpload(uploadId)}>Retry</button>}
                         <button className="quiet" onClick={() => void cancelAttachmentUpload(uploadId)}>Cancel</button>
