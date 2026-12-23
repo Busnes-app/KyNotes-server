@@ -362,7 +362,9 @@ func TestIdentityResetReplacesTheIdentityAndEveryKeyItHeld(t *testing.T) {
 	if err := p.db.QueryRow(`SELECT (SELECT COUNT(*) FROM user_identities WHERE device_id=?)+(SELECT COUNT(*) FROM key_envelopes WHERE device_id=?)+(SELECT COUNT(*) FROM sessions WHERE revoked_at='')+(SELECT COUNT(*) FROM devices WHERE id=? AND revoked_at='')`, old, old, p.deviceID).Scan(&kept); err != nil || kept != 5 {
 		t.Fatal("a failed reset committed part of its work", kept, err)
 	}
+	push := pushOf(t, p.db, pairUser, p.sessionID)
 	code, out := put(valid)
+	push("an identity reset", true)
 	var created struct{ DeviceID string }
 	if code != http.StatusOK || json.Unmarshal([]byte(out), &created) != nil || created.DeviceID == old {
 		t.Fatal("reset", code, out)

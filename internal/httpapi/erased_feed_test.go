@@ -72,9 +72,11 @@ func TestErasedFeedTransfersSharedContentAndIsReplaySafe(t *testing.T) {
 	})
 	bindErasedSubject(t, tm.owner.db, dir.Issuer)
 	toMultiMode(t, tm.owner.db, "org_staff")
+	push := pushOf(t, tm.owner.db, pairUser, tm.owner.sessionID)
 	if err := PollErased(t.Context(), tm.owner.db, dir); err != nil {
 		t.Fatal(err)
 	}
+	push("an erasure", false)
 	if erasedCount(t, tm.owner.db, `SELECT count(*) FROM users WHERE id=? AND status='erased'`, pairUser) != 1 {
 		t.Fatal("account retained access")
 	}

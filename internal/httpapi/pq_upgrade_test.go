@@ -110,10 +110,12 @@ func TestPQUpgradeLinkedAccountRequiresDeviceOnly(t *testing.T) {
 	}
 	body["wrapAlg"] = deviceOnlyWrapAlg
 	body["wrappedPrivateKey"] = ""
+	push := pushOf(t, p.db, pairUser, p.sessionID)
 	code, out := send(body)
 	if code != http.StatusOK {
 		t.Fatalf("expected 200 on device-only retry, got %d %s", code, out)
 	}
+	push("an identity upgrade", true)
 	var resp struct {
 		DeviceID string `json:"deviceId"`
 		OrgID    string `json:"orgId"`

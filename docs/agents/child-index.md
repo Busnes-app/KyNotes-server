@@ -592,7 +592,10 @@
   Sign-out drops the browser's subscription; an account with push off drops one another account left.
   Server: `internal/httpapi/reminder_routes.go` (everyday session, CSRF, caps 10/500, `409 already_exists`),
   `internal/webpush` (endpoint allowlist `ParseEndpoint` checked at PUT and before every send; VAPID key
-  `secrets/vapid.key`; `Fire` once a minute from `internal/app`, drained before SQLite closes). Never send a
+  `secrets/vapid.key`; `Fire` once a minute from `internal/app`, drained before SQLite closes). A
+  subscription belongs to its sign-in (migration 0045): the PUT rechecks the session in its transaction and
+  binds the row to it, `ends_at` is 30 days after the sign-in, and whatever ends an account's sign-ins calls
+  `storage.EndPushTx` in the same transaction; a new such path must too (`push_sign_in_test.go`). Never send a
   payload or log/audit an endpoint URL. Verify `TestReminder*`, `TestSubscriptionsRefuse*`,
   `TestServiceWorkerReachesEmbeddedFile`, `TestReminderRowsAreEverydayOnly`, `go test ./internal/webpush`,
   `npm test` (reminderPush, taskDates) and `web/e2e/task-dates.e2e.ts` (push subscribe is stubbed there).

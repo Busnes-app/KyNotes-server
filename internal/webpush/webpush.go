@@ -227,7 +227,7 @@ func (s *Sender) Fire(ctx context.Context, db *sql.DB, now time.Time) error {
 
 // pushUser reports whether every subscription failed transiently (worth a retry).
 func (s *Sender) pushUser(ctx context.Context, db *sql.DB, user string, now time.Time) (bool, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id,endpoint FROM web_push_subscriptions WHERE user_id=? ORDER BY id`, user)
+	rows, err := db.QueryContext(ctx, `SELECT id,endpoint FROM web_push_subscriptions WHERE user_id=? AND ends_at>? ORDER BY id`, user, now.UTC().Format(time.RFC3339))
 	if err != nil {
 		return false, err
 	}

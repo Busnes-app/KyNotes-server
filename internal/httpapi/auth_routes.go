@@ -487,6 +487,9 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			if err != nil {
 				return err
 			}
+			if err := storage.EndPushTx(tx, s.UserID, s.ID); err != nil {
+				return err
+			}
 			devices, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, s.UserID)
 			if err != nil {
 				return err
@@ -657,7 +660,12 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 403, "forbidden", "re-authentication required")
 			return
 		}
-		if _, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
+		if e := dbTxContext(storage.OrgWrite(context.Background(), s.OrgID), db, func(tx *sql.Tx) error {
+			if _, e := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
+				return e
+			}
+			return storage.EndPushTx(tx, s.UserID, "")
+		}); e != nil {
 			signOutUnfinished(w, r)
 			return
 		}
@@ -814,6 +822,9 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 				return auth.ErrOrgStopped // rolled back: the code, the sign-ins and the keys wait for the return
 			}
 			if _, e := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, now, uid); e != nil {
+				return e
+			}
+			if e := storage.EndPushTx(tx, uid, ""); e != nil {
 				return e
 			}
 			// The new password cannot re-wrap the identity: only its password copy goes (stripPasswordWrapTx),
