@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decryptAttachment, decryptAttachmentMetadata, encryptAttachment, encryptAttachmentMetadata, fromBase64, base64, type KeyRef } from "./crypto";
 import { attachmentStep, sealAttachment } from "./drain";
 import { clearFloors, floorOf, raiseFloorIn } from "./floors";
-import { keysAllowed, newContainerKey, WAITING_GENERATION, waitingKey, writeKey, type ReportedContainer } from "./keyring";
+import { keysAllowed, newContainerKey, WAITING_GENERATION, waitingKey, writeKey, type KeyState, type ReportedContainer } from "./keyring";
 import { generateIdentity } from "./teamKeys";
 import { confirmCheckCode, confirmTypedCheckCode, discardLinkKey, LINK_BUNDLE_BYTES, newLinkKey } from "./linking";
 import { collectLinkBundle, KeysWaitingError, sendCiphertext, sendLinkBundle, sendUploadChunk, setWriteKeySource } from "./outbound";
@@ -16,6 +16,7 @@ const shared: ReportedContainer = { id: cnt, kind: "team", keyGeneration: 2, sha
 describe("outbound ciphertext gate", () => {
   const ring = new Map<number, KeyRef>();
   let unregister = () => {};
+  let stored = async (): Promise<KeyState> => ({ mark: 0, digests: {} });
   const fetches = vi.fn(async () => new Response(JSON.stringify({ receivedBytes: 4, nextChunk: 1 }), { status: 200 }));
   beforeEach(() => {
     clearFloors();
@@ -24,9 +25,13 @@ describe("outbound ciphertext gate", () => {
     vi.stubGlobal("fetch", fetches);
     vi.stubGlobal("document", { cookie: "" });
     // main.tsx's writeKeyFor: the tab-wide floor and this tab's ring.
-    unregister = setWriteKeySource((container) => {
-      const floor = floorOf(container.id);
-      return floor && keysAllowed(container, floor) ? writeKey(container, ring, floor) : undefined;
+    stored = async () => ({ mark: 0, digests: {} });
+    unregister = setWriteKeySource({
+      writeKey: (container) => {
+        const floor = floorOf(container.id);
+        return floor && keysAllowed(container, floor) ? writeKey(container, ring, floor) : undefined;
+      },
+      stored: () => stored(),
     });
   });
   afterEach(() => { unregister(); vi.unstubAllGlobals(); });
@@ -38,7 +43,7 @@ describe("outbound ciphertext gate", () => {
     raiseFloorIn(cnt, { shared: 2, generation: 2 });
     // Keys missing: the resume waits, and the gate refuses the stored chunk outright.
     expect((await attachmentStep(job, shared, floorOf(cnt), undefined, ring, waiting)).kind).toBe("wait");
-    expect(() => sendUploadChunk({ container: shared, generation: job.keyGeneration }, job.uploadId, 0, job.payload)).toThrow(KeysWaitingError);
+    await expect(sendUploadChunk({ container: shared, generation: job.keyGeneration }, job.uploadId, 0, job.payload)).rejects.toThrow(KeysWaitingError);
     expect(fetches).not.toHaveBeenCalled();
     // The key arrives: the payload and metadata are re-sealed before any chunk is sent.
     const key = newContainerKey();
@@ -53,22 +58,36 @@ describe("outbound ciphertext gate", () => {
     expect(await decryptAttachmentMetadata(key, cnt, "obj", fromBase64(resealed.metadataCiphertext), false)).toEqual(file);
     await expect(decryptAttachment(waiting, cnt, "obj", resealed.payload, true)).rejects.toThrow();
     // The old ciphertext still never passes; the re-sealed one does.
-    expect(() => sendUploadChunk({ container: shared, generation: WAITING_GENERATION }, job.uploadId, 0, job.payload)).toThrow(KeysWaitingError);
+    await expect(sendUploadChunk({ container: shared, generation: WAITING_GENERATION }, job.uploadId, 0, job.payload)).rejects.toThrow(KeysWaitingError);
     await sendUploadChunk({ container: shared, generation: 2 }, "upl2", 0, resealed.payload);
     expect(fetches).toHaveBeenCalledOnce();
     expect((fetches.mock.calls[0] as unknown as [string, RequestInit])[1].body).toEqual(resealed.payload);
   });
 
-  it("refuses a never-shared container (no login-key send), a stale container object, an unloaded floor, and any send with no workspace mounted", () => {
+  it("refuses a never-shared container (no login-key send), a stale container object, an unloaded floor, and any send with no workspace mounted", async () => {
     raiseFloorIn(cnt, { shared: 0, generation: 1 });
     const unshared: ReportedContainer = { id: cnt, kind: "team", keyGeneration: 1, sharedGeneration: 0 };
-    expect(() => sendCiphertext({ container: unshared, generation: 1 })).toThrow(KeysWaitingError);
+    await expect(sendCiphertext({ container: unshared, generation: 1 })).rejects.toThrow(KeysWaitingError);
     raiseFloorIn(cnt, { shared: 2, generation: 2 });
-    expect(() => sendCiphertext({ container: unshared, generation: 1 })).toThrow(KeysWaitingError);
-    expect(() => sendCiphertext({ container: { ...unshared, id: `cnt_${"b".repeat(26)}` }, generation: 1 })).toThrow(KeysWaitingError);
+    await expect(sendCiphertext({ container: unshared, generation: 1 })).rejects.toThrow(KeysWaitingError);
+    await expect(sendCiphertext({ container: { ...unshared, id: `cnt_${"b".repeat(26)}` }, generation: 1 })).rejects.toThrow(KeysWaitingError);
     unregister();
     ring.set(2, newContainerKey());
-    expect(() => sendCiphertext({ container: shared, generation: 2 })).toThrow(KeysWaitingError);
+    await expect(sendCiphertext({ container: shared, generation: 2 })).rejects.toThrow(KeysWaitingError);
+  });
+
+  it("sends nothing with a key another tab has stored as retired, and what this tab holds decides where storage fails", async () => {
+    ring.set(2, newContainerKey());
+    raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    stored = async () => { throw new Error("no storage"); };
+    await sendUploadChunk({ container: shared, generation: 2 }, "upl", 0, new Uint8Array([1]));
+    expect(fetches).toHaveBeenCalledOnce();
+    // No message has arrived: only storage knows.
+    stored = async () => ({ mark: 2, digests: {}, retired: 2 });
+    await expect(sendUploadChunk({ container: shared, generation: 2 }, "upl", 1, new Uint8Array([1]))).rejects.toThrow(KeysWaitingError);
+    stored = async () => { throw new Error("no storage"); };
+    await expect(sendUploadChunk({ container: shared, generation: 2 }, "upl", 1, new Uint8Array([1]))).rejects.toThrow(KeysWaitingError);
+    expect(fetches).toHaveBeenCalledOnce();
   });
 
   it("lets a link bundle leave only with that request's check-code confirmation", async () => {

@@ -1192,7 +1192,7 @@ function Workspace({
     return floor && keysAllowed(container, floor) ? writeKey(container, ringsRef.current[container.id] ?? noKeys, floor) : undefined;
   };
   // The outbound gate (outbound.ts) re-checks every ciphertext upload against this at send time.
-  useEffect(() => setWriteKeySource(writeKeyFor), []);
+  useEffect(() => setWriteKeySource({ writeKey: writeKeyFor, stored: pinStore.loadKeyState }), []);
   // Notebooks whose migration marker (a v2 name carrying objects: 2) this device has seen, pinned in
   // its KeyState: their v1 objects, v1 names and unpinned v1 children are refused from then on.
   const migrated = useRef(new Set<string>());

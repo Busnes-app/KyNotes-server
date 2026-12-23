@@ -278,8 +278,9 @@ key at all once the device accepted one, pauses writes ("The server reported an
 older key state for this notebook than this device has a key for"), so a server cannot
 roll a notebook back to a generation older than a key the device holds. A generation the
 server only reports is never remembered. But a report above the high-water mark retires the
-device's own generation: it still reads what was written with it and never writes with it again,
-also if the server goes back to it. An owner's or admin's browser that holds it retired makes the
+device's own generation: no new content, no invitation and no first key is sealed with it or an older
+one again, also if the server goes back to it. What was written with them stays readable, so they are
+still wrapped for current members. An owner's or admin's browser that holds it retired makes the
 next key instead of sharing the old one, which opens writing for everybody. One wrong
 number so costs the notebook one new key, never the notebook. A device with a
 post-quantum identity accepts an envelope of the older kinds only below the mark, as history.

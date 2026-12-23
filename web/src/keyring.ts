@@ -35,7 +35,8 @@ export type OpenedKeyring = { ring: Keyring; pins: Pins; fresh: MemberKey[]; cha
  * current steward, the SHA-256 (hex) of every key it accepted (a different key for a known
  * generation is refused even after a reload), and objects: 2 once it saw the content
  * migration marker (v1 refused from then on). retired: the mark at the time the server last reported a
- * higher generation (retiredBy); nothing new is sealed at or below it, whatever is reported later.
+ * higher generation (retiredBy); no new content, no invitation and no first key is sealed with it or an older one, whatever
+ * is reported later. What was written with them stays readable, so a steward still wraps them for current members.
  * All of it only rises. The generation a server merely reports is never kept: one that is too high would
  * close the notebook for good, while a retired one of our own only costs the notebook a new key (planSweep).
  */

@@ -94,9 +94,9 @@ const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item,
  * the user confirms it. Another steward winning a race (409 already_exists) is retried
  * once from fresh server state. Key memory is written after every attempt, even one that throws.
  * onFloor receives the stored floor before any envelope fetch and again after a mint, so a pass
- * that later throws still leaves the caller's floor (merged with mergeFloor) at least as high.
+ * that later throws still leaves the caller's floor (merged with mergeFloor) at least as high; it returns that floor.
  */
-export async function syncContainerKeys(api: KeyAPI, containerID: string, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>, held?: Keyring, onFloor?: (containerID: string, floor: KeyFloor) => void): Promise<KeySync> {
+export async function syncContainerKeys(api: KeyAPI, containerID: string, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>, held?: Keyring, onFloor?: (containerID: string, floor: KeyFloor) => KeyFloor): Promise<KeySync> {
   const identity = caller.identity;
   const me = identity && { ...identity, userId: caller.userId };
   const own = identity && { deviceId: identity.deviceId, publicKey: base64(identity.publicKey) };
@@ -112,7 +112,8 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // Sharing state never goes below what this device's accepted keys prove.
     const known = await store.loadKeyState(container.id);
     const { rollback } = guardContainer(container, provenFloor(known));
-    onFloor?.(container.id, provenFloor(known));
+    // What the caller holds retired counts too: storage may not have kept it.
+    const retired = Math.max(known.retired ?? 0, onFloor?.(container.id, provenFloor(known)).retired ?? 0);
     const envelopes = await api.envelopes(container.id);
     let seen: Envelope[] = envelopes;
     const members: MemberKey[] = await Promise.all((await api.members(container.id)).map(async (member) => ({ ...member, identity: member.userId === caller.userId && own ? own : await api.userIdentity(member.userId) })));
@@ -146,7 +147,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // planSweep itself is idle for a caller who is not a steward with an identity.
     const plan = (opened: OpenedKeyring, rows: Envelope[] = envelopes): SweepPlan => {
       if (!me) return { kind: "idle" };
-      const next = planSweep({ container, me: caller.userId, members, envelopes: rows, ring: opened.ring, recoverable: caller.recoverable, retired: known.retired });
+      const next = planSweep({ container, me: caller.userId, members, envelopes: rows, ring: opened.ring, recoverable: caller.recoverable, retired });
       const grants = next.kind === "wrap" ? next.grants.filter((grant) => !opened.conflicts.includes(grant.generation)) : [];
       const work: SweepPlan = next.kind !== "wrap" ? next : grants.length ? { kind: "wrap", grants } : { kind: "idle" };
       // A caller that may not wrap only reports the work; a refused first key writes nothing, so it is still explained.

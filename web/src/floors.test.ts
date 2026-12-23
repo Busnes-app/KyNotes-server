@@ -77,6 +77,18 @@ describe("floors across tabs", () => {
     expect(b.floorOf(cnt)?.retired).toBe(2);
   });
 
+  it("a tab of an older build is told of a retirement as a generation it may not write below, and is not heard", async () => {
+    vi.stubGlobal("BroadcastChannel", FakeChannel);
+    const a = await tab(), older = new FakeChannel("kynotes-floors"), heard: unknown[] = [];
+    older.onmessage = (event) => { heard.push(event.data); };
+    a.raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    a.raiseFloorIn(cnt, { shared: 1, generation: 2, retired: 2 });
+    a.raiseFloorIn(cnt, { shared: 1, generation: 5 });
+    expect(heard).toEqual([2, 3, 5].map((generation) => ({ containerID: cnt, shared: 1, generation })));
+    older.postMessage({ containerID: cnt, shared: 9, generation: 9 });
+    expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 5, retired: 2 });
+  });
+
   it("the floor store reads and forwards only the generations", () => {
     const source = import.meta.glob<string>("./floors.ts", { query: "?raw", import: "default", eager: true })["./floors.ts"];
     const code = source.replace(/\/\*[^]*?\*\//g, "").replace(/\/\/.*$/gm, "");

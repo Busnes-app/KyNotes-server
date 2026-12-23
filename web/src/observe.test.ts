@@ -47,11 +47,21 @@ describe("observeContainer", () => {
     expect(floorOf(cnt)?.retired).toBe(2);
   });
 
-  it("leaves the floor as it is when storage cannot be read, and an unknown one unknown", async () => {
+  it("retires the newest key this tab accepted, also when storage holds an older one", async () => {
+    await storeKeyState("me", me, cnt, { mark: 2, digests: {} });
+    raiseFloorIn(cnt, { shared: 1, generation: 3 }); // accepted here, and the save failed
+    await observeContainer(sink(), { id: cnt, keyGeneration: 4, sharedGeneration: 2 });
+    expect(floorOf(cnt)).toEqual({ shared: 1, generation: 3, retired: 3 });
+    expect(await getKeyState("me", me, cnt)).toEqual({ mark: 2, digests: {}, retired: 3 });
+  });
+
+  it("goes by the floor this tab holds when storage cannot be read, and leaves an unknown one unknown", async () => {
     const failing = async (): Promise<KeyState> => { throw new Error("no storage"); };
     raiseFloorIn(cnt, { shared: 1, generation: 2 });
-    await observeContainer(sink(failing), { id: cnt, keyGeneration: 3, sharedGeneration: 2 });
+    await observeContainer(sink(failing), { id: cnt, keyGeneration: 2, sharedGeneration: 2 });
     expect(floorOf(cnt)).toEqual({ shared: 1, generation: 2 });
+    await observeContainer(sink(failing), { id: cnt, keyGeneration: 3, sharedGeneration: 2 });
+    expect(floorOf(cnt)).toEqual({ shared: 1, generation: 2, retired: 2 });
     await observeContainer(sink(failing), { id: "other", keyGeneration: 3, sharedGeneration: 2 });
     expect(floorOf("other")).toBeUndefined();
   });

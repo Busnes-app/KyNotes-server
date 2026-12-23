@@ -24,7 +24,9 @@ const merge = (containerID: string, floor: KeyFloor) => {
  * A forged one can at most raise a floor (denial of service, never a key).
  */
 const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("kynotes-floors-2");
-// -2: a tab still running an older build sends generations a server only reported on kynotes-floors.
+// -2: a tab still running an older build sends generations a server only reported on kynotes-floors. Nothing is
+// read there, but it is told what this tab knows, in its own terms: it stops writing below the generation.
+const older = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("kynotes-floors");
 const containerIDPattern = /^cnt_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 if (channel) channel.onmessage = (event: MessageEvent) => {
@@ -37,11 +39,13 @@ if (channel) channel.onmessage = (event: MessageEvent) => {
 
 /** undefined: not loaded in this tab, so no key. */
 export const floorOf = (containerID: string): KeyFloor | undefined => floors[containerID];
-/** Raises this tab's floor, then tells the others. */
-export function raiseFloorIn(containerID: string, floor: KeyFloor): void {
+/** Raises this tab's floor and tells the others; returns it as it is now. */
+export function raiseFloorIn(containerID: string, floor: KeyFloor): KeyFloor {
   merge(containerID, floor);
   const { shared = 0, generation = 0, retired = 0 } = floors[containerID];
   channel?.postMessage({ containerID, shared, generation, retired });
+  older?.postMessage({ containerID, shared, generation: Math.max(generation, retired && retired + 1) });
+  return floors[containerID];
 }
 export function clearFloors(): void {
   floors = {};

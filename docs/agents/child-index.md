@@ -1166,16 +1166,19 @@
   current `writeKeyFor` generation, otherwise re-sealed from its own
   generation's key first, or kept queued while no write key exists. Every container-key
   ciphertext upload (object saves, attachment start/chunks/finalize, comments, container names) goes
-  through the `web/src/outbound.ts` gate, which re-checks the sealing generation against `floorOf` and
-  the workspace's `writeKeyFor` right before the request; pending attachments pass `attachmentStep`
+  through the `web/src/outbound.ts` gate, which re-checks the sealing generation against `floorOf`, what
+  storage holds retired and the workspace's `writeKeyFor` right before the request; pending attachments pass `attachmentStep`
   (wait or reseal payload and metadata) before the first chunk, and `outbound.test.ts` fails if any other
   module calls those API functions; queue
   replacements go through `replaceQueuedSave` (compare-and-set). `api.ts`
   `serverGeneration` turns malformed server generations into `undefined`. The first mint re-seals the shown name and says so.
   Rollback rule: the floor is what accepted keys prove (`provenFloor` of `KeyState.mark`); generations a
   server only reports are never stored or merged into it, but a higher one retires this device's own
-  (`retiredBy`, `KeyState.retired`, recorded by the observer): nothing is written, shared or invited with
-  at or below it, and `planSweep` mints the next key; `writeKey`/`readKeys` require that floor and
+  (`retiredBy` against the higher of the stored mark and this tab's floor, `KeyState.retired`, recorded by the
+  observer): no new content, no invitation and no first key is sealed with it or an older one, and
+  `planSweep` mints the next key; older generations are still wrapped for current members, for reading.
+  `storage.ts` writes `generation` (retired + 1) beside it for tabs of the version before, which drop
+  `retired` when they save, and takes the mark of a record whose `generation` is higher as retired; `writeKey`/`readKeys` require that floor and
   `guardContainer` applies it, `main.tsx` passes it only through `floorFor`, a thin lookup for every
   container (no loaded floor, no key; `ensureFloor` before first use; every server container read
   passes the observer (`web/src/observe.ts`: list, current, create, admin team list/create), which
@@ -1184,6 +1187,7 @@
   (`web/src/floors.ts`, add-only, cleared on sign-out) that every component and key decision reads at
   decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors-2`
   BroadcastChannel (`{containerID, shared, generation, retired}`, numbers only) and other tabs merge it add-only
+  (and one-way on `kynotes-floors`, as a generation, for tabs of the version before)
   into a floor they already hold after validating the ID pattern and non-negative safe integers, and `syncContainerKeys` passes it through `onFloor` before any
   envelope fetch and again once a minted key is opened; the post-mint ring opens from the accepted
   rows, never a re-fetch, so a pass that later throws still pauses writes), and a lower report is plan

@@ -154,6 +154,16 @@ describe("syncContainerKeys", () => {
     expect(theirs.ring.get(2)).toEqual(pass.ring.get(2));
   });
 
+  it("a steward makes the next key for one this tab holds retired, also where that could not be stored", async () => {
+    const owner = user("owner", "b", "owner");
+    const { api } = server([owner]);
+    const store = memoryStore();
+    await syncContainerKeys(api, cnt, as(owner), store, never);
+    const pass = (retired?: number) => syncContainerKeys(api, cnt, as(owner), store, never, undefined, (_id, floor) => mergeFloor({ retired }, floor));
+    expect((await pass()).minted).toBe(false);
+    expect((await pass(2)).container.keyGeneration).toBe(3);
+  });
+
   it("a mint's follow-up wrap is one write at most and never blocks the mint", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), newcomer = user("new", "d", "editor");
     const { state, api } = server([owner, editor]);
@@ -547,7 +557,7 @@ describe("a pass that fails after raising the floor", () => {
       stepUp: vi.fn(async () => {}), putEnvelopes: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 3 })),
     };
     let memory: KeyFloor = {};
-    await expect(syncContainerKeys(api, cnt, as(editor), memoryStore({}, { mark: 3, digests: {} }), never, undefined, (id, floor) => { expect(id).toBe(cnt); memory = mergeFloor(memory, floor); })).rejects.toThrow("offline");
+    await expect(syncContainerKeys(api, cnt, as(editor), memoryStore({}, { mark: 3, digests: {} }), never, undefined, (id, floor) => { expect(id).toBe(cnt); return (memory = mergeFloor(memory, floor)); })).rejects.toThrow("offline");
     expect(memory).toEqual({ shared: 1, generation: 3 });
   });
 });
@@ -556,7 +566,7 @@ describe("a mint the server accepted", () => {
   const afterMint = (api: KeyAPI): KeyAPI => ({ ...api, envelopes: async (id) => { if (vi.mocked(api.rotate).mock.calls.length) throw new Error("offline"); return api.envelopes(id); } });
   const check = async (api: KeyAPI, store: ReturnType<typeof memoryStore>, owner: User, old: { id: string; keyGeneration: number; sharedGeneration: number }, generation: number) => {
     let memory: KeyFloor = provenFloor(store.known());
-    const result = await syncContainerKeys(afterMint(api), cnt, as(owner), store, never, undefined, (_id, floor) => { memory = mergeFloor(memory, floor); });
+    const result = await syncContainerKeys(afterMint(api), cnt, as(owner), store, never, undefined, (_id, floor) => (memory = mergeFloor(memory, floor)));
     expect(result.minted).toBe(true);
     expect(store.known().mark).toBe(generation);
     expect(memory).toEqual({ shared: 1, generation });
@@ -679,7 +689,10 @@ describe("inviteWithKeys", () => {
     const { api, calls } = inviteAPI();
     // The stored floor never caught up (a failed save); the tab accepted generation 3.
     expect((await inviteWithKeys(api, { ...target, floor: { shared: 2, generation: 3 } }, invited, as(owner), keyed(), never)).keys).toBe("rollback");
-    expect(calls).toEqual([{ envelopes: [] }]);
+    // Nor does a retired key leave with an invitation, whether this tab or storage knows it.
+    expect((await inviteWithKeys(api, { ...target, floor: { shared: 1, generation: 2, retired: 2 } }, invited, as(owner), keyed(), never)).keys).toBe("rollback");
+    expect((await inviteWithKeys(api, target, invited, as(owner), memoryStore({}, { ...known, mark: 2, retired: 2 }), never)).keys).toBe("rollback");
+    expect(calls).toEqual([{ envelopes: [] }, { envelopes: [] }, { envelopes: [] }]);
     expect(api.stepUp).not.toHaveBeenCalled();
   });
 

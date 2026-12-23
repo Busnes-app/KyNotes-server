@@ -301,7 +301,13 @@ type SealedIdentity = { orgId?: string; userID: string; deviceId: string; public
 type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; privateKey: Uint8Array };
 type VaultIdentity = SealedIdentity | RawIdentity;
 /** resetSent: the public key a reset from this browser sent; cleared once this browser keeps that key. */
-type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, KeyState> }; resetSent?: { userID: string; publicKey: Uint8Array } };
+/**
+ * generation is written for tabs and versions before `retired`, one above it: they take it for the lowest
+ * generation to write at, and keep it when they save the record without `retired`. One they raised to what
+ * a server reported says the same: the mark of then is retired (retiredOf). The number itself is not kept.
+ */
+type StoredKeyState = KeyState & { generation?: number };
+type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; resetSent?: { userID: string; publicKey: Uint8Array } };
 
 /**
  * How the vault stores the private key, not how well it is protected. "wrapped": sealed under a
@@ -487,25 +493,28 @@ export async function getVerified(username: string, userID: string): Promise<Pin
   return record ? verifiedOf(record, userID) : {};
 }
 
-const statesOf = (record: VaultRecord, userID: string): Record<string, KeyState> => (record.keyStates?.userID === userID ? record.keyStates.byContainer : {});
+const statesOf = (record: VaultRecord, userID: string): Record<string, StoredKeyState> => (record.keyStates?.userID === userID ? record.keyStates.byContainer : {});
+
+const retiredOf = ({ mark, retired = 0, generation = 0 }: StoredKeyState): number => Math.max(retired, generation > mark ? mark : 0);
 
 /** This device's key memory for containerID (high-water mark, digests of accepted keys); empty when unknown. */
 export async function getKeyState(username: string, userID: string, containerID: string): Promise<KeyState> {
   const record = await readRecord(username);
   const state = record && statesOf(record, userID)[containerID];
-  // Only the current fields: what an older build stored besides (the generations a server reported, a closure) is ignored.
-  return state ? { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(state.retired ? { retired: state.retired } : {}) } : { mark: 0, digests: {} };
+  const retired = state ? retiredOf(state) : 0;
+  // Only the current fields: what else an older build stored (a closure) is ignored.
+  return state ? { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}) } : { mark: 0, digests: {} };
 }
 
 /** Merges key memory: the mark and the retired generation only rise and a stored digest is never replaced. False means it is not kept. */
 export async function storeKeyState(username: string, userID: string, containerID: string, state: KeyState): Promise<boolean> {
   return updateRecord(username, (record) => {
     const byContainer = statesOf(record, userID);
-    const prior: KeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
-    const retired = Math.max(prior.retired ?? 0, state.retired ?? 0);
-    const next: KeyState = {
+    const prior: StoredKeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
+    const retired = Math.max(retiredOf(prior), state.retired ?? 0);
+    const next: StoredKeyState = {
       mark: Math.max(prior.mark, state.mark),
-      ...(retired ? { retired } : {}),
+      ...(retired ? { retired, generation: retired + 1 } : {}),
       digests: { ...state.digests, ...prior.digests },
       // The migration marker, once seen, stays.
       ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),
