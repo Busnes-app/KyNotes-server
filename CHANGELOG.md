@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A sign-out KyIdentity sends because an organisation isn't active (`ky_reason: org_not_active`) now also looks at the person. If the organisation or the person is off in KyNotes, the sign-in is kept for the return, as before. If both still look active here, because the person's own update is late, the sign-in ends as expired: the browser asks for a new sign-in, and a phone does too and keeps its copy. No configuration or schema change.
+
 - While an organization is suspended, opening Notes in a browser that is still signed in now says that the organization isn’t active and to ask its administrator. It said that the server can’t be reached. Try again still continues where you were once the organization is active again. UI only; no API, schema or configuration change.
 
 - Multi-tenant: a phone that connects only after its account was completely deleted ("Delete everything") is now told so (`device_revoked`) and erases its copy; before, it got a plain 401 once the server had removed its record. For 100 days the server keeps the hash of the phone's random secret and the day of the deletion, and nothing that names a device, a person or an organisation. A phone of a closed organisation still gets the plain 401 after the removal and keeps its copy, and so does one removed before this update. Adds one small table (migration 0044, SQLite and PostgreSQL); no configuration change.
