@@ -801,7 +801,7 @@
   CSRF and step-up checks gate mutations, and export requires an audit write. The CLI
   owns the same data-directory lock as the server, except `deposit`/`backup-drill`, which
   go through `admin.sock` when the server runs; `restore --in --to` is the only
-  custodian-share/capsule-open entry point; in one transaction it revokes restored sessions,
+  custodian-share/capsule-open entry point; in one transaction it revokes restored sessions and their browser push,
   paired devices (identities stay), share links and sealed share links, and deletes pending
   invitations. Legacy local plaintext commands are `copy-data-dir` (`--out` absent or empty and
   outside the data directory; opens the database unmigrated, so a pre-upgrade copy keeps its schema,

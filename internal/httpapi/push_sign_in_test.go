@@ -360,3 +360,43 @@ func TestPushAsksAgainBeforeEachSend(t *testing.T) {
 		})
 	}
 }
+
+// A reminder is kept for a retry only if a send was tried and each one tried failed for a moment. Someone
+// disabled after the round began has none tried, so theirs goes.
+func TestSkippedPushesAreNoFailure(t *testing.T) {
+	p, _, sender := reminderServer(t)
+	later := (&pairClient{db: p.db, url: p.url}).addUser(t, "later")
+	first, second := p, later
+	if second.id < first.id { // Fire takes them by ID
+		first, second = second, first
+	}
+	ps := newPushService(t)
+	sender.Client = webpush.NewClient(ps.srv.Client().Transport)
+	sender.Allow = func(endpoint string) bool { return strings.HasPrefix(endpoint, ps.srv.URL+"/") }
+	ps.codes["/busy"] = http.StatusServiceUnavailable
+	addSubscription(t, p.db, first.id, "wps_a", ps.srv.URL+"/busy")
+	addSubscription(t, p.db, first.id, "wps_b", ps.srv.URL+"/skipped")
+	addSubscription(t, p.db, second.id, "wps_c", ps.srv.URL+"/skipped2")
+	now := time.Now()
+	addReminder(t, p.db, first.id, strings.Repeat("a", 26), now.Add(-time.Second))
+	addReminder(t, p.db, second.id, strings.Repeat("b", 26), now.Add(-time.Second))
+	ps.onPush = func() {
+		for _, q := range []string{`DELETE FROM web_push_subscriptions WHERE id='wps_b'`, `UPDATE users SET status='disabled' WHERE id='` + second.id + `'`} {
+			if _, err := p.db.Exec(q); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := sender.Fire(t.Context(), p.db, now); err != nil {
+		t.Fatal(err)
+	}
+	if ps.count("/busy") != 1 || ps.count("/skipped") != 0 || ps.count("/skipped2") != 0 {
+		t.Errorf("pushes: %v, want one to /busy", ps.hits)
+	}
+	if n := count(t, p.db, `SELECT count(*) FROM reminders WHERE user_id=?`, first.id); n != 1 {
+		t.Errorf("%d reminders left where the one send failed for a moment, want 1", n)
+	}
+	if n := count(t, p.db, `SELECT count(*) FROM reminders WHERE user_id=?`, second.id); n != 0 {
+		t.Errorf("%d reminders left where nothing was sent, want 0", n)
+	}
+}

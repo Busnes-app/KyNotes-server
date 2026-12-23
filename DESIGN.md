@@ -119,7 +119,8 @@ A browser subscription belongs to the sign-in that made it, and each visit moves
 Signing out, signing out everywhere, a KyIdentity logout of that sign-in, a password or identity
 change elsewhere, a reset, a recovery, disabling or removing the account, and deleting its organisation
 delete it, in the same transaction. The sender asks again right before each request whether it is still
-there; a request already on its way still arrives, and it is empty. A session that runs out does not, but the subscription ends 30 days after the sign-in at
+there; a push that was allowed just before the sign-out still arrives, and it is empty. A restore that
+revokes the sessions deletes every subscription. A session that runs out does not, but the subscription ends 30 days after the sign-in at
 the latest. While the organisation is stopped or the person is paused it is kept and nothing is sent. The row
 keeps the sign-in's names (issuer, client, subject, `sid`), because the session's own row goes sooner.
 

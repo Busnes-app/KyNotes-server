@@ -117,7 +117,9 @@ func logoutContext(token string) (org, reason string) {
 }
 
 // usersOfSID is the accounts with a sign-in of an issuer's sid; it takes both three times. A push
-// subscription outlives its session's row and still names the sign-in.
+// subscription outlives its session's row and still names the sign-in. They are one person's, in one
+// org: KyIdentity draws a random sid for each client and session (EnsureClientSession), a session has one
+// person, and a person's org never changes.
 const usersOfSID = `(SELECT user_id FROM sessions WHERE sso_issuer=? AND sso_sid=? UNION SELECT user_id FROM devices WHERE sso_issuer=? AND sso_sid=? UNION SELECT user_id FROM web_push_subscriptions WHERE sso_issuer=? AND sso_sid=?)`
 
 // logoutOrgOwn reports whether org is the org of every account the token names, by subject or, without
