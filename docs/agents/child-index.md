@@ -251,6 +251,11 @@
   objects over an hour old by provider time; each deletion re-reads the claim and that the org
   serves, under its session lock. The purge re-reads `deleted` before the prefix and at the mark. Verify
   `TestLatePutAfterPurge*` and `TestOrphanSweep*`.
+- `purgeTable`'s `devices` step, in the purge and in member erasure, first records the batch's native
+  devices in `ended_devices` (`recordEndedDevices`, same transaction, both statements ordered by ID):
+  secret hash and day, never an ID. `auth.lookupDevice` reads it only when the device row is missing;
+  `SweepSharedState` deletes it after `EndedDeviceKeep`. Verify `TestDeletedNativeDevicesLeaveOnlyAHashAndADay`,
+  `TestAPhoneLearnsItsAccountIsGoneAfterThePurge` and `TestSweepForgetsEndedDevicesAfterTheirTime` (PostgreSQL).
 - Member erasure uses `CleanupFor(db).AdvanceSeq` and `TombstoneComment`, one fresh sequence per
   retained comment so paginated sync delivers every deletion. Directory erasure runs only in multi
   mode; single mode refuses `user.erased`. Verify `TestMultiModeDirectoryKeepsAccountsInTheirOrg`.

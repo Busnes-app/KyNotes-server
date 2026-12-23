@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // seedPurgeOrg puts one row of everything a purge must reach into org, IDs prefixed by tag.
@@ -57,6 +59,7 @@ func seedPurgeOrg(t *testing.T, s *Store, org, tag string) []string {
 			`INSERT INTO sso_login_cutoffs(issuer,subject,revoked_before) VALUES('iss','sub-` + tag + `',1)`,
 			`INSERT INTO audit_events(id,user_id,event,created_at,at,outcome,org_id) VALUES('` + id("aud") + `','` + u + `','e','t','t','success','` + org + `')`,
 			`INSERT INTO org_pool(org_id,seq,expires_at) VALUES('` + org + `',1,'pool-` + tag + `')`,
+			`INSERT INTO ended_devices(secret_hash,ended_on) VALUES('ended-` + tag + `','2026-01-01')`,
 		} {
 			if _, err := tx.Exec(q); err != nil {
 				return fmt.Errorf("%.90s: %w", q, err)
@@ -409,6 +412,77 @@ func TestEraseMembersKilledBetweenBatchesFinishesNextRun(t *testing.T) {
 				t.Errorf("erasing org_b's member removed org_a's %q", v)
 			}
 		}
+	}
+}
+
+// Deleting an org or a member keeps, for each native device, its secret's hash and the day it ended,
+// and nothing else: no device, person or org.
+func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
+	for name, run := range map[string]func(*Store) error{
+		"org":    func(s *Store) error { return PurgeDeletedOrgs(context.Background(), s.db, noObjects) },
+		"member": func(s *Store) error { return EraseMembers(context.Background(), s.db) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, _ := purgeFixture(t)
+			if name == "member" {
+				if _, err := s.db.Exec(`UPDATE orgs SET status='active' WHERE id='org_b'`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.Exec(`UPDATE users SET status='erased' WHERE id='usr_bbb'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, q := range []string{
+				`DELETE FROM ended_devices`,
+				// IDs against the insertion order, so that the record and the delete must agree on a batch.
+				`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at,sso_issuer,revoked_at) VALUES
+('zz_live','usr_bbb','k','f1','sha256:live','android','t','iss',''),
+('aa_revoked','usr_bbb','k','f2','sha256:revoked','ios','t','iss','2026-11-30T23:59:59Z'),
+('mm_live','usr_bbb','k','f3','sha256:live-2','android','t','iss',''),
+('mm_linked','usr_bbb','k','f4','sha256:linked','web','t','',''),
+('nn_other','usr_aaa','k','f5','sha256:other','android','t','iss','')`,
+			} {
+				if _, err := s.db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			purgeBatch = 1
+			t.Cleanup(func() { purgeBatch, purgeBatchHook = 500, func(string) error { return nil } })
+			var gone, kept int
+			purgeBatchHook = func(table string) error { // after each batch: what is gone is recorded, and no more
+				if table != "devices" {
+					return nil
+				}
+				err := s.db.QueryRow(`SELECT (SELECT count(*) FROM ended_devices),4-(SELECT count(*) FROM devices WHERE sso_issuer='iss')`).Scan(&kept, &gone)
+				if err == nil && kept != gone {
+					t.Errorf("%d devices gone, %d recorded", gone, kept)
+				}
+				return err
+			}
+			today := time.Now().UTC().Format("2006-01-02")
+			if err := run(s); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := s.db.Query(`SELECT * FROM ended_devices`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			if cols, _ := rows.Columns(); !slices.Equal(cols, []string{"secret_hash", "ended_on"}) {
+				t.Fatalf("columns %v", cols)
+			}
+			got := map[string]string{}
+			for rows.Next() {
+				var hash, on string
+				if err := rows.Scan(&hash, &on); err != nil {
+					t.Fatal(err)
+				}
+				got[hash] = on
+			}
+			if want := map[string]string{"sha256:live": today, "sha256:live-2": today, "sha256:revoked": "2026-11-30"}; !maps.Equal(got, want) {
+				t.Errorf("recorded %v, want %v", got, want)
+			}
+		})
 	}
 }
 

@@ -112,8 +112,8 @@ func RecheckNativeDeviceTx(tx *sql.Tx, d Device, now time.Time) error {
 	var issuedAt int64
 	var orgState int
 	err := tx.QueryRow(`SELECT u.status,d.revoked_at,d.expires_at,d.hard_expires_at,d.sso_issued_at,`+storage.OrgState("u.org_id")+` FROM devices d JOIN users u ON u.id=d.user_id WHERE d.id=? AND d.user_id=? AND d.sso_issuer<>''`, d.ID, d.UserID).Scan(&status, &revoked, &expires, &hard, &issuedAt, &orgState)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrSessionInvalid
+	if errors.Is(err, sql.ErrNoRows) { // a native device's row goes only with its account or org
+		return ErrDeviceRevoked
 	}
 	if err != nil {
 		return err

@@ -282,7 +282,12 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 	if strings.Contains(key, ",") {
 		key = "(" + key + ")"
 	}
-	q := `DELETE FROM ` + step.table + ` WHERE ` + key + ` IN (SELECT ` + step.key + ` FROM ` + step.table + ` WHERE ` + step.scope + ` LIMIT ` + fmt.Sprint(purgeBatch) + `)`
+	order := ""
+	if step.table == "devices" {
+		order = " ORDER BY id" // recordEndedDevices and the delete take the same batch
+	}
+	batch := key + ` IN (SELECT ` + step.key + ` FROM ` + step.table + ` WHERE ` + step.scope + order + ` LIMIT ` + fmt.Sprint(purgeBatch) + `)`
+	q := `DELETE FROM ` + step.table + ` WHERE ` + batch
 	args := make([]any, strings.Count(step.scope, "?"))
 	for i := range args {
 		args[i] = org
@@ -295,6 +300,9 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 		}
 		if check != nil {
 			err = check(ctx, tx, org)
+		}
+		if err == nil && step.table == "devices" {
+			err = recordEndedDevices(ctx, tx, batch, args)
 		}
 		var res sql.Result
 		if err == nil {
@@ -322,6 +330,26 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 			return total, nil
 		}
 	}
+}
+
+// EndedDeviceKeep is how long a removed native device is still answered device_revoked. It outlives
+// every native sign-in.
+const EndedDeviceKeep = 100 * 24 * time.Hour
+
+const day = "2006-01-02"
+
+// recordEndedDevices keeps the secret hashes of the native devices a batch is about to delete, with the
+// day they were revoked, else today's.
+func recordEndedDevices(ctx context.Context, tx *sql.Tx, batch string, args []any) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO ended_devices(secret_hash,ended_on) SELECT secret_hash,CASE WHEN revoked_at<>'' THEN substr(revoked_at,1,10) ELSE ? END FROM devices WHERE sso_issuer<>'' AND `+batch+` ON CONFLICT(secret_hash) DO NOTHING`, append([]any{time.Now().UTC().Format(day)}, args...)...)
+	return err
+}
+
+// DeviceEnded reports whether secretHash is a native device's whose row went with its account or org.
+func DeviceEnded(ctx context.Context, db *sql.DB, secretHash string) (bool, error) {
+	var n int
+	err := db.QueryRowContext(ctx, `SELECT count(*) FROM ended_devices WHERE secret_hash=?`, secretHash).Scan(&n)
+	return n > 0, err
 }
 
 // purgeBatchHook runs after each committed batch, so a test can kill a purge between batches.

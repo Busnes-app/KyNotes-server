@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Multi-tenant: a phone that connects only after its account or organisation was completely deleted is now told so (`device_revoked`) and erases its copy; before, it got a plain 401 once the server had removed its record. For 100 days the server keeps the hash of the phone's random secret and the day it ended, and nothing that names a device, a person or an organisation. Phones removed before this update still get the plain 401. Adds one small table (migration 0044, SQLite and PostgreSQL); no configuration change.
+
 - Opening the address of a page while its notebook was still loading (a link, a bookmark, or the Back button right after signing in) now opens that page. The app ignored the change and then replaced the address with the notebook's, so the page stayed closed, also after a reload.
 
 - Multi-tenant: the clean-up of stored files that nothing uses any more, and the removal of a deleted organisation's data, now need a complete read of the organisation directory from KyIdentity within the last hour, checked again before each deletion. A removal that has begun stops when the deletion is taken back or the answer gets too old, and goes on after the next one. During an outage KyNotes keeps serving on the last answer for 24 hours, and until now this clean-up ran as long, so an organisation suspended meanwhile could lose files for good before KyNotes heard of it; the removal didn't look at the answer's age at all. What is due is deleted once KyIdentity answers again, and after the update to this version nothing is until its first answer. Serving and single-tenant servers are unchanged. No schema or configuration change.

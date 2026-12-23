@@ -192,6 +192,7 @@ Tables this spec adds:
 |---|---|---|
 | `orgs` (`id`, `status`, `revision`, `enabled`, `home_region`, `pool_allowance_bytes`, `pool_checked_at`, `pool_low`, `seen_at`, `purged_at`) | P | The mirror of `/api/suite/orgs` (N9) and of the org's pool allowance (N10), and the target of every `org_id`. It holds the default org in single mode and the staff org in multi mode. A deleted org stays as a tombstone (N14). |
 | `org_usage` (`org_id`, `bytes`) | O | PostgreSQL only, created in PR 4e. The durable part of the org's charged bytes, kept by triggers, and the last figure reported to KyIdentity ("The org storage pool") |
+| `ended_devices` (`secret_hash`, `ended_on`) | P | A native device removed with its account or org: the hash of its secret and the day, for 100 days. Names no device, person or org. |
 | `org_pool` (`org_id`, `seq`, `reported_bytes`, `ceiling_bytes`, `expires_at`, `attempted_at`, `pool_bytes`, `org_used_bytes`, `over_since`, `answered_seq`) | P | Grant and report state from KyIdentity, written only in multi mode. |
 | `erased_subjects` (`subject`, `org_id`, `revision`) | P | The local copy of `/api/suite/erased`, so a restore can re-erase (Lifecycle) |
 | `worker_claims` | P | Only if the elected-worker port needs one. The replica pattern uses a session advisory lock and no table. |
