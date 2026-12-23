@@ -4,7 +4,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/Busnes-app/kynotes-server/internal/auth"
 )
+
+// The fixtures' own device route (sso_logout_test.go).
+func init() { auth.NativeDeviceRoutes["GET /device-protected"] = true }
 
 // A request with device headers is the device's alone: a failing device, or half a credential, is
 // refused although a good cookie came with it, so its answer is always about the device.

@@ -284,6 +284,13 @@ var NativeDeviceRoutes = map[string]bool{
 	"GET /api/v1/objects/{id}/comments": true, "GET /api/v1/objects/{id}/attachments": true,
 	"GET /api/v1/attachments/{id}": true, "GET /api/v1/attachments/{id}/preview": true,
 	"HEAD /api/v1/containers/{id}/attachments/by-digest/{digest}": true, "GET /api/v1/uploads/{id}": true,
+
+	"POST /api/v1/containers": true, "PATCH /api/v1/containers/{id}": true, "DELETE /api/v1/containers/{id}": true,
+	"POST /api/v1/containers/{id}/key-rotations": true, // the first key of a notebook only its person is in
+	"POST /api/v1/containers/{id}/objects":       true, "PUT /api/v1/objects/{id}": true, "DELETE /api/v1/objects/{id}": true,
+	"POST /api/v1/conflicts/{id}/resolve": true, "POST /api/v1/objects/{id}/comments": true, "DELETE /api/v1/comments/{id}": true,
+	"POST /api/v1/containers/{id}/uploads": true, "PATCH /api/v1/uploads/{id}": true, "POST /api/v1/uploads/{id}/finalize": true,
+	"DELETE /api/v1/uploads/{id}": true, "POST /api/v1/objects/{id}/attachments": true, "DELETE /api/v1/objects/{id}/attachments/{attachmentId}": true,
 }
 
 // RequireSessionOrNative admits an everyday session or a native device. A device paired by QR code

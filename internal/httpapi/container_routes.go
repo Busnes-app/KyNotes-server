@@ -50,12 +50,12 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		}
 		writeJSON(w, out)
 	})))
-	mux.Handle("POST /api/v1/containers", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/containers", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		var in struct {
 			Kind   string `json:"kind"`
 			Meta   string `json:"metaCiphertext"`
@@ -68,6 +68,10 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		// A notebook has no name until its first key exists: the owner's browser seals it then.
 		if in.Meta != "" {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
+			return
+		}
+		if s.DeviceID != "" && (in.Kind == "team" || in.TeamID != "") {
+			writeTeamKeyError(w, r, errNeedsBrowser) // a team's members and keys are managed in the browser
 			return
 		}
 		if in.TeamID != "" {
@@ -113,15 +117,15 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		if writeTeamKeyError(w, r, e) {
 			return
 		}
-		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), s.OrgID), db, s.UserID, "container.create", id, "", "success", "", RequestID(r))
+		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), s.OrgID), db, s.UserID, "container.create", id, "", "success", auditReason(r, ""), RequestID(r))
 		writeJSON(w, map[string]any{"id": id, "kind": in.Kind, "teamId": in.TeamID, "metaCiphertext": "", "metaVersion": 0, "changeSeq": 1, "keyGeneration": 1, "sharedGeneration": 0})
 	})))
-	mux.Handle("PATCH /api/v1/containers/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("PATCH /api/v1/containers/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		if ids.Validate("cnt", cid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -175,12 +179,12 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		}
 		writeJSON(w, map[string]any{"metaVersion": in.BaseVersion + 1, "changeSeq": seq})
 	})))
-	mux.Handle("DELETE /api/v1/containers/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /api/v1/containers/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		if ids.Validate("cnt", cid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -232,7 +236,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 					return e
 				}
 			}
-			return storage.RecordAuditOutcomeTx(tx, s.UserID, "container.delete", cid, "", "success", reason, RequestID(r))
+			return storage.RecordAuditOutcomeTx(tx, s.UserID, "container.delete", cid, "", "success", auditReason(r, reason), RequestID(r))
 		})
 		if errors.Is(e, errDeleteReauth) {
 			WriteError(w, r, 403, "forbidden", "re-authentication required")
@@ -243,12 +247,12 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("POST /api/v1/containers/{id}/objects", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/containers/{id}/objects", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		if ids.Validate("cnt", cid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -302,10 +306,37 @@ func credentialOrg(r *http.Request) string {
 }
 
 func requestOrgTx(db *sql.DB, r *http.Request, fn func(*sql.Tx) error) error {
-	if !storage.IsPostgres(db) {
-		return dbTx(db, fn)
+	admitted := func(tx *sql.Tx) error {
+		if err := admitTx(r, tx); err != nil {
+			return err
+		}
+		return fn(tx)
 	}
-	return dbTxContext(storage.OrgWrite(r.Context(), credentialOrg(r)), db, fn)
+	if !storage.IsPostgres(db) {
+		return dbTx(db, admitted)
+	}
+	return dbTxContext(storage.OrgWrite(r.Context(), credentialOrg(r)), db, admitted)
+}
+
+// admitTx repeats a native device's admission first thing in a write transaction: a sign-out, a
+// disabled account or a stopped org can commit after its middleware ran.
+func admitTx(r *http.Request, tx *sql.Tx) error {
+	if d, ok := auth.DeviceFromContext(r); ok && d.Native {
+		return auth.RecheckNativeDeviceTx(tx, d, time.Now().UTC())
+	}
+	return nil
+}
+
+// auditReason adds the native device that acted to an audit reason; a session's is unchanged.
+func auditReason(r *http.Request, reason string) string {
+	c, _ := auth.CallerFromContext(r)
+	if c.DeviceID == "" {
+		return reason
+	}
+	if reason != "" {
+		reason += ","
+	}
+	return reason + "device=" + c.DeviceID
 }
 
 func dbTx(db *sql.DB, fn func(*sql.Tx) error) error {

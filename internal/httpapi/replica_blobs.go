@@ -60,8 +60,8 @@ func prepareBlobOpen(backend blobstore.Backend) error {
 	return nil
 }
 
-// orgAdmits reads one row of a storage.OrgState and then dest. A pending org is auth.ErrOrgUnknown, which
-// writeBlobError answers 503; a stopped one, or no row, is refused.
+// orgAdmits reads one row of a storage.OrgState and then dest. A pending org is auth.ErrOrgUnknown and
+// a stopped one auth.ErrOrgStopped, which writeBlobError answers 503 and 403; no row is refused.
 func orgAdmits(row *sql.Row, refused error, dest ...any) error {
 	var state int
 	err := row.Scan(append([]any{&state}, dest...)...)
@@ -73,7 +73,7 @@ func orgAdmits(row *sql.Row, refused error, dest ...any) error {
 	case state == storage.OrgStatePending:
 		return auth.ErrOrgUnknown
 	case state != storage.OrgStateServes:
-		return refused
+		return auth.ErrOrgStopped
 	}
 	return nil
 }
@@ -254,14 +254,22 @@ func blobExec(r *http.Request, db *sql.DB, backend blobstore.Backend, q string, 
 	}
 	return db.ExecContext(storage.OrgWrite(r.Context(), credentialOrg(r)), q, args...)
 }
-func blobBegin(r *http.Request, db *sql.DB, backend blobstore.Backend) (*sql.Tx, error) {
+func blobBegin(r *http.Request, db *sql.DB, backend blobstore.Backend) (tx *sql.Tx, err error) {
 	if b, ok := backend.(*requestObjects); ok {
-		return b.begin()
+		tx, err = b.begin()
+	} else if !storage.IsPostgres(db) {
+		tx, err = db.Begin()
+	} else {
+		tx, err = db.BeginTx(storage.OrgWrite(r.Context(), credentialOrg(r)), nil)
 	}
-	if !storage.IsPostgres(db) {
-		return db.Begin()
+	if err != nil {
+		return nil, err
 	}
-	return db.BeginTx(storage.OrgWrite(r.Context(), credentialOrg(r)), nil)
+	if err = admitTx(r, tx); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
 }
 func blobTransaction(r *http.Request, db *sql.DB, backend blobstore.Backend, fn func(*sql.Tx) error) error {
 	tx, err := blobBegin(r, db, backend)

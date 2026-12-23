@@ -48,8 +48,12 @@ func CSRFToken(rawSession string) string {
 // CheckCSRF compares the X-CSRF-Token header, in constant time, with the token recomputed
 // from the session cookie. The csrf_token cookie is only how the web app learns the value;
 // it is never trusted. A request without a session cookie is not a session request and has
-// nothing to forge: the route's session check refuses it.
+// nothing to forge: the route's session check refuses it. Nor has one admitted by its device
+// credential: another site can't set those headers, and a cookie sent along authorized nothing.
 func CheckCSRF(r *http.Request) error {
+	if _, ok := DeviceFromContext(r); ok {
+		return nil
+	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 		return nil
 	}

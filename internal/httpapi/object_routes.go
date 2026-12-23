@@ -139,14 +139,14 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		w.Header().Set("Content-Type", "application/octet-stream")
 		http.ServeContent(w, r, "", time.Time{}, f)
 	})))
-	mux.Handle("POST /api/v1/conflicts/{id}/resolve", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/conflicts/{id}/resolve", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		if ids.Validate("cfl", r.PathValue("id")) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
@@ -172,14 +172,14 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("DELETE /api/v1/objects/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /api/v1/objects/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
 		var cid, role string
 		if ids.Validate("obj", oid) != nil || db.QueryRow(`SELECT o.container_id,m.role FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? WHERE o.id=? AND m.revoked_at=''`, s.UserID, oid).Scan(&cid, &role) != nil {
@@ -217,7 +217,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			_, e := tx.Exec(`DELETE FROM object_versions WHERE object_id=?`, oid)
 			return e
 		}); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeTeamKeyError(w, r, e)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -274,14 +274,14 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		w.Header().Set("X-Kynotes-Saved-At", savedAt)
 		_, _ = io.Copy(w, f)
 	})))
-	mux.Handle("PUT /api/v1/objects/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("PUT /api/v1/objects/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
 		if ids.Validate("obj", oid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -392,7 +392,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		now := time.Now().UTC().Format(time.RFC3339)
 		tx, e := blobBegin(r, db, blobs)
 		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeTeamKeyError(w, r, e)
 			return
 		}
 		// A save refused here (a change committed between the check above and this transaction, or a

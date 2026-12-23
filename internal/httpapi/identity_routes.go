@@ -271,12 +271,10 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		var orgID string
 		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
 			// Recovery or a password change may have committed since the middleware ran.
-			if isDevice {
-				if err := auth.RecheckNativeDeviceTx(tx, device, time.Now().UTC()); err != nil {
+			if !isDevice { // requestOrgTx rechecked the device
+				if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
 					return err
 				}
-			} else if err := auth.RecheckUserActionTx(tx, s, time.Now().UTC()); err != nil {
-				return err
 			}
 			if err := tx.QueryRow(`SELECT org_id FROM users WHERE id=?`, s.UserID).Scan(&orgID); err != nil {
 				return err

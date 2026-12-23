@@ -166,7 +166,13 @@ func rateLimitMiddlewareWith(cfg config.Config, db *sql.DB, exempt *exemptNetwor
 		ip := rateLimitClientIP(r, cfg.Server.BehindProxy, proxies)
 		identity := ip
 		reqCtx := r.Context()
-		if label != "" && label != "login" && label != "oidc" && label != "sso-route" && db != nil {
+		if db != nil && auth.HasDeviceHeaders(r) && (label == "upload" || label == "comment" || path == "/api/v1/me/identity") {
+			// A route a native device reaches is the device's: its person's bucket, shared with their
+			// browser, once the credential is verified. Any other route keeps its session's bucket.
+			if d, ok := auth.CheckDevice(db, r.WithContext(auth.WithClientIP(r.Context(), ip)), time.Now().UTC()); ok {
+				identity = d.UserID
+			}
+		} else if label != "" && label != "login" && label != "oidc" && label != "sso-route" && db != nil {
 			if uid, ok := auth.CachedSessionUserID(r, db); ok {
 				identity = uid
 			} else if s, sctx, err := auth.ResolveSessionCached(db, r, time.Now().UTC()); err == nil {

@@ -23,6 +23,7 @@ const (
 var (
 	errNotMember             = errors.New("not a member")
 	errInsufficientRole      = errors.New("insufficient role")
+	errNeedsBrowser          = errors.New("not from a device") // a native device asked for what only the browser does
 	errEnvelopeInvalid       = errors.New("invalid envelope")
 	errMentionNotMember      = errors.New("mention of a non-member")
 	errEnvelopeExists        = errors.New("envelope exists")
@@ -89,6 +90,8 @@ func teamKeyError(err error) (status int, code, message string) {
 		return 409, "password_change_required", "change the password an administrator set first"
 	case errors.Is(err, errNotMember), errors.Is(err, sql.ErrNoRows):
 		return 404, "not_found", "not found"
+	case errors.Is(err, errNeedsBrowser):
+		return 403, "forbidden", "do this in the browser"
 	case errors.Is(err, errInsufficientRole):
 		return 403, "forbidden", "insufficient role"
 	case errors.Is(err, errEnvelopeInvalid):
@@ -219,13 +222,38 @@ const ownIdentityEnvelopeSQL = `SELECT EXISTS(SELECT 1 FROM key_envelopes e JOIN
 // at the generation. Args: container, generation.
 const uncoveredIdentitiesSQL = `SELECT COUNT(*) FROM devices d JOIN memberships m ON m.user_id=d.user_id AND m.container_id=?1 AND m.revoked_at='' AND m.approved=1 JOIN users u ON u.id=d.user_id AND u.status='active' WHERE d.platform='identity' AND d.revoked_at='' AND NOT EXISTS(SELECT 1 FROM key_envelopes e WHERE e.container_id=?1 AND e.device_id=d.id AND e.key_generation=?2)`
 
+// firstKeyTx admits a native device, which has no step-up, to make cid's first key: a notebook outside
+// any team that never had one, owned by userID, its only member. The rotation itself then checks that
+// the one envelope is userID's own identity's. A generation that moved comes first: another client of
+// this person made the key meanwhile, and the app reads it instead.
+func firstKeyTx(tx *sql.Tx, cid, userID string, expected int64, envelopes int) error {
+	var generation int64
+	var first bool
+	if err := tx.QueryRow(`SELECT c.key_generation,c.shared_generation=0 AND c.kind<>'team' AND c.team_id='' AND c.owner_user_id=?`+
+		` AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.container_id=c.id AND m.user_id<>c.owner_user_id AND m.revoked_at='')`+
+		` AND NOT EXISTS(SELECT 1 FROM key_envelopes e WHERE e.container_id=c.id) FROM containers c WHERE c.id=?`, userID, cid).Scan(&generation, &first); err != nil {
+		return err
+	}
+	if generation != expected {
+		return errGenerationMoved
+	}
+	if !first {
+		return errNeedsBrowser
+	}
+	if envelopes != 1 {
+		return errEnvelopeInvalid
+	}
+	return nil
+}
+
 func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
-	mux.Handle("POST /api/v1/containers/{id}/key-rotations", auth.RequireUserActionStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	rotate := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		session, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		var in struct {
 			ExpectedGeneration int64        `json:"expectedGeneration"`
@@ -246,8 +274,10 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 		var next int64
 		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			now := time.Now().UTC()
-			if err := auth.RecheckUserActionTx(tx, s, now); err != nil {
-				return err
+			if s.DeviceID == "" { // requestOrgTx rechecked a device
+				if err := auth.RecheckUserActionTx(tx, session, now); err != nil {
+					return err
+				}
 			}
 			role, _, err := memberTx(tx, cid, s.UserID)
 			if err != nil {
@@ -255,6 +285,11 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 			}
 			if !isSteward(role) {
 				return errInsufficientRole
+			}
+			if s.DeviceID != "" {
+				if err := firstKeyTx(tx, cid, s.UserID, in.ExpectedGeneration, len(in.Envelopes)); err != nil {
+					return err
+				}
 			}
 			stamp := now.Format(time.RFC3339)
 			err = tx.QueryRow(`UPDATE containers SET key_generation=key_generation+1,shared_generation=CASE WHEN shared_generation=0 THEN key_generation+1 ELSE shared_generation END,change_seq=change_seq+1,updated_at=? WHERE id=? AND key_generation=? RETURNING key_generation`, stamp, cid, in.ExpectedGeneration).Scan(&next)
@@ -286,13 +321,21 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 			if uncovered > 0 || !own {
 				return errEnvelopeInvalid
 			}
-			return storage.RecordAuditOutcomeTx(tx, s.UserID, "container.key_rotate", cid, "", "success", "", RequestID(r))
+			return storage.RecordAuditOutcomeTx(tx, s.UserID, "container.key_rotate", cid, "", "success", auditReason(r, ""), RequestID(r))
 		})
 		if writeTeamKeyError(w, r, err) {
 			return
 		}
 		writeJSON(w, map[string]any{"keyGeneration": next})
-	})))
+	})
+	browser, device := auth.RequireUserActionStepUp(db, rotate), auth.RequireNativeDevice(db, rotate)
+	mux.HandleFunc("POST /api/v1/containers/{id}/key-rotations", func(w http.ResponseWriter, r *http.Request) {
+		if auth.HasDeviceHeaders(r) {
+			device.ServeHTTP(w, r)
+			return
+		}
+		browser.ServeHTTP(w, r)
+	})
 	// Visible to the user, to anyone sharing a live container with them, and to a
 	// team or project owner/admin holding a pending invitation for them in the same org.
 	// Everyone else gets the same 404, so the route is no liveness oracle for strangers.

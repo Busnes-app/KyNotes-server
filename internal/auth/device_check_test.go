@@ -55,6 +55,7 @@ func TestCheckDeviceDoesNotReserveSharedLockout(t *testing.T) {
 		r.Header.Set("X-Kynotes-Device-Id", deviceID)
 		r.Header.Set("X-Kynotes-Device-Secret", sec)
 		r.RemoteAddr = "198.51.100.42:5555"
+		r.Pattern = "GET /api/v1/objects/{id}" // as the mux sets it: a native device's allow-list reads it
 		return r
 	}
 	// 12 intake-only CheckDevice calls (exceeding the 10-failure lockout limit) must leave zero strikes.

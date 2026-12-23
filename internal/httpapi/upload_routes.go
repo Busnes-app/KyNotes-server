@@ -69,14 +69,14 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		writeJSON(w, map[string]any{"uploadId": r.PathValue("id"), "status": status, "receivedBytes": received, "nextChunk": next, "expiresAt": expires})
 	})))
-	mux.Handle("DELETE /api/v1/uploads/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /api/v1/uploads/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		id := r.PathValue("id")
 		if ids.Validate("ups", id) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -87,12 +87,23 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if t, e := blobs.Reopen(id); e == nil {
-			_ = t.Abort()
-		}
-		if _, e := blobExec(r, db, blobs, `UPDATE upload_sessions SET status='failed',updated_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), id); e != nil {
-			WriteError(w, r, 503, "unavailable", "upload unavailable")
+		t, openErr := blobs.Reopen(id)
+		if e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+			_, e := tx.Exec(`UPDATE upload_sessions SET status='failed',updated_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), id)
+			return e
+		}); e != nil {
+			if openErr == nil {
+				_ = t.Close()
+			}
+			if status, _, _ := teamKeyError(e); status == 500 {
+				WriteError(w, r, 503, "unavailable", "upload unavailable")
+			} else {
+				writeTeamKeyError(w, r, e)
+			}
 			return
+		}
+		if openErr == nil {
+			_ = t.Abort()
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
@@ -109,14 +120,14 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		w.WriteHeader(http.StatusOK)
 	})))
-	mux.Handle("POST /api/v1/containers/{id}/uploads", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/containers/{id}/uploads", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		var role string
 		if ids.Validate("cnt", cid) != nil || db.QueryRow(`SELECT role FROM memberships WHERE container_id=? AND user_id=? AND revoked_at=''`, cid, s.UserID).Scan(&role) != nil {
@@ -181,14 +192,14 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		_ = tmp.Close()
 		writeJSON(w, map[string]any{"uploadId": id, "chunkBytes": cfg.Limits.ChunkBytes, "expiresAt": now.Add(ttl).UTC().Format(time.RFC3339), "nextChunk": 0})
 	})))
-	mux.Handle("PATCH /api/v1/uploads/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("PATCH /api/v1/uploads/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		id := r.PathValue("id")
 		if ids.Validate("ups", id) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -226,6 +237,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		var query rowQuerier = db
 		exec := db.Exec
+		begin := db.Begin
 		shared, err := storage.SharedMode(db)
 		if err != nil {
 			WriteError(w, r, 503, "unavailable", "upload unavailable")
@@ -243,6 +255,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			}
 			query = lease
 			exec = func(q string, args ...any) (sql.Result, error) { return lease.ExecOrg(s.OrgID, q, args...) }
+			begin = func() (*sql.Tx, error) { return lease.Begin(s.OrgID) }
 			r = r.WithContext(lease.Context)
 		} else {
 			defer lockUpload(id)()
@@ -312,7 +325,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		n, e := io.Copy(tmp, bytes.NewReader(body))
 		_ = tmp.Close()
-		if errors.Is(e, auth.ErrOrgUnknown) { // nothing was written: the same chunk may be sent again
+		if errors.Is(e, auth.ErrOrgUnknown) || errors.Is(e, auth.ErrOrgStopped) { // nothing was written: the same chunk may be sent again
 			writeBlobError(w, r, e)
 			return
 		}
@@ -324,22 +337,35 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 413, "payload_too_large", "payload too large")
 			return
 		}
+		// The chunk counts only for a caller still admitted; otherwise its bytes stay an uncounted tail.
 		now := time.Now().UTC()
-		_, e = exec(`UPDATE upload_sessions SET received_bytes=received_bytes+?,next_chunk=next_chunk+1,updated_at=?,expires_at=? WHERE id=?`, n, now.Format(time.RFC3339), now.Add(uploadTTL(cfg)).Format(time.RFC3339), id)
-		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+		tx, e := begin()
+		if e == nil {
+			defer tx.Rollback()
+			e = admitTx(r, tx)
+		}
+		if e == nil {
+			e = checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader))
+		}
+		if e == nil {
+			_, e = tx.Exec(`UPDATE upload_sessions SET received_bytes=received_bytes+?,next_chunk=next_chunk+1,updated_at=?,expires_at=? WHERE id=?`, n, now.Format(time.RFC3339), now.Add(uploadTTL(cfg)).Format(time.RFC3339), id)
+		}
+		if e == nil {
+			e = tx.Commit()
+		}
+		if writeTeamKeyError(w, r, e) {
 			return
 		}
 		writeJSON(w, map[string]any{"receivedBytes": received + n, "nextChunk": next + 1})
 	})))
-	mux.Handle("POST /api/v1/uploads/{id}/finalize", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/uploads/{id}/finalize", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, releaseBlobs := requestBlobs(r, blobs)
 		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		id := r.PathValue("id")
 		if ids.Validate("ups", id) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -447,7 +473,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		digest, size, e := tmp.Finalize(expected)
-		if errors.Is(e, auth.ErrOrgUnknown) { // the upload stays live: finalize may be sent again
+		if errors.Is(e, auth.ErrOrgUnknown) || errors.Is(e, auth.ErrOrgStopped) { // the upload stays live: finalize may be sent again
 			writeBlobError(w, r, e)
 			return
 		}
@@ -624,12 +650,12 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		writeJSON(w, out)
 	})))
-	mux.Handle("POST /api/v1/objects/{id}/attachments", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/objects/{id}/attachments", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		var in struct {
 			AttachmentID  string `json:"attachmentId"`
 			ObjectVersion int64  `json:"objectVersion"`
@@ -642,52 +668,56 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		var cid, role string
-		if db.QueryRow(`SELECT o.container_id,m.role FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? WHERE o.id=? AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&cid, &role) != nil {
-			WriteError(w, r, 404, "not_found", "not found")
-			return
-		}
-		if role != "owner" && role != "admin" && role != "editor" {
-			WriteError(w, r, 403, "forbidden", "insufficient role")
-			return
-		}
-		result, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `INSERT INTO attachment_refs(attachment_id,object_id,object_version,created_at) SELECT a.id,o.id,?,? FROM attachments a JOIN objects o ON o.id=? AND o.container_id=a.container_id AND o.deleted_at='' WHERE a.id=? AND a.container_id=? AND a.deleted_at=''
+		if writeTeamKeyError(w, r, requestOrgTx(db, r, func(tx *sql.Tx) error {
+			cid, e := pageEditorTx(tx, r.PathValue("id"), s.UserID)
+			if e != nil {
+				return e
+			}
+			result, e := tx.Exec(`INSERT INTO attachment_refs(attachment_id,object_id,object_version,created_at) SELECT a.id,o.id,?,? FROM attachments a JOIN objects o ON o.id=? AND o.container_id=a.container_id AND o.deleted_at='' WHERE a.id=? AND a.container_id=? AND a.deleted_at=''
  ON CONFLICT(attachment_id,object_id,object_version) DO UPDATE SET object_version=excluded.object_version`, in.ObjectVersion, time.Now().UTC().Format(time.RFC3339), r.PathValue("id"), in.AttachmentID, cid)
-		if e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
-			return
-		}
-		if n, _ := result.RowsAffected(); n != 1 {
-			WriteError(w, r, 404, "not_found", "not found")
+			if e != nil {
+				return e
+			}
+			if n, _ := result.RowsAffected(); n != 1 {
+				return sql.ErrNoRows
+			}
+			return nil
+		})) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("DELETE /api/v1/objects/{id}/attachments/{attachmentId}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /api/v1/objects/{id}/attachments/{attachmentId}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		if ids.Validate("obj", r.PathValue("id")) != nil || ids.Validate("att", r.PathValue("attachmentId")) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		var role string
-		if db.QueryRow(`SELECT m.role FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? WHERE o.id=? AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&role) != nil {
-			WriteError(w, r, 404, "not_found", "not found")
-			return
-		}
-		if role != "owner" && role != "admin" && role != "editor" {
-			WriteError(w, r, 403, "forbidden", "insufficient role")
-			return
-		}
-		if _, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), r.PathValue("attachmentId")); e != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+		if writeTeamKeyError(w, r, requestOrgTx(db, r, func(tx *sql.Tx) error {
+			if _, e := pageEditorTx(tx, r.PathValue("id"), s.UserID); e != nil {
+				return e
+			}
+			_, e := tx.Exec(`DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), r.PathValue("attachmentId"))
+			return e
+		})) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
+}
+
+// pageEditorTx returns oid's notebook when userID may edit it: sql.ErrNoRows for no member.
+func pageEditorTx(tx *sql.Tx, oid, userID string) (cid string, err error) {
+	var role string
+	err = tx.QueryRow(`SELECT o.container_id,m.role FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? WHERE o.id=? AND m.revoked_at=''`, userID, oid).Scan(&cid, &role)
+	if err == nil && role != "owner" && role != "admin" && role != "editor" {
+		err = errInsufficientRole
+	}
+	return cid, err
 }
 
 func writeUploadConflict(w http.ResponseWriter, r *http.Request, next int64) {

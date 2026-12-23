@@ -275,12 +275,12 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("POST /api/v1/objects/{id}/comments", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/objects/{id}/comments", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
 		if ids.Validate("obj", oid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
@@ -380,7 +380,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		writeJSON(w, map[string]string{"id": id})
 	})))
-	mux.Handle("DELETE /api/v1/comments/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /api/v1/comments/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -390,7 +390,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		s, _ := auth.SessionFromContext(r)
+		s, _ := auth.CallerFromContext(r)
 		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			var cid, author, role, deleted string
 			// A server administrator has no notebook authority. A current approved member
@@ -419,7 +419,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			if _, err := tx.Exec(`DELETE FROM mentions WHERE comment_id=?`, id); err != nil {
 				return err
 			}
-			return cleanup.Fill(tx, "comment", id, cid, s.UserID, RequestID(r), now)
+			return cleanup.Fill(tx, "comment", id, cid, s.UserID, RequestID(r), auditReason(r, ""), now)
 		})
 		if writeTeamKeyError(w, r, err) {
 			return

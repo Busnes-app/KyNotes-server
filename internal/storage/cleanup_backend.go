@@ -55,8 +55,9 @@ func (c Cleanup) RevokeSealedLink(tx *sql.Tx, id, owner, now string) (bool, erro
 	return n == 1, nil
 }
 
-// Fill records the cleanup's audit: kind is "comment" or "sealed_share_link".
-func (c Cleanup) Fill(tx *sql.Tx, kind, source, container, actor, request, now string) error {
+// Fill records the cleanup's audit: kind is "comment" or "sealed_share_link". SQLite's preallocated
+// slot has no room for reason; only a native device, which SQLite never serves, gives one.
+func (c Cleanup) Fill(tx *sql.Tx, kind, source, container, actor, request, reason, now string) error {
 	if !c.pg {
 		return FillCleanupAuditTx(tx, kind, source, actor, request, now)
 	}
@@ -71,6 +72,6 @@ func (c Cleanup) Fill(tx *sql.Tx, kind, source, container, actor, request, now s
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,request_id,org_id) VALUES(?,?,?,?,?,?,?,'success',?,?,`+AuditOrgSQL+`)`, id, actor, event, container, source, now, now, actor, request, actor)
+	_, err = tx.Exec(`INSERT INTO audit_events(id,user_id,event,container_id,object_id,created_at,at,outcome,actor_user_id,request_id,reason_code,org_id) VALUES(?,?,?,?,?,?,?,'success',?,?,?,`+AuditOrgSQL+`)`, id, actor, event, container, source, now, now, actor, request, reason, actor)
 	return err
 }

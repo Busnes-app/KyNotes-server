@@ -280,7 +280,7 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 			if a := get(); a.code != 200 || a.body != c.want {
 				t.Errorf("%s once the feed is read: %d %q", c.name, a.code, a.body)
 			}
-			if a := during(c.table, stopped, get); a.code != 500 || a.header.Get("Retry-After") != "" {
+			if a := during(c.table, stopped, get); a.code != 403 || !strings.Contains(a.body, `"org_not_active"`) || a.header.Get("Retry-After") != "" {
 				t.Errorf("%s of an org stopped meanwhile: %d %q", c.name, a.code, a.body)
 			}
 			serving()
@@ -294,7 +294,7 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		serving()
 		waits("a save not stored", during("replica_blob_publishes", pending, save2))
 		serving()
-		if a := during("replica_blob_publishes", stopped, save2); a.code != 500 || a.header.Get("Retry-After") != "" {
+		if a := during("replica_blob_publishes", stopped, save2); a.code != 403 || !strings.Contains(a.body, `"org_not_active"`) || a.header.Get("Retry-After") != "" {
 			t.Errorf("a save of an org stopped meanwhile: %d %q", a.code, a.body)
 		}
 		serving()

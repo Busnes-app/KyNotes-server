@@ -111,6 +111,10 @@ func registerKeyringBinding(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
+		if errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, auth.ErrOrgStopped) || errors.Is(err, auth.ErrOrgUnknown) {
+			writeTeamKeyError(w, r, err)
+			return
+		}
 		if err != nil {
 			writeInternal(w, r, "sso.keyring_binding", err)
 			return
