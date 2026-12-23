@@ -120,12 +120,13 @@ func logoutOrgOwn(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, or
 	if err != nil || !tenancy.Multi() {
 		return err == nil, err
 	}
-	named, value := `sso_subject=?2`, c.Subject
+	named, args := `sso_subject=?`, []any{c.Issuer, org, c.Subject}
 	if c.Subject == "" {
-		named, value = `id IN (SELECT user_id FROM sessions WHERE sso_issuer=?1 AND sso_sid=?2 UNION SELECT user_id FROM devices WHERE sso_issuer=?1 AND sso_sid=?2)`, c.SessionID
+		named = `id IN (SELECT user_id FROM sessions WHERE sso_issuer=? AND sso_sid=? UNION SELECT user_id FROM devices WHERE sso_issuer=? AND sso_sid=?)`
+		args = []any{c.Issuer, org, c.Issuer, c.SessionID, c.Issuer, c.SessionID}
 	}
 	var others int
-	err = db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE sso_issuer=?1 AND org_id<>?3 AND `+named, c.Issuer, value, org).Scan(&others)
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE sso_issuer=? AND org_id<>? AND `+named, args...).Scan(&others)
 	return err == nil && others == 0, err
 }
 

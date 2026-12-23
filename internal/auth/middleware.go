@@ -433,6 +433,8 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	case nil:
 	case ErrOrgUnknown:
 		return Device{}, codeUnavailable
+	case ErrSignedOut: // a deleted org; a native device already answered device_revoked above
+		return Device{}, codeUnauthenticated
 	default:
 		return Device{}, CodeOrgNotActive
 	}
