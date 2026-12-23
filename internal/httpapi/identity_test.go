@@ -300,6 +300,9 @@ func TestRecoveryAndAdminResetKeepIdentity(t *testing.T) {
 			if _, err := p.db.Exec(`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at) VALUES('cnt_00000000000000000000000000','workbook',?,?,?)`, pairUser, now, now); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := p.db.Exec(`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES(?,'cnt_00000000000000000000000000',?,'owner',?)`, mint(t, "mem"), pairUser, now); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := p.db.Exec(`INSERT INTO key_envelopes(id,container_id,device_id,key_generation,alg,envelope,created_at) VALUES('env_00000000000000000000000000','cnt_00000000000000000000000000',?,1,'x25519-hkdf-sha256-chacha20poly1305',x'01',?)`, id, now); err != nil {
 				t.Fatal(err)
 			}

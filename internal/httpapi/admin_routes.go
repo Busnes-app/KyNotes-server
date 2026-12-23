@@ -366,11 +366,13 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			if _, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, r.PathValue("id")); err != nil {
 				return err
 			}
-			// Their envelopes go with them, except the last copy of a notebook key.
-			if _, err := deleteEnvelopesKeepingLastTx(tx, pairedDevices(r.PathValue("id")), pairedDevices(r.PathValue("id"))); err != nil {
+			// Before the copies are counted: an identity with no other wrap opens nothing any more.
+			if err := stripPasswordWrapTx(tx, r.PathValue("id"), s.UserID, RequestID(r)); err != nil {
 				return err
 			}
-			return stripPasswordWrapTx(tx, r.PathValue("id"), s.UserID, RequestID(r))
+			// Their envelopes go with them, except the last copy of a notebook key.
+			_, err := deleteEnvelopesKeepingLastTx(tx, pairedDevices(r.PathValue("id")), pairedDevices(r.PathValue("id")))
+			return err
 		}); err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
