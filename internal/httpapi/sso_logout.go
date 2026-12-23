@@ -116,6 +116,12 @@ func logoutContext(token string) (org, reason string) {
 	return claims.OrgID, claims.Reason
 }
 
+// usersOfSID is the accounts with a sign-in of an issuer's sid; it takes both three times. A push
+// subscription outlives its session's row and still names the sign-in. They are one person's, in one
+// org: KyIdentity draws a random sid for each client and session (EnsureClientSession), a session has one
+// person, and a person's org never changes.
+const usersOfSID = `(SELECT user_id FROM sessions WHERE sso_issuer=? AND sso_sid=? UNION SELECT user_id FROM devices WHERE sso_issuer=? AND sso_sid=? UNION SELECT user_id FROM web_push_subscriptions WHERE sso_issuer=? AND sso_sid=?)`
+
 // logoutOrgOwn reports whether org is the org of every account the token names, by subject or, without
 // one, by the sid of its sign-ins. Every account has an org, so a token that names none never matches
 // one. Single mode has no orgs: it always is.
@@ -126,8 +132,7 @@ func logoutOrgOwn(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, or
 	}
 	named, args := `sso_subject=?`, []any{c.Issuer, org, c.Subject}
 	if c.Subject == "" {
-		named = `id IN (SELECT user_id FROM sessions WHERE sso_issuer=? AND sso_sid=? UNION SELECT user_id FROM devices WHERE sso_issuer=? AND sso_sid=?)`
-		args = []any{c.Issuer, org, c.Issuer, c.SessionID, c.Issuer, c.SessionID}
+		named, args = `id IN `+usersOfSID, []any{c.Issuer, org, c.Issuer, c.SessionID, c.Issuer, c.SessionID, c.Issuer, c.SessionID}
 	}
 	var others int
 	err = db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE sso_issuer=? AND org_id<>? AND `+named, args...).Scan(&others)
@@ -140,8 +145,7 @@ func logoutOrgOwn(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, or
 func logoutAlreadyRefused(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims) (bool, error) {
 	named, args := `u.sso_subject=?`, []any{c.Issuer, c.Subject}
 	if c.Subject == "" {
-		named = `u.id IN (SELECT user_id FROM sessions WHERE sso_issuer=? AND sso_sid=? UNION SELECT user_id FROM devices WHERE sso_issuer=? AND sso_sid=?)`
-		args = []any{c.Issuer, c.Issuer, c.SessionID, c.Issuer, c.SessionID}
+		named, args = `u.id IN `+usersOfSID, []any{c.Issuer, c.Issuer, c.SessionID, c.Issuer, c.SessionID, c.Issuer, c.SessionID}
 	}
 	var accounts, unknown, served int
 	err := db.QueryRowContext(ctx, `SELECT count(*),COALESCE(SUM(CASE WHEN a.org=2 THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN a.org=1 AND a.status='active' THEN 1 ELSE 0 END),0)
@@ -151,6 +155,9 @@ func logoutAlreadyRefused(ctx context.Context, db *sql.DB, c oidcverify.LogoutCl
 	}
 	return err == nil && accounts > 0 && served == 0, err
 }
+
+// orgAskWait bounds how long a logout waits for its org's status; a test may set it.
+var orgAskWait = 5 * time.Second
 
 // refreshStoppedOrg makes sure a stop KyIdentity just announced is mirrored before the logout is
 // answered: from then on the org's sessions and devices answer 403 org_not_active, and are kept. A
@@ -175,7 +182,7 @@ func refreshStoppedOrg(ctx context.Context, db *sql.DB, poller *orgsync.Poller, 
 		return errOrgUnknown
 	}
 	retake := yieldAdmission(ctx) // a large org's logouts wait here together: no slot while they do
-	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	wait, cancel := context.WithTimeout(ctx, orgAskWait)
 	defer cancel()
 	if err = poller.Refresh(wait); err == nil && !retake() {
 		err = errAdmissionBusy

@@ -389,6 +389,9 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, now, r.PathValue("id")); err != nil {
 				return err
 			}
+			if err := storage.EndPushTx(tx, r.PathValue("id"), ""); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, r.PathValue("id")); err != nil {
 				return err
 			}

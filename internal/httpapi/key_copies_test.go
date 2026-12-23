@@ -460,6 +460,7 @@ func TestAPersonalNotebookCountsTheOwnersOtherDevice(t *testing.T) {
 // resetPassword resets the account's password: by an administrator, or ("recover") with its recovery code.
 func resetPassword(t *testing.T, p *pairClient, path string) {
 	t.Helper()
+	defer pushOf(t, p.db, pairUser, p.sessionID)("a reset by "+path, false)
 	salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
 	if path == "recover" {
 		recovery, hash, err := auth.NewRecoveryCode()

@@ -115,6 +115,19 @@ browser push service (Google, Mozilla, Apple, Microsoft); the service worker sho
 due". This deliberately leaks reminder times, their count and the owning account to the server, and push
 delivery metadata to the browser's push service. The `kynotes.changes` payload contract is unchanged.
 
+A browser subscription belongs to the sign-in that made it, and each visit moves it to the current one.
+Signing out, signing out everywhere, a KyIdentity logout of that sign-in, a password or identity
+change elsewhere, a reset, a recovery, disabling or removing the account, and deleting its organisation
+delete it, in the same transaction. The sender asks again right before each request whether it is still
+there; a push that was allowed just before the sign-out still arrives, and it is empty. A restore that
+revokes the sessions deletes every subscription. A session that runs out does not, but the subscription ends 30 days after the sign-in at
+the latest. While the organisation is stopped or the person is paused it is kept and nothing is sent. The row
+keeps the sign-in's names (issuer, client, subject, `sid`), because the session's own row goes sooner.
+The release that brings this (migration 0045) is not rolled out side by side: every old server, its reminder
+worker included, stops before the first new one starts (`docs/DEPLOYMENT.md`). An old one knows none of these
+rules and would send after a sign-out. A subscription that names no sign-in, as every one from before this
+release, gets nothing until the browser's next signed-in visit renews it.
+
 ### Single sign-on and directory trust
 
 OIDC login verifies signed ID tokens using `ky-primitives/oidcverify`, binding the
@@ -936,8 +949,7 @@ transaction `ended_devices` (migration 0044) keeps, for each native device, the 
 the day of the deletion: no device, person or org. A phone that connects only afterwards is still told
 `device_revoked` and erases its copy; a device whose row exists is judged by that row alone. The
 elected worker deletes a record 100 days (`storage.EndedDeviceKeep`) after that day, which outlives every
-native sign-in. Phones removed before migration 0044, or by an older replica during its rollout, get
-a plain 401.
+native sign-in. Phones removed before migration 0044 get a plain 401.
 
 ## Tenancy amendment, PR 4d-2 (Delete everything for a member)
 

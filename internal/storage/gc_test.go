@@ -56,6 +56,39 @@ func TestGCDeletesEnvelopesOfExpiredInvitations(t *testing.T) {
 	}
 }
 
+// Both workers, the single server's and the replicas', drop a push subscription at its end.
+func TestGCDeletesEndedPushSubscriptions(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	db := s.DB()
+	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
+	if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES('usr_a','a','h','s',100000,'now','now')`); err != nil {
+		t.Fatal(err)
+	}
+	for name, run := range map[string]func() error{
+		"single":   func() error { _, err := RunGC(db, nil, now, time.Hour, false); return err },
+		"replicas": func() error { return RunObjectMaintenance(t.Context(), db, nil, now) },
+	} {
+		if _, err := db.Exec(`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at,ends_at) VALUES('wps_over','usr_a','over','t',?),('wps_live','usr_a','live','t',?)`, now.Format(time.RFC3339), now.Add(time.Second).Format(time.RFC3339)); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var left string
+		var n int
+		if err := db.QueryRow(`SELECT MIN(id),COUNT(*) FROM web_push_subscriptions`).Scan(&left, &n); err != nil || left != "wps_live" || n != 1 {
+			t.Errorf("%s: %d left, first %q (%v), want only wps_live", name, n, left, err)
+		}
+		if _, err := db.Exec(`DELETE FROM web_push_subscriptions`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestGCDeletesExpiredLinkRequests(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
 	if err != nil {

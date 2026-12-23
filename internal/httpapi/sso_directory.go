@@ -259,6 +259,9 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 					break
 				}
 			}
+			if err == nil {
+				_, err = tx.Exec(`DELETE FROM web_push_subscriptions WHERE user_id IN (SELECT id FROM users WHERE sso_issuer=? AND sso_subject=?)`, settings.IssuerURL, u.ID)
+			}
 		}
 		if err == nil && tenancy.Multi() && event.Type == "user.erased" && !mismatch && accountOrg != "" { // single mode refuses user.erased above
 			err = eraseSubjectTx(r.Context(), tx, settings.IssuerURL, u.ID, accountOrg, revision)
@@ -383,5 +386,5 @@ func revokeCredentials(tx *sql.Tx, userID, now string) error {
 			return err
 		}
 	}
-	return nil
+	return storage.EndPushTx(tx, userID, "")
 }

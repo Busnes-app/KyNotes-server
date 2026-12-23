@@ -3,6 +3,8 @@ package httpapi
 import (
 	"database/sql"
 	"errors"
+
+	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
 // eraseMemberTx is steps 1 to 3 of a member's Delete everything (tenancy spec, Lifecycle, "A
@@ -14,6 +16,9 @@ import (
 // batches (storage.EraseMembers).
 func eraseMemberTx(tx *sql.Tx, user string) error {
 	if _, err := tx.Exec(`UPDATE users SET status='erased' WHERE id=?`, user); err != nil {
+		return err
+	}
+	if err := storage.EndPushTx(tx, user, ""); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM invitations WHERE (inviter_id=? OR invitee_id=?) AND status='pending'`, user, user); err != nil {

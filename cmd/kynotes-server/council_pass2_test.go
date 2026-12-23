@@ -10,7 +10,7 @@ import (
 )
 
 // Q5: restore-data-dir keeps credentials by default (the upgrade rollback), and
-// --revoke-credentials ends the copy's sessions and paired devices as a capsule restore does.
+// --revoke-credentials ends the copy's sessions, their push and paired devices as a capsule restore does.
 func TestRestoreDataDirRevokeCredentials(t *testing.T) {
 	for _, revoke := range []bool{false, true} {
 		cfgPath, dataDir, copyDir := restoreFixture(t)
@@ -22,6 +22,9 @@ func TestRestoreDataDirRevokeCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err = seed.DB().Exec(`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,created_at) SELECT 'dev_x',id,'k','f','h','' FROM users WHERE username='restored'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = seed.DB().Exec(`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at,session_id,ends_at) SELECT 'wps_x',id,'e','','ses_x','9999' FROM users WHERE username='restored'`); err != nil {
 			t.Fatal(err)
 		}
 		seed.Close()
@@ -37,11 +40,11 @@ func TestRestoreDataDirRevokeCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 		var live int
-		if err = s.DB().QueryRow(`SELECT (SELECT count(*) FROM sessions WHERE id='ses_x' AND revoked_at='')+(SELECT count(*) FROM devices WHERE id='dev_x' AND revoked_at='')`).Scan(&live); err != nil {
+		if err = s.DB().QueryRow(`SELECT (SELECT count(*) FROM sessions WHERE id='ses_x' AND revoked_at='')+(SELECT count(*) FROM devices WHERE id='dev_x' AND revoked_at='')+(SELECT count(*) FROM web_push_subscriptions)`).Scan(&live); err != nil {
 			t.Fatal(err)
 		}
 		s.Close()
-		if want := map[bool]int{false: 2, true: 0}[revoke]; live != want {
+		if want := map[bool]int{false: 3, true: 0}[revoke]; live != want {
 			t.Fatalf("revoke=%v: %d live credentials, want %d", revoke, live, want)
 		}
 	}

@@ -183,7 +183,7 @@ SQLite. There is no PostgreSQL schema yet. Multi mode needs one (PR 1).
 | `invitation_envelopes` | `0022_team_keys.sql:7` | D | All three FKs, same trigger as `key_envelopes` |
 | `link_requests` | `0024_device_linking.sql:8` | D | `user_id` and session FKs |
 | `reminders` | `0028_reminder_push.sql:3` | D | `user_id` FK. Gains a claim column (Replica work). |
-| `web_push_subscriptions` | `0028_reminder_push.sql:6` | D | `user_id` FK. `endpoint UNIQUE` stays global: an endpoint is one browser's push channel. |
+| `web_push_subscriptions` | `0028_reminder_push.sql:6` | D | `user_id` FK. `endpoint UNIQUE` stays global: an endpoint is one browser's push channel. Migration `0045_push_sign_in.sql` adds the sign-in it belongs to and `ends_at`. |
 | `cleanup_audit_slots` | `0031_cleanup_slots.sql:10` | D | `container_id` has no FK, but every slot is written with its source row's container. The table is not created on PostgreSQL (Replica work, "SQLite-only mechanisms"), so it never holds a multi-mode row. |
 
 Tables this spec adds:

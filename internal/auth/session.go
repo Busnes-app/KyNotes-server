@@ -507,7 +507,18 @@ func renewSession(db *sql.DB, s Session, createdRaw, expiresRaw, hardRaw string,
 	}
 }
 
+// RevokeSession ends one session and the push subscription its sign-in made.
 func RevokeSession(db *sql.DB, s Session) error {
-	_, err := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `UPDATE sessions SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), s.ID)
-	return err
+	tx, err := db.BeginTx(storage.OrgWrite(context.Background(), s.OrgID), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), s.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM web_push_subscriptions WHERE session_id=?`, s.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

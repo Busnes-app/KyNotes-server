@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -456,9 +457,33 @@ func TestAPhonesWriteRechecksThePause(t *testing.T) {
 	}
 }
 
+// waiting returns once n goroutines wait in function. It fails the test after a minute.
+func waiting(t *testing.T, n int, function string) {
+	t.Helper()
+	buf := make([]byte, 8<<20)
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		found := 0
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			state, stack, _ := strings.Cut(g, "\n")
+			frame, _, _ := strings.Cut(stack, "\n")
+			if strings.Contains(state, "[select") && strings.Contains(frame, function+"(") {
+				found++
+			}
+		}
+		if found == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d calls wait in %s, want %d", found, function, n)
+		}
+	}
+}
+
 // Every caller waiting for the org's status gives its slot back, and a whole org's logouts share
 // the reads: a big suspension neither blocks the server nor asks KyIdentity once per sign-in.
 func TestManyLogoutsOfAStoppedOrgShareTheRead(t *testing.T) {
+	defer func(w time.Duration) { orgAskWait = w }(orgAskWait)
+	orgAskWait = 2 * time.Minute // the events below decide, not the machine's speed
 	p := newPauseFixture(t)
 	p.at("suspended", true)
 	const n = 24
@@ -469,22 +494,32 @@ func TestManyLogoutsOfAStoppedOrgShareTheRead(t *testing.T) {
 		requests[i] = httptest.NewRequest("POST", logoutPath, strings.NewReader(url.Values{"logout_token": {p.sign("logout+jwt", claims)}}.Encode()))
 		requests[i].Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	p.mu.Lock() // the first read waits in KyIdentity until every logout has arrived
+	p.mu.Lock() // the first read waits in KyIdentity until every other logout waits behind it
+	answer := sync.OnceFunc(p.mu.Unlock)
+	defer answer()
+	before := p.reads.Load()
 	var wg sync.WaitGroup
 	codes := make([]int, n)
 	for i := range requests {
 		wg.Go(func() { codes[i] = p.send(requests[i]).Code })
+		if i == 0 {
+			for deadline := time.Now().Add(time.Minute); p.reads.Load() == before; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the first logout asked for no read")
+				}
+			}
+		}
 	}
-	time.Sleep(300 * time.Millisecond)
-	p.mu.Unlock()
+	waiting(t, n-1, "orgsync.(*Poller).acquire")
+	answer()
 	wg.Wait()
 	for i, code := range codes {
 		if code != 200 {
 			t.Errorf("logout %d: %d", i, code)
 		}
 	}
-	if reads := p.reads.Load(); reads > 3 {
-		t.Errorf("%d reads for %d logouts of one org", reads, n)
+	if reads := p.reads.Load() - before; reads != 2 {
+		t.Errorf("%d reads for %d logouts of one org, want the first one's and one for the rest", reads, n)
 	}
 	p.paused("after the burst")
 }

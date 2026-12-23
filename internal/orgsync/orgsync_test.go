@@ -154,15 +154,17 @@ func TestAwaitGivesUpAtItsDeadlineBehindASlowPoll(t *testing.T) {
 }
 
 // A poll that stops an org audits it once and keeps its sessions; a later listing of the same state
-// changes nothing more. Only a deletion ends them, audited once too.
+// changes nothing more. Only a deletion ends them, and the push subscriptions with them, audited once too.
 func TestPollEndsOnlyADeletedOrgsSessions(t *testing.T) {
 	s := open(t)
 	for _, q := range []string{
 		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
 		`INSERT INTO server_settings(key,value,updated_at) VALUES('region','eu','t'),('cell:eu','','t'),('staff_org_id','org_staff','t')`,
-		`INSERT INTO orgs(id,status,revision,home_region) VALUES('org_a','active',1,'eu')`,
+		`INSERT INTO orgs(id,status,revision,home_region) VALUES('org_a','active',1,'eu'),('org_staff','active',1,'eu')`,
 		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_a','a','x','x',1,'t','t','org_a')`,
 		`INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at) VALUES('ses_a','usr_a','h','c','t','2099-01-01T00:00:00Z','2099-01-01T00:00:00Z')`,
+		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_staff','staff','x','x',1,'t','t','org_staff')`,
+		`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at,ends_at) VALUES('wps_a','usr_a','a','t','2099-01-01T00:00:00Z'),('wps_staff','usr_staff','staff','t','2099-01-01T00:00:00Z')`,
 	} {
 		if _, err := s.DB().Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -192,6 +194,9 @@ func TestPollEndsOnlyADeletedOrgsSessions(t *testing.T) {
 	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`); n != 1 {
 		t.Fatalf("%d sessions after the suspension, want the one there was", n)
 	}
+	if n := count(`SELECT count(*) FROM web_push_subscriptions`); n != 2 {
+		t.Fatalf("%d push subscriptions after the suspension, want both", n)
+	}
 	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.stopped' AND object_id='org_a' AND reason_code='status=suspended,enabled=1' AND org_id IS NULL`); n != 1 {
 		t.Fatalf("%d audit rows for the suspension, want exactly 1 platform row", n)
 	}
@@ -199,6 +204,12 @@ func TestPollEndsOnlyADeletedOrgsSessions(t *testing.T) {
 	twice()
 	if n := count(`SELECT count(*) FROM sessions WHERE user_id='usr_a'`); n != 0 {
 		t.Fatalf("%d sessions survived the deletion", n)
+	}
+	if n := count(`SELECT count(*) FROM web_push_subscriptions WHERE user_id='usr_a'`); n != 0 {
+		t.Fatalf("%d push subscriptions survived the deletion", n)
+	}
+	if n := count(`SELECT count(*) FROM web_push_subscriptions WHERE user_id='usr_staff'`); n != 1 {
+		t.Fatalf("%d push subscriptions of another org after the deletion, want its one", n)
 	}
 	if n := count(`SELECT count(*) FROM audit_events WHERE event='org.sessions_ended' AND object_id='org_a' AND reason_code='status=deleted,sessions=1' AND org_id IS NULL`); n != 1 {
 		t.Fatalf("%d audit rows for the ended sessions, want exactly 1 platform row", n)
@@ -217,13 +228,18 @@ func TestRefreshSharesOneLaterRead(t *testing.T) {
 		<-release
 		return nil, since, nil
 	})
+	asked := make(chan struct{}, 99)
+	p.now = func() time.Time { defer func() { asked <- struct{}{} }(); return time.Now() }
 	done := make(chan error, 9)
 	go func() { done <- p.Poll(context.Background()) }()
 	<-started
+	<-asked // the running poll noted its start
 	for range 8 {
 		go func() { done <- p.Refresh(context.Background()) }()
 	}
-	time.Sleep(50 * time.Millisecond) // all eight have asked
+	for range 8 {
+		<-asked // each call notes when it asked, and waits behind the poll
+	}
 	close(release)
 	for range 9 {
 		if err := <-done; err != nil {
