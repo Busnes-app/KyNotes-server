@@ -59,8 +59,13 @@ func TestRefusedPostgresDialIsRetried(t *testing.T) {
 	db := sql.OpenDB(c)
 	defer db.Close()
 	calls := 0
-	err = pingUntilReachable(context.Background(), func(ctx context.Context) error { calls++; return db.PingContext(ctx) }, 30*time.Millisecond, 10*time.Millisecond)
-	if err == nil || calls < 2 {
+	err = pingUntilReachable(context.Background(), func(ctx context.Context) error {
+		if calls++; calls == 2 { // retried: the driver's refusal was recognized
+			return nil
+		}
+		return db.PingContext(ctx)
+	}, time.Minute, time.Millisecond)
+	if err != nil || calls != 2 {
 		t.Fatalf("err=%v calls=%d, want a refused dial retried", err, calls)
 	}
 }

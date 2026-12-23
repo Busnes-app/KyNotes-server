@@ -22,6 +22,8 @@ const (
 	reminderHorizon  = 400 * 24 * time.Hour
 	// reminderGrace admits a reminder that just passed (clock skew); it fires at the next tick.
 	reminderGrace = time.Hour
+	// pushLifetime ends a subscription this long after the sign-in it belongs to.
+	pushLifetime = 30 * 24 * time.Hour
 )
 
 var errTooMany = errors.New("too many")
@@ -54,6 +56,8 @@ func writeTx(w http.ResponseWriter, r *http.Request, db *sql.DB, org, event stri
 		return true
 	case errors.Is(err, sql.ErrNoRows):
 		WriteError(w, r, 404, "not_found", "not found")
+	case errors.Is(err, auth.ErrSessionInvalid):
+		auth.WriteAuthError(w, "unauthenticated", "authentication required")
 	case errors.Is(err, errTooMany):
 		WriteError(w, r, 409, "already_exists", "too many "+event+"s")
 	default:
@@ -98,10 +102,20 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 			return
 		}
 		if !writeTx(w, r, db, "", "subscription", func(tx *sql.Tx) error {
-			var owner string
-			switch err := tx.QueryRow(`SELECT user_id FROM web_push_subscriptions WHERE endpoint=?`, endpoint).Scan(&owner); {
-			case err == nil && owner == s.UserID:
+			now := time.Now().UTC()
+			// A sign-out can commit after the session was checked; its subscription must not come after it.
+			if _, err := auth.RecheckSessionTx(tx, s, now); err != nil {
+				return err
+			}
+			endsAt := s.CreatedAt.UTC().Add(pushLifetime).Format(time.RFC3339)
+			const signIn = `sso_issuer,sso_client_id,sso_subject,sso_sid,sso_issued_at`
+			var owner, session string
+			switch err := tx.QueryRow(`SELECT user_id,session_id FROM web_push_subscriptions WHERE endpoint=?`, endpoint).Scan(&owner, &session); {
+			case err == nil && owner == s.UserID && session == s.ID:
 				return nil // idempotent
+			case err == nil && owner == s.UserID: // every visit registers again: it belongs to this sign-in now
+				_, err := tx.Exec(`UPDATE web_push_subscriptions SET session_id=?,ends_at=?,(`+signIn+`)=(SELECT `+signIn+` FROM sessions WHERE id=?) WHERE endpoint=?`, s.ID, endsAt, s.ID, endpoint)
+				return err
 			case err == nil:
 				// The same browser, now signed in to this account: the subscription moves here.
 				if _, err := tx.Exec(`DELETE FROM web_push_subscriptions WHERE endpoint=?`, endpoint); err != nil {
@@ -111,13 +125,13 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 				return err
 			}
 			var n int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id=?`, s.UserID).Scan(&n); err != nil {
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id=? AND ends_at>?`, s.UserID, now.Format(time.RFC3339)).Scan(&n); err != nil {
 				return err
 			}
 			if n >= maxSubscriptions {
 				return errTooMany
 			}
-			if _, err := tx.Exec(`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at) VALUES(?,?,?,?)`, id, s.UserID, endpoint, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			if _, err := tx.Exec(`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at,session_id,ends_at,`+signIn+`) SELECT ?,?,?,?,?,?,`+signIn+` FROM sessions WHERE id=?`, id, s.UserID, endpoint, now.Format(time.RFC3339), s.ID, endsAt, s.ID); err != nil {
 				return err
 			}
 			return audit(tx, r, s, "push.subscription.add", id, "success", "host="+u.Hostname())

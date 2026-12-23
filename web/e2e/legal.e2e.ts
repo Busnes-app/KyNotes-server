@@ -136,4 +136,5 @@ test('selected build legal footer on real first-run, sign-in and Notes pages', a
   await captures(page, 'signin', true, name => testInfo.outputPath(name));
   await signIn(page, OWNER.username, OWNER.password);
   await captures(page, 'notes', false, name => testInfo.outputPath(name));
+  await expect(page).toHaveTitle(want.title); // set by the app once Notes is open
 });

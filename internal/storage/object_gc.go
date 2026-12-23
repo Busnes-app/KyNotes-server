@@ -461,6 +461,7 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 		{`DELETE FROM idempotency_keys WHERE created_at<?`, []any{cut}},
 		{`DELETE FROM invitation_envelopes WHERE invitation_id IN (SELECT id FROM invitations WHERE status='pending' AND expires_at<=?)`, []any{at}},
 		{`DELETE FROM link_requests WHERE expires_at<=?`, []any{at}},
+		{`DELETE FROM web_push_subscriptions WHERE ends_at<=?`, []any{at}},
 	} {
 		if _, err := db.ExecContext(atomicCtx, stmt.q, stmt.args...); err != nil {
 			return err

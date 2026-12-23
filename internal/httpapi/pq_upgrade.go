@@ -97,6 +97,9 @@ func pqUpgradeRoutes(mux RouteMux, db *sql.DB) {
 			if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=? AND id<>? AND revoked_at=''`, stamp, s.UserID, s.ID); err != nil {
 				return err
 			}
+			if err := storage.EndPushTx(tx, s.UserID, s.ID); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, stamp, s.UserID); err != nil {
 				return err
 			}

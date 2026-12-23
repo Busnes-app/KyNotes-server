@@ -97,6 +97,10 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
 	if err != nil {
 		return err
 	}
+	// A push subscription carries the scope columns too, for a sign-in whose session has already expired.
+	if _, err = tx.Exec(`DELETE FROM web_push_subscriptions WHERE sso_issuer<>'' AND `+scope, args[1:]...); err != nil {
+		return err
+	}
 	counts := fmt.Sprintf("sessions=%d,devices=%d", sessions, devices+native)
 	if expire {
 		counts += ",expired"

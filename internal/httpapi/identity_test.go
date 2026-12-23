@@ -408,7 +408,7 @@ func TestLoginIdentityErrorMintsNoSession(t *testing.T) {
 	if err := p.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
-	if res.StatusCode != http.StatusInternalServerError || len(res.Header.Values("Set-Cookie")) != 0 || after != before {
+	if res.StatusCode != http.StatusServiceUnavailable || len(res.Header.Values("Set-Cookie")) != 0 || after != before {
 		t.Fatalf("login=%d cookies=%v sessions %d->%d", res.StatusCode, res.Header.Values("Set-Cookie"), before, after)
 	}
 }
@@ -474,9 +474,11 @@ func TestAdminKnownPasswordGatesIdentityUntilOwnChange(t *testing.T) {
 		t.Fatalf("refused create left a row: %d %v", n, err)
 	}
 	change := `{"currentAuthSecret":"` + strings.Repeat("a", 64) + `","newAuthSecret":"` + strings.Repeat("c", 64) + `","newLoginSalt":"bmV3c2FsdA==","iterations":600000}`
+	push := pushOf(t, p.db, pairUser, p.sessionID)
 	if code, body := status(t, p.do(t, http.MethodPost, "/api/v1/auth/password", []byte(change), true, false)); code != http.StatusNoContent {
 		t.Fatalf("own change: %d %s", code, body)
 	}
+	push("a password change", true)
 	if err := p.db.QueryRow(`SELECT password_admin_known FROM users WHERE id=?`, pairUser).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("own change left the flag: %d %v", n, err)
 	}

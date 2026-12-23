@@ -140,7 +140,11 @@ func registerKeyringBinding(mux RouteMux, db *sql.DB, cfg config.Config) {
 	claimDevice := auth.RequireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		d, _ := auth.DeviceFromContext(r)
-		if limit := cfg.RateLimit.LoginPerMinute; !perDevice.allow("account\x00"+d.UserID, float64(limit)/60, limit, time.Now().UTC()) {
+		limit := cfg.RateLimit.LoginPerMinute
+		if ok, err := perDevice.allow("account\x00"+d.UserID, float64(limit)/60, limit, time.Now().UTC()); err != nil {
+			writeUnavailable(w, r, "rate_limit", err)
+			return
+		} else if !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(60/float64(limit)))))
 			WriteError(w, r, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
 			return

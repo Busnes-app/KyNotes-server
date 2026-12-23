@@ -379,3 +379,22 @@ func TestSweepSharedStateSQLiteOuterExpiryPredicate(t *testing.T) {
 		}
 	}
 }
+
+// A deleted device is remembered as long as the row of a revoked one is, then goes.
+func TestSweepForgetsEndedDevicesAfterTheirTime(t *testing.T) {
+	if !OnPostgresTest() {
+		t.Skip("the sweep's other tables are PostgreSQL only")
+	}
+	db, _ := sharedReplicas(t)
+	keep := time.Now().UTC().Add(-EndedDeviceKeep)
+	if _, err := db.Exec(`INSERT INTO ended_devices(secret_hash,ended_on) VALUES('last-day',?),('over',?)`, keep.Format(day), keep.AddDate(0, 0, -2).Format(day)); err != nil {
+		t.Fatal(err)
+	}
+	if err := SweepSharedState(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	var left string
+	if err := db.QueryRow(`SELECT string_agg(secret_hash,',') FROM ended_devices`).Scan(&left); err != nil || left != "last-day" {
+		t.Fatalf("left %q (%v)", left, err)
+	}
+}

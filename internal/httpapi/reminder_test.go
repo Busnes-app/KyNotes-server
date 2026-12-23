@@ -266,7 +266,7 @@ func TestReminderTablesHoldOnlyIDsAndTimes(t *testing.T) {
 	if got := columns("reminders"); !slices.Equal(got, wantReminderColumns) {
 		t.Fatalf("reminders columns %v", got)
 	}
-	if got := columns("web_push_subscriptions"); !slices.Equal(got, []string{"id", "user_id", "endpoint", "created_at", "last_ok_at"}) {
+	if got := columns("web_push_subscriptions"); !slices.Equal(got, []string{"id", "user_id", "endpoint", "created_at", "last_ok_at", "session_id", "sso_issuer", "sso_client_id", "sso_subject", "sso_sid", "sso_issued_at", "ends_at"}) {
 		t.Fatalf("web_push_subscriptions columns %v", got)
 	}
 	if code, body := status(t, p.do(t, http.MethodPut, "/api/v1/reminders/"+reminderID, []byte(`{"at":`+quote(minuteFromNow(time.Hour))+`,"text":"Pay rent","noteId":"obj_x"}`), true, false)); code != http.StatusNoContent {
@@ -319,7 +319,7 @@ func (ps *pushService) count(path string) int {
 
 func addSubscription(t *testing.T, db *sql.DB, user, id, endpoint string) {
 	t.Helper()
-	if _, err := db.Exec(`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at) VALUES(?,?,?,'now')`, id, user, endpoint); err != nil {
+	if _, err := db.Exec(`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at,ends_at) VALUES(?,?,?,'now','2099-01-01T00:00:00Z')`, id, user, endpoint); err != nil {
 		t.Fatal(err)
 	}
 }

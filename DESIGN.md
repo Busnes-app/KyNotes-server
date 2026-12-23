@@ -115,6 +115,13 @@ browser push service (Google, Mozilla, Apple, Microsoft); the service worker sho
 due". This deliberately leaks reminder times, their count and the owning account to the server, and push
 delivery metadata to the browser's push service. The `kynotes.changes` payload contract is unchanged.
 
+A browser subscription belongs to the sign-in that made it, and each visit moves it to the current one.
+Signing out, signing out everywhere, a KyIdentity logout of that sign-in, a password or identity
+change elsewhere, a reset, a recovery, and disabling or removing the account delete it, in the same
+transaction. A session that runs out does not, but the subscription ends 30 days after the sign-in at
+the latest. While the organisation is stopped or the person is paused it is kept and nothing is sent. The row
+keeps the sign-in's names (issuer, client, subject, `sid`), because the session's own row goes sooner.
+
 ### Single sign-on and directory trust
 
 OIDC login verifies signed ID tokens using `ky-primitives/oidcverify`, binding the
@@ -930,8 +937,16 @@ transactions of at most 500 rows, children before parents, behind a `platform.or
 audit row that must be written first; it then sets `orgs.purged_at` and records
 `platform.org_deleted` with the row counts. The org row stays as a tombstone. A purge killed
 between batches finishes on its next run. It runs in multi mode only, on the elected worker. The
-device rows go too: a phone gets `device_revoked` until then, and a plain 401 afterwards. A
-member's Delete everything (below) removes that member's devices the same way.
+device rows go too: a phone gets `device_revoked` until then, and a plain 401 afterwards, on which it
+keeps its copy.
+
+A member's Delete everything (below) removes that member's devices as well, but in the same
+transaction `ended_devices` (migration 0044) keeps, for each native device, the hash of its secret and
+the day of the deletion: no device, person or org. A phone that connects only afterwards is still told
+`device_revoked` and erases its copy; a device whose row exists is judged by that row alone. The
+elected worker deletes a record 100 days (`storage.EndedDeviceKeep`) after that day, which outlives every
+native sign-in. Phones removed before migration 0044, or by an older replica during its rollout, get
+a plain 401.
 
 ## Tenancy amendment, PR 4d-2 (Delete everything for a member)
 
@@ -961,7 +976,7 @@ as-built section for the wire and accounting contracts and executable checks.
 Recorded PostgreSQL multi mode uses durable, database-clock rate limits and generation-bound
 lockouts, one-use expiring PKCE rows and membership-filtered presence. Single-tenant SQLite
 keeps the memory implementations, blob paths and physical cleanup layout. Failed shared-state
-access denies admission and never creates a fresh memory allowance. Pending SSO rows bind
+access denies admission (503, not a limit reached) and never creates a fresh memory allowance. Pending SSO rows bind
 settings by hash without copying the issuer client or directory secret.
 
 `worker.Run` elects through one pinned PostgreSQL session lock and cancels jobs when its

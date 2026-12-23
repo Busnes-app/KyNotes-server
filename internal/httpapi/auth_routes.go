@@ -209,6 +209,10 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		var salt string
 		var iterations int
 		if err := db.QueryRow(`SELECT login_salt,login_iterations FROM users WHERE username=?`+passwordAccount, strings.ToLower(in.Username)).Scan(&salt, &iterations); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				writeUnavailable(w, r, "auth.login_params", err)
+				return
+			}
 			salt = auth.SyntheticLoginSalt(cfg.Secrets.ServerSaltKey, in.Username)
 			iterations = 600000
 		}
@@ -231,12 +235,21 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		// skips the per-IP bucket that used to space them) cannot all pass the lockout at once.
 		loginLockout := loginLockout.For(db, "login")
 		if !loginLockout.Reserve(key, time.Now().UTC()) {
+			if err := loginLockout.Err(); err != nil {
+				writeUnavailable(w, r, "auth.login", err)
+				return
+			}
 			WriteError(w, r, 429, "rate_limited", "login temporarily unavailable")
 			return
 		}
 		var id, stored, status, role, kind string
 		var known int
 		err := db.QueryRow(`SELECT id,auth_secret_hash,status,role,account_kind,password_admin_known FROM users WHERE username=?`+passwordAccount, strings.ToLower(in.Username)).Scan(&id, &stored, &status, &role, &kind, &known)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			loginLockout.Release(key)
+			writeUnavailable(w, r, "auth.login", err)
+			return
+		}
 		if err != nil {
 			stored, err = dummyVerifier()
 			if err != nil {
@@ -270,7 +283,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		tenancy, err := storage.TenancyOfContext(r.Context(), db)
 		if err != nil {
-			WriteError(w, r, 500, "internal", "session metadata unavailable")
+			writeUnavailable(w, r, "auth.login", err)
 			return
 		}
 		// Bound to the verified hash: a password changed since then mints nothing and returns no identity.
@@ -287,7 +300,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		if err != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeUnavailable(w, r, "auth.login", err)
 			return
 		}
 		recordAudit(db, id, "auth.login", "", "", RequestID(r))
@@ -421,11 +434,20 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		key := s.UserID + "\x00" + auth.ClientIP(r)
 		loginLockout := loginLockout.For(db, "login")
 		if !loginLockout.Try(key, time.Now().UTC()) {
+			if err := loginLockout.Err(); err != nil {
+				writeUnavailable(w, r, "auth.password_check", err)
+				return
+			}
 			WriteError(w, r, 429, "rate_limited", "try again later")
 			return
 		}
 		var stored string
 		err := db.QueryRow(`SELECT auth_secret_hash FROM users WHERE id=? AND status='active'`, s.UserID).Scan(&stored)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			loginLockout.ReleasePending(key)
+			writeUnavailable(w, r, "auth.password_check", err)
+			return
+		}
 		verifyErr := auth.VerifyAuthSecret(in.CurrentAuthSecret, stored)
 		if errors.Is(verifyErr, auth.ErrBusy) {
 			loginLockout.ReleasePending(key)
@@ -485,6 +507,9 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			// here, as on deactivation. The identity is not a credential.
 			sessions, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=? AND id<>? AND revoked_at=''`, now, s.UserID, s.ID)
 			if err != nil {
+				return err
+			}
+			if err := storage.EndPushTx(tx, s.UserID, s.ID); err != nil {
 				return err
 			}
 			devices, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, s.UserID)
@@ -568,11 +593,20 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		key := s.UserID + "\x00" + auth.ClientIP(r)
 		loginLockout := loginLockout.For(db, "login")
 		if !loginLockout.Try(key, time.Now().UTC()) {
+			if err := loginLockout.Err(); err != nil {
+				writeUnavailable(w, r, "auth.password_check", err)
+				return
+			}
 			WriteError(w, r, 429, "rate_limited", "try again later")
 			return
 		}
 		var stored string
 		err := db.QueryRow(`SELECT auth_secret_hash FROM users WHERE id=? AND status='active'`, s.UserID).Scan(&stored)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			loginLockout.ReleasePending(key)
+			writeUnavailable(w, r, "auth.password_check", err)
+			return
+		}
 		verifyErr := auth.VerifyAuthSecret(in.CurrentAuthSecret, stored)
 		if errors.Is(verifyErr, auth.ErrBusy) {
 			loginLockout.ReleasePending(key)
@@ -657,7 +691,12 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 403, "forbidden", "re-authentication required")
 			return
 		}
-		if _, e := db.ExecContext(storage.OrgWrite(context.Background(), s.OrgID), `UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
+		if e := dbTxContext(storage.OrgWrite(context.Background(), s.OrgID), db, func(tx *sql.Tx) error {
+			if _, e := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
+				return e
+			}
+			return storage.EndPushTx(tx, s.UserID, "")
+		}); e != nil {
 			signOutUnfinished(w, r)
 			return
 		}
@@ -682,12 +721,21 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		key := s.UserID + "\x00" + auth.ClientIP(r)
 		loginLockout := loginLockout.For(db, "login")
 		if !loginLockout.Try(key, time.Now().UTC()) {
+			if err := loginLockout.Err(); err != nil {
+				writeUnavailable(w, r, "auth.step_up", err)
+				return
+			}
 			recordAuditOutcome(db, s.UserID, "auth.step_up", "", "", "failure", "rate_limited", RequestID(r))
 			WriteError(w, r, 429, "rate_limited", "try again later")
 			return
 		}
 		var stored string
 		err := db.QueryRow(`SELECT auth_secret_hash FROM users WHERE id=?`, s.UserID).Scan(&stored)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			loginLockout.ReleasePending(key)
+			writeUnavailable(w, r, "auth.step_up", err)
+			return
+		}
 		verifyErr := auth.VerifyAuthSecret(in.AuthSecret, stored)
 		if errors.Is(verifyErr, auth.ErrBusy) {
 			loginLockout.ReleasePending(key)
@@ -764,11 +812,20 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		// Reserved before the lookup and verification, like login; a failure keeps it.
 		recoveryLockout := recoveryLockout.For(db, "recovery")
 		if !recoveryLockout.Reserve(key, time.Now().UTC()) {
+			if err := recoveryLockout.Err(); err != nil {
+				writeUnavailable(w, r, "account.recovery", err)
+				return
+			}
 			WriteError(w, r, 429, "rate_limited", "recovery temporarily unavailable")
 			return
 		}
 		var uid, stored string
 		e := db.QueryRow(`SELECT id,recovery_hash FROM users WHERE username=?`+passwordAccount, strings.ToLower(in.Username)).Scan(&uid, &stored)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			recoveryLockout.Release(key)
+			writeUnavailable(w, r, "account.recovery", e)
+			return
+		}
 		if e != nil || stored == "" {
 			auth.DummyVerify()
 			WriteError(w, r, 401, "unauthenticated", "invalid recovery credentials")
@@ -816,6 +873,9 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			if _, e := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, now, uid); e != nil {
 				return e
 			}
+			if e := storage.EndPushTx(tx, uid, ""); e != nil {
+				return e
+			}
 			// The new password cannot re-wrap the identity: only its password copy goes (stripPasswordWrapTx),
 			// before the copies are counted below.
 			if e := stripPasswordWrapTx(tx, uid, uid, RequestID(r)); e != nil {
@@ -842,7 +902,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		if e != nil {
 			recoveryLockout.Release(key)
-			WriteError(w, r, 500, "internal", "internal server error")
+			writeUnavailable(w, r, "account.recovery", e)
 			return
 		}
 		recoveryLockout.Success(key)

@@ -315,6 +315,9 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 				if err != nil {
 					return err
 				}
+				if err := storage.EndPushTx(tx, s.UserID, s.ID); err != nil {
+					return err
+				}
 				devices, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE user_id=? AND platform<>'identity' AND revoked_at=''`, now, s.UserID)
 				if err != nil {
 					return err
