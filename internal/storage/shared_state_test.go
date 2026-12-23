@@ -394,7 +394,7 @@ func TestSweepForgetsEndedDevicesAfterTheirTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	var left string
-	if err := db.QueryRow(`SELECT secret_hash FROM ended_devices`).Scan(&left); err != nil || left != "last-day" {
+	if err := db.QueryRow(`SELECT string_agg(secret_hash,',') FROM ended_devices`).Scan(&left); err != nil || left != "last-day" {
 		t.Fatalf("left %q (%v)", left, err)
 	}
 }
