@@ -54,6 +54,7 @@ func TestReplicaSessionLockUsesOneConnectionAndExcludesOtherPools(t *testing.T) 
 
 func TestReplicaBlobPublishLeaseFencesOrphanDropAndSweep(t *testing.T) {
 	a, b := sharedReplicas(t)
+	feedJustRead(t, a)
 	ctx := context.Background()
 	digest := strings.Repeat("a", 64)
 	org := DefaultOrgID

@@ -72,10 +72,39 @@ var purgeSteps = []purgeStep{
 }
 
 // PurgeObjects deletes one org's whole object-storage prefix (spec, Deleted, step 4).
-type PurgeObjects func(ctx context.Context, org string) error
+// may is asked before each deletion; its error stops the step for a later run.
+type PurgeObjects func(ctx context.Context, org string, may func(context.Context) error) error
 
-// PurgeDeletedOrgs purges every deleted org not yet purged. It runs on the elected worker in
-// multi mode only; single mode has no deleted org and does nothing here.
+// orgPurgeable holds while an org's data may be purged: KyIdentity reported it deleted, on a feed read
+// within OrgDeleteFeedMaxAge. orgPurgeDue adds that this is still to be done.
+var (
+	orgPurgeable = `status='deleted' AND ` + orgFeedReadWithin(OrgDeleteFeedMaxAge)
+	orgPurgeDue  = orgPurgeable + ` AND purged_at=''`
+)
+
+type queryRower interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// errPurgeStopped ends a purge whose org may no longer be purged. What is gone stays gone and its
+// progress is kept, so a run after the next complete read of a still deleted org goes on.
+var errPurgeStopped = errors.New("purge: the org is no longer deleted, or the directory was not read lately")
+
+// checkPurgeable is asked in every transaction of a purge and before every object it deletes: a later
+// listing can take the deletion back, and the read can become too old.
+func checkPurgeable(ctx context.Context, q queryRower, org string) error {
+	var n int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM orgs WHERE id=? AND `+orgPurgeable, org).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return errPurgeStopped
+	}
+	return nil
+}
+
+// PurgeDeletedOrgs purges every deleted org not yet purged (orgPurgeDue). It runs on the elected
+// worker in multi mode only; single mode has no deleted org and does nothing here.
 func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) error {
 	tenancy, err := TenancyOfContext(ctx, db)
 	if err != nil || !tenancy.Multi() {
@@ -84,7 +113,7 @@ func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) err
 	if tenancy.StaffOrg == "" {
 		return errors.New("purge: staff org is not configured")
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id FROM orgs WHERE status='deleted' AND purged_at=''`)
+	rows, err := db.QueryContext(ctx, `SELECT id FROM orgs WHERE `+orgPurgeDue)
 	if err != nil {
 		return err
 	}
@@ -107,7 +136,7 @@ func PurgeDeletedOrgs(ctx context.Context, db *sql.DB, objects PurgeObjects) err
 			errs = append(errs, fmt.Errorf("purge: refusing to purge protected org %s", org))
 			continue
 		}
-		if err := PurgeOrg(ctx, db, objects, org); err != nil {
+		if err := PurgeOrg(ctx, db, objects, org); err != nil && !errors.Is(err, errPurgeStopped) {
 			errs = append(errs, err)
 		}
 	}
@@ -134,13 +163,6 @@ func PurgeOrg(ctx context.Context, db *sql.DB, objects PurgeObjects, org string)
 	if org == DefaultOrgID || (tenancy.StaffOrg != "" && org == tenancy.StaffOrg) {
 		return fmt.Errorf("purge: refusing to purge protected org %s", org)
 	}
-	var status string
-	if err := db.QueryRowContext(ctx, `SELECT status FROM orgs WHERE id=?`, org).Scan(&status); err != nil {
-		return err
-	}
-	if status != "deleted" {
-		return fmt.Errorf("purge: org is %s", status)
-	}
 	fenced, err := purgeFence(ctx, db, org)
 	if err != nil {
 		return err // nothing is deleted without the record that the purge began
@@ -148,20 +170,16 @@ func PurgeOrg(ctx context.Context, db *sql.DB, objects PurgeObjects, org string)
 	progress := "purge_rows:" + org + ":"
 	steps := purgeStepsFor(db)
 	for _, step := range steps {
-		if _, err := purgeTable(ctx, db, step, org, progress+step.table); err != nil {
+		if _, err := purgeTable(ctx, db, step, org, progress+step.table, checkPurgeable); err != nil {
 			return fmt.Errorf("purge %s: %w", step.table, err)
 		}
 	}
 	waited := fenced >= int64(blobstore.LatePutWindow/time.Second)
-	// The batches take time and a run can wait out the window: re-read the status before the
-	// prefix goes, and again when marking it purged.
-	if err := db.QueryRowContext(ctx, `SELECT status FROM orgs WHERE id=?`, org).Scan(&status); err != nil {
+	may := func(ctx context.Context) error { return checkPurgeable(ctx, db, org) }
+	if err := may(ctx); err != nil {
 		return err
 	}
-	if status != "deleted" {
-		return fmt.Errorf("purge: org is %s", status)
-	}
-	if err := objects(ctx, org); err != nil {
+	if err := objects(ctx, org, may); err != nil {
 		return fmt.Errorf("purge objects: %w", err)
 	}
 	if !waited {
@@ -172,6 +190,9 @@ func PurgeOrg(ctx context.Context, db *sql.DB, objects PurgeObjects, org string)
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkPurgeable(ctx, tx, org); err != nil {
+		return err
+	}
 	if IsPostgres(db) {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM org_usage WHERE org_id=?`, org); err != nil {
 			return err
@@ -225,6 +246,9 @@ func purgeFence(ctx context.Context, db *sql.DB, org string) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
+	if err := checkPurgeable(ctx, tx, org); err != nil {
+		return 0, err
+	}
 	var now int64
 	if err := tx.QueryRowContext(ctx, clock).Scan(&now); err != nil {
 		return 0, err
@@ -252,8 +276,8 @@ func purgeFence(ctx context.Context, db *sql.DB, org string) (int64, error) {
 }
 
 // purgeTable deletes the step's rows in batches. When progress names a server_settings row, each
-// batch adds its count there in its own transaction.
-func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress string) (int64, error) {
+// batch adds its count there in its own transaction. check, if any, runs first in each.
+func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress string, check func(context.Context, queryRower, string) error) (int64, error) {
 	key := step.key
 	if strings.Contains(key, ",") {
 		key = "(" + key + ")"
@@ -269,7 +293,13 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 		if err != nil {
 			return total, err
 		}
-		res, err := tx.ExecContext(ctx, q, args...)
+		if check != nil {
+			err = check(ctx, tx, org)
+		}
+		var res sql.Result
+		if err == nil {
+			res, err = tx.ExecContext(ctx, q, args...)
+		}
 		var n int64
 		if err == nil {
 			n, _ = res.RowsAffected()
@@ -377,7 +407,7 @@ func EraseMembers(ctx context.Context, db *sql.DB) error {
 		ctx := OrgWrite(ctx, user.org)
 		steps := eraseStepsFor(db)
 		for _, step := range steps {
-			if _, err := purgeTable(ctx, db, step, user.id, ""); err != nil {
+			if _, err := purgeTable(ctx, db, step, user.id, "", nil); err != nil {
 				return fmt.Errorf("erase %s: %w", step.table, err)
 			}
 		}
