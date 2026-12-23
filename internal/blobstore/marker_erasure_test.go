@@ -260,7 +260,7 @@ func TestMarkerErasureHidesWithoutDeletingAVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := store.Purge(ctx); err != nil {
+		if err := store.Purge(ctx, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -293,7 +293,7 @@ func TestMarkerErasureFixtureRefusesVersionDeletes(t *testing.T) {
 	if err := store.Delete(ctx, d); err == nil {
 		t.Fatal("a version delete succeeded under the hosted policy")
 	}
-	if err := store.Purge(ctx); err == nil {
+	if err := store.Purge(ctx, nil); err == nil {
 		t.Fatal("a version-deleting purge succeeded under the hosted policy")
 	}
 	if len(fixture.deniedDeletes()) == 0 {

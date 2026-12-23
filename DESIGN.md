@@ -392,10 +392,16 @@ key rather than trusting client-provided identity fields.
 
 Revoking a device marks it revoked and deletes its server-side key envelopes,
 except the last copy of a notebook key: an envelope whose container and key
-generation keep no other envelope on a live device. That copy stays, so no change
+generation keep no other envelope that someone can open now, on a signed-in device that has
+selected the notebook, of an active account that is an approved member, or for such an account's identity
+while its private key can be recovered (password, recovery code or suite keyring; a
+password reset takes the password's copy away first). In doubt an envelope does not
+count, which only keeps more. That copy stays, so no change
 of access destroys a key; only erasing the account, or a rotation that replaces
 the key, removes it. Removing such a device answers 204 as any removal does, with
-`X-Kynotes-Kept-Keys`: the notebooks with some content that only the kept key opens. Disabling an account revokes
+`X-Kynotes-Kept-Keys`: the notebooks a copy was kept for, also ones without content. Deselecting a
+notebook on a device deletes and keeps the same way; the device can fetch a kept
+copy only once the notebook is selected again. Disabling an account revokes
 its devices and sessions and deletes no envelope. The client must delete local key
 material and wipe local encrypted storage on the next successful connection. Local
 memory and browser storage wiping are best effort.
@@ -634,6 +640,15 @@ covers older sid-less sessions for that subject, with the same issuance cutoff
 and a mirrored callback fence. Session-aware issuers must supply a sid.
 Verified tokens bypass the IP abuse bucket; malformed/unverifiable traffic alone
 consumes it. Logout audits retain the JWT ID and actual session/device counts.
+KyIdentity may say why in the token's `ky_reason` claim. `org_not_active` (the organisation was
+suspended, scheduled for deletion, or lost this app) revokes nothing: in multi mode the server reads
+the org directory before it answers, unless it already knows the org is stopped, and answers 503 when
+it can't, so the logout is sent again. Deliveries that wait together share one read that began after
+they arrived. `sign_in_again` (KyIdentity was restored from a backup) ends sessions and native devices
+as expired (`session_expired`), never as revoked. Without the claim, or with a value this server
+doesn't know, the logout revokes, also a session an earlier `org_not_active` kept. In multi mode a stop
+whose `org_id` is missing or not the account's own pauses nobody, in a logout or a directory update:
+it revokes, audited as the mismatch it is.
 Key failures retry a changed discovery JWKS URI, with discovery attempts bounded
 to once per minute per configured issuer/client. Already-cancelled calls do not
 start shared work. Admitted login/logout metadata verification detaches caller
@@ -671,6 +686,15 @@ same transaction as revision, replay and audit. It preserves the user, ciphertex
 memberships and wrapped keys. Existing share links remain valid until expiry or
 separate revocation; deactivation does not revoke them. An unknown inactive subject
 needs only a tombstone.
+An inactive update whose signed body has `ky_reason` `org_not_active` (this app was turned off for the
+organisation, or for everyone) pauses the account instead (`users.status` `paused`,
+`storage.AccountPaused`): it is refused wherever a disabled one is, as 403 `org_not_active`, and its
+sessions, devices, role and due reminders stay. It writes no login-proof cutoff. The next active
+update lifts it, and only that: until then an administrator can't change the account's role or status or
+reset its password (409 `account_paused`), and its recovery code answers 403 `org_not_active`, unspent.
+A replica older than this status reads it as disabled, so KyIdentity may send the reason only once every
+replica knows it, and a rollback waits until nobody is paused (`docs/SSO.md`). `access_ended`, no reason, an unknown one, or a deletion revokes as above, also from
+a pause. An account that is already disabled stays so.
 SQL triggers prevent local activation or OIDC auto-provisioning through a retained
 inactive tombstone. A higher active revision permits a fresh login; it never
 clears credential revocation. Directory role sets explicitly replace the local account role; only the app role
@@ -866,13 +890,23 @@ The org mirror is only as current as its last complete read. `server_settings` k
 `org_feed_read_at` holds the database time of the last poll that read the feed to its end (an
 empty listing counts; a failed poll or a page cut short does not move it). It is one row shared by
 every replica and read on the database clock, so a replica's clock step changes nothing. Open seeds
-it once, so an upgrade does not lock anyone out before the first poll. Past
+it once, so an upgrade does not lock anyone out before the first poll, but with a time just past the
+hour below: orgs serve for the other 23 hours, and nothing is deleted before KyIdentity has answered. The jobs
+that clean up or purge content for good, object GC and the purge of a deleted organisation, need a read within
+the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects, and a later
+listing can take a deletion back. The purge checks both in every transaction and before each stored file, and a
+stopped one goes on after the next complete read. GC checks in the transaction that removes a file's record;
+the file itself then goes without another check, since nothing can reach it any more and keeping it would only
+leave an orphan. A deletion that is part of serving, such as a delivered reminder's, keeps the 24 hours. Known limit:
+if the database's clock is set back, a read looks younger by as much, for both limits, until the next
+complete one. Past
 `storage.OrgFeedMaxAge` (24 h), with a stamp more than 5 minutes ahead of the database's clock (it
 would stretch the 24 h; the next complete read lowers it), and during a restore replay, a customer org whose last answer
 serves is pending, not stopped: its sessions, devices and share links answer 503 `unavailable` and
 are kept, along with its keys, and work again after the next complete read. A confirmed stop
 (suspended, disabled, another region) is still refused at once, however old the feed, and during a
-replay too. A restore marks every customer org `stale`: until the replay reads such an org it is
+replay too: its sessions and devices answer 403 `org_not_active` and are kept for its return. Only a
+deleted org's end: its sessions are removed and its native devices answer `device_revoked`. A restore marks every customer org `stale`: until the replay reads such an org it is
 pending as well, unless it is disabled or in another region. A blob route
 of the replicated profile checks the org again after its session check; an org that turned pending
 in between gets the same 503 there, and an upload stays live for the retry. Sign-in to
@@ -886,7 +920,7 @@ Migration 0034 adds `sessions.export_only`. In multi mode a sign-in whose ID tok
 marked session reaches only the routes the browser export needs (`auth.ExportRoutes`: its own
 session and sign-out, its identity and recovery-code fetch, browser linking, and the notebook,
 page and attachment reads); every other route answers `403 export_only`. When an org moves to
-`deletion_scheduled` its export-only sessions are kept and the others deleted. The server
+`deletion_scheduled` its export-only sessions go on; the others answer 403 `org_not_active`. The server
 produces no plaintext: the export runs in the browser, as before.
 
 ## Tenancy amendment, PR 4d (purging a deleted org)
@@ -895,7 +929,9 @@ produces no plaintext: the export runs in the browser, as before.
 transactions of at most 500 rows, children before parents, behind a `platform.org_purge_started`
 audit row that must be written first; it then sets `orgs.purged_at` and records
 `platform.org_deleted` with the row counts. The org row stays as a tombstone. A purge killed
-between batches finishes on its next run. It runs in multi mode only, on the elected worker.
+between batches finishes on its next run. It runs in multi mode only, on the elected worker. The
+device rows go too: a phone gets `device_revoked` until then, and a plain 401 afterwards. A
+member's Delete everything (below) removes that member's devices the same way.
 
 ## Tenancy amendment, PR 4d-2 (Delete everything for a member)
 

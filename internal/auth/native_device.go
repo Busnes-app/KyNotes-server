@@ -97,8 +97,12 @@ var (
 	ErrDeviceExpired = fmt.Errorf("native device expired: %w", ErrSessionInvalid)
 )
 
-// ErrOrgStopped: KyIdentity's last answer stops the account's org. The device stays: 403, never 401.
+// ErrOrgStopped: KyIdentity's last answer stops the account's org, or this app for it
+// (storage.AccountPaused). Sessions and devices stay: 403, never 401.
 var ErrOrgStopped = errors.New("org no longer serves")
+
+// standing: the account keeps its sessions and devices. A disabled one has lost them.
+func standing(status string) bool { return status == "active" || status == storage.AccountPaused }
 
 // RecheckNativeDeviceTx repeats, inside a write transaction, what RequireDevice admitted: a logout or
 // revocation, or the org's stop, can commit between the middleware and the write. It returns the
@@ -114,15 +118,9 @@ func RecheckNativeDeviceTx(tx *sql.Tx, d Device, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	switch nativeDeviceState(status, revoked, expires, hard, issuedAt, now) {
+	switch nativeDeviceState(status, revoked, orgState, expires, hard, issuedAt, now) {
 	case "":
-		switch orgState {
-		case storage.OrgStateServes:
-			return nil
-		case storage.OrgStatePending:
-			return ErrOrgUnknown
-		}
-		return ErrOrgStopped
+		return orgVerdict(status, orgState)
 	case CodeDeviceRevoked:
 		return ErrDeviceRevoked
 	case CodeSessionExpired:

@@ -325,8 +325,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		n, e := io.Copy(tmp, bytes.NewReader(body))
 		_ = tmp.Close()
-		if errors.Is(e, auth.ErrOrgUnknown) || errors.Is(e, auth.ErrOrgStopped) { // nothing was written: the same chunk may be sent again
-			writeBlobError(w, r, e)
+		if writeOrgRefusal(w, r, e) { // nothing was written: the same chunk may be sent again
 			return
 		}
 		if e != nil || n > chunk || received+n > declared || (received+n < declared && n != chunk) {
@@ -473,8 +472,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		digest, size, e := tmp.Finalize(expected)
-		if errors.Is(e, auth.ErrOrgUnknown) || errors.Is(e, auth.ErrOrgStopped) { // the upload stays live: finalize may be sent again
-			writeBlobError(w, r, e)
+		if writeOrgRefusal(w, r, e) { // the upload stays live: finalize may be sent again
 			return
 		}
 		if e != nil {
@@ -503,7 +501,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 				WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
 				return
 			}
-			if writeTeamKeyError(w, r, e) {
+			if writeOrgRefusal(w, r, e) || writeTeamKeyError(w, r, e) {
 				return
 			}
 			writeJSON(w, map[string]any{"previewDigest": digest, "bytes": size})
@@ -562,7 +560,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
 			return
 		}
-		if writeTeamKeyError(w, r, e) {
+		if writeOrgRefusal(w, r, e) || writeTeamKeyError(w, r, e) {
 			return
 		}
 		writeJSON(w, map[string]any{"attachmentId": att, "digest": digest, "bytes": size})

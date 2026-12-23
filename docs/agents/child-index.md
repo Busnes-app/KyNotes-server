@@ -181,9 +181,18 @@
 - Tenancy PR 4b, org status: `storage.OrgServes(col)` is the one SQL predicate for "this org may be
   served" (always in single mode). `ResolveSession`, `resolveDevice`, the public share-link reads, GC's
   sweep and `webpush.Fire` carry it; a new credential path or worker over customer rows must too.
-  `orgsync` deletes an org's sessions and audits `org.sessions_ended` (platform row) when a poll stops it.
+  A stopped org keeps its sessions and devices, which answer 403 `org_not_active` (`auth.orgVerdict`,
+  one rule for both), and `orgsync` audits `org.stopped`; only a deleted org's sessions are removed
+  (`org.sessions_ended`) and its native devices answer `device_revoked`. The same 403 answers one person
+  paused by the directory (`storage.AccountPaused`): `users.status='active'` stays the test for serving.
+  Nothing but the signed update changes a paused account's access, password or keys (`admin_routes.go`,
+  `auth/recover`; `TestAPasswordResetWaitsOutAPause`). An org deleted, or already purged, during an attachment
+  request ends the credential there too (`errAccountEnded`); a missing row is never `org_not_active`.
+  A stop pauses only accounts of the org it names (`logoutOrgOwn`, `TestAStopForAnotherOrgPausesNobody`), and one
+  during an upload leaves the upload live (`writeOrgRefusal`).
   Verify `TestStoppedOrgIsRefusedOnEveryCredential`, `TestStoppedOrgsRemindersWait`,
-  `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsTheSessionsOfAnOrgThatStops`.
+  `TestGCWaitsWhileTheBlobsOrgIsStopped`, `TestPollEndsOnlyADeletedOrgsSessions`, `TestSuspendAndResumeThroughThePoll`,
+  `TestAPausedPersonsRemindersWait`.
 - The org feed's age: `OrgServes` also needs `storage.OrgFeedCurrent()` (`org_feed_read_at`, the DB
   time of the last complete `orgsync` read, within `OrgFeedMaxAge` and at most 5 minutes ahead of the
   DB clock, and no restore replay) for a
@@ -193,8 +202,16 @@
   (`auth.ErrOrgUnknown`), device (`codeUnavailable`) or share link of one answers 503 and is kept;
   `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
   for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one
-  standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once and never
-  refreshes it. Workers keep `OrgServes`, so they wait. The replica blob backend (`replica_blobs.go`)
+  standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once, a second
+  past `OrgDeleteFeedMaxAge` (serving starts, nothing is deleted before the first poll:
+  `TestAFirstStartDeletesNothingBeforeKyIdentityAnswers`), and never refreshes it. Workers keep `OrgServes`, so they wait. Object GC and the orphan sweep, the
+  jobs that clean up content for good, carry `storage.OrgDeletes` instead, in the list and again in each delete's
+  transaction: the same on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
+  org since (`TestObjectGCWaitsForARecentDirectoryRead`, `TestObjectGCChecksTheReadAgainAtTheDelete`). `PurgeOrg`
+  needs that read and status `deleted` too, since a later listing can take a deletion back: `checkPurgeable` runs in
+  each of its transactions and before each stored file (`Objects.Purge`'s `may`); a stopped purge keeps its
+  progress for the next run (`TestDeletedOrgsWaitForARecentDirectoryRead`, `TestPurgeStopsBetweenBatches`,
+  `TestPurgeStopsBetweenStoredFiles`). Deletions that are part of serving (a delivered reminder) keep `OrgServes`. The replica blob backend (`replica_blobs.go`)
   rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
   with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
   upload failed; a stop is `auth.ErrOrgStopped` (403 `org_not_active`, the upload stays live too). Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
@@ -525,7 +542,9 @@
   newer version wins (`newestCopy`). Cache writes run in call order. Leaving the open page
   goes through `flushOpenPage`, which re-saves until the open page matches what was sent
   (`flushUntilStable`, at most 5 rounds); otherwise the page stays open and dirty, the error
-  says why, and a refused hash navigation restores the URL with `replaceState`. A notebook switch clears
+  says why, and a refused hash navigation restores the URL with `replaceState`. An address that changes
+  within the notebook still loading (`lateHash`) is followed once the load is done, before the
+  app writes its own; a later pick drops it (`web/e2e/notebook-load.e2e.ts`). A notebook switch clears
   the previous notebook's state, drops superseded loads and reapplies versions saved during
   the read (`carryAll` for pages, `carryVersions` for sections and groups; `writeObject`
   records every write made during a load). Verify `order.test.ts`, `pages.test.ts`, and `notes.test.ts`.
@@ -630,10 +649,18 @@
   (`TestDisablingAnAccountKeepsItsNotebookKeys`). Removing a device, an administrator password
   reset, account recovery and an identity reset delete the revoked devices' envelopes through
   `deleteEnvelopesKeepingLastTx` (`internal/httpapi/key_copies.go`), which keeps any that is the last
-  copy of its container's key generation on a live device outside those the change takes away (for
-  the identity reset, the old identity too). Removing a device always answers 204 (installed clients
-  expect it); one that kept a copy adds `X-Kynotes-Kept-Keys: N`, the notebooks with some content
-  that only the kept key opens (a newer key generation may still open elsewhere), audited
+  copy of its container's key generation outside those the change takes away (for the identity reset,
+  the old identity too). Another copy counts only while someone can open it (`otherCopySQL`: device not
+  revoked, still signed in and, unless it is an identity, with the container selected, account active,
+  membership current and approved; an identity only while the server holds a copy of its private key that can be
+  recovered, under the password, the recovery code or the suite keyring, so a password reset and an
+  account recovery strip the password's copy before they count
+  (`TestAnIdentityCountsOnlyWhileItsKeyCanBeRecovered`); a native device not while it still has limits
+  stored from before they were shortened, which `effectiveNativeLimits` cuts at its next use; in multi-tenant mode a paired device that is not native only with a live session, checked more
+  strictly than `sessionBounds`;
+  `TestACopyNobodyCanOpenKeepsTheLastKey`, `TestAPersonalNotebookCountsTheOwnersOtherDevice`). Removing a device always answers 204 (installed clients
+  expect it); one that kept a copy adds `X-Kynotes-Kept-Keys: N`, the notebooks a copy was
+  kept for, also ones without content (a newer key generation may still open elsewhere), audited
   `keys_kept=N`. Every caller holds a writer lock from its transaction's start, before the check
   reads: device removal and the identity reset `requestOrgTx` (the account's org lock), the
   administrator password reset and account recovery `dbTx` (the exclusive install lock). A
@@ -668,9 +695,12 @@
   is copied from the parent team and membership changes propagate to children.
 - Device notebook selection (`PUT /api/v1/devices/{id}/containers`) requires a user session with CSRF
   (device credentials get 401) and atomically removes `key_envelopes` for containers no longer selected
-  by that device. Device reads of containers, changes, objects, envelopes (`GET /api/v1/containers/{id}/envelopes`),
+  by that device, except the last copy of a notebook key, which it keeps and counts in
+  `X-Kynotes-Kept-Keys` as a device removal does (`deleteDeselectedKeepingLastTx`; under `requestOrgTx`; not audited).
+  Selecting the notebook again makes the kept copy readable. Device reads of containers, changes, objects, envelopes (`GET /api/v1/containers/{id}/envelopes`),
   and conflicts (`GET /api/v1/objects/{id}/conflicts`, `GET /api/v1/conflicts/{id}`) enforce `device_containers`
-  and answer 404 outside the device's selection. Verify `TestDeviceContainerSelectionIsEnforced`.
+  and answer 404 outside the device's selection. Verify `TestDeviceContainerSelectionIsEnforced`,
+  `TestDeselectingANotebookKeepsTheLastKeyAndSaysSo`, `TestTwoDeselectionsAtOnceKeepTheLastCopy`.
 - `internal/storage/migrations/0011_sealed_share_links.sql` stores browser-sealed
   share-link ciphertext (only sealed share links are created and served; `POST /api/v1/share-links`
   and public `GET /api/v1/share-links/{token}`). `0029_share_link_owner.sql` gives each an
@@ -704,14 +734,17 @@
   binds purpose and subject in the body and audits the subject/event ID; sender
   automation remains unsupported. Configuration storage errors return 500;
   only a successful probe proving changed settings returns 422. Deactivation
-  revokes sessions/device credentials; existing share links retain their expiry.
+  revokes sessions/device credentials, except with `ky_reason` `org_not_active`, which pauses
+  (`directoryUser.pauses`, `TestADirectoryUpdatePausesOrEndsAPerson`); existing share links retain their expiry.
   `docs/SSO.md` owns the
   wire/upgrade contract; verify `TestDirectory*`. Tests cover real TLS/JWKS signatures,
   forged claims, metadata tampering, concurrent/restarted replay, and rollback.
 - Migration `0016_sso_logout.sql` binds users by issuer/subject and SSO sessions
   by issuer/client/subject/sid/issued-at. The canonical back-channel logout POST
   uses `oidcverify@v0.7.0`; replay admission, pending-callback fences, session/device
-  revocation and audit commit together. Audit names the JWT ID and counts sessions
+  revocation and audit commit together. `ky_reason` `org_not_active` revokes nothing and waits for
+  `orgsync.Poller.Refresh`; `sign_in_again` expires instead of revoking (`org_pause_test.go`).
+  Audit names the JWT ID and counts sessions
   and devices actually revoked. Verified tokens bypass IP abuse throttling; only
   malformed/unverifiable requests consume that bucket. Logout with both sid/sub
   covers matching older sid-less sessions and callbacks. Key failures recheck a
