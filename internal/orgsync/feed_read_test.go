@@ -75,7 +75,9 @@ func TestTheFeedStampMovesOnlyOnACompleteRead(t *testing.T) {
 			t.Fatalf("%s: stamp %d, database time %d", what, got, now)
 		}
 	}
-	near("seeded when the store opened")
+	if got, now := feedStamp(t, db), dbNow(t, db); got <= 0 || got > now {
+		t.Fatalf("seeded when the store opened: stamp %d, database time %d", got, now)
+	}
 	const old = 1000
 	setFeedStamp(t, db, old)
 

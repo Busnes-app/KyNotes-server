@@ -116,7 +116,7 @@ func TestMarkerErasureHostedPolicy(t *testing.T) {
 		t.Fatal("re-store:", err)
 	}
 	for range 2 {
-		if err := hosted.Purge(ctx); err != nil {
+		if err := hosted.Purge(ctx, nil); err != nil {
 			t.Fatal("purge:", err)
 		}
 	}

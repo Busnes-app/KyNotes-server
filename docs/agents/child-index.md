@@ -193,8 +193,16 @@
   (`auth.ErrOrgUnknown`), device (`codeUnavailable`) or share link of one answers 503 and is kept;
   `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
   for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one
-  standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once and never
-  refreshes it. Workers keep `OrgServes`, so they wait. The replica blob backend (`replica_blobs.go`)
+  standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once, a second
+  past `OrgDeleteFeedMaxAge` (serving starts, nothing is deleted before the first poll:
+  `TestAFirstStartDeletesNothingBeforeKyIdentityAnswers`), and never refreshes it. Workers keep `OrgServes`, so they wait. Object GC and the orphan sweep, the
+  jobs that clean up content for good, carry `storage.OrgDeletes` instead, in the list and again in each delete's
+  transaction: the same on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
+  org since (`TestObjectGCWaitsForARecentDirectoryRead`, `TestObjectGCChecksTheReadAgainAtTheDelete`). `PurgeOrg`
+  needs that read and status `deleted` too, since a later listing can take a deletion back: `checkPurgeable` runs in
+  each of its transactions and before each stored file (`Objects.Purge`'s `may`); a stopped purge keeps its
+  progress for the next run (`TestDeletedOrgsWaitForARecentDirectoryRead`, `TestPurgeStopsBetweenBatches`,
+  `TestPurgeStopsBetweenStoredFiles`). Deletions that are part of serving (a delivered reminder) keep `OrgServes`. The replica blob backend (`replica_blobs.go`)
   rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
   with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
   upload failed; a stop stays that route's refusal. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
