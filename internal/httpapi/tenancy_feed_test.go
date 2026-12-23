@@ -116,7 +116,7 @@ func TestAnOldOrgFeedWaitsAndKeepsEveryCredential(t *testing.T) {
 	}
 	setFeedAge(t, exec, storage.OrgFeedMaxAge+time.Second)
 	for name, req := range requests {
-		want := http.StatusUnauthorized
+		want := http.StatusForbidden // org_not_active: the session or device stays
 		if name == "share link" {
 			want = http.StatusNotFound
 		}
@@ -174,7 +174,7 @@ func TestARestoreReplayKeepsStopsRefused(t *testing.T) {
 	}
 	const replay = `INSERT INTO server_settings(key,value,updated_at) VALUES('` + storage.RestoreReplayKey + `','pending','t')`
 	exec(replay)
-	refused := [4]int{401, 401, 404, 401}
+	refused := [4]int{403, 403, 404, 403}
 	for _, c := range []struct {
 		status  string
 		enabled int
@@ -183,9 +183,9 @@ func TestARestoreReplayKeepsStopsRefused(t *testing.T) {
 	}{
 		{"active", 1, "eu", [4]int{503, 503, 503, 503}},
 		{"stale", 1, "eu", [4]int{503, 503, 503, 503}},
-		{"deletion_scheduled", 1, "eu", [4]int{401, 401, 404, 503}},
+		{"deletion_scheduled", 1, "eu", [4]int{403, 403, 404, 503}},
 		{"suspended", 1, "eu", refused},
-		{"deleted", 1, "eu", refused},
+		{"deleted", 1, "eu", [4]int{401, 401, 404, 401}}, /* for good */
 		{"active", 0, "eu", refused},
 		{"active", 1, "us", refused},
 		{"stale", 0, "eu", refused},
@@ -204,7 +204,7 @@ func TestARestoreReplayKeepsStopsRefused(t *testing.T) {
 		t.Errorf("served after the replay: %v", got)
 	}
 	set("deletion_scheduled", 1, "eu")
-	if got := answers(); got != [4]int{401, 401, 404, 200} {
+	if got := answers(); got != [4]int{403, 403, 404, 200} {
 		t.Errorf("exporting after the replay: %v", got)
 	}
 }

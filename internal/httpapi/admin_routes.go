@@ -248,6 +248,13 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 	})))
 	// errActorRevoked: the acting administrator lost access after the request was authorized.
 	errActorRevoked := errors.New("acting administrator revoked")
+	// errPauseByDirectory: only the directory pauses an account. errAccountPaused: and only it lifts
+	// the pause. Until then an administrator changes neither the account's access nor its password.
+	errPauseByDirectory := errors.New("only the directory pauses an account")
+	errAccountPaused := errors.New("the account is paused")
+	writePaused := func(w http.ResponseWriter, r *http.Request) {
+		WriteError(w, r, 409, "account_paused", "KyNotes is turned off for this account in KyIdentity. Turn it on there first; then you can change its role, status or password here.")
+	}
 	mux.Handle("PATCH /api/v1/admin/users/{id}", singleModeOnly(db, auth.RequireStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
@@ -266,7 +273,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			WriteError(w, r, 400, "invalid_request", "invalid role")
 			return
 		}
-		if in.Status != "active" && in.Status != "disabled" {
+		if in.Status != "active" && in.Status != "disabled" && in.Status != storage.AccountPaused {
 			WriteError(w, r, 400, "invalid_request", "invalid status")
 			return
 		}
@@ -298,9 +305,15 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 				return errActorRevoked
 			}
 			now := time.Now().UTC().Format(time.RFC3339)
-			var role, issuer, subject string
-			if err := tx.QueryRow(`SELECT role,sso_issuer,sso_subject FROM users WHERE id=?`, id).Scan(&role, &issuer, &subject); err != nil {
+			var role, status, issuer, subject string
+			if err := tx.QueryRow(`SELECT role,status,sso_issuer,sso_subject FROM users WHERE id=?`, id).Scan(&role, &status, &issuer, &subject); err != nil {
 				return err
+			}
+			if in.Status == storage.AccountPaused && status != in.Status {
+				return errPauseByDirectory
+			}
+			if status == storage.AccountPaused && (in.Status != status || in.Role != role) {
+				return errAccountPaused
 			}
 			if _, err := tx.Exec(`UPDATE users SET role=?,status=?,quota_bytes=?,updated_at=? WHERE id=?`, in.Role, in.Status, *in.QuotaBytes, now, id); err != nil {
 				return err
@@ -327,6 +340,12 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			return nil
 		}); errors.Is(err, errActorRevoked) {
 			WriteError(w, r, 403, "forbidden", "administrator access required")
+			return
+		} else if errors.Is(err, errPauseByDirectory) {
+			WriteError(w, r, 400, "invalid_request", "invalid status")
+			return
+		} else if errors.Is(err, errAccountPaused) {
+			writePaused(w, r)
 			return
 		} else if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
@@ -355,6 +374,13 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 		s, _ := auth.SessionFromContext(r)
 		// An admin cannot re-wrap the user's identity: the reset removes only its password copy (stripPasswordWrapTx).
 		if err = dbTx(db, func(tx *sql.Tx) error {
+			// A reset revokes and removes a copy of the key, which a pause must not do.
+			var paused bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status=?)`, r.PathValue("id"), storage.AccountPaused).Scan(&paused); err != nil {
+				return err
+			} else if paused {
+				return errAccountPaused
+			}
 			if _, err := tx.Exec(`UPDATE users SET auth_secret_hash=?,login_salt=?,login_iterations=?,password_admin_known=1,updated_at=? WHERE id=?`, hash, in.NewLoginSalt, in.Iterations, time.Now().UTC().Format(time.RFC3339), r.PathValue("id")); err != nil {
 				return err
 			}
@@ -373,7 +399,10 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			// Their envelopes go with them, except the last copy of a notebook key.
 			_, err := deleteEnvelopesKeepingLastTx(tx, pairedDevices(r.PathValue("id")), pairedDevices(r.PathValue("id")))
 			return err
-		}); err != nil {
+		}); errors.Is(err, errAccountPaused) {
+			writePaused(w, r)
+			return
+		} else if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}

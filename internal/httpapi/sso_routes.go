@@ -151,7 +151,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	transactions := newSSOTransactions(db, cfg)
 	viaProxy := forwardedFromProxy(cfg)
 	isRequestSecure := func(r *http.Request) bool { return requestScheme(r, viaProxy(r)) == "https" }
-	registerSSOLogout(mux, db, ssoStore, cfg)
+	registerSSOLogout(mux, db, ssoStore, cfg, poller)
 	registerKeyringBinding(mux, db, cfg)
 	registerNativeKeyring(mux, db, cfg, ssoStore, poller)
 	domains := &signInDomains{override: strings.TrimSpace(os.Getenv("KYNOTES_SSO_EMAIL_DOMAINS"))}
@@ -694,6 +694,10 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), org), db, userID, "user.auto_provision", "", "", "success", "", RequestID(r))
 	}
 
+	if userStatus == storage.AccountPaused {
+		WriteError(w, r, http.StatusForbidden, "org_not_active", tenancyMessages["org_not_active"])
+		return
+	}
 	if userStatus != "active" {
 		WriteError(w, r, http.StatusForbidden, "account_disabled", "Account is disabled")
 		return

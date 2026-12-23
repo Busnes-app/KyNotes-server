@@ -280,7 +280,7 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 			if a := get(); a.code != 200 || a.body != c.want {
 				t.Errorf("%s once the feed is read: %d %q", c.name, a.code, a.body)
 			}
-			if a := during(c.table, stopped, get); a.code != 500 || a.header.Get("Retry-After") != "" {
+			if a := during(c.table, stopped, get); a.code != 403 || a.header.Get("Retry-After") != "" {
 				t.Errorf("%s of an org stopped meanwhile: %d %q", c.name, a.code, a.body)
 			}
 			serving()
@@ -294,7 +294,7 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		serving()
 		waits("a save not stored", during("replica_blob_publishes", pending, save2))
 		serving()
-		if a := during("replica_blob_publishes", stopped, save2); a.code != 500 || a.header.Get("Retry-After") != "" {
+		if a := during("replica_blob_publishes", stopped, save2); a.code != 403 || a.header.Get("Retry-After") != "" {
 			t.Errorf("a save of an org stopped meanwhile: %d %q", a.code, a.body)
 		}
 		serving()
@@ -426,17 +426,36 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		live("a chunk before the store is bound", 0)
 		serving()
 
-		// Step the handler past the store's binding (users), then turn pending before it admits the chunk.
-		var releaseUsers func()
-		done := signedIn(func() { releaseUsers = hold("users") }, "PATCH", "/api/v1/uploads/"+id, "abcd", "X-Kynotes-Chunk-Index", "0")
-		blocked("users")
-		releaseUploads := hold("upload_sessions")
-		releaseUsers()
-		blocked("upload_sessions")
-		pending()
-		releaseUploads()
-		waits("a chunk after the store is bound", <-done)
+		// A stop or a deletion refuses the step and keeps the upload, as pending does.
+		refused := func(what string, a answer, code int, name string) {
+			t.Helper()
+			if a.code != code || !strings.Contains(a.body, `"code":"`+name+`"`) {
+				t.Errorf("%s: %d %s, want %d %s", what, a.code, a.body, code, name)
+			}
+		}
+		deleted := func() { setStatus("deleted") }
+
+		// Step the handler past the store's binding (users), then change the org before it admits the chunk.
+		boundChunk := func(change func()) answer {
+			t.Helper()
+			var releaseUsers func()
+			done := signedIn(func() { releaseUsers = hold("users") }, "PATCH", "/api/v1/uploads/"+id, "abcd", "X-Kynotes-Chunk-Index", "0")
+			blocked("users")
+			releaseUploads := hold("upload_sessions")
+			releaseUsers()
+			blocked("upload_sessions")
+			change()
+			releaseUploads()
+			return <-done
+		}
+		waits("a chunk after the store is bound", boundChunk(pending))
 		live("a chunk after the store is bound", 0)
+		serving()
+		refused("a chunk of an org stopped meanwhile", boundChunk(stopped), 403, "org_not_active")
+		live("a chunk of an org stopped meanwhile", 0)
+		serving()
+		refused("a chunk of an org deleted meanwhile", boundChunk(deleted), 401, "unauthenticated")
+		live("a chunk of an org deleted meanwhile", 0)
 		serving()
 
 		ok("chunk 0", chunk(id, 0, "abcd"))
@@ -446,10 +465,32 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 		waits("a finalize before the store is bound", during("upload_sessions", pending, func() answer { return finalize(id, "") }))
 		live("a finalize before the store is bound", 8)
 		serving()
-		hook := func() { pending() }
-		onPartRead.Store(&hook)
-		waits("a finalize reading its parts", finalize(id, ""))
+		reading := func(change func()) answer {
+			onPartRead.Store(&change)
+			return finalize(id, "")
+		}
+		waits("a finalize reading its parts", reading(pending))
 		live("a finalize reading its parts", 8)
+		serving()
+		refused("a finalize of an org stopped meanwhile", reading(stopped), 403, "org_not_active")
+		live("a finalize of an org stopped meanwhile", 8)
+		serving()
+		refused("a finalize of an org deleted meanwhile", reading(deleted), 401, "unauthenticated")
+		live("a finalize of an org deleted meanwhile", 8)
+		serving()
+		// The last check, in the transaction that records the attachment.
+		var releaseMembers func()
+		held := make(chan struct{})
+		hook := func() { releaseMembers = hold("memberships"); close(held) }
+		onPartRead.Store(&hook)
+		committing := make(chan answer, 1)
+		go func() { committing <- finalize(id, "") }()
+		<-held
+		blocked("memberships")
+		deleted()
+		releaseMembers()
+		refused("a finalize committing for a deleted org", <-committing, 401, "unauthenticated")
+		live("a finalize committing for a deleted org", 8)
 		serving()
 		ok("the same finalize once the feed is read", finalize(id, ""))
 	})

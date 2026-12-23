@@ -86,7 +86,7 @@ func TestExportOnlySessionSurvives(t *testing.T) {
 			t.Fatalf("export key read %s: %d %s", path, code, body)
 		}
 	}
-	if code, _ := status(t, ordinary.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusUnauthorized {
+	if code, _ := status(t, ordinary.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusForbidden {
 		t.Fatalf("an ordinary session in a deletion_scheduled org: %d", code)
 	}
 	// A restored database exports nothing until its feed replay finishes, since the org may be
@@ -106,7 +106,7 @@ func TestExportOnlySessionSurvives(t *testing.T) {
 	if _, err := p.db.Exec(`UPDATE orgs SET status='suspended' WHERE id=?`, storage.DefaultOrgID); err != nil {
 		t.Fatal(err)
 	}
-	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusUnauthorized {
+	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusForbidden {
 		t.Fatalf("an export_only session in a suspended org: %d", code)
 	}
 }

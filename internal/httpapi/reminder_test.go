@@ -283,6 +283,8 @@ type pushService struct {
 	hits  map[string]int
 	codes map[string]int
 	srv   *httptest.Server
+	// onPush runs while a push is being delivered.
+	onPush func()
 }
 
 func newPushService(t *testing.T) *pushService {
@@ -296,6 +298,9 @@ func newPushService(t *testing.T) *pushService {
 			return
 		}
 		ps.hits[r.URL.Path]++
+		if ps.onPush != nil {
+			ps.onPush()
+		}
 		code := ps.codes[r.URL.Path]
 		if code == 0 {
 			code = http.StatusCreated

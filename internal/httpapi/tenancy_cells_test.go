@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -51,7 +52,7 @@ func TestAnOrgOfAnotherCellIsRefusedEverywhere(t *testing.T) {
 			out[2], _ = status(t, p.do(t, http.MethodGet, "/api/v1/share-links/"+sealed.Token, nil, false, false))
 			return out
 		}
-		serving, refused := [3]int{200, 200, 200}, [3]int{401, 401, 404}
+		serving, refused := [3]int{200, 200, 200}, [3]int{403, 403, 404}
 		for _, c := range []struct {
 			cells []string
 			want  [3]int
@@ -98,8 +99,8 @@ func TestAnOrgOfAnotherCellIsRefusedEverywhere(t *testing.T) {
 		if res := f.signInWith("exporter2", map[string]any{"org_id": "org_closing", "export_only": true}); res.Code != 403 || errorCode(t, res.Body.String()) != "org_not_active" {
 			t.Fatalf("export_only sign-in in a dropped cell: %d %s", res.Code, res.Body.String())
 		}
-		if code := f.protected(cookies); code != 401 {
-			t.Fatalf("export_only session in a dropped cell: %d", code)
+		if res := f.send(withCookies(httptest.NewRequest("GET", "/protected", nil), cookies)); res.Code != 403 || authErrorCode(t, res) != "org_not_active" {
+			t.Fatalf("export_only session in a dropped cell: %d %s", res.Code, res.Body)
 		}
 	})
 }

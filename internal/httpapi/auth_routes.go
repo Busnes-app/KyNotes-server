@@ -351,7 +351,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		// A device credential presented with the cookie would outlive this sign-out: refuse rather
 		// than report success. Devices end through DELETE /devices/{id} or their own sign-in's logout.
-		if r.Header.Get("X-Kynotes-Device-Id") != "" || r.Header.Get("X-Kynotes-Device-Secret") != "" {
+		if auth.HasDeviceHeaders(r) {
 			WriteError(w, r, 400, "invalid_request", "a device credential cannot be signed out here; nothing was signed out")
 			return
 		}
@@ -805,9 +805,13 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		now := time.Now().UTC().Format(time.RFC3339)
 		auditID, _ := ids.Mint("aud")
 		e = dbTx(db, func(tx *sql.Tx) error {
+			var status string
 			// Only the request that still sees the verified code spends it.
-			if e := tx.QueryRow(`UPDATE users SET auth_secret_hash=?,login_salt=?,login_iterations=?,recovery_hash=?,password_admin_known=0,updated_at=? WHERE id=? AND recovery_hash=? RETURNING id`, newHash, in.NewLoginSalt, in.Iterations, recoveryHash, now, uid, stored).Scan(&uid); e != nil {
+			if e := tx.QueryRow(`UPDATE users SET auth_secret_hash=?,login_salt=?,login_iterations=?,recovery_hash=?,password_admin_known=0,updated_at=? WHERE id=? AND recovery_hash=? RETURNING id,status`, newHash, in.NewLoginSalt, in.Iterations, recoveryHash, now, uid, stored).Scan(&uid, &status); e != nil {
 				return e
+			}
+			if status == storage.AccountPaused {
+				return auth.ErrOrgStopped // rolled back: the code, the sign-ins and the keys wait for the return
 			}
 			if _, e := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, now, uid); e != nil {
 				return e
@@ -829,6 +833,11 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		})
 		if errors.Is(e, sql.ErrNoRows) {
 			WriteError(w, r, 401, "unauthenticated", "invalid recovery credentials")
+			return
+		}
+		if errors.Is(e, auth.ErrOrgStopped) { // told only to the holder of the right code
+			recoveryLockout.Release(key)
+			auth.SessionFailure(w, e)
 			return
 		}
 		if e != nil {

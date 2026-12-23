@@ -235,8 +235,9 @@ test("push reminders send the server only an opaque id and a UTC minute", async 
     const [put] = reminderPuts();
     expect(put.url).toMatch(/^\/api\/v1\/reminders\/[0-9abcdefghjkmnpqrstvwxyz]{26}$/);
     expect(put.body).toBe(JSON.stringify({ at }));
-    const listed = await (await page.request.get("/api/v1/reminders")).json();
-    expect(listed).toEqual([{ id: put.url.split("/").pop(), at }]);
+    // sent holds requests, not answers: the server may still be storing it.
+    const listed = async () => (await page.request.get("/api/v1/reminders")).json();
+    await expect.poll(listed).toEqual([{ id: put.url.split("/").pop(), at }]);
 
     // Ticking the task removes the server reminder.
     await row.click();
@@ -244,6 +245,7 @@ test("push reminders send the server only an opaque id and a UTC minute", async 
     await items(page).first().locator('input[type="checkbox"]').check();
     await ticked;
     await expect.poll(() => sent.some((request) => request.method === "DELETE" && request.url === put.url)).toBe(true);
+    await expect.poll(listed).toEqual([]);
 
     // Turning push off removes this browser's endpoint.
     await openSettings(page, "Reminders");

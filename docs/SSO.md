@@ -30,6 +30,20 @@ session support in discovery; KyNotes then requires a
 nonempty `sid` in every verified ID token. Other OIDC providers that do not
 advertise session support may use subject-wide logout.
 
+KyIdentity can add a `ky_reason` claim to the logout token:
+
+| `ky_reason` | KyNotes does |
+|---|---|
+| absent, or a value it doesn't know | revokes the sign-in; a phone app erases its copy |
+| `org_not_active` | revokes nothing. While the organisation isn't active, its people get 403 `org_not_active`; afterwards the same sign-ins work again. 503 with `Retry-After` if the organisation's status can't be read: send the logout again |
+| `sign_in_again` | ends the sign-in as expired; an app keeps its data and asks for a new sign-in |
+
+`org_not_active` counts only when the token's `org_id` is the account's own organisation. With another
+`org_id`, or none, the logout revokes, as any logout does.
+
+A single-tenant server keeps no organisation status. There `org_not_active` revokes nothing, and the
+directory update below decides who is refused.
+
 The receiver accepts only a POST with `application/x-www-form-urlencoded` and one
 body field named `logout_token`. The request body is limited to 64 KiB. Browser
 cookies, CSRF tokens and query-string tokens do not authorize this endpoint.
@@ -256,8 +270,23 @@ Disablement and deletion preserve the user row, ciphertext, memberships and
 wrapped keys. They revoke all current sessions and device credentials, including
 those originally obtained with a local password. Re-enabling requires a higher
 active revision and fresh login/device pairing; it never revives those credentials.
-Unknown inactive subjects retain a tombstone without creating a user. Local
-status edits and OIDC auto-provisioning cannot override an inactive tombstone.
+Unknown inactive subjects retain a tombstone without creating a user.
+An update with `"active": false` may carry `"ky_reason": "org_not_active"` in its signed body, when
+KyNotes is turned off for the organisation or for everyone. The account is then paused: every request
+answers 403 `org_not_active`, sign-in too, but nothing is revoked, and the next `"active": true`
+brings the same sign-ins back. In a multi-tenant install that holds only when the body's `org_id` is the
+account's own; otherwise the update revokes. `access_ended`, any other value or none revokes, also after a pause;
+`user.deleted` and `user.erased` always do. During a pause an administrator can't change the
+account's role or status or reset its password (409 `account_paused`), and the person's own recovery
+code waits, unspent.
+
+Turn KyNotes off for an organisation, or for everyone, only once every KyNotes replica runs a version
+that knows the `paused` status, and let KyIdentity send `ky_reason` only after that. An older version
+takes a paused person for a disabled one: it signs them out, and their phones erase their copies. For
+the same reason, go back to an older version only while nobody is paused: turn KyNotes on again first
+and check that this returns 0: `SELECT count(*) FROM users WHERE status='paused'`.
+
+Local status edits and OIDC auto-provisioning cannot override an inactive tombstone.
 Previously issued share links remain valid until expiry (30 days at most for a sealed link) or
 until their owner revokes them under Settings → Share links;
 directory deactivation does not revoke them. These links continue to provide

@@ -97,22 +97,30 @@ var (
 	ErrDeviceExpired = fmt.Errorf("native device expired: %w", ErrSessionInvalid)
 )
 
+// ErrOrgStopped: KyIdentity's last answer stops the account's org, or this app for it
+// (storage.AccountPaused). Sessions and devices stay: 403, never 401.
+var ErrOrgStopped = errors.New("org no longer serves")
+
+// standing: the account keeps its sessions and devices. A disabled one has lost them.
+func standing(status string) bool { return status == "active" || status == storage.AccountPaused }
+
 // RecheckNativeDeviceTx repeats, inside a write transaction, what RequireDevice admitted: a logout or
-// revocation can commit between the middleware and the write. It returns the same verdict the
-// middleware would (nativeDeviceState), so the app wipes the right tier.
+// revocation, or the org's stop, can commit between the middleware and the write. It returns the
+// same verdict the middleware would (nativeDeviceState, then the org's), so the app wipes the right tier.
 func RecheckNativeDeviceTx(tx *sql.Tx, d Device, now time.Time) error {
 	var status, revoked, expires, hard string
 	var issuedAt int64
-	err := tx.QueryRow(`SELECT u.status,d.revoked_at,d.expires_at,d.hard_expires_at,d.sso_issued_at FROM devices d JOIN users u ON u.id=d.user_id WHERE d.id=? AND d.user_id=? AND d.sso_issuer<>''`, d.ID, d.UserID).Scan(&status, &revoked, &expires, &hard, &issuedAt)
+	var orgState int
+	err := tx.QueryRow(`SELECT u.status,d.revoked_at,d.expires_at,d.hard_expires_at,d.sso_issued_at,`+storage.OrgState("u.org_id")+` FROM devices d JOIN users u ON u.id=d.user_id WHERE d.id=? AND d.user_id=? AND d.sso_issuer<>''`, d.ID, d.UserID).Scan(&status, &revoked, &expires, &hard, &issuedAt, &orgState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSessionInvalid
 	}
 	if err != nil {
 		return err
 	}
-	switch nativeDeviceState(status, revoked, expires, hard, issuedAt, now) {
+	switch nativeDeviceState(status, revoked, orgState, expires, hard, issuedAt, now) {
 	case "":
-		return nil
+		return orgVerdict(status, orgState)
 	case CodeDeviceRevoked:
 		return ErrDeviceRevoked
 	case CodeSessionExpired:

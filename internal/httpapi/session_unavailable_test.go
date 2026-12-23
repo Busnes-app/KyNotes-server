@@ -101,7 +101,7 @@ func TestSignOutDuringAnOutageKeepsTheSessionAndItsCookies(t *testing.T) {
 }
 
 // An administrator request with a body is checked at intake: the store failing there is 503,
-// while a token the store does not know stays 401.
+// while a token the store does not know stays 401 and a paused administrator's is 403.
 func TestAdminIntakeAnswers503WhenTheStoreFails(t *testing.T) {
 	db, _ := setupTestDB(t)
 	adminID, _ := createAdminUser(t, db)
@@ -123,6 +123,12 @@ func TestAdminIntakeAnswers503WhenTheStoreFails(t *testing.T) {
 	unknown := []*http.Cookie{{Name: "kynotes_session", Value: strings.Repeat("A", 43)}}
 	if rr := post(unknown); rr.Code != http.StatusUnauthorized || ran {
 		t.Fatalf("unknown token: ran=%v %d %s", ran, rr.Code, rr.Body)
+	}
+	if _, err := db.Exec(`UPDATE users SET status=? WHERE id=?`, storage.AccountPaused, adminID); err != nil {
+		t.Fatal(err)
+	}
+	if rr := post(rec.Result().Cookies()); rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `"org_not_active"`) || ran {
+		t.Fatalf("paused: ran=%v %d %s", ran, rr.Code, rr.Body)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

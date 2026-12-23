@@ -666,12 +666,12 @@ func TestNativeDeviceRevocation(t *testing.T) {
 	if res := f.asDevice(d, "GET", "/device-protected", ""); authErrorCode(t, res) != "device_revoked" {
 		t.Fatalf("disabled account: %d %s", res.Code, res.Body)
 	}
-	// A database fault is a 5xx: never a 401 that would make the app wipe its key.
+	// A database fault is 503: never a 401 that would make the app wipe its key.
 	e := f.nativeLogin(t, "erin", delivered(true))
 	if _, err := f.db.Exec(`ALTER TABLE devices RENAME TO devices_gone`); err != nil {
 		t.Fatal(err)
 	}
-	if res := f.asDevice(e, "GET", "/device-protected", ""); res.Code != 500 {
+	if res := f.asDevice(e, "GET", "/device-protected", ""); res.Code != 503 || res.Header().Get("Retry-After") == "" || authErrorCode(t, res) != "unavailable" {
 		t.Fatalf("database fault: %d %s", res.Code, res.Body)
 	}
 }

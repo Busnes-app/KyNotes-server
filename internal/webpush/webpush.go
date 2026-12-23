@@ -166,6 +166,11 @@ func (s *Sender) send(ctx context.Context, endpoint string, now time.Time) outco
 	return refused
 }
 
+// remindable is SQL over u: the account's due reminders are handled now. While its org is stopped, or
+// this app is off for it (storage.AccountPaused), they wait. Read again where they are deleted: a
+// pause or a stop may have committed since they were picked.
+var remindable = `(u.status<>'` + storage.AccountPaused + `' AND ` + storage.OrgServes("u.org_id") + `)`
+
 // Fire sends one empty push to every subscription of each active account with a reminder due at
 // now, however many are due, then deletes those reminders (one-shot). Only when every
 // subscription failed transiently are they kept, for retryFor after the oldest came due.
@@ -179,7 +184,7 @@ func (s *Sender) Fire(ctx context.Context, db *sql.DB, now time.Time) error {
 		return s.fireClaimed(ctx, db, now)
 	}
 	cutoff := now.UTC().Format(time.RFC3339)
-	rows, err := db.QueryContext(ctx, `SELECT r.user_id,MIN(r.at),u.status='active' FROM reminders r JOIN users u ON u.id=r.user_id WHERE r.at<=? AND `+storage.OrgServes("u.org_id")+` GROUP BY r.user_id,u.status`, cutoff)
+	rows, err := db.QueryContext(ctx, `SELECT r.user_id,MIN(r.at),u.status='active' FROM reminders r JOIN users u ON u.id=r.user_id WHERE r.at<=? AND `+remindable+` GROUP BY r.user_id,u.status`, cutoff)
 	if err != nil {
 		return err
 	}
@@ -213,7 +218,7 @@ func (s *Sender) Fire(ctx context.Context, db *sql.DB, now time.Time) error {
 		if oldest, err := time.Parse(time.RFC3339, d.oldest); keep && err == nil && now.Sub(oldest) < retryFor {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, `DELETE FROM reminders WHERE user_id=? AND at<=?`, d.user, cutoff); err != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM reminders WHERE user_id=? AND at<=? AND EXISTS(SELECT 1 FROM users u WHERE u.id=reminders.user_id AND `+remindable+`)`, d.user, cutoff); err != nil {
 			return err
 		}
 	}
@@ -262,7 +267,7 @@ func (s *Sender) pushUser(ctx context.Context, db *sql.DB, user string, now time
 // owns, so an expired old worker cannot delete a successor's claim or a rescheduled reminder.
 func (s *Sender) fireClaimed(ctx context.Context, db *sql.DB, now time.Time) error {
 	cutoff := now.UTC().Format(time.RFC3339)
-	rows, err := db.QueryContext(ctx, `SELECT DISTINCT r.user_id FROM reminders r JOIN users u ON u.id=r.user_id WHERE r.at<=? AND r.claimed_until<=extract(epoch FROM clock_timestamp()) AND `+storage.OrgServes("u.org_id"), cutoff)
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT r.user_id FROM reminders r JOIN users u ON u.id=r.user_id WHERE r.at<=? AND r.claimed_until<=extract(epoch FROM clock_timestamp()) AND `+remindable, cutoff)
 	if err != nil {
 		return err
 	}
@@ -289,7 +294,7 @@ func (s *Sender) fireClaimed(ctx context.Context, db *sql.DB, now time.Time) err
 		if err != nil {
 			return err
 		}
-		claimed, err := tx.QueryContext(ctx, `UPDATE reminders SET claimed_until=floor(extract(epoch FROM clock_timestamp()))::bigint+120,claim_token=? WHERE user_id=? AND at<=? AND claimed_until<=extract(epoch FROM clock_timestamp()) AND EXISTS(SELECT 1 FROM users u WHERE u.id=reminders.user_id AND `+storage.OrgServes("u.org_id")+`) RETURNING at`, token, user, cutoff)
+		claimed, err := tx.QueryContext(ctx, `UPDATE reminders SET claimed_until=floor(extract(epoch FROM clock_timestamp()))::bigint+120,claim_token=? WHERE user_id=? AND at<=? AND claimed_until<=extract(epoch FROM clock_timestamp()) AND EXISTS(SELECT 1 FROM users u WHERE u.id=reminders.user_id AND `+remindable+`) RETURNING at`, token, user, cutoff)
 		if err != nil {
 			tx.Rollback()
 			return err
@@ -336,7 +341,7 @@ func (s *Sender) fireClaimed(ctx context.Context, db *sql.DB, now time.Time) err
 		if at, err := time.Parse(time.RFC3339, oldest); keep && err == nil && now.Sub(at) < retryFor {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, `DELETE FROM reminders WHERE user_id=? AND claim_token=?`, user, token); err != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM reminders WHERE user_id=? AND claim_token=? AND EXISTS(SELECT 1 FROM users u WHERE u.id=reminders.user_id AND `+remindable+`)`, user, token); err != nil {
 			return err
 		}
 	}

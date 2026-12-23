@@ -73,6 +73,12 @@ func writeTeamKeyError(w http.ResponseWriter, r *http.Request, err error) bool {
 // teamKeyError maps a team-key route error to its response; err is not nil.
 func teamKeyError(err error) (status int, code, message string) {
 	switch {
+	case errors.Is(err, auth.ErrDeviceRevoked):
+		return 401, auth.CodeDeviceRevoked, "this device was signed out"
+	case errors.Is(err, auth.ErrDeviceExpired):
+		return 401, auth.CodeSessionExpired, "sign in again"
+	case errors.Is(err, auth.ErrOrgStopped):
+		return 403, auth.CodeOrgNotActive, "this organisation is not active here"
 	case errors.Is(err, auth.ErrSessionInvalid):
 		return 401, "unauthenticated", "authentication required"
 	case errors.Is(err, auth.ErrOrgUnknown):

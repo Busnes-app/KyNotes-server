@@ -14,8 +14,9 @@ import (
 var ErrSSOLogoutRejected = errors.New("invalid or repeated SSO logout")
 
 // ApplySSOLogout records replay admission, a fence for callbacks already in flight,
-// scoped session/device revocation and audit in one writer transaction.
-func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, clientID, requestID string, fixedConfiguration bool) error {
+// scoped session/device revocation and audit in one writer transaction. expire ends them as expired
+// instead (KyIdentity's ky_reason sign_in_again): an app keeps its data and asks for a new sign-in.
+func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, clientID, requestID string, fixedConfiguration, expire bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -58,8 +59,12 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
  (?<>'' AND sso_sid=? AND (?='' OR sso_subject=?))
  OR (?<>'' AND sso_sid='' AND sso_subject=? AND sso_issued_at<=?)
  OR (?='' AND sso_subject=? AND sso_issued_at<=?))`
-	args := []any{now.Format(time.RFC3339), c.Issuer, clientID, c.SessionID, c.SessionID, c.Subject, c.Subject, c.Subject, c.Subject, c.IssuedAt.Unix(), c.SessionID, c.Subject, c.IssuedAt.Unix()}
-	result, err = tx.Exec(`UPDATE sessions SET revoked_at=? WHERE revoked_at='' AND `+scope, args...)
+	at, end := now, `revoked_at=?`
+	if expire {
+		at, end = now.Add(-time.Hour), `expires_at=?` // past on every replica's clock, so none renews it
+	}
+	args := []any{at.Format(time.RFC3339), c.Issuer, clientID, c.SessionID, c.SessionID, c.Subject, c.Subject, c.Subject, c.Subject, c.IssuedAt.Unix(), c.SessionID, c.Subject, c.IssuedAt.Unix()}
+	result, err = tx.Exec(`UPDATE sessions SET `+end+` WHERE revoked_at='' AND `+scope, args...)
 	if err != nil {
 		return err
 	}
@@ -84,7 +89,7 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
 	if _, err = tx.Exec(`DELETE FROM sso_device_key_setup WHERE device_id IN (SELECT id FROM devices WHERE revoked_at='' AND `+nativeScope+`)`, args[1:]...); err != nil {
 		return err
 	}
-	result, err = tx.Exec(`UPDATE devices SET revoked_at=? WHERE revoked_at='' AND `+nativeScope, args...)
+	result, err = tx.Exec(`UPDATE devices SET `+end+` WHERE revoked_at='' AND `+nativeScope, args...)
 	if err != nil {
 		return err
 	}
@@ -93,6 +98,9 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
 		return err
 	}
 	counts := fmt.Sprintf("sessions=%d,devices=%d", sessions, devices+native)
+	if expire {
+		counts += ",expired"
+	}
 	if err = storage.RecordAuditOutcomeTx(tx, "", "auth.sso_logout", "", c.JWTID, "success", counts, requestID); err != nil {
 		return err
 	}
