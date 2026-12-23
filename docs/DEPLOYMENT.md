@@ -157,6 +157,7 @@ Stop every old KyNotes server, the one that runs the reminders included, before 
 An old server that keeps running on the migrated database ends a sign-in without ending its browser's
 push reminders, and sends reminders without checking whether they have ended, so a browser that has signed
 out can still get a push, an empty one, until the last old server is stopped.
+After the update, a browser with push reminders on gets none until KyNotes is next opened there while signed in.
 
 To roll back, stop
 the server, restore the backup directory, run both integrity checks, and start
