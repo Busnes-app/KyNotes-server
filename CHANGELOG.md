@@ -22,6 +22,8 @@
 
 - While an organization is suspended, opening Notes in a browser that is still signed in now says that the organization isn’t active and to ask its administrator. It said that the server can’t be reached. Try again still continues where you were once the organization is active again. UI only; no API, schema or configuration change.
 
+- A phone paired by QR code is now told `device_revoked`, and erases its copy, when its account is disabled or removed, as the Android app's own sign-in already was; before, it got a plain 401 and kept it. One that was only unpaired still gets the plain 401. Self-hosted and multi-tenant. No configuration or schema change.
+
 - Multi-tenant: a phone learns later that its account was erased, also when its whole organisation was deleted, and also a phone paired by QR code. It is told `device_revoked` from the start of the final deletion on, for 100 days, and never while a deletion is only scheduled; a deletion KyIdentity has reported as final stays final. After a restore from a backup or a change of the identity provider, the Android app's sign-in ends as expired (`session_expired`): the app keeps its copy and asks for a new sign-in. No configuration or schema change.
 
 - Multi-tenant: a phone that connects only after its account was completely deleted ("Delete everything") is now told so (`device_revoked`) and erases its copy; before, it got a plain 401 once the server had removed its record. For 100 days the server keeps the hash of the phone's random secret and the day of the deletion, and nothing that names a device, a person or an organisation. One removed before this update still gets the plain 401 and keeps its copy. Adds one small table (migration 0044, SQLite and PostgreSQL); no configuration change.

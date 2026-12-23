@@ -337,8 +337,9 @@ func RequireNativeDevice(db *sql.DB, next http.Handler) http.Handler {
 // Device failure codes. Only a caller with the device's secret gets a code other than
 // codeUnauthenticated, or codeUnavailable when the store failed: nothing else tells which device IDs
 // exist. CodeDeviceRevoked and CodeSessionExpired answer a native SSO device (devices.sso_issuer<>”)
-// alone, but any phone of an org or account gone for good hears CodeDeviceRevoked. Only CodeDeviceRevoked makes an app wipe its key: a stopped org, an
-// outage and an expired sign-in never answer it.
+// alone, but every phone of a disabled or erased account, or of an org gone for good, hears
+// CodeDeviceRevoked. Only CodeDeviceRevoked makes an app wipe its key: a stopped org, a paused account,
+// an outage, an expired sign-in and a phone that was only unpaired never answer it.
 const (
 	codeUnauthenticated = "unauthenticated"
 	CodeDeviceRevoked   = "device_revoked"
@@ -466,8 +467,8 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	d.Native = native
 	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
 	// A native device's refusal waits for its secret, so only its holder learns it was revoked. So does
-	// that of any device whose org is gone for good.
-	gone := orgState == storage.OrgStateDeleted
+	// that of any device whose account is disabled or erased, or whose org is gone for good.
+	gone := accountEnded(status) || orgState == storage.OrgStateDeleted
 	if !native && !gone {
 		if !standing(status) || revoked != "" {
 			return Device{}, codeUnauthenticated
@@ -501,12 +502,13 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	if mutate {
 		lockout.Success(key)
 	}
+	if gone {
+		return Device{}, CodeDeviceRevoked
+	}
 	if native {
 		if code := nativeDeviceState(status, revoked, orgState, expires, hard, ssoIssuedAt, now); code != "" {
 			return Device{}, code
 		}
-	} else if gone {
-		return Device{}, CodeDeviceRevoked
 	}
 	switch orgVerdict(status, orgState) {
 	case nil:

@@ -935,3 +935,39 @@ func TestARestoreOrAProviderChangeErasesNoPhone(t *testing.T) {
 		})
 	}
 }
+
+// The phones of an account that was disabled or removed are told to erase, whether the app signed in
+// itself or was paired by QR code. A paused account's phones aren't, nor is one that was only unpaired.
+func TestADisabledAccountsPhonesErase(t *testing.T) {
+	p := newPauseFixture(t)
+	want := func(when string, c nativeCreds, status int, code string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/sync/pending", "/api/v1/me/identity"} {
+			if res := p.asDevice(c, "GET", path, ""); res.Code != status || authErrorCode(t, res) != code {
+				t.Errorf("%s: %s: %d %s, want %d %s", when, path, res.Code, res.Body, status, code)
+			}
+		}
+	}
+	unpair := func(c nativeCreds) {
+		t.Helper()
+		if _, err := p.db.Exec(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), c.ID); err != nil {
+			t.Fatal(err)
+		}
+		want("unpaired", c, 401, "unauthenticated")
+	}
+	unpair(p.paired())
+	linked := p.paired() // the same phone, paired again
+	ok200(t, "pause", p.update("user.updated", 2, false, "org_not_active"))
+	want("paused, native", p.phone, 403, "org_not_active")
+	want("paused, paired", linked, 403, "org_not_active")
+
+	ok200(t, "disable", p.update("user.updated", 3, false, nil))
+	for name, c := range map[string]nativeCreds{"native": p.phone, "paired": linked} {
+		want("disabled, "+name, c, 401, "device_revoked")
+		want("disabled, "+name+" with another secret", nativeCreds{ID: c.ID, Secret: c.Secret + "x"}, 401, "unauthenticated")
+	}
+	want("disabled, an unknown phone", nativeCreds{ID: "dev_unknown", Secret: linked.Secret}, 401, "unauthenticated")
+
+	ok200(t, "enable", p.update("user.updated", 4, true, nil))
+	want("enabled again, paired", linked, 401, "unauthenticated") // pairs again
+}

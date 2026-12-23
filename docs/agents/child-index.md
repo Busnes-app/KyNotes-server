@@ -194,8 +194,9 @@
   one rule for both), and `orgsync` audits `org.stopped`; only a deleted org's sessions are removed
   (`org.sessions_ended`). `device_revoked` makes a phone erase its copy, so a deleted org's phones, native or
   paired, answer it only once its purge has begun (`orgDeleted`: the committed fence, or `purged_at`); a restore or
-  a provider change ends a native sign-in with `expires_at`, never `revoked_at`
-  (`TestAPhoneLearnsOnlyFromTheFinalPurge`, `TestARestoreOrAProviderChangeErasesNoPhone`). The same 403 answers one person
+  a provider change ends a native sign-in with `expires_at`, never `revoked_at`. In single mode too, every phone
+  of a disabled account answers it (`accountEnded`), an unpaired one never
+  (`TestAPhoneLearnsOnlyFromTheFinalPurge`, `TestARestoreOrAProviderChangeErasesNoPhone`, `TestADisabledAccountsPhonesErase`). The same 403 answers one person
   paused by the directory (`storage.AccountPaused`): `users.status='active'` stays the test for serving.
   Nothing but the signed update changes a paused account's access, password or keys (`admin_routes.go`,
   `auth/recover`; `TestAPasswordResetWaitsOutAPause`). An org whose purge begins, or is over, during an attachment

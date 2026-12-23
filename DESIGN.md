@@ -964,6 +964,12 @@ told `device_revoked` and erases its copy; a device whose row exists is judged b
 elected worker deletes a record 100 days (`storage.EndedDeviceKeep`) after that day, which outlives every
 native sign-in. A phone removed before its server kept such a record gets a plain 401.
 
+A disabled or removed account's phones hear the same, in single mode too and whether the app signed in
+itself or was paired by QR code: `users.status` is `disabled` (or `erased`, until its rows go), and the
+phone shows its secret. A paused account, a stopped or unknown org and a status this version doesn't know
+keep their own answers. A phone that was only unpaired, or whose account is enabled again, gets the plain
+401: its person still has the account, so it keeps its copy and can be paired again.
+
 A restored backup and a changed identity provider end sign-ins but take nobody's account away: native
 devices answer `session_expired` then, and the app keeps its copy and asks for a new sign-in.
 
