@@ -570,6 +570,29 @@ func (p *phone) writes(t *testing.T, n notebook) map[string][3]string {
 	}
 }
 
+// A phone whose person may only read a notebook changes neither its pages nor what is attached to them.
+func TestAPhoneOfAViewerOnlyReads(t *testing.T) {
+	f := nativeApp(t, nil)
+	p := f.phone(t, "alice")
+	n := p.notebook(t)
+	writes := p.writes(t, n)
+	if _, err := f.db.Exec(`UPDATE memberships SET role='viewer' WHERE container_id=? AND user_id=?`, n.id, p.UserID); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"PUT /api/v1/objects/{id}", "POST /api/v1/objects/{id}/attachments", "DELETE /api/v1/objects/{id}/attachments/{attachmentId}"} {
+		method, _, _ := strings.Cut(route, " ")
+		if res := p.want(t, 403, method, writes[route][0], writes[route][1], saveHeaders(2, 2)); authErrorCode(t, res) != "forbidden" {
+			t.Errorf("%s: %s", route, res.Body)
+		}
+	}
+	if res := p.want(t, 200, "GET", "/api/v1/objects/"+n.page, "", nil); res.Body.String() != "second" {
+		t.Errorf("the page: %s", res.Body)
+	}
+	if res := p.want(t, 200, "GET", "/api/v1/objects/"+n.page+"/attachments", "", nil); !strings.Contains(res.Body.String(), n.attachment) {
+		t.Errorf("its attachments: %s", res.Body)
+	}
+}
+
 // A phone that is signed out, whose account is disabled or whose org stops after its request was
 // admitted but before the write commits changes nothing, on every route, and hears the same answer as
 // at the door: only a revocation or a disabled account is device_revoked.
