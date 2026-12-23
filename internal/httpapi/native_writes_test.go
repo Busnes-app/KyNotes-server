@@ -418,6 +418,7 @@ func TestAPhoneMakesOnlyAFirstKey(t *testing.T) {
 		"a team's notebook":        {`UPDATE containers SET team_id=(SELECT MIN(id) FROM containers WHERE owner_user_id='` + bob.UserID + `') WHERE id=?`, []string{own}, 403},
 		"a notebook shared before": {`UPDATE containers SET shared_generation=1 WHERE id=?`, []string{own}, 403},
 		"someone else's notebook":  {`UPDATE containers SET owner_user_id='` + bob.UserID + `' WHERE id=?`, []string{own}, 403},
+		"a notebook with a key":    {`INSERT INTO key_envelopes(id,container_id,device_id,key_generation,alg,envelope,created_at) VALUES('env_old',?,'` + alice.identity + `',1,'x',x'01','now')`, []string{own}, 403},
 		"a copy for its own phone": {"", []string{own, envJSON(alice.ID, 2, 1)}, 400},
 		"no copy for its person":   {"", []string{envJSON(alice.ID, 2, 1)}, 400},
 		"a copy for another":       {"", []string{envJSON(bob.identity, 2, 1)}, 400},
@@ -429,8 +430,9 @@ func TestAPhoneMakesOnlyAFirstKey(t *testing.T) {
 		if c.change != "" {
 			exec(c.change, cid)
 		}
-		if code, _ := rotate(cid, 1, c.items...); code != c.code || keys(cid) != 0 {
-			t.Errorf("%s: %d with %d keys, want %d and none", name, code, keys(cid), c.code)
+		before := keys(cid)
+		if code, _ := rotate(cid, 1, c.items...); code != c.code || keys(cid) != before {
+			t.Errorf("%s: %d with %d keys, want %d with %d", name, code, keys(cid), c.code, before)
 		}
 	}
 	n := alice.create(t)
@@ -446,7 +448,9 @@ func TestAPhoneMakesOnlyAFirstKey(t *testing.T) {
 	if res := bob.call("POST", "/api/v1/containers/"+n+"/key-rotations", string(rotationBody(1, own)), nil); res.Code != 404 {
 		t.Errorf("a stranger's phone: %d %s", res.Code, res.Body)
 	}
-	for _, body := range []string{`{"kind":"team"}`, `{"kind":"workbook","teamId":"` + n + `"}`} {
+	team := alice.create(t)
+	exec(`UPDATE containers SET kind='team' WHERE id=?`, team) // her own, which the browser may add to
+	for _, body := range []string{`{"kind":"team"}`, `{"kind":"workbook","teamId":"` + team + `"}`} {
 		if res := alice.call("POST", "/api/v1/containers", body, nil); res.Code != 403 || authErrorCode(t, res) != "forbidden" {
 			t.Errorf("creating %s: %d %s", body, res.Code, res.Body)
 		}
@@ -497,12 +501,21 @@ func TestAPhoneReadsOnlyItsPersonsKeys(t *testing.T) {
 	if got := devices(bob); !slices.Equal(got, []string{bob.identity}) {
 		t.Errorf("bob's phone got keys for %v", got)
 	}
+	pending := func() bool {
+		return strings.Contains(bob.want(t, 200, "GET", "/api/v1/sync/pending", "", nil).Body.String(), n.id)
+	}
+	if !pending() {
+		t.Error("bob's phone doesn't hear of the notebook")
+	}
 	// A member the notebook lost reads and writes nothing, on the phone too.
 	if _, err := f.db.Exec(`UPDATE memberships SET revoked_at='now' WHERE id='mem_bob'`); err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range [][2]string{{"GET", "/api/v1/objects/" + n.page}, {"GET", "/api/v1/attachments/" + n.attachment}, {"PUT", "/api/v1/objects/" + n.page}, {"DELETE", "/api/v1/objects/" + n.page}, {"DELETE", "/api/v1/objects/" + n.page + "/attachments/" + n.attachment}} {
 		bob.want(t, 404, r[0], r[1], "x", saveHeaders(2, 2))
+	}
+	if pending() {
+		t.Error("bob's phone still hears of the notebook")
 	}
 }
 
