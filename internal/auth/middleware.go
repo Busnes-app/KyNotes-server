@@ -382,7 +382,7 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.sso_issued_at,d.expires_at,d.hard_expires_at,d.sso_session_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),COALESCE(s.id,''),COALESCE(s.created_at,''),COALESCE(s.expires_at,''),COALESCE(s.hard_expires_at,''),COALESCE(s.export_only,0),`+storage.OrgState("u.org_id")+` FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' LEFT JOIN sessions s ON s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' WHERE d.id=? AND d.platform<>'identity'`, id).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &ssoIssuedAt, &expires, &hard, &ssoSessionID, &mode, &sID, &sCreated, &sExpires, &sHard, &sExportOnly, &orgState)
 	sum := sha256.Sum256([]byte(secret))
 	hash := "sha256:" + hex.EncodeToString(sum[:])
-	if errors.Is(e, sql.ErrNoRows) { // its account or org may have been deleted: only its secret's holder learns it
+	if errors.Is(e, sql.ErrNoRows) { // its account may have been erased: only its secret's holder learns it
 		ended, err := storage.DeviceEnded(r.Context(), db, hash)
 		switch {
 		case err != nil:

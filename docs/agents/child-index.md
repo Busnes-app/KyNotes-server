@@ -251,7 +251,7 @@
   objects over an hour old by provider time; each deletion re-reads the claim and that the org
   serves, under its session lock. The purge re-reads `deleted` before the prefix and at the mark. Verify
   `TestLatePutAfterPurge*` and `TestOrphanSweep*`.
-- `purgeTable`'s `devices` step, in the purge and in member erasure, first records the batch's native
+- Member erasure's `erasedDevices` step (an org's purge has none like it) first records the batch's native
   devices in `ended_devices` (`recordEndedDevices`, same transaction, both statements ordered by ID):
   secret hash and day, never an ID. `auth.lookupDevice` reads it only when the device row is missing;
   `SweepSharedState` deletes it after `EndedDeviceKeep`. Verify `TestDeletedNativeDevicesLeaveOnlyAHashAndADay`,

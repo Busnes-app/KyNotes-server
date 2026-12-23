@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Multi-tenant: a phone that connects only after its account or organisation was completely deleted is now told so (`device_revoked`) and erases its copy; before, it got a plain 401 once the server had removed its record. For 100 days the server keeps the hash of the phone's random secret and the day it ended, and nothing that names a device, a person or an organisation. Phones removed before this update still get the plain 401. Adds one small table (migration 0044, SQLite and PostgreSQL); no configuration change.
+- Multi-tenant: a phone that connects only after its account was completely deleted ("Delete everything") is now told so (`device_revoked`) and erases its copy; before, it got a plain 401 once the server had removed its record. For 100 days the server keeps the hash of the phone's random secret and the day it ended, and nothing that names a device, a person or an organisation. A phone of a closed organisation still gets the plain 401 after the removal and keeps its copy, and so does one removed before this update. Adds one small table (migration 0044, SQLite and PostgreSQL); no configuration change.
 
 - Opening the address of a page while its notebook was still loading (a link, a bookmark, or the Back button right after signing in) now opens that page. The app ignored the change and then replaced the address with the notebook's, so the page stayed closed, also after a reload.
 

@@ -1022,7 +1022,7 @@ func TestRecheckNativeDeviceTxKeepsTheWipeTiers(t *testing.T) {
 		t.Fatalf("disabled account: %v", err)
 	}
 	set(`DELETE FROM devices WHERE id=?`)
-	if err := recheck(); !errors.Is(err, auth.ErrDeviceRevoked) { // a row goes only with its account or org
+	if err := recheck(); !errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, auth.ErrDeviceRevoked) {
 		t.Fatalf("missing device: %v", err)
 	}
 }
