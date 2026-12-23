@@ -146,7 +146,11 @@ func PushRoutes(mux RouteMux, db *sql.DB) {
 	})))
 	mux.Handle("GET /api/v1/sync/pending", auth.RequireDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d, _ := auth.DeviceFromContext(r)
-		rows, e := db.Query(`SELECT dc.container_id,c.change_seq FROM device_containers dc JOIN containers c ON c.id=dc.container_id WHERE dc.device_id=? AND c.deleted_at=''`, d.ID)
+		query, id := `SELECT dc.container_id,c.change_seq FROM device_containers dc JOIN containers c ON c.id=dc.container_id WHERE dc.device_id=? AND c.deleted_at=''`, d.ID
+		if d.Native {
+			query, id = `SELECT c.id,c.change_seq FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.user_id=? AND m.revoked_at=''`, d.UserID
+		}
+		rows, e := db.Query(query, id)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return

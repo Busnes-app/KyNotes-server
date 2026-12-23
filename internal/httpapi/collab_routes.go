@@ -24,8 +24,8 @@ const MaxCommentBytes = 64 << 10
 var errCommentPageGone = errors.New("comment page deleted")
 
 func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
-	mux.Handle("GET /api/v1/containers/{id}/members", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, _ := auth.SessionFromContext(r)
+	mux.Handle("GET /api/v1/containers/{id}/members", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s, _ := auth.CallerFromContext(r)
 		cid := r.PathValue("id")
 		var role string
 		if db.QueryRow(`SELECT role FROM memberships WHERE container_id=? AND user_id=? AND revoked_at=''`, cid, s.UserID).Scan(&role) != nil {
@@ -426,8 +426,8 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("GET /api/v1/objects/{id}/comments", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, _ := auth.SessionFromContext(r)
+	mux.Handle("GET /api/v1/objects/{id}/comments", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
 		rows, err := db.Query(`SELECT c.id,c.author_user_id,u.username,c.body_ciphertext,c.key_generation,c.created_at FROM comments c JOIN users u ON u.id=c.author_user_id JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? AND m.revoked_at='' WHERE c.object_id=? AND c.deleted_at='' ORDER BY c.created_at`, s.UserID, oid)
 		if err != nil {

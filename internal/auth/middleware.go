@@ -248,6 +248,9 @@ func SessionFromContext(r *http.Request) (Session, bool) {
 func RequireDevice(db *sql.DB, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d, code := resolveDevice(db, r)
+		if code == "" && d.Native && !NativeDeviceRoutes[r.Pattern] {
+			code = codeUnauthenticated // as every browser route answers a device
+		}
 		if code != "" {
 			writeDeviceFailure(w, code)
 			return
@@ -267,6 +270,46 @@ func RequireEither(db *sql.DB, next http.Handler) http.Handler {
 		}
 		session.ServeHTTP(w, r)
 	})
+}
+
+// NativeDeviceRoutes are the routes a native device reaches: its own key and the content of every
+// notebook its person is a member of. Sharing, members, devices, account and administration are the
+// browser's. RequireDevice refuses a native device on any other route.
+var NativeDeviceRoutes = map[string]bool{
+	"POST /api/v1/auth/sso/keyring-binding": true, "POST /api/auth/sso/keyring-binding": true,
+	"GET /api/v1/me/identity": true, "PUT /api/v1/me/identity": true,
+	"GET /api/v1/sync/pending": true, "GET /api/v1/containers": true, "GET /api/v1/containers/{id}/changes": true,
+	"GET /api/v1/containers/{id}/envelopes": true, "GET /api/v1/containers/{id}/members": true, "GET /api/v1/users/{id}/identity": true,
+	"GET /api/v1/objects/{id}": true, "GET /api/v1/objects/{id}/conflicts": true, "GET /api/v1/conflicts/{id}": true,
+	"GET /api/v1/objects/{id}/comments": true, "GET /api/v1/objects/{id}/attachments": true,
+	"GET /api/v1/attachments/{id}": true, "GET /api/v1/attachments/{id}/preview": true,
+	"HEAD /api/v1/containers/{id}/attachments/by-digest/{digest}": true, "GET /api/v1/uploads/{id}": true,
+}
+
+// RequireSessionOrNative admits an everyday session or a native device. A device paired by QR code
+// reads only its selected notebooks, on the RequireEither routes, and is refused here.
+func RequireSessionOrNative(db *sql.DB, next http.Handler) http.Handler {
+	session := RequireSession(db, next)
+	device := RequireNativeDevice(db, next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if HasDeviceHeaders(r) {
+			device.ServeHTTP(w, r)
+			return
+		}
+		session.ServeHTTP(w, r)
+	})
+}
+
+// RequireNativeDevice admits only a device a native SSO sign-in minted; a paired one gets the
+// generic 401 like any other caller.
+func RequireNativeDevice(db *sql.DB, next http.Handler) http.Handler {
+	return RequireDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if d, _ := DeviceFromContext(r); !d.Native {
+			unauthenticated(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
 }
 
 // Device failure codes. Only a native SSO device (devices.sso_issuer<>”), and only after its
@@ -543,13 +586,30 @@ func NormalizeIP(ip net.IP) string {
 	return ip.String()
 }
 func CredentialUserID(r *http.Request) (string, bool) {
+	c, ok := CallerFromContext(r)
+	return c.UserID, ok
+}
+
+// Caller is who a RequireEither or RequireSessionOrNative request acts for.
+type Caller struct {
+	UserID, OrgID string
+	DeviceID      string    // "" for a session
+	CreatedAt     time.Time // of the session; zero for a device, so nothing that needs a fresh sign-in passes
+}
+
+func CallerFromContext(r *http.Request) (Caller, bool) {
 	if d, ok := DeviceFromContext(r); ok {
-		return d.UserID, true
+		return Caller{UserID: d.UserID, OrgID: d.OrgID, DeviceID: d.ID}, true
 	}
-	if s, ok := SessionFromContext(r); ok {
-		return s.UserID, true
-	}
-	return "", false
+	s, ok := SessionFromContext(r)
+	return Caller{UserID: s.UserID, OrgID: s.OrgID, CreatedAt: s.CreatedAt}, ok
+}
+
+// SelectingDevice returns the request's QR-paired device, which reads only the notebooks its person
+// selected for it. A native device reads all of its person's, as their browser does.
+func SelectingDevice(r *http.Request) (Device, bool) {
+	d, ok := DeviceFromContext(r)
+	return d, ok && !d.Native
 }
 func DeviceFromContext(r *http.Request) (Device, bool) {
 	d, ok := r.Context().Value(deviceKey{}).(Device)

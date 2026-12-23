@@ -19,7 +19,7 @@ var errDeleteReauth = errors.New("re-authentication required")
 func ContainerRoutes(mux RouteMux, db *sql.DB) {
 	mux.Handle("GET /api/v1/containers", auth.RequireEither(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		uid, _ := auth.CredentialUserID(r)
-		device, isDevice := auth.DeviceFromContext(r)
+		device, isDevice := auth.SelectingDevice(r)
 		query := `SELECT c.id,c.kind,c.team_id,c.meta_ciphertext,c.meta_version,c.change_seq,c.key_generation,c.shared_generation FROM containers c JOIN memberships m ON m.container_id=c.id WHERE m.user_id=? AND m.revoked_at='' AND c.deleted_at=''`
 		args := []any{uid}
 		if isDevice {

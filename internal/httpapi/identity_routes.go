@@ -129,7 +129,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 	pqUpgradeRoutes(mux, db)
 	// A native device reads only a keyring/1 identity: its key sits under a 256-bit subkey no one can
 	// guess offline. Any other copy (a password one) is never sent to a device credential.
-	deviceIdentity := requireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	deviceIdentity := auth.RequireNativeDevice(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d, _ := auth.DeviceFromContext(r)
 		identity, err := loadIdentity(db, d.UserID, false)
 		if err != nil {

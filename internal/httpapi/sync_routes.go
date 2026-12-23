@@ -12,7 +12,7 @@ import (
 func SyncRoutes(mux RouteMux, db *sql.DB) {
 	mux.Handle("GET /api/v1/containers/{id}/changes", auth.RequireEither(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		uid, _ := auth.CredentialUserID(r)
-		device, isDevice := auth.DeviceFromContext(r)
+		device, isDevice := auth.SelectingDevice(r)
 		cid := r.PathValue("id")
 		if ids.Validate("cnt", cid) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")

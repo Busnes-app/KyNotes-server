@@ -296,8 +296,8 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 	// Visible to the user, to anyone sharing a live container with them, and to a
 	// team or project owner/admin holding a pending invitation for them in the same org.
 	// Everyone else gets the same 404, so the route is no liveness oracle for strangers.
-	mux.Handle("GET /api/v1/users/{id}/identity", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, _ := auth.SessionFromContext(r)
+	mux.Handle("GET /api/v1/users/{id}/identity", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s, _ := auth.CallerFromContext(r)
 		target := r.PathValue("id")
 		if ids.Validate("usr", target) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")

@@ -115,7 +115,11 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		query := `SELECT id,device_id,key_generation,alg,envelope,created_at FROM key_envelopes WHERE container_id=?`
 		args := []any{cid}
-		if isDevice {
+		if isDevice && device.Native {
+			// Its own copies and those of the person's identity, never another device's.
+			query = `SELECT k.id,k.device_id,k.key_generation,k.alg,k.envelope,k.created_at FROM key_envelopes k JOIN devices d ON d.id=k.device_id AND d.user_id=? AND (d.id=? OR d.platform='identity') WHERE k.container_id=?`
+			args = []any{uid, device.ID, cid}
+		} else if isDevice {
 			var selected int
 			if db.QueryRow(`SELECT COUNT(*) FROM device_containers WHERE device_id=? AND container_id=?`, device.ID, cid).Scan(&selected) != nil || selected == 0 {
 				WriteError(w, r, 404, "not_found", "not found")
