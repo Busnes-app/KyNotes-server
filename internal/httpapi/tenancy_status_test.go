@@ -18,8 +18,8 @@ import (
 )
 
 // In multi mode an org that does not serve (suspended, disabled or in another region) is refused
-// on every credential at the next request: sessions and devices answer 401 and its share links
-// 404. When it serves again, devices and links work with no re-linking (spec, Lifecycle).
+// on every credential at the next request: sessions answer 401, a native device 403 org_not_active,
+// which its app never takes for a revocation, and its share links 404. When it serves again, devices and links work with no re-linking (spec, Lifecycle).
 func TestStoppedOrgIsRefusedOnEveryCredential(t *testing.T) {
 	p := newPairClient(t, strings.Repeat("p", 32))
 	cid := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
@@ -60,7 +60,7 @@ func TestStoppedOrgIsRefusedOnEveryCredential(t *testing.T) {
 		out[2], _ = status(t, p.do(t, http.MethodGet, "/api/v1/share-links/"+sealed.Token, nil, false, false))
 		return out
 	}
-	serving, stopped := [3]int{200, 200, 200}, [3]int{401, 401, 404}
+	serving, stopped := [3]int{200, 200, 200}, [3]int{401, 403, 404}
 	set(`UPDATE orgs SET home_region='eu' WHERE id=?`)
 	if got := answers(); got != serving {
 		t.Fatalf("a serving org: %v", got)

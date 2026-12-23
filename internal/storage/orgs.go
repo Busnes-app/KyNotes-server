@@ -194,6 +194,19 @@ func orgPending(col, admits string) string {
 		` AND EXISTS(SELECT 1 FROM orgs po WHERE po.id=` + col + ` AND po.id<>COALESCE((SELECT value FROM server_settings WHERE key='staff_org_id'),'') AND ` + admits + ` AND po.enabled=1 AND ` + InServedCell("po") + `))`
 }
 
+// What OrgState answers.
+const (
+	OrgStateStopped = 0
+	OrgStateServes  = 1
+	OrgStatePending = 2
+)
+
+// OrgState is SQL for what the org col names may do: OrgStateServes, OrgStatePending (OrgPending)
+// or OrgStateStopped.
+func OrgState(col string) string {
+	return `CASE WHEN ` + OrgServes(col) + ` THEN 1 WHEN ` + OrgPending(col) + ` THEN 2 ELSE 0 END`
+}
+
 // OrgFeedReadKey is the server_settings row holding the database time, in unix seconds, of the
 // last org feed read that reached the end of KyIdentity's listing (orgsync). Every replica reads
 // the one row, and a failed or cut-short read leaves it, so it ages only by the database's clock.

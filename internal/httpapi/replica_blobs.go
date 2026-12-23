@@ -29,7 +29,6 @@ type replicaBlobs struct {
 }
 
 var errAdmissionBusy = errors.New("database admission busy")
-var errOrgStopped = errors.New("org no longer serves")
 
 // onAfterBlobPublishReserve is a test-only synchronization hook invoked right after
 // storage.ReserveBlobPublish commits a durable publish lease and before PutVerified.
@@ -61,13 +60,7 @@ func prepareBlobOpen(backend blobstore.Backend) error {
 	return nil
 }
 
-// orgState is SQL for what an org column's org may do: 1 it is served, 2 it is pending
-// (storage.OrgPending), 0 it is stopped.
-func orgState(col string) string {
-	return `CASE WHEN ` + storage.OrgServes(col) + ` THEN 1 WHEN ` + storage.OrgPending(col) + ` THEN 2 ELSE 0 END`
-}
-
-// orgAdmits reads one row of an orgState and then dest. A pending org is auth.ErrOrgUnknown, which
+// orgAdmits reads one row of a storage.OrgState and then dest. A pending org is auth.ErrOrgUnknown, which
 // writeBlobError answers 503; a stopped one, or no row, is refused.
 func orgAdmits(row *sql.Row, refused error, dest ...any) error {
 	var state int
@@ -77,19 +70,24 @@ func orgAdmits(row *sql.Row, refused error, dest ...any) error {
 		return refused
 	case err != nil:
 		return err
-	case state == 2:
+	case state == storage.OrgStatePending:
 		return auth.ErrOrgUnknown
-	case state != 1:
+	case state != storage.OrgStateServes:
 		return refused
 	}
 	return nil
 }
 
 // writeBlobError answers a failed blob step: 503 with Retry-After while the org is pending, as the
-// session check answers it, so nothing is lost and the request can be repeated; otherwise 500.
+// session check answers it, so nothing is lost and the request can be repeated; 403 once it is
+// stopped; otherwise 500.
 func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, auth.ErrOrgUnknown) {
 		auth.SessionUnavailable(w)
+		return
+	}
+	if errors.Is(err, auth.ErrOrgStopped) {
+		auth.WriteAuthError(w, auth.CodeOrgNotActive, "this organisation is not active here")
 		return
 	}
 	WriteError(w, r, 500, "internal", "internal server error")
@@ -138,13 +136,13 @@ func (b *requestObjects) resolve() error {
 	if !ok {
 		return auth.ErrSessionInvalid
 	}
-	state := orgState("u.org_id")
+	state := storage.OrgState("u.org_id")
 	// An export_only session reaches only the export reads (auth.ExportRoutes), and its
 	// deletion_scheduled org still serves them (spec N11).
 	if s, ok := auth.SessionFromContext(b.r); ok && s.ExportOnly {
 		state = `CASE WHEN ` + storage.OrgExports("u.org_id") + ` THEN 1 WHEN ` + storage.OrgExportPending("u.org_id") + ` THEN 2 ELSE ` + state + ` END`
 	}
-	if err := orgAdmits(b.db.QueryRowContext(b.r.Context(), `SELECT `+state+`,u.org_id FROM users u WHERE u.id=?`, uid), sql.ErrNoRows, &b.org); err != nil {
+	if err := orgAdmits(b.db.QueryRowContext(b.r.Context(), `SELECT `+state+`,u.org_id FROM users u WHERE u.id=?`, uid), auth.ErrOrgStopped, &b.org); err != nil {
 		return err
 	}
 	var err error
@@ -236,10 +234,10 @@ func (b *requestObjects) begin() (*sql.Tx, error) {
 
 // serves rechecks the bound org outside a transaction.
 func (b *requestObjects) serves(q rowQuerier) error {
-	return orgAdmits(q.QueryRow(`SELECT `+orgState("o.id")+` FROM orgs o WHERE o.id=?`, b.org), errOrgStopped)
+	return orgAdmits(q.QueryRow(`SELECT `+storage.OrgState("o.id")+` FROM orgs o WHERE o.id=?`, b.org), auth.ErrOrgStopped)
 }
 func (b *requestObjects) checkServes(tx *sql.Tx, cid string) error {
-	return orgAdmits(tx.QueryRow(`SELECT `+orgState("o.id")+` FROM containers c JOIN orgs o ON o.id=c.org_id WHERE c.id=? AND o.id=?`, cid, b.org), errOrgStopped)
+	return orgAdmits(tx.QueryRow(`SELECT `+storage.OrgState("o.id")+` FROM containers c JOIN orgs o ON o.id=c.org_id WHERE c.id=? AND o.id=?`, cid, b.org), auth.ErrOrgStopped)
 }
 func (b *requestObjects) exec(q string, args ...any) (sql.Result, error) {
 	if b.blob != nil {
@@ -317,7 +315,7 @@ func (t *objectTemp) Write(raw []byte) (int, error) {
 	return len(raw), nil
 }
 func (t *objectTemp) admit() error {
-	return orgAdmits(t.b.upload.QueryRow(`SELECT `+orgState("us.org_id")+` FROM upload_sessions us WHERE us.id=? AND us.org_id=? AND us.status='pending'`, t.id, t.b.org), errors.New("upload no longer admitted"))
+	return orgAdmits(t.b.upload.QueryRow(`SELECT `+storage.OrgState("us.org_id")+` FROM upload_sessions us WHERE us.id=? AND us.org_id=? AND us.status='pending'`, t.id, t.b.org), errors.New("upload no longer admitted"))
 }
 func (t *objectTemp) ReadAt(raw []byte, offset int64) (int, error) {
 	if t.file != nil {

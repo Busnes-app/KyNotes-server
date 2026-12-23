@@ -351,7 +351,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		// A device credential presented with the cookie would outlive this sign-out: refuse rather
 		// than report success. Devices end through DELETE /devices/{id} or their own sign-in's logout.
-		if r.Header.Get("X-Kynotes-Device-Id") != "" || r.Header.Get("X-Kynotes-Device-Secret") != "" {
+		if auth.HasDeviceHeaders(r) {
 			WriteError(w, r, 400, "invalid_request", "a device credential cannot be signed out here; nothing was signed out")
 			return
 		}
