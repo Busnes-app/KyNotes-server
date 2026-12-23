@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/oidcverify"
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/orgsync"
@@ -100,6 +101,12 @@ func (p *pauseFixture) paused(when string) {
 	p.t.Helper()
 	p.want(when, 403, "org_not_active", 403, "org_not_active")
 }
+
+// expired: the sign-ins are over, but a phone keeps its copy and asks for a new one.
+func (p *pauseFixture) expired(when string) {
+	p.t.Helper()
+	p.want(when, 401, "unauthenticated", 401, "session_expired")
+}
 func (p *pauseFixture) revoked(when string) {
 	p.t.Helper()
 	p.want(when, 401, "unauthenticated", 401, "device_revoked")
@@ -177,11 +184,62 @@ func TestALogoutForAStoppedOrgKeepsEverySignIn(t *testing.T) {
 			}
 			p.works("resumed")
 			ok200(t, "a late logout", p.logoutFor("org_not_active"))
-			p.works("a late delivery after the resume")
+			p.expired("a late delivery after the resume")
 			// The person's own access ends later: the same logout comes without the reason.
 			ok200(t, "the second logout", p.logoutFor(nil))
 			p.revoked("the second logout")
 		})
+	}
+}
+
+// The app is turned off for a person, and their own update is late or lost: the org and the person still
+// look active here. The logout then ends the sign-in it names, as expired, so that nothing goes on
+// working and no phone erases its copy.
+func TestAStopNotKnownHereExpiresTheSignIn(t *testing.T) {
+	phoneSID := func(p *pauseFixture) (sid string) {
+		if err := p.db.QueryRow(`SELECT sso_sid FROM devices WHERE id=?`, p.phone.ID).Scan(&sid); err != nil || sid == "" {
+			t.Fatalf("the phone's sid %q (%v)", sid, err)
+		}
+		return sid
+	}
+	for name, sids := range map[string]func(p *pauseFixture) [][2]string{
+		"by subject":         func(*pauseFixture) [][2]string { return [][2]string{{"ann", ""}} },
+		"by subject and sid": func(p *pauseFixture) [][2]string { return [][2]string{{"ann", "sid-browser"}, {"ann", phoneSID(p)}} },
+		"by sid":             func(p *pauseFixture) [][2]string { return [][2]string{{"", "sid-browser"}, {"", phoneSID(p)}} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPauseFixture(t)
+			for _, s := range sids(p) {
+				ok200(t, "logout", p.logoutNaming("org_a", s[0], s[1], "org_not_active"))
+			}
+			p.expired("the person's update is missing")
+			if n := count(t, p.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+				t.Errorf("%d sessions and devices revoked", n)
+			}
+			ok200(t, "the late update", p.update("user.updated", 2, false, "org_not_active"))
+			if res := p.asDevice(p.phone, "GET", "/device-protected", ""); authErrorCode(t, res) == "device_revoked" {
+				t.Errorf("the phone would erase: %d %s", res.Code, res.Body)
+			}
+			ok200(t, "back", p.update("user.updated", 3, true, nil))
+			p.expired("the old sign-ins after the return")
+
+			q := newPauseFixture(t) // the update came first: everything is kept
+			ok200(t, "pause", q.update("user.updated", 2, false, "org_not_active"))
+			for _, s := range sids(q) {
+				ok200(t, "logout", q.logoutNaming("org_a", s[0], s[1], "org_not_active"))
+			}
+			q.paused("the logout after the update")
+			ok200(t, "resume", q.update("user.updated", 3, true, nil))
+			q.works("resumed")
+		})
+	}
+	// An organisation whose status can't be judged yet, as during a restore, is not a stopped one.
+	p := newPauseFixture(t)
+	if _, err := p.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1','t')`, storage.RestoreReplayKey); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := logoutAlreadyRefused(t.Context(), p.db, oidcverify.LogoutClaims{Issuer: p.settings.Load().IssuerURL, Subject: "ann"}); kept || !errors.Is(err, errOrgUnknown) {
+		t.Errorf("status unknown: kept %t, %v", kept, err)
 	}
 }
 
@@ -297,7 +355,7 @@ func TestAStopForAnotherOrgPausesNobody(t *testing.T) {
 	// Without a subject the token names the accounts of its sid.
 	p := newPauseFixture(t)
 	ok200(t, "own sid", p.logoutNaming("org_a", "", "sid-browser", "org_not_active"))
-	p.works("a late stop of the own org, by sid")
+	p.want("a late stop of the own org, by sid", 401, "unauthenticated", 204, "")
 	ok200(t, "another org's sid", p.logoutNaming("org_b", "", "sid-browser", "org_not_active"))
 	p.want("another org's stop, by sid", 401, "unauthenticated", 204, "")
 	var sid string
