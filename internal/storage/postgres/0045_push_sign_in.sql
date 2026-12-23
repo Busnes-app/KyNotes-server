@@ -1,8 +1,10 @@
 -- A push subscription belongs to the sign-in that made it: it keeps that sign-in's names, since the
 -- session's own row goes when it expires, and ends at ends_at, 30 days after the sign-in. One from
 -- before this names no sign-in and ends 30 days after this update, unless a visit renews it.
--- An older replica that writes one while the update rolls out names no sign-in either, so that one has
--- ended already: nothing is sent to it until the browser's next visit renews it.
+-- Every old server, its reminder worker included, stops before the first new one starts: an old one ends
+-- a sign-in without its subscription and sends without reading ends_at. The last statement is only a
+-- safeguard if one runs anyway: a row it adds has already ended for the new servers, until the browser's
+-- next visit renews it. It doesn't stop the old server's own sends.
 ALTER TABLE web_push_subscriptions ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE web_push_subscriptions ADD COLUMN IF NOT EXISTS sso_issuer TEXT NOT NULL DEFAULT '';
 ALTER TABLE web_push_subscriptions ADD COLUMN IF NOT EXISTS sso_client_id TEXT NOT NULL DEFAULT '';

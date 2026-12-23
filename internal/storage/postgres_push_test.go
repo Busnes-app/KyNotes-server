@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// Migration 0045 on PostgreSQL gives the browser push subscriptions that exist 30 days. One that an older
-// replica adds while the update rolls out names no sign-in, so it has ended already.
+// Migration 0045 on PostgreSQL gives the browser push subscriptions that exist 30 days. One that an old
+// server adds afterwards, which should have been stopped before, names no sign-in and has ended already.
 func TestPostgresPushOfAnOlderReplicaHasEnded(t *testing.T) {
 	db := requirePostgres(t).DB()
 	migration, err := postgresFS.ReadFile("postgres/0045_push_sign_in.sql")
