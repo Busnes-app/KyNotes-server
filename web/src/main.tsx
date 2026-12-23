@@ -1727,10 +1727,9 @@ function Workspace({
       if (link) { setInvitation(link); return; }
       const route = parseRoute(location.hash);
       const container = items.find((item) => item.id === route.container);
-      // Our own hash writes match the current state and stop here.
-      if (route.container && route.container === selected?.id && route.section === sectionID && route.page === selectedNote?.id) return;
       if (route.container && route.container === loadingContainerID.current) { lateHash.current = true; return; }
-      if (!container) return;
+      // Our own hash writes match the current state and stop here.
+      if (!container || (container.id === selected?.id && route.section === sectionID && route.page === selectedNote?.id)) return;
       // A refused leave keeps the open page, so the URL goes back to it without a history entry.
       const stay = () => selected && history.replaceState(null, "", formatRoute({ container: selected.id, section: sectionID, page: selectedNoteRef.current?.id }));
       if (container.id !== selected?.id) { if (!(await selectContainer(container, route))) stay(); return; }

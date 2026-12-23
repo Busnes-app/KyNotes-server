@@ -534,7 +534,7 @@
   goes through `flushOpenPage`, which re-saves until the open page matches what was sent
   (`flushUntilStable`, at most 5 rounds); otherwise the page stays open and dirty, the error
   says why, and a refused hash navigation restores the URL with `replaceState`. An address that changes
-  to another page of the notebook still loading (`lateHash`) is followed once the load is done, before the
+  within the notebook still loading (`lateHash`) is followed once the load is done, before the
   app writes its own; a later pick drops it (`web/e2e/notebook-load.e2e.ts`). A notebook switch clears
   the previous notebook's state, drops superseded loads and reapplies versions saved during
   the read (`carryAll` for pages, `carryVersions` for sections and groups; `writeObject`
