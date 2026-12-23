@@ -40,9 +40,9 @@
   for anything but an existing everyday account, on insert and re-point. Upgrade keeps mixed administrators' content and drops their grant. Every path
   that creates an administrator sets `account_kind='admin'`. Verify `TestAccountKinds*`,
   `TestMixedAdminsKeepTheirNotesAndDropAdmin`, `TestAdminCreatesATeamForAnEverydayOwner`.
-- Account kinds in `internal/auth` (default-deny): `RequireSession`, `RequireEither` and device
-  credentials admit everyday accounts only (`403 admin_account`); `RequireAdmin`/`RequireStepUp` admit
-  admin accounts only; `RequireAccount` (session, logout, logout-all, password change, step-ups) admits
+- Account kinds in `internal/auth` (default-deny): `RequireSession`, `RequireEither`,
+  `RequireSessionOrNative` (native devices: `verification.md`) and device credentials admit everyday
+  accounts only (`403 admin_account`); `RequireAdmin`/`RequireStepUp` admit admin accounts only; `RequireAccount` (session, logout, logout-all, password change, step-ups) admits
   both; `RequireEveryday` serves only `GET /me/identity`. A password session on a password someone else
   set (`password_admin_known`) gets `409 password_change_required` everywhere but those account routes
   and the identity read. A new route needs a class: route functions register on `RouteMux`, `buildRoutes`
@@ -197,7 +197,7 @@
   refreshes it. Workers keep `OrgServes`, so they wait. The replica blob backend (`replica_blobs.go`)
   rechecks the org through `orgAdmits`: pending is `auth.ErrOrgUnknown`, which every caller answers
   with `writeBlobError` or `writeTeamKeyError` (503, `Retry-After`) and which must never mark an
-  upload failed; a stop stays that route's refusal. Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
+  upload failed; a stop is `auth.ErrOrgStopped` (403 `org_not_active`, the upload stays live too). Verify `TestTheFeedStampMovesOnlyOnACompleteRead`,
   `TestReplicasShareTheFeedStamp`, `TestAnOldFeedMakesServingOrgsPendingNotStopped`,
   `TestACompleteReadLowersAStampFromTheFuture`, `TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest` (PostgreSQL),
   `TestAnOldOrgFeedWaitsAndKeepsEveryCredential`, `TestSignInWaitsWhileTheOrgCannotBeChecked`.

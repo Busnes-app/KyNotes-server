@@ -162,8 +162,8 @@ func TestSuspendAndResumeThroughThePoll(t *testing.T) {
 		t.Fatal("devices refused while the org serves")
 	}
 	setStatus("suspended")
-	if device(p) != 401 || device(&ssoDevice) != 401 {
-		t.Fatal("a device served a suspended org")
+	if native, paired := device(p), device(&ssoDevice); native != 403 || paired != 401 {
+		t.Fatalf("a suspended org's devices: native %d, paired %d; want 403 and 401", native, paired)
 	}
 	setStatus("active")
 	if got := device(p); got != 200 {
