@@ -685,3 +685,56 @@ func twoAtOnceKeepTheLastCopy(t *testing.T, method, path, body string) {
 		})
 	}
 }
+
+// Self-hosted too, a disabled account's paired phone is told to erase, by its own secret alone. One that
+// was only unpaired isn't, nor is one whose account is in a state this version doesn't know.
+func TestADisabledAccountsPairedPhoneErasesSelfHosted(t *testing.T) {
+	p, _ := pairedOnly(t)
+	admin := p.addAdmin(t, "ops")
+	admin.stepUp(t)
+	want := func(when string, wantCode string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/sync/pending", "/api/v1/me/identity"} {
+			if code, out := status(t, p.doDeviceOnly(t, http.MethodGet, path, nil)); code != 401 || errorCode(t, out) != wantCode {
+				t.Errorf("%s: %s: %d %s, want %s", when, path, code, out, wantCode)
+			}
+		}
+	}
+	set := func(state string) {
+		t.Helper()
+		if code, out := setAccount(t, admin, pairUser, "user", state, "0"); code != http.StatusNoContent {
+			t.Fatalf("%s=%d %s", state, code, out)
+		}
+	}
+	set("disabled")
+	want("disabled", "device_revoked")
+	secret := p.deviceSecret
+	p.deviceSecret += "x"
+	want("disabled, another secret", "unauthenticated")
+	p.deviceSecret = secret
+	set("active")
+	want("enabled again", "unauthenticated") // its sign-in stays ended: an unpaired phone
+	for state, code := range map[string]string{"erased": "device_revoked", "unheard-of": "unauthenticated"} {
+		if _, err := p.db.Exec(`UPDATE users SET status=? WHERE id=?`, state, pairUser); err != nil {
+			t.Fatal(err)
+		}
+		want(state, code)
+	}
+	// The same for a phone whose app signed in itself: a disabling or a role change by an administrator
+	// ends that sign-in as expired.
+	native := func() {
+		t.Helper()
+		if _, err := p.db.Exec(`UPDATE users SET status='active' WHERE id=?`, pairUser); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.db.Exec(`UPDATE devices SET sso_issuer='https://id.test',sso_issued_at=?,revoked_at='',expires_at=?,hard_expires_at=? WHERE user_id=? AND platform<>'identity'`,
+			time.Now().Unix(), time.Now().Add(auth.NativeDeviceIdle).UTC().Format(time.RFC3339), time.Now().Add(auth.NativeDeviceHard).UTC().Format(time.RFC3339), pairUser); err != nil {
+			t.Fatal(err)
+		}
+	}
+	native()
+	set("disabled")
+	want("native, disabled", "device_revoked")
+	set("active")
+	want("native, enabled again", "session_expired")
+}

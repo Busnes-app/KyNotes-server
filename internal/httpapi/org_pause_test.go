@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -75,7 +76,8 @@ func (p *pauseFixture) at(status string, enabled bool) {
 	p.status, p.enabled, p.revision = status, enabled, p.revision+1
 }
 
-// want checks the browser's session and the phone on two routes each: a status and an error code.
+// want checks the browser's session and the phone: a status and an error code. The phone is asked on the two
+// routes its app goes by before it erases anything (/sync/pending and /me/identity) and one more.
 func (p *pauseFixture) want(when string, browser int, browserCode string, phone int, phoneCode string) {
 	p.t.Helper()
 	check := func(who string, res *httptest.ResponseRecorder, status int, code string) {
@@ -92,6 +94,11 @@ func (p *pauseFixture) want(when string, browser int, browserCode string, phone 
 		check("the browser on "+path, p.send(withCookies(httptest.NewRequest("GET", path, nil), p.cookies)), status, browserCode)
 	}
 	check("the phone on /device-protected", p.asDevice(p.phone, "GET", "/device-protected", ""), phone, phoneCode)
+	pending := phone
+	if pending == 204 {
+		pending = 200
+	}
+	check("the phone on /sync/pending", p.asDevice(p.phone, "GET", "/api/v1/sync/pending", ""), pending, phoneCode)
 	status := phone
 	if status == 204 {
 		status = 404 // no identity yet, which only an admitted phone learns
@@ -113,6 +120,31 @@ func (p *pauseFixture) revoked(when string) {
 	p.t.Helper()
 	p.want(when, 401, "unauthenticated", 401, "device_revoked")
 }
+
+// paired is a phone paired by QR code from the fixture's browser.
+func (p *pauseFixture) paired() nativeCreds {
+	p.t.Helper()
+	var d struct{ DeviceID, DeviceSecret string }
+	if res := p.register(p.pairing(p.cookies)); res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &d) != nil {
+		p.t.Fatalf("pair a phone: %d %s", res.Code, res.Body)
+	}
+	return nativeCreds{ID: d.DeviceID, Secret: d.DeviceSecret}
+}
+
+// closed: the org is deleted, but its purge hasn't begun: nobody gets in and no phone is told to erase.
+func (p *pauseFixture) closed(when string) {
+	p.t.Helper()
+	p.want(when, 401, "unauthenticated", 403, "org_not_active")
+}
+
+// purge runs the org purge as the elected worker does, just after a complete read of KyIdentity's list.
+func (p *pauseFixture) purge(objects storage.PurgeObjects) error {
+	p.t.Helper()
+	setFeedAge(p.t, func(q string, args ...any) error { _, err := p.db.Exec(q, args...); return err }, 0)
+	return storage.PurgeDeletedOrgs(p.t.Context(), p.db, objects)
+}
+
+const orgAPurging = `INSERT INTO server_settings(key,value,updated_at) VALUES('purge_fence:org_a','1','t')`
 
 var logoutSerial atomic.Int64
 
@@ -358,7 +390,7 @@ func TestADirectoryUpdatePausesOrEndsAPerson(t *testing.T) {
 			ok200(t, "pause after the end", p.update("user.updated", 6, false, "org_not_active"))
 			p.revoked("paused after the end")
 			ok200(t, "back", p.update("user.updated", 7, true, nil))
-			p.revoked("the old sign-ins of a person who is back")
+			p.expired("the old sign-ins of a person who is back")
 		})
 	}
 }
@@ -397,7 +429,11 @@ func TestAStopForAnotherOrgPausesNobody(t *testing.T) {
 						t.Fatal(err)
 					}
 					ok200(t, "own activation", p.update("user.updated", 10, true, nil))
-					p.revoked("the old sign-ins after the return")
+					if name == "directory" { // it disabled the account, which is over
+						p.expired("the old sign-ins after the return")
+					} else {
+						p.revoked("the old sign-ins after the return")
+					}
 				})
 			}
 		}
@@ -440,7 +476,10 @@ func TestAPhonesWriteRechecksThePause(t *testing.T) {
 	}
 	for q, want := range map[string]error{
 		`UPDATE users SET status='` + storage.AccountPaused + `' WHERE sso_subject='ann'`: auth.ErrOrgStopped,
-		`UPDATE orgs SET status='deleted' WHERE id='org_a'`:                               auth.ErrDeviceRevoked,
+		`UPDATE users SET status='disabled' WHERE sso_subject='ann'`:                      auth.ErrDeviceRevoked,
+		`UPDATE users SET status='unheard-of' WHERE sso_subject='ann'`:                    auth.ErrSessionInvalid,
+		`UPDATE orgs SET status='deleted' WHERE id='org_a'`:                               auth.ErrOrgStopped,
+		`UPDATE orgs SET status='deleted' WHERE id='org_a'; ` + orgAPurging:               auth.ErrDeviceRevoked,
 	} {
 		if _, err := tx.Exec(`SAVEPOINT s`); err != nil {
 			t.Fatal(err)
@@ -448,7 +487,7 @@ func TestAPhonesWriteRechecksThePause(t *testing.T) {
 		if _, err := tx.Exec(q); err != nil {
 			t.Fatal(err)
 		}
-		if err := auth.RecheckNativeDeviceTx(tx, device, time.Now()); !errors.Is(err, want) {
+		if err := auth.RecheckNativeDeviceTx(tx, device, time.Now()); err != want {
 			t.Errorf("%s: %v, want %v", q, err, want)
 		}
 		if _, err := tx.Exec(`ROLLBACK TO SAVEPOINT s`); err != nil {
@@ -642,20 +681,24 @@ func TestAPasswordResetWaitsOutAPause(t *testing.T) {
 	}
 }
 
-// An organisation deleted between the credential check and the attachment, or already purged by then,
-// answers as the credential's own check would for a deleted one: only that tells a phone to erase. A
-// stopped one still answers org_not_active.
+// An organisation whose purge began between the credential check and the attachment, or ended by then,
+// answers as the credential's own check would: only that tells a phone to erase. A stopped one, or a
+// deleted one before its purge, still answers org_not_active.
 func TestAnOrgDeletedUnderAnAttachmentEndsTheCredential(t *testing.T) {
 	for _, c := range []struct {
 		name, change, browser, phone string
 		code                         int
 	}{
 		{"suspended", `UPDATE orgs SET status='suspended' WHERE id='org_a'`, "org_not_active", "org_not_active", 403},
-		{"deleted", `UPDATE orgs SET status='deleted' WHERE id='org_a'`, "unauthenticated", "device_revoked", 401},
+		{"deleted", `UPDATE orgs SET status='deleted' WHERE id='org_a'`, "org_not_active", "org_not_active", 403},
+		{"being purged", `UPDATE orgs SET status='deleted' WHERE id='org_a'; ` + orgAPurging, "unauthenticated", "device_revoked", 401},
 		{"purged", `DELETE FROM users WHERE org_id='org_a'`, "unauthenticated", "device_revoked", 401},
 	} {
-		for who, want := range map[string]string{"browser": c.browser, "phone": c.phone} {
+		for who, want := range map[string]string{"browser": c.browser, "phone": c.phone, "paired phone": c.phone} {
 			p := newPauseFixture(t)
+			if who == "paired phone" {
+				p.phone = p.paired()
+			}
 			h := auth.RequireEither(p.db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if _, err := p.db.Exec(c.change); err != nil {
 					t.Error(err)
@@ -666,7 +709,7 @@ func TestAnOrgDeletedUnderAnAttachmentEndsTheCredential(t *testing.T) {
 			}))
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			r.Pattern = "GET /api/v1/attachments/{id}" // a route a phone may use, as the mux names it
-			if who == "phone" {
+			if who != "browser" {
 				r.Header.Set("X-Kynotes-Device-Id", p.phone.ID)
 				r.Header.Set("X-Kynotes-Device-Secret", p.phone.Secret)
 			} else {
@@ -691,8 +734,15 @@ func TestAClaimGoesByTheOrgNotTheNotebook(t *testing.T) {
 	for _, c := range []struct {
 		status string
 		want   error
-	}{{"active", nil}, {"suspended", auth.ErrOrgStopped}, {"deleted", errAccountEnded}} {
-		if _, err := p.db.Exec(`UPDATE orgs SET status=? WHERE id='org_a'`, c.status); err != nil {
+	}{{"active", nil}, {"suspended", auth.ErrOrgStopped}, {"deleted", auth.ErrOrgStopped}, {"purging", errAccountEnded}, {"purged", errAccountEnded}} {
+		q := `UPDATE orgs SET status='` + c.status + `' WHERE id='org_a'`
+		switch c.status { // both still deleted
+		case "purging":
+			q = orgAPurging
+		case "purged":
+			q = `DELETE FROM server_settings WHERE key='purge_fence:org_a'; UPDATE orgs SET purged_at='t' WHERE id='org_a'`
+		}
+		if _, err := p.db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 		tx, err := p.db.Begin()
@@ -706,19 +756,17 @@ func TestAClaimGoesByTheOrgNotTheNotebook(t *testing.T) {
 	}
 }
 
-// A phone whose account was erased is still told so once its row is gone, and nobody without its secret
-// is. One whose whole organisation was closed gets a plain 401 then and keeps its copy.
+// A phone whose account was erased, or whose organisation was purged, is still told so once its row is gone,
+// and nobody without its secret is.
 func TestAPhoneLearnsItsAccountIsGoneAfterThePurge(t *testing.T) {
 	noObjects := func(context.Context, string, func(context.Context) error) error { return nil }
 	for name, remove := range map[string]func(p *pauseFixture) error{
-		"organisation deleted": func(p *pauseFixture) error {
-			if _, err := p.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key=?`, storage.OrgFeedReadKey); err != nil {
+		"organisation purged": func(p *pauseFixture) error {
+			p.at("deleted", true)
+			if err := p.orgPoll.Poll(t.Context()); err != nil {
 				return err
 			}
-			if _, err := p.db.Exec(`UPDATE orgs SET status='deleted' WHERE id='org_a'`); err != nil {
-				return err
-			}
-			return storage.PurgeDeletedOrgs(t.Context(), p.db, noObjects)
+			return p.purge(noObjects)
 		},
 		"person erased": func(p *pauseFixture) error {
 			ok200(t, "erase", p.update("user.erased", 5, false, nil))
@@ -752,13 +800,7 @@ func TestAPhoneLearnsItsAccountIsGoneAfterThePurge(t *testing.T) {
 			if n := count(t, p.db, `SELECT count(*) FROM devices`); n != 0 {
 				t.Fatalf("%d devices left", n)
 			}
-			if name == "organisation deleted" {
-				if res := p.asDevice(p.phone, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "unauthenticated" {
-					t.Errorf("a phone of a closed organisation: %d %s", res.Code, res.Body)
-				}
-			} else {
-				p.revoked("after the purge")
-			}
+			p.revoked("after the purge")
 			stranger := p.phone
 			stranger.Secret += "x"
 			if res := p.asDevice(stranger, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "unauthenticated" {
@@ -772,4 +814,220 @@ func TestAPhoneLearnsItsAccountIsGoneAfterThePurge(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Nothing before an organisation's final purge tells a phone to erase: not a scheduled deletion, not its
+// cancellation, not the deletion itself. Once the purge's first transaction is committed it hears
+// device_revoked, whatever is listed later and wherever the purge stops. So does a phone paired from the
+// browser, which goes by that browser session until then.
+func TestAPhoneLearnsOnlyFromTheFinalPurge(t *testing.T) {
+	p := newPauseFixture(t)
+	linked := p.paired()
+	paired := func(when string, status int, code string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/sync/pending", "/api/v1/me/identity"} {
+			want, wantCode := status, code
+			if status == 200 && path == "/api/v1/me/identity" {
+				want, wantCode = 401, "unauthenticated" // not a paired phone's route
+			}
+			if res := p.asDevice(linked, "GET", path, ""); res.Code != want || wantCode != "" && authErrorCode(t, res) != wantCode {
+				t.Errorf("%s: the paired phone on %s: %d %s, want %d %s", when, path, res.Code, res.Body, want, wantCode)
+			}
+		}
+		if res := p.asDevice(nativeCreds{ID: linked.ID, Secret: linked.Secret + "x"}, "GET", "/api/v1/sync/pending", ""); status == 401 && (res.Code != 401 || authErrorCode(t, res) != "unauthenticated") {
+			t.Errorf("%s: another secret for the paired phone: %d %s", when, res.Code, res.Body)
+		}
+	}
+	paired("before", 200, "")
+	poll := func(status string) {
+		t.Helper()
+		p.at(status, true)
+		if err := p.orgPoll.Poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noObjects := func(context.Context, string, func(context.Context) error) error { return nil }
+	poll("deletion_scheduled")
+	p.paused("scheduled")
+	paired("scheduled", 403, "org_not_active")
+	if err := p.purge(noObjects); err != nil {
+		t.Fatal(err)
+	}
+	p.paused("scheduled, after a purge run")
+	poll("active")
+	p.works("cancelled")
+	paired("cancelled", 200, "")
+	late := p.pairing(p.cookies) // a phone about to be paired when the organisation is deleted
+	poll("deletion_scheduled")
+	poll("deleted")
+	if res := p.register(late); res.Code != 409 {
+		t.Errorf("a phone paired after the deletion: %d %s", res.Code, res.Body)
+	}
+	p.closed("deleted")
+	paired("deleted", 401, "unauthenticated")
+
+	// The purge can't record that it begins: nothing is deleted and no phone is told.
+	if _, err := p.db.Exec(`ALTER TABLE audit_events RENAME TO away`); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.purge(noObjects); err == nil {
+		t.Fatal("purged without a record of it")
+	}
+	if _, err := p.db.Exec(`ALTER TABLE away RENAME TO audit_events`); err != nil {
+		t.Fatal(err)
+	}
+	p.closed("a purge that could not begin")
+	paired("a purge that could not begin", 401, "unauthenticated")
+
+	// It begins and stops before it deletes anything.
+	if _, err := p.db.Exec(`ALTER TABLE activity RENAME TO away`); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.purge(noObjects); err == nil {
+		t.Fatal("purged without a table")
+	}
+	if _, err := p.db.Exec(`ALTER TABLE away RENAME TO activity`); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, p.db, `SELECT count(*) FROM devices WHERE platform<>'identity'`); n != 2 {
+		t.Fatalf("%d devices left before the first deletion, want both", n)
+	}
+	p.revoked("purge begun")
+	paired("purge begun", 401, "device_revoked")
+
+	// The object store is down: the rows are gone, the purge goes on another time.
+	down := errors.New("object store is down")
+	if err := p.purge(func(context.Context, string, func(context.Context) error) error { return down }); !errors.Is(err, down) {
+		t.Fatalf("purge: %v", err)
+	}
+	p.revoked("purge stopped half-way")
+	paired("purge stopped half-way", 401, "device_revoked")
+	poll("active")
+	p.revoked("listed as active during the purge")
+	if err := p.purge(noObjects); err != nil {
+		t.Fatal(err)
+	}
+	p.revoked("purged")
+	paired("purged", 401, "device_revoked")
+}
+
+// Restoring a backup, or accepting another identity provider's settings, ends every sign-in, but no phone
+// is told to erase: it hears session_expired and goes on after signing in again.
+func TestARestoreOrAProviderChangeErasesNoPhone(t *testing.T) {
+	for name, end := range map[string]func(tx *sql.Tx) error{
+		"restore": func(tx *sql.Tx) error { return storage.RevokeRestoredCredentials(t.Context(), tx) },
+		"provider change": func(tx *sql.Tx) error {
+			return storage.RevokeSSOCredentialsTx(tx, time.Now().UTC().Format(time.RFC3339))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPauseFixture(t)
+			tx, err := p.db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if err := end(tx); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			p.expired("after the " + name)
+			p.phone = p.nativeLogin(t, "ann", delivered(false))
+			if res := p.asDevice(p.phone, "GET", "/api/v1/sync/pending", ""); res.Code != 200 {
+				t.Errorf("after signing in again: %d %s", res.Code, res.Body)
+			}
+		})
+	}
+}
+
+// The phones of an account that was disabled or removed are told to erase, whether the app signed in
+// itself or was paired by QR code. A paused account's phones aren't, nor is one that was only unpaired.
+func TestADisabledAccountsPhonesErase(t *testing.T) {
+	p := newPauseFixture(t)
+	want := func(when string, c nativeCreds, status int, code string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/sync/pending", "/api/v1/me/identity"} {
+			if res := p.asDevice(c, "GET", path, ""); res.Code != status || authErrorCode(t, res) != code {
+				t.Errorf("%s: %s: %d %s, want %d %s", when, path, res.Code, res.Body, status, code)
+			}
+		}
+	}
+	unpair := func(c nativeCreds) {
+		t.Helper()
+		if _, err := p.db.Exec(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), c.ID); err != nil {
+			t.Fatal(err)
+		}
+		want("unpaired", c, 401, "unauthenticated")
+	}
+	unpair(p.paired())
+	linked := p.paired() // the same phone, paired again
+	ok200(t, "pause", p.update("user.updated", 2, false, "org_not_active"))
+	want("paused, native", p.phone, 403, "org_not_active")
+	want("paused, paired", linked, 403, "org_not_active")
+
+	ok200(t, "disable", p.update("user.updated", 3, false, nil))
+	for name, c := range map[string]nativeCreds{"native": p.phone, "paired": linked} {
+		want("disabled, "+name, c, 401, "device_revoked")
+		want("disabled, "+name+" with another secret", nativeCreds{ID: c.ID, Secret: c.Secret + "x"}, 401, "unauthenticated")
+	}
+	want("disabled, an unknown phone", nativeCreds{ID: "dev_unknown", Secret: linked.Secret}, 401, "unauthenticated")
+	ok200(t, "KyIdentity's logout for the disabled person", p.logoutFor(nil))
+	want("disabled and logged out", p.phone, 401, "device_revoked")
+
+	// A phone that was offline all the while keeps its copy and asks for a new sign-in.
+	ok200(t, "enable", p.update("user.updated", 4, true, nil))
+	want("enabled again, paired", linked, 401, "unauthenticated") // pairs again
+	want("enabled again, native", p.phone, 401, "session_expired")
+	// A role change ends sign-ins too, and says nothing about the person's copy. A phone that was itself
+	// removed is told so, whatever happens to its account later.
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(1100 * time.Millisecond))) // a sign-in started in the second of the disabling is refused
+	kept, removed := p.nativeLogin(t, "ann", delivered(false)), p.nativeLogin(t, "ann", delivered(false))
+	if res := p.asDevice(removed, "POST", "/api/v1/devices/self/revoke", ""); res.Code != 204 {
+		t.Fatalf("remove one phone: %d %s", res.Code, res.Body)
+	}
+	want("removed", removed, 401, "device_revoked")
+	ok200(t, "disable again", p.update("user.updated", 5, false, "access_ended"))
+	ok200(t, "enable again", p.update("user.updated", 6, true, nil))
+	want("removed, its account back", removed, 401, "device_revoked")
+	want("only disabled for a while", kept, 401, "session_expired")
+}
+
+// A status this version doesn't know refuses a native phone too, without telling it to erase.
+func TestAnUnknownStatusErasesNoPhone(t *testing.T) {
+	p := newPauseFixture(t)
+	for status, code := range map[string]string{"unheard-of": "unauthenticated", "": "unauthenticated", "erased": "device_revoked", "disabled": "device_revoked"} {
+		if _, err := p.db.Exec(`UPDATE users SET status=? WHERE sso_subject='ann'`, status); err != nil {
+			t.Fatal(err)
+		}
+		p.want("status "+status, 401, "unauthenticated", 401, code)
+	}
+	if _, err := p.db.Exec(`UPDATE users SET status='active' WHERE sso_subject='ann'`); err != nil {
+		t.Fatal(err)
+	}
+	p.works("active again")
+}
+
+// A sign-in kept because the organisation stopped is still found by its sid: after a restore KyIdentity
+// asks for a new one, which ends it as expired.
+func TestAPausedSignInIsFoundByItsSID(t *testing.T) {
+	p := newPauseFixture(t)
+	var phone string
+	if err := p.db.QueryRow(`SELECT sso_sid FROM devices WHERE id=?`, p.phone.ID).Scan(&phone); err != nil || phone == "" {
+		t.Fatalf("the phone's sid %q: %v", phone, err)
+	}
+	ok200(t, "pause", p.update("user.updated", 2, false, "org_not_active"))
+	for _, sid := range []string{"sid-browser", phone} {
+		ok200(t, "kept", p.logoutNaming("org_a", "", sid, "org_not_active"))
+	}
+	p.paused("kept")
+	for _, sid := range []string{"sid-browser", phone} {
+		ok200(t, "sign in again", p.logoutNaming("org_a", "", sid, "sign_in_again"))
+	}
+	if n := count(t, p.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+		t.Errorf("%d sessions and devices revoked", n)
+	}
+	ok200(t, "resume", p.update("user.updated", 3, true, nil))
+	p.expired("after the return")
 }

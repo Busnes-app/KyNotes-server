@@ -61,7 +61,7 @@ func prepareBlobOpen(backend blobstore.Backend) error {
 }
 
 // orgAdmits reads one row of a storage.OrgState and then dest. A pending org is auth.ErrOrgUnknown, which
-// writeBlobError answers 503; a deleted one is errAccountEnded; a stopped one is auth.ErrOrgStopped; no
+// writeBlobError answers 503; one gone for good is errAccountEnded; a stopped one is auth.ErrOrgStopped; no
 // row, which says nothing about the org, is missing.
 func orgAdmits(row *sql.Row, missing error, dest ...any) error {
 	var state int
@@ -81,13 +81,13 @@ func orgAdmits(row *sql.Row, missing error, dest ...any) error {
 	return nil
 }
 
-// errAccountEnded: since the credential was checked the org was deleted, or its purge took the account.
+// errAccountEnded: since the credential was checked the org's purge began, or took the account.
 // Either ends every credential.
 var errAccountEnded = errors.New("account ended")
 
 // writeBlobError answers a failed blob step: 503 with Retry-After while the org is pending, as the
 // session check answers it, so nothing is lost and the request can be repeated; 403 once it is
-// stopped; the credential's own 401 once it is deleted or the account is gone; otherwise 500.
+// stopped; the credential's own 401 once its purge began or the account is gone; otherwise 500.
 func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, auth.ErrOrgUnknown) {
 		auth.SessionUnavailable(w)
@@ -98,7 +98,7 @@ func writeBlobError(w http.ResponseWriter, r *http.Request, err error) {
 		return
 	}
 	if errors.Is(err, errAccountEnded) {
-		if d, ok := auth.DeviceFromContext(r); ok && d.Native {
+		if _, ok := auth.DeviceFromContext(r); ok {
 			auth.WriteAuthError(w, auth.CodeDeviceRevoked, "this device was signed out")
 		} else {
 			auth.SessionFailure(w, auth.ErrSignedOut)

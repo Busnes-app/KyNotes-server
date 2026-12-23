@@ -270,6 +270,9 @@ Disablement and deletion preserve the user row, ciphertext, memberships and
 wrapped keys. They revoke all current sessions and device credentials, including
 those originally obtained with a local password. Re-enabling requires a higher
 active revision and fresh login/device pairing; it never revives those credentials.
+While the account is disabled its phones are told `device_revoked` and erase their copies. One that was offline
+until the account was enabled again keeps its copy: the app's own sign-in has ended as expired
+(`session_expired`), a phone paired by QR code gets a plain 401.
 Unknown inactive subjects retain a tombstone without creating a user.
 An update with `"active": false` may carry `"ky_reason": "org_not_active"` in its signed body, when
 KyNotes is turned off for the organisation or for everyone. The account is then paused: every request

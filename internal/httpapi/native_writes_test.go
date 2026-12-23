@@ -1104,7 +1104,7 @@ func TestAPhoneStoppedBeforeTheCommitWritesNothing(t *testing.T) {
 }
 
 // KyIdentity disables an account: the phone hears device_revoked and erases its copy, while every key
-// and all content stay here. Enabled again, a new sign-in on the phone brings everything back.
+// and all content stay here. Enabled again, one that was offline keeps its copy, and a new sign-in on the phone brings everything back.
 func TestADisabledAccountsPhoneGetsEverythingBack(t *testing.T) {
 	f := nativeApp(t, nil)
 	p := f.phone(t, "alice")
@@ -1122,7 +1122,7 @@ func TestADisabledAccountsPhoneGetsEverythingBack(t *testing.T) {
 		t.Fatalf("disabled: %s", res.Body)
 	}
 	event("evt-on", 2, true)
-	if res := p.want(t, 401, "GET", "/api/v1/containers", "", nil); authErrorCode(t, res) != "device_revoked" {
+	if res := p.want(t, 401, "GET", "/api/v1/containers", "", nil); authErrorCode(t, res) != "session_expired" {
 		t.Fatalf("the old credential after enabling: %s", res.Body)
 	}
 	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(1100 * time.Millisecond))) // a sign-in started in the second of the disabling is refused

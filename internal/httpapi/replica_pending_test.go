@@ -433,7 +433,11 @@ func TestBlobRoutesWaitForAnOrgThatTurnsPendingMidRequest(t *testing.T) {
 				t.Errorf("%s: %d %s, want %d %s", what, a.code, a.body, code, name)
 			}
 		}
-		deleted := func() { setStatus("deleted") }
+		// deleted is an org gone for good: its purge has begun.
+		deleted := func() {
+			setStatus("deleted")
+			must(`INSERT INTO server_settings(key,value,updated_at) VALUES('purge_fence:'||$1,'1','t') ON CONFLICT(key) DO NOTHING`, storage.DefaultOrgID)
+		}
 
 		// Step the handler past the store's binding (users), then change the org before it admits the chunk.
 		boundChunk := func(change func()) answer {

@@ -703,7 +703,8 @@ mutation; stale or conflicting revisions and reused event IDs return 422.
 
 Inactive delivery disables a matching account and permanently revokes all its
 current sessions/device credentials, including locally authenticated ones, in the
-same transaction as revision, replay and audit. It preserves the user, ciphertext,
+same transaction as revision, replay and audit (a native sign-in ends as expired, `storage.EndDevicesTx`:
+only the disabled status itself tells a phone to erase). It preserves the user, ciphertext,
 memberships and wrapped keys. Existing share links remain valid until expiry or
 separate revocation; deactivation does not revoke them. An unknown inactive subject
 needs only a tombstone.
@@ -927,7 +928,7 @@ serves is pending, not stopped: its sessions, devices and share links answer 503
 are kept, along with its keys, and work again after the next complete read. A confirmed stop
 (suspended, disabled, another region) is still refused at once, however old the feed, and during a
 replay too: its sessions and devices answer 403 `org_not_active` and are kept for its return. Only a
-deleted org's end: its sessions are removed and its native devices answer `device_revoked`. A restore marks every customer org `stale`: until the replay reads such an org it is
+deleted org's end: its sessions are removed, and its phones answer `device_revoked` once its purge has begun (PR 4d). A restore marks every customer org `stale`: until the replay reads such an org it is
 pending as well, unless it is disabled or in another region. A blob route
 of the replicated profile checks the org again after its session check; an org that turned pending
 in between gets the same 503 there, and an upload stays live for the retry. Sign-in to
@@ -950,16 +951,29 @@ produces no plaintext: the export runs in the browser, as before.
 transactions of at most 500 rows, children before parents, behind a `platform.org_purge_started`
 audit row that must be written first; it then sets `orgs.purged_at` and records
 `platform.org_deleted` with the row counts. The org row stays as a tombstone. A purge killed
-between batches finishes on its next run. It runs in multi mode only, on the elected worker. The
-device rows go too: a phone gets `device_revoked` until then, and a plain 401 afterwards, on which it
-keeps its copy.
+between batches finishes on its next run. It runs in multi mode only, on the elected worker.
 
-A member's Delete everything (below) removes that member's devices as well, but in the same
-transaction `ended_devices` (migration 0044) keeps, for each native device, the hash of its secret and
-the day of the deletion: no device, person or org. A phone that connects only afterwards is still told
-`device_revoked` and erases its copy; a device whose row exists is judged by that row alone. The
+`deleted` is final: no later listing changes it, except on a server restored from a backup, which asks
+KyIdentity again. A scheduled deletion can be cancelled, so until the purge has begun no phone is told to
+erase: a native device answers 403 `org_not_active`, a paired one, whose browser session is gone, a plain
+401. The committed `platform.org_purge_started` row is the start. From then on every phone of the org,
+native or paired, that shows its secret answers `device_revoked`.
+
+The device rows go too, in the purge as in a member's Delete everything (below). In the same
+transaction `ended_devices` (migration 0044) keeps, for each phone, native or paired, the hash of its
+secret and the day of the deletion: no device, person or org. A phone that connects only afterwards is still
+told `device_revoked` and erases its copy; a device whose row exists is judged by that row alone. The
 elected worker deletes a record 100 days (`storage.EndedDeviceKeep`) after that day, which outlives every
-native sign-in. Phones removed before migration 0044 get a plain 401.
+native sign-in. A phone removed before its server kept such a record gets a plain 401.
+
+A disabled or removed account's phones hear the same, in single mode too and whether the app signed in
+itself or was paired by QR code: `users.status` is `disabled` (or `erased`, until its rows go), and the
+phone shows its secret. A paused account, a stopped or unknown org and a status this version doesn't know
+keep their own answers. A phone that was only unpaired, or whose account is enabled again, gets the plain
+401: its person still has the account, so it keeps its copy and can be paired again.
+
+A restored backup and a changed identity provider end sign-ins but take nobody's account away: native
+devices answer `session_expired` then, and the app keeps its copy and asks for a new sign-in.
 
 ## Tenancy amendment, PR 4d-2 (Delete everything for a member)
 

@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReplicaAcceptKeepsBindingsKeyAndAuditsNamesOnly(t *testing.T) {
@@ -53,9 +54,10 @@ func TestReplicaAcceptKeepsBindingsKeyAndAuditsNamesOnly(t *testing.T) {
 	}
 }
 
-// Accepting a changed fixed SSO configuration revokes native devices (with their bindings and
-// allowances) and SSO sessions, as a mutable-settings change does; an unchanged acceptance does not.
-func TestReplicaAcceptRevokesNativeDevicesOnSSOChange(t *testing.T) {
+// Accepting a changed fixed SSO configuration ends native sign-ins as expired, never as revoked, with
+// their bindings and allowances, and SSO sessions, as a mutable-settings change does; an unchanged
+// acceptance does not.
+func TestReplicaAcceptEndsNativeSignInsOnSSOChange(t *testing.T) {
 	a, _ := sharedReplicas(t)
 	key := strings.Repeat("k", 32)
 	fields := map[string]string{"tenancy_mode": "multi", "staff_org_id": "org_staff", "region": "local", "sso": "old"}
@@ -64,7 +66,7 @@ func TestReplicaAcceptRevokesNativeDevicesOnSSOChange(t *testing.T) {
 	}
 	for _, q := range []string{
 		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES('usr_n','n','opaque','opaque',100000,'now','now')`,
-		`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at,sso_issuer) VALUES('dev_n','usr_n','k','f','h','android','now','https://idp')`,
+		`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at,sso_issuer,expires_at) VALUES('dev_n','usr_n','k','f','h','android','now','https://idp','2999-01-01T00:00:00Z')`,
 		`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at) VALUES('dev_legacy','usr_n','k','g','h','unknown','now')`,
 		`INSERT INTO sso_device_keyring_bindings(device_id,binding,delivered,expires_at) VALUES('dev_n','{}',1,9999999999)`,
 		`INSERT INTO sso_device_key_setup(device_id,expires_at) VALUES('dev_n',9999999999)`,
@@ -73,8 +75,8 @@ func TestReplicaAcceptRevokesNativeDevicesOnSSOChange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	state := func() (revoked, legacyRevoked string, left int) {
-		if err := a.QueryRow(`SELECT (SELECT revoked_at FROM devices WHERE id='dev_n'),(SELECT revoked_at FROM devices WHERE id='dev_legacy'),(SELECT count(*) FROM sso_device_keyring_bindings)+(SELECT count(*) FROM sso_device_key_setup)`).Scan(&revoked, &legacyRevoked, &left); err != nil {
+	state := func() (expires, revoked string, left int) {
+		if err := a.QueryRow(`SELECT (SELECT expires_at FROM devices WHERE id='dev_n'),(SELECT max(revoked_at) FROM devices),(SELECT count(*) FROM sso_device_keyring_bindings)+(SELECT count(*) FROM sso_device_key_setup)`).Scan(&expires, &revoked, &left); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -82,15 +84,15 @@ func TestReplicaAcceptRevokesNativeDevicesOnSSOChange(t *testing.T) {
 	if err := AcceptReplicaConfig(t.Context(), a, key, fields); err != nil {
 		t.Fatal(err)
 	}
-	if r, _, left := state(); r != "" || left != 2 {
-		t.Fatalf("an unchanged acceptance revoked the device: %q, %d rows left", r, left)
+	if e, r, left := state(); e != "2999-01-01T00:00:00Z" || r != "" || left != 2 {
+		t.Fatalf("an unchanged acceptance ended the device: expires %q, revoked %q, %d rows left", e, r, left)
 	}
 	fields["sso"] = "rotated"
 	if err := AcceptReplicaConfig(t.Context(), a, key, fields); err != nil {
 		t.Fatal(err)
 	}
-	if r, legacy, left := state(); r == "" || legacy != "" || left != 0 {
-		t.Fatalf("after a rotation: native revoked %q, legacy revoked %q, %d rows left", r, legacy, left)
+	if e, r, left := state(); e == "" || e >= time.Now().UTC().Format(time.RFC3339) || r != "" || left != 0 {
+		t.Fatalf("after a rotation: native expires %q, revoked %q, %d rows left", e, r, left)
 	}
 }
 

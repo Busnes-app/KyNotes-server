@@ -253,14 +253,15 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		}
 		if err == nil && !*u.Active && !paused {
 			now := time.Now().UTC().Format(time.RFC3339)
-			// The identity is not a credential and nothing un-revokes it; spare it.
-			for _, q := range []string{`UPDATE sessions SET revoked_at=? WHERE`, `UPDATE devices SET revoked_at=? WHERE platform<>'identity' AND`} {
-				if _, err = tx.Exec(q+` revoked_at='' AND user_id IN (SELECT id FROM users WHERE sso_issuer=? AND sso_subject=?)`, now, settings.IssuerURL, u.ID); err != nil {
-					break
-				}
+			// While the account is disabled its status tells its phones to erase; once enabled again,
+			// one that was offline keeps its copy (EndDevicesTx).
+			const theirs = `user_id IN (SELECT id FROM users WHERE sso_issuer=? AND sso_subject=?)`
+			_, err = tx.Exec(`UPDATE sessions SET revoked_at=? WHERE revoked_at='' AND `+theirs, now, settings.IssuerURL, u.ID)
+			if err == nil {
+				err = storage.EndDevicesTx(r.Context(), tx, theirs, settings.IssuerURL, u.ID)
 			}
 			if err == nil {
-				_, err = tx.Exec(`DELETE FROM web_push_subscriptions WHERE user_id IN (SELECT id FROM users WHERE sso_issuer=? AND sso_subject=?)`, settings.IssuerURL, u.ID)
+				_, err = tx.Exec(`DELETE FROM web_push_subscriptions WHERE `+theirs, settings.IssuerURL, u.ID)
 			}
 		}
 		if err == nil && tenancy.Multi() && event.Type == "user.erased" && !mismatch && accountOrg != "" { // single mode refuses user.erased above
@@ -381,10 +382,11 @@ func revokeForRoleChange(tx *sql.Tx, issuer, subject, userID, now string) error 
 }
 
 func revokeCredentials(tx *sql.Tx, userID, now string) error {
-	for _, q := range []string{`UPDATE sessions SET revoked_at=? WHERE`, `UPDATE devices SET revoked_at=? WHERE platform<>'identity' AND`} {
-		if _, err := tx.Exec(q+` user_id=? AND revoked_at=''`, now, userID); err != nil {
-			return err
-		}
+	if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at=''`, now, userID); err != nil {
+		return err
+	}
+	if err := storage.EndDevicesTx(context.Background(), tx, `user_id=?`, userID); err != nil {
+		return err
 	}
 	return storage.EndPushTx(tx, userID, "")
 }

@@ -376,7 +376,7 @@ authorization is a join on `memberships` with the caller's user ID (for example
 - **`ResolveSession`** (`internal/auth/session.go:109-122`) and **`resolveDevice`**
   (`internal/auth/middleware.go:239-248`), in multi mode, join `orgs` on the user's `org_id` and refuse a
   non-serving org: both answer `403 org_not_active` and are kept (open question 14); a deleted
-  org's session is deleted and its native device answers `401 device_revoked`.
+  org's session is deleted, and once its purge has begun its phones answer `401 device_revoked`.
   **One exception:** a session marked `export_only` is admitted while its org is
   `deletion_scheduled` (and in no other non-serving state), and then only on the N11 allowlist.
   Devices get no exception. `TestExportOnlySessionSurvives` makes ten allowed requests with such a

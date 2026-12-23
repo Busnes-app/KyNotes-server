@@ -415,9 +415,9 @@ func TestEraseMembersKilledBetweenBatchesFinishesNextRun(t *testing.T) {
 	}
 }
 
-// Erasing a member keeps, for each native device, its secret's hash and the day of the deletion, and nothing
-// else: no device, person or org. Purging a whole org keeps nothing.
-func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
+// Erasing a member, or purging a whole org, keeps for each phone its secret's hash and the day of the deletion,
+// and nothing else: no device, person or org.
+func TestDeletedPhonesLeaveOnlyAHashAndADay(t *testing.T) {
 	for name, run := range map[string]func(*Store) error{
 		"org":    func(s *Store) error { return PurgeDeletedOrgs(context.Background(), s.db, noObjects) },
 		"member": func(s *Store) error { return EraseMembers(context.Background(), s.db) },
@@ -434,6 +434,10 @@ func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 			}
 			for _, q := range []string{
 				`DELETE FROM ended_devices`,
+				`DELETE FROM devices WHERE platform<>'identity'`,
+				`UPDATE devices SET secret_hash='no phone'`,
+				// Erased once before the backup this server was restored from: its time starts again.
+				`INSERT INTO ended_devices(secret_hash,ended_on) VALUES('sha256:live','2026-01-01')`,
 				// IDs against the insertion order, so that the record and the delete must agree on a batch.
 				`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at,sso_issuer,revoked_at) VALUES
 ('zz_live','usr_bbb','k','f1','sha256:live','android','t','iss',''),
@@ -453,10 +457,7 @@ func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 				if table != "devices" {
 					return nil
 				}
-				err := s.db.QueryRow(`SELECT (SELECT count(*) FROM ended_devices),4-(SELECT count(*) FROM devices WHERE sso_issuer='iss')`).Scan(&kept, &gone)
-				if name == "org" {
-					gone = 0
-				}
+				err := s.db.QueryRow(`SELECT (SELECT count(*) FROM ended_devices WHERE ended_on>'2026-01-01'),4-(SELECT count(*) FROM devices WHERE id IN ('zz_live','aa_revoked','mm_live','mm_linked'))`).Scan(&kept, &gone)
 				if err == nil && kept != gone {
 					t.Errorf("%d devices gone, %d recorded", gone, kept)
 				}
@@ -482,14 +483,42 @@ func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 				}
 				got[hash] = on
 			}
-			want := map[string]string{"sha256:live": today, "sha256:live-2": today, "sha256:revoked": today}
-			if name == "org" {
-				want = nil
-			}
+			want := map[string]string{"sha256:live": today, "sha256:live-2": today, "sha256:revoked": today, "sha256:linked": today}
 			if !maps.Equal(got, want) {
 				t.Errorf("recorded %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// A sign-in that was being stored when the purge began is waited for: its phone is removed and recorded like
+// the others.
+func TestAPurgeRecordsAPhoneSignedInMeanwhile(t *testing.T) {
+	s, _, _ := purgeFixture(t)
+	tx, err := s.db.BeginTx(OrgWrite(context.Background(), "org_b"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at,sso_issuer) VALUES('late','usr_bbb','k','late','sha256:late','android','t','iss')`); err != nil {
+		t.Fatal(err)
+	}
+	purged := make(chan error, 1)
+	go func() { purged <- PurgeDeletedOrgs(context.Background(), s.db, noObjects) }()
+	select {
+	case err := <-purged:
+		t.Fatalf("the purge did not wait for the sign-in: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-purged; err != nil {
+		t.Fatal(err)
+	}
+	var left, recorded int
+	if err := s.db.QueryRow(`SELECT (SELECT count(*) FROM devices WHERE id='late'),(SELECT count(*) FROM ended_devices WHERE secret_hash='sha256:late')`).Scan(&left, &recorded); err != nil || left != 0 || recorded != 1 {
+		t.Fatalf("%d rows left, %d recorded, want 0 and 1 (%v)", left, recorded, err)
 	}
 }
 

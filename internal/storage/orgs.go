@@ -210,13 +210,14 @@ const (
 )
 
 // OrgState is SQL for what the org col names may do: OrgStateServes, OrgStatePending (OrgPending),
-// OrgStateDeleted (for good: its credentials are revoked) or OrgStateStopped (they are kept).
+// OrgStateDeleted (gone for good: its purge has begun, and its credentials are revoked) or
+// OrgStateStopped (they are kept). A deleted org is stopped until its purge begins.
 func OrgState(col string) string {
 	return `CASE WHEN ` + OrgServes(col) + ` THEN 1 WHEN ` + OrgPending(col) + ` THEN 2 WHEN ` + orgDeleted(col) + ` THEN 3 ELSE 0 END`
 }
 
 func orgDeleted(col string) string {
-	return `EXISTS(SELECT 1 FROM orgs xo WHERE xo.id=` + col + ` AND xo.status='deleted')`
+	return `EXISTS(SELECT 1 FROM orgs xo WHERE xo.id=` + col + ` AND xo.status='deleted' AND (xo.purged_at<>'' OR EXISTS(SELECT 1 FROM server_settings WHERE key='` + purgeFenceKey + `'||xo.id)))`
 }
 
 // AccountPaused is the users.status of an account whose organisation lost this app (KyIdentity's
