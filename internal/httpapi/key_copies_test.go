@@ -30,8 +30,12 @@ func wrapTo(t *testing.T, p *pairClient, container, device string) {
 	wrapGeneration(t, p, container, device, 1)
 }
 
+// wrapGeneration gives device a copy of container's key; a paired device has selected the notebook too.
 func wrapGeneration(t *testing.T, p *pairClient, container, device string, generation int) {
 	t.Helper()
+	if _, err := p.db.Exec(`INSERT INTO device_containers(device_id,container_id,selected_at) SELECT id,?,'2026-12-22T00:00:00Z' FROM devices WHERE id=? AND platform<>'identity' ON CONFLICT DO NOTHING`, container, device); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := p.db.Exec(`INSERT INTO key_envelopes(id,container_id,device_id,key_generation,alg,envelope,created_at) VALUES(?,?,?,?,'x25519-hkdf-sha256-chacha20poly1305',x'01','2026-12-22T00:00:00Z')`, mint(t, "env"), container, device, generation); err != nil {
 		t.Fatal(err)
 	}
@@ -200,9 +204,6 @@ func TestDeselectingANotebookKeepsTheLastKeyAndSaysSo(t *testing.T) {
 		t.Errorf("the kept key after selecting again=%d %s", code, out)
 	}
 
-	if kept := choose(tablet); kept != "2" {
-		t.Errorf("deselect on the tablet: kept=%q, want 2 (both, and rotated's newer key)", kept)
-	}
 	// Nothing of its own to keep: 204 as before, without the header.
 	spare, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{4}, 32))
 	if code != http.StatusOK {
@@ -213,6 +214,9 @@ func TestDeselectingANotebookKeepsTheLastKeyAndSaysSo(t *testing.T) {
 		t.Errorf("a device with no last copy: kept=%q, %d copies", kept, envelopes(t, p, spare, both))
 	}
 
+	if kept := choose(tablet); kept != "2" {
+		t.Errorf("deselect on the tablet: kept=%q, want 2 (both, and rotated's newer key)", kept)
+	}
 	if code, out := status(t, p.do(t, http.MethodDelete, "/api/v1/devices/"+phone, nil, true, false)); code != http.StatusNoContent {
 		t.Fatalf("remove the phone=%d %s", code, out)
 	}
@@ -222,7 +226,7 @@ func TestDeselectingANotebookKeepsTheLastKeyAndSaysSo(t *testing.T) {
 }
 
 // Another copy of a key counts only while someone can open it: on the device of an active account that
-// is a current, approved member and still signed in. Otherwise the copy on the device that is
+// is a current, approved member, still signed in and has selected the notebook. Otherwise the copy on the device that is
 // deselected or removed is the last one, stays and is said. Once the colleague can open theirs again,
 // this one may go.
 func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
@@ -293,6 +297,11 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 		{"identity in the suite keyring", true, wraps(keyringWrapAlg, true, false), nil, false},
 		{"identity nobody can recover", true, wraps("none", false, false), wraps("none", false, true), true},
 		{"paired device", false, nil, nil, false},
+		{"paired device that has not selected the notebook", false, func(t *testing.T, p *pairClient, _ member, device string) {
+			exec(t, p, `DELETE FROM device_containers WHERE device_id=?`, device)
+		}, func(t *testing.T, p *pairClient, _ member, device string) {
+			exec(t, p, `INSERT INTO device_containers(device_id,container_id,selected_at) SELECT device_id,container_id,created_at FROM key_envelopes WHERE device_id=?`, device)
+		}, true},
 		{"account disabled", true, func(t *testing.T, p *pairClient, m member, _ string) { setStatus(t, p, m.id, "disabled") },
 			func(t *testing.T, p *pairClient, m member, _ string) { setStatus(t, p, m.id, "active") }, true},
 		{"membership ended", true, func(t *testing.T, p *pairClient, m member, _ string) {

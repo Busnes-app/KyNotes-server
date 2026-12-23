@@ -34,13 +34,14 @@ func allDevices(userID string) deviceSet {
 // current, approved member of the container, and
 //   - an identity: while a copy of its private key can be recovered (under the password, the recovery
 //     code or the suite keyring). A browser may still hold the key of one without; the server can't know.
+//   - any other device: while it has selected the container, without which the server hands it no key.
 //   - a native device: within its stored limits, signed in within auth.NativeDeviceHard and used within
 //     auth.NativeDeviceIdle. Limits stored before those were shortened end later than a sign-in now
 //     could; auth cuts them at the device's next use (effectiveNativeLimits), until then it does not count.
 //   - a device paired from a single sign-on session: while that session lives.
 //
 // In doubt a copy does not count, which only keeps more.
-const otherCopySQL = `EXISTS (SELECT 1 FROM key_envelopes o JOIN devices d ON d.id=o.device_id AND d.revoked_at='' JOIN users u ON u.id=d.user_id AND u.status='active' JOIN memberships m ON m.container_id=o.container_id AND m.user_id=d.user_id AND m.revoked_at='' AND m.approved=1 WHERE o.container_id=key_envelopes.container_id AND o.key_generation=key_envelopes.key_generation AND (d.platform<>'identity' OR EXISTS (SELECT 1 FROM user_identities i WHERE i.device_id=d.id AND (length(i.wrapped_private_key)>0 OR (i.recovery_id<>'' AND length(i.recovery_wrapped_key)>0)))) AND (d.sso_issuer='' OR (d.expires_at>? AND d.hard_expires_at>? AND d.hard_expires_at<=? AND d.sso_issued_at>? AND d.last_seen_at>?)) AND (d.sso_session_id='' OR EXISTS (SELECT 1 FROM sessions s WHERE s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>?`
+const otherCopySQL = `EXISTS (SELECT 1 FROM key_envelopes o JOIN devices d ON d.id=o.device_id AND d.revoked_at='' JOIN users u ON u.id=d.user_id AND u.status='active' JOIN memberships m ON m.container_id=o.container_id AND m.user_id=d.user_id AND m.revoked_at='' AND m.approved=1 WHERE o.container_id=key_envelopes.container_id AND o.key_generation=key_envelopes.key_generation AND (d.platform<>'identity' OR EXISTS (SELECT 1 FROM user_identities i WHERE i.device_id=d.id AND (length(i.wrapped_private_key)>0 OR (i.recovery_id<>'' AND length(i.recovery_wrapped_key)>0)))) AND (d.platform='identity' OR EXISTS (SELECT 1 FROM device_containers dc WHERE dc.device_id=d.id AND dc.container_id=o.container_id)) AND (d.sso_issuer='' OR (d.expires_at>? AND d.hard_expires_at>? AND d.hard_expires_at<=? AND d.sso_issued_at>? AND d.last_seen_at>?)) AND (d.sso_session_id='' OR EXISTS (SELECT 1 FROM sessions s WHERE s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' AND s.expires_at>? AND s.hard_expires_at>?`
 
 // otherCopyMultiSQL adds what a multi-tenant server demands of that session, more strictly than
 // auth.sessionBounds, so it only ever counts fewer: begun within the 24 h hard limit, not export-only,

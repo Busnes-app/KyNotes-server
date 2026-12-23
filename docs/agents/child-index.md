@@ -640,8 +640,8 @@
   `deleteEnvelopesKeepingLastTx` (`internal/httpapi/key_copies.go`), which keeps any that is the last
   copy of its container's key generation outside those the change takes away (for the identity reset,
   the old identity too). Another copy counts only while someone can open it (`otherCopySQL`: device not
-  revoked and still signed in, account active, membership
-  current and approved; an identity only while the server holds a copy of its private key that can be
+  revoked, still signed in and, unless it is an identity, with the container selected, account active,
+  membership current and approved; an identity only while the server holds a copy of its private key that can be
   recovered, under the password, the recovery code or the suite keyring, so a password reset and an
   account recovery strip the password's copy before they count
   (`TestAnIdentityCountsOnlyWhileItsKeyCanBeRecovered`); a native device not while it still has limits

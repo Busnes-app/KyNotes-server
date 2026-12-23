@@ -392,8 +392,8 @@ key rather than trusting client-provided identity fields.
 
 Revoking a device marks it revoked and deletes its server-side key envelopes,
 except the last copy of a notebook key: an envelope whose container and key
-generation keep no other envelope that someone can open now, on a signed-in device
-of an active account that is an approved member, or for such an account's identity
+generation keep no other envelope that someone can open now, on a signed-in device that has
+selected the notebook, of an active account that is an approved member, or for such an account's identity
 while its private key can be recovered (password, recovery code or suite keyring; a
 password reset takes the password's copy away first). In doubt an envelope does not
 count, which only keeps more. That copy stays, so no change
