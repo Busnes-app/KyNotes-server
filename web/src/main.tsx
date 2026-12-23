@@ -5,7 +5,7 @@ import { Appearance, ThemeSwitcher } from "./components/Appearance";
 import { AppFrame, NavItem, usePhone } from "./components/AppNav";
 import { LegalFooter } from "./components/LegalFooter";
 import { setupProblem } from "./setup";
-import { PQUpgrade, IdentityReset, RECOVERY_MISSING, RECOVERY_RESTORED, RecoveryRestore, RecoverySetup, RESET_UNFINISHED } from "./components/RecoveryCode";
+import { PQUpgrade, IdentityReset, keySetupLabel, RECOVERY_MISSING, RECOVERY_RESTORED, RecoveryRestore, RecoverySetup, RESET_UNFINISHED } from "./components/RecoveryCode";
 import { downloadFile } from "./download";
 import { zip } from "./zip";
 import { exportUnsent, retireWaiting } from "./stuckEdits";
@@ -1053,7 +1053,7 @@ function Workspace({
   const focusTitleNext = useRef(false);
   const pageTitleRef = useRef<HTMLInputElement>(null);
   const phone = usePhone();
-  const [names, setNames] = useState<Record<string, string>>({});
+  const [notebookNames, setNotebookNames] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<Container | null>(null);
   const [notes, setNotes] = useState<Note[]>([]);
   const notesRef = useRef<Note[]>([]);
@@ -1250,8 +1250,8 @@ function Workspace({
   // Usernames seen in key passes this session, for Settings' colleague keys.
   const colleagueNames = useRef<Record<string, string>>({});
   const [invitation, setInvitation] = useState(() => pendingInvite(sessionStore()));
-  const namesRef = useRef(names);
-  namesRef.current = names;
+  const namesRef = useRef(notebookNames);
+  namesRef.current = notebookNames;
   // Changed colleague keys declined this session, by member and exact key: not asked again.
   const declinedKeys = useRef(new Set<string>());
   // Colleagues first pinned while the notebook was not open; announced when it opens.
@@ -1473,7 +1473,7 @@ function Workspace({
         name = (await opened(older)) ?? "";
         if (!name) return [current, others ? "This notebook's name could not be shared with its members yet. Rename it so every member can read it." : "This notebook's name could not be sealed with its key yet. Rename it to try again."];
         const shown = name;
-        setNames((value) => ({ ...value, [container.id]: shown }));
+        setNotebookNames((value) => ({ ...value, [container.id]: shown }));
       }
       const encoded = base64(await encryptContainerMeta(write.key, container.id, name, migrated.current.has(container.id)));
       const result = await sendContainerName({ container: latest, generation: write.generation }, encoded, latest.metaVersion);
@@ -1517,7 +1517,7 @@ function Workspace({
   const [commitToastAt, setCommitToastAt] = useState<number | null>(null);
   const [, setCommitToastTick] = useState(0);
   const nameOf = (container: Container) =>
-    names[container.id] || `Notebook ${container.id.slice(4, 10)}`;
+    notebookNames[container.id] || `Notebook ${container.id.slice(4, 10)}`;
   // Every keystroke patches notes; the search/graph index catches up off the typing path.
   const settledNotes = useDeferredValue(notes);
   const orderedNotes = useMemo(() => [...settledNotes].sort(compareOrdered), [settledNotes]);
@@ -1903,7 +1903,7 @@ function Workspace({
       }
       // A notebook opened or created meanwhile outranks the pick and may be missing from this list.
       if (opened()) return await loadContainers(false);
-      setNames(nextNames);
+      setNotebookNames(nextNames);
       setItems(loaded);
       if (olderMeta) setError(OLDER_META);
       const route = parseRoute(location.hash);
@@ -2191,7 +2191,7 @@ function Workspace({
       return { ...container, metaCiphertext: encoded, metaVersion: result.metaVersion, changeSeq: result.changeSeq };
     }, deleteContainer);
     await noteMigrated(named.id);
-    setNames((value) => ({ ...value, [named.id]: name }));
+    setNotebookNames((value) => ({ ...value, [named.id]: name }));
     setItems((value) => [...value.filter((entry) => entry.id !== named.id), named]);
     return named;
   }
@@ -2241,7 +2241,7 @@ function Workspace({
         metaVersion: result.metaVersion,
         changeSeq: result.changeSeq,
       };
-      setNames((value) => ({ ...value, [selected.id]: name }));
+      setNotebookNames((value) => ({ ...value, [selected.id]: name }));
       setItems((value) =>
         value.map((entry) => (entry.id === next.id ? next : entry)),
       );
@@ -3727,7 +3727,7 @@ function Workspace({
                 return <>{notice.text}{reset && <> {reset}</>}{notice.action === "ask" && <> <button className="quiet" onClick={() => void askForKeys()}>Ask an owner</button></>}{notice.action === "settings" && <> <button className="quiet" onClick={() => openSettings(identityState === "held" ? "account" : "devices")}>Open Settings</button></>}</>;
               })()}</p>}
               {!queueMode && keyNotice && <p className="workspace-kind" role="status">{keyNotice}</p>}
-              {!queueMode && keyDeferred && <p className="workspace-kind" role="status">This notebook's keys are not set up or shared yet. <button className="quiet" onClick={() => void shareKeysNow()}>Set up keys (confirm with {auth.sso ? `${names.account}` : "your password"})</button></p>}
+              {!queueMode && keyDeferred && <p className="workspace-kind" role="status">This notebook's keys are not set up or shared yet. <button className="quiet" onClick={() => void shareKeysNow()}>{keySetupLabel(Boolean(auth.sso))}</button></p>}
               {resetUnfinished && <div className="conflict-banner" role="status">{RESET_UNFINISHED} <button className="secondary" onClick={() => { if (confirm(FORGET_DEVICE)) onForgetDevice?.(); }}>Forget this device</button></div>}
               {identityState === "link" && !resetUnfinished && <div className="conflict-banner" role="status">This browser does not hold your encryption key, so your notebooks are read-only here. <button className="secondary" onClick={() => openSettings("devices")}>Link this browser</button></div>}
               {auth.sso && !auth.hosted && identityState === "create" && <div className="conflict-banner" role="status">Set up your encryption key so you can write in your notebooks and team owners can share theirs with you. <button className="secondary" onClick={() => void setUpSSOIdentity(false)}>Set up encryption key</button></div>}

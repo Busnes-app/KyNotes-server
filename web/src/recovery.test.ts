@@ -5,6 +5,7 @@ import { bytesToHex, hexToBytes as h } from "@noble/ciphers/utils.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import vectors from "../../testdata/protocol/recovery_vectors.json";
 import { APIRequestError } from "./api";
+import { keySetupLabel } from "./components/RecoveryCode";
 import * as cryptoModule from "./crypto";
 import { base64, deriveRecoveryKEK, NEEDS_HTTPS } from "./crypto";
 import { DEVICE_ONLY_WRAP, type HeldIdentity, type IdentityStore, type PublicIdentity } from "./identity";
@@ -509,6 +510,10 @@ describe("a reset whose response was lost (M5)", () => {
     expect(saved?.orgId).toBe("org_acme");
     expect(saved?.privateKey).toEqual(fresh.privateKey);
   }, 30_000);
+});
+
+it("names what confirms a key setup", () => {
+  expect([keySetupLabel(true), keySetupLabel(false)]).toEqual(["Set up keys (confirm with Krotri Account)", "Set up keys (confirm with your password)"]);
 });
 
 describe("refusals", () => {
