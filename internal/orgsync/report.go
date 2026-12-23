@@ -28,6 +28,10 @@ const (
 	maxPoolBytes = 1 << 53
 	// flightBytes bounds the growth a report reserves for its own round trip (see prepare).
 	flightBytes = 64 << 20
+)
+
+// Changed only by a test of what a round does, not of how long it may take (unhurried).
+var (
 	// A batch never waits for a busy org: it takes the free ones, then tries each busy org alone,
 	// earliest grant expiry first, waiting at most busyWait for it, all within busyBudget a round.
 	// An org still busy stays due and is tried again at the next call (each second).

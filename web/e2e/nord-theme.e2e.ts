@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { THEME_PALETTES } from "../src/ky-ui/themes";
 import { THEME_STORAGE_KEY } from "../src/theme";
-import { ensureSetup, backToNotes, OWNER, openNotebooks, openSettings, person, signIn, withDialog } from "./people";
+import { ensureSetup, backToNotes, OWNER, openNotebooks, openSettings, person, saved, signIn, withDialog } from "./people";
 
 const NOTEBOOK = "Nord E2E";
 const objectSave = (page: Page) => page.waitForResponse((response) => response.request().method() === "PUT" && /\/api\/v1\/objects\/obj_/.test(response.url()) && response.ok());
@@ -41,9 +41,8 @@ test("Nord Dark and Nord Light theme a notebook with an open page at WCAG AA", a
     const created = objectSave(page);
     await page.getByRole("button", { name: "New page", exact: true }).click();
     await created;
-    const titled = objectSave(page);
     await page.locator(".title-input").fill("Trip plan");
-    await titled;
+    await saved(page);
     await page.getByRole("toolbar", { name: "Page tools" }).getByRole("button", { name: "Heading 2" }).click();
     await page.keyboard.type("Packing");
     await page.keyboard.press("Enter");

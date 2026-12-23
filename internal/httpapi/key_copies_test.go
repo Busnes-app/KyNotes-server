@@ -3,10 +3,12 @@ package httpapi
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 )
@@ -28,8 +30,12 @@ func wrapTo(t *testing.T, p *pairClient, container, device string) {
 	wrapGeneration(t, p, container, device, 1)
 }
 
+// wrapGeneration gives device a copy of container's key; a paired device has selected the notebook too.
 func wrapGeneration(t *testing.T, p *pairClient, container, device string, generation int) {
 	t.Helper()
+	if _, err := p.db.Exec(`INSERT INTO device_containers(device_id,container_id,selected_at) SELECT id,?,'2026-12-22T00:00:00Z' FROM devices WHERE id=? AND platform<>'identity' ON CONFLICT DO NOTHING`, container, device); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := p.db.Exec(`INSERT INTO key_envelopes(id,container_id,device_id,key_generation,alg,envelope,created_at) VALUES(?,?,?,?,'x25519-hkdf-sha256-chacha20poly1305',x'01','2026-12-22T00:00:00Z')`, mint(t, "env"), container, device, generation); err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +132,393 @@ func TestRemovingTheOnlyDeviceKeepsTheLastKeyAndSaysSo(t *testing.T) {
 	}
 }
 
+// Deselecting a notebook on a device deletes that device's envelopes of it except the last copy of a
+// key, and says so as a removal does. The kept copy is out of the device's reach until the notebook is
+// selected again, and then opens it. A copy on a revoked device counts for nothing, and a device that
+// was removed with a last copy keeps it when its selection is cleared.
+func TestDeselectingANotebookKeepsTheLastKeyAndSaysSo(t *testing.T) {
+	p, only := pairedOnly(t)
+	phone := p.deviceID
+	tablet, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{2}, 32))
+	if code != http.StatusOK {
+		t.Fatalf("register=%d", code)
+	}
+	lost, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{3}, 32))
+	if code != http.StatusOK {
+		t.Fatalf("register=%d", code)
+	}
+	if _, err := p.db.Exec(`UPDATE devices SET revoked_at='2026-12-21T00:00:00Z' WHERE id=?`, lost); err != nil {
+		t.Fatal(err)
+	}
+	both := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapTo(t, p, both, phone)
+	wrapTo(t, p, both, tablet)
+	rotated := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapGeneration(t, p, rotated, phone, 1)
+	wrapGeneration(t, p, rotated, phone, 2)
+	wrapGeneration(t, p, rotated, tablet, 2)
+	stale := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapTo(t, p, stale, phone)
+	wrapTo(t, p, stale, lost)
+	stays := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+	wrapTo(t, p, stays, phone)
+	choose := func(device string, notebooks ...string) string {
+		t.Helper()
+		body, err := json.Marshal(append([]string{}, notebooks...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := p.do(t, http.MethodPut, "/api/v1/devices/"+device+"/containers", body, true, false)
+		kept := res.Header.Get("X-Kynotes-Kept-Keys")
+		if code, out := status(t, res); code != http.StatusNoContent || out != "" {
+			t.Fatalf("select %v=%d %q", notebooks, code, out)
+		}
+		return kept
+	}
+	fetch := func(notebook string) (int, string) {
+		t.Helper()
+		return status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/containers/"+notebook+"/envelopes", nil))
+	}
+	if kept := choose(phone, only, both, rotated, stale, stays); kept != "" {
+		t.Fatalf("selecting says kept=%q", kept)
+	}
+
+	if kept := choose(phone, stays); kept != "3" {
+		t.Fatalf("deselect kept=%q, want 3 (only, rotated, stale)", kept)
+	}
+	for notebook, want := range map[string]int{only: 1, both: 0, rotated: 1, stale: 1, stays: 1} {
+		if n := envelopes(t, p, phone, notebook); n != want {
+			t.Errorf("%s: %d copies on the phone, want %d", map[string]string{only: "only", both: "both", rotated: "rotated", stale: "stale", stays: "stays"}[notebook], n, want)
+		}
+	}
+	if n := envelopes(t, p, tablet, both); n != 1 {
+		t.Errorf("the tablet's copy: %d", n)
+	}
+	if code, out := fetch(only); code != http.StatusNotFound {
+		t.Errorf("a deselected notebook's kept key=%d %s, want 404", code, out)
+	}
+	if kept := choose(phone, stays, only); kept != "2" {
+		t.Errorf("select one again: kept=%q, want 2 (rotated, stale)", kept)
+	}
+	if code, out := fetch(only); code != http.StatusOK || !strings.Contains(out, phone) {
+		t.Errorf("the kept key after selecting again=%d %s", code, out)
+	}
+
+	// Nothing of its own to keep: 204 as before, without the header.
+	spare, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{4}, 32))
+	if code != http.StatusOK {
+		t.Fatalf("register=%d", code)
+	}
+	wrapTo(t, p, both, spare)
+	if kept := choose(spare); kept != "" || envelopes(t, p, spare, both) != 0 {
+		t.Errorf("a device with no last copy: kept=%q, %d copies", kept, envelopes(t, p, spare, both))
+	}
+
+	if kept := choose(tablet); kept != "2" {
+		t.Errorf("deselect on the tablet: kept=%q, want 2 (both, and rotated's newer key)", kept)
+	}
+	if code, out := status(t, p.do(t, http.MethodDelete, "/api/v1/devices/"+phone, nil, true, false)); code != http.StatusNoContent {
+		t.Fatalf("remove the phone=%d %s", code, out)
+	}
+	if choose(phone); envelopes(t, p, phone, only) != 1 {
+		t.Error("clearing a removed device's selection deleted the key it had kept")
+	}
+}
+
+// Another copy of a key counts only while someone can open it: on the device of an active account that
+// is a current, approved member, still signed in and has selected the notebook. Otherwise the copy on the device that is
+// deselected or removed is the last one, stays and is said. Once the colleague can open theirs again,
+// this one may go.
+func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
+	past, future := "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"
+	exec := func(t *testing.T, p *pairClient, q string, args ...any) {
+		t.Helper()
+		if _, err := p.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	from := func(d time.Duration) string { return time.Now().UTC().Add(d).Format(time.RFC3339) }
+	const days = 24 * time.Hour
+	// used is empty for a device that has not been used since it signed in.
+	native := func(signedIn time.Duration, used, expires, hard string) func(*testing.T, *pairClient, member, string) {
+		return func(t *testing.T, p *pairClient, _ member, device string) {
+			exec(t, p, `UPDATE devices SET sso_issuer='https://id.example',sso_issued_at=?,last_seen_at=?,expires_at=?,hard_expires_at=? WHERE id=?`, time.Now().Add(-signedIn).Unix(), used, expires, hard, device)
+		}
+	}
+	signedIn := native(10*days, from(-days), from(13*days), from(20*days))
+	session := func(revoked, expires, hard string) func(*testing.T, *pairClient, member, string) {
+		return func(t *testing.T, p *pairClient, colleague member, device string) {
+			id := mint(t, "ses")
+			exec(t, p, `INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at,revoked_at) VALUES(?,?,?,?,?,?,?,?)`, id, colleague.id, id, id, past, expires, hard, revoked)
+			exec(t, p, `UPDATE devices SET sso_session_id=? WHERE id=?`, id, device)
+		}
+	}
+	// multi runs change on a multi-tenant server: its session began ago and ends in the given times.
+	multi := func(change func(*testing.T, *pairClient, member, string)) func(*testing.T, *pairClient, member, string) {
+		return func(t *testing.T, p *pairClient, m member, device string) {
+			toMultiMode(t, p.db, "org_staff")
+			if change != nil {
+				change(t, p, m, device)
+			}
+		}
+	}
+	hosted := func(exportOnly int, began, expires, hard time.Duration) func(*testing.T, *pairClient, member, string) {
+		return func(t *testing.T, p *pairClient, m member, device string) {
+			id := mint(t, "ses")
+			exec(t, p, `INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at,export_only) VALUES(?,?,?,?,?,?,?,?)`, id, m.id, id, id, from(began), from(expires), from(hard), exportOnly)
+			exec(t, p, `UPDATE devices SET sso_session_id=? WHERE id=?`, id, device)
+		}
+	}
+	// wraps sets which copies of the colleague's private identity key the server holds.
+	wraps := func(alg string, main, recovery bool) func(*testing.T, *pairClient, member, string) {
+		return func(t *testing.T, p *pairClient, m member, _ string) {
+			key := map[bool][]byte{false: {}, true: bytes.Repeat([]byte{9}, 76)}
+			exec(t, p, `UPDATE user_identities SET wrap_alg=?,wrapped_private_key=?,recovery_id=?,recovery_wrapped_key=? WHERE user_id=?`, alg, key[main], map[bool]string{false: "", true: "rcv_colleague"}[recovery], key[recovery], m.id)
+		}
+	}
+	live := hosted(0, -time.Hour, 7*time.Hour, 23*time.Hour)
+	setStatus := func(t *testing.T, p *pairClient, user, to string) {
+		t.Helper()
+		admin := p.addAdmin(t, "ops-"+to)
+		admin.stepUp(t)
+		if code, out := status(t, admin.do(t, http.MethodPatch, "/api/v1/admin/users/"+user, []byte(`{"role":"user","status":"`+to+`","quotaBytes":0}`), true, false)); code != http.StatusNoContent {
+			t.Fatalf("%s=%d %s", to, code, out)
+		}
+	}
+	for _, c := range []struct {
+		name     string
+		identity bool // the colleague's copy is their identity's, not a paired device's
+		change   func(*testing.T, *pairClient, member, string)
+		back     func(*testing.T, *pairClient, member, string) // undoes change
+		kept     bool
+	}{
+		{"identity", true, nil, nil, false},
+		{"identity with only a recovery copy", true, wraps("none", false, true), nil, false},
+		{"identity in the suite keyring", true, wraps(keyringWrapAlg, true, false), nil, false},
+		{"identity nobody can recover", true, wraps("none", false, false), wraps("none", false, true), true},
+		{"paired device", false, nil, nil, false},
+		{"paired device that has not selected the notebook", false, func(t *testing.T, p *pairClient, _ member, device string) {
+			exec(t, p, `DELETE FROM device_containers WHERE device_id=?`, device)
+		}, func(t *testing.T, p *pairClient, _ member, device string) {
+			exec(t, p, `INSERT INTO device_containers(device_id,container_id,selected_at) SELECT device_id,container_id,created_at FROM key_envelopes WHERE device_id=?`, device)
+		}, true},
+		{"account disabled", true, func(t *testing.T, p *pairClient, m member, _ string) { setStatus(t, p, m.id, "disabled") },
+			func(t *testing.T, p *pairClient, m member, _ string) { setStatus(t, p, m.id, "active") }, true},
+		{"membership ended", true, func(t *testing.T, p *pairClient, m member, _ string) {
+			exec(t, p, `UPDATE memberships SET revoked_at=? WHERE user_id=?`, past, m.id)
+		}, func(t *testing.T, p *pairClient, m member, _ string) {
+			exec(t, p, `UPDATE memberships SET revoked_at='' WHERE user_id=?`, m.id)
+		}, true},
+		{"membership of its creator ended", true, func(t *testing.T, p *pairClient, m member, _ string) {
+			exec(t, p, `UPDATE containers SET owner_user_id=? WHERE kind='team'`, m.id)
+			exec(t, p, `UPDATE memberships SET revoked_at=? WHERE user_id=?`, past, m.id)
+		}, nil, true},
+		{"not approved", true, func(t *testing.T, p *pairClient, m member, _ string) {
+			exec(t, p, `UPDATE memberships SET approved=0,role='viewer',pending_role='editor' WHERE user_id=?`, m.id)
+		}, func(t *testing.T, p *pairClient, m member, _ string) {
+			exec(t, p, `UPDATE memberships SET approved=1,role='editor',pending_role='' WHERE user_id=?`, m.id)
+		}, true},
+		{"native device signed in", false, signedIn, nil, false},
+		{"native device idle too long", false, native(20*days, from(-days), from(-time.Hour), from(10*days)), signedIn, true},
+		{"native device past its hard limit", false, native(20*days, from(-days), from(13*days), from(-time.Hour)), signedIn, true},
+		{"native device idle too long, longer limits stored", false, native(20*days, from(-15*days), from(15*days), from(70*days)), signedIn, true},
+		{"native device seen lately, longer limits stored that a sign-in check cuts", false, native(20*days, from(-2*days), from(15*days), from(70*days)), signedIn, true},
+		{"native device signed in over 30 days ago, longer limits stored", false, native(65*days, from(-days), from(20*days), from(25*days)), signedIn, true},
+		{"native device not used yet", false, native(time.Hour, "", from(14*days-time.Hour), from(30*days-time.Hour)), signedIn, true},
+		{"session device", false, session("", future, future), nil, false},
+		{"session idle too long", false, session("", past, future), session("", future, future), true},
+		{"session past its hard limit", false, session("", future, past), session("", future, future), true},
+		{"session ended", false, session(past, future, future), session("", future, future), true},
+		{"multi-tenant, identity", true, multi(nil), nil, false},
+		{"multi-tenant, native device signed in", false, multi(signedIn), nil, false},
+		{"multi-tenant, session device", false, multi(live), nil, false},
+		{"multi-tenant, paired without a session", false, multi(nil), live, true},
+		{"multi-tenant, session begun over 24 h ago", false, multi(hosted(0, -25*time.Hour, time.Hour, time.Hour)), live, true},
+		{"multi-tenant, session with older, longer limits", false, multi(hosted(0, -20*time.Hour, 10*time.Hour, 6*24*time.Hour)), live, true},
+		{"multi-tenant, export-only session", false, multi(hosted(1, -30*time.Minute, 20*time.Minute, 20*time.Minute)), live, true},
+	} {
+		for _, by := range []string{"deselect", "remove"} {
+			t.Run(c.name+"/"+by, func(t *testing.T) {
+				p, _ := pairedOnly(t)
+				colleague := p.addUser(t, "colleague")
+				var theirs, secret string
+				if c.identity {
+					theirs = colleague.createIdentity(t)
+				} else {
+					var code int
+					if theirs, secret, code = colleague.register(t, colleague.mintToken(t), bytes.Repeat([]byte{4}, 32)); code != http.StatusOK {
+						t.Fatalf("register=%d", code)
+					}
+				}
+				// The key is on these two devices only.
+				notebook := seedContainer(t, p, "team", "", map[string]string{pairUser: "owner", colleague.id: "editor"})
+				wrapTo(t, p, notebook, p.deviceID)
+				wrapTo(t, p, notebook, theirs)
+				if c.change != nil {
+					c.change(t, p, colleague, theirs)
+				}
+				// A copy counts only on a device the server itself still answers (asking marks it used).
+				cut := strings.Contains(c.name, "sign-in check cuts")
+				if !c.identity && (cut || !c.kept) {
+					phone := pairClient{url: p.url, deviceID: theirs, deviceSecret: secret}
+					if code, out := status(t, phone.doDeviceOnly(t, http.MethodGet, "/api/v1/containers", nil)); cut != (code == http.StatusUnauthorized) {
+						t.Fatalf("the colleague's device: %d %s", code, out)
+					}
+				}
+				act := func() string {
+					t.Helper()
+					method, path, body := http.MethodPut, "/containers", "[]"
+					if by == "remove" {
+						method, path, body = http.MethodDelete, "", ""
+					}
+					res := p.do(t, method, "/api/v1/devices/"+p.deviceID+path, []byte(body), true, false)
+					kept := res.Header.Get("X-Kynotes-Kept-Keys")
+					if code, out := status(t, res); code != http.StatusNoContent {
+						t.Fatalf("%s=%d %s", by, code, out)
+					}
+					return kept
+				}
+				want, header := 0, ""
+				if by == "remove" { // pairedOnly's own notebook keeps its only copy
+					header = "1"
+				} else {
+					exec(t, p, `DELETE FROM key_envelopes WHERE device_id=? AND container_id<>?`, p.deviceID, notebook)
+				}
+				if c.kept {
+					want, header = 1, map[string]string{"deselect": "1", "remove": "2"}[by]
+				}
+				if kept := act(); kept != header || envelopes(t, p, p.deviceID, notebook) != want || envelopes(t, p, theirs, notebook) != 1 {
+					t.Fatalf("kept=%q, %d copies here, %d theirs; want %q, %d, 1", kept, envelopes(t, p, p.deviceID, notebook), envelopes(t, p, theirs, notebook), header, want)
+				}
+				if by == "remove" {
+					var reason string
+					if err := p.db.QueryRow(`SELECT reason_code FROM audit_events WHERE event='device.revoke' AND actor_device_id=?`, p.deviceID).Scan(&reason); err != nil || reason != "keys_kept="+header {
+						t.Errorf("audit reason=%q %v, want keys_kept=%s", reason, err, header)
+					}
+				}
+				// A kept copy is out of reach of the device that holds it, and theirs of a colleague who is
+				// disabled or no member any more.
+				if c.name == "account disabled" || c.name == "membership ended" {
+					if code, out := status(t, colleague.do(t, http.MethodGet, "/api/v1/containers/"+notebook+"/envelopes", nil, false, false)); code != http.StatusNotFound && code != http.StatusUnauthorized {
+						t.Errorf("the colleague fetches keys: %d %s", code, out)
+					}
+				}
+				if code, out := status(t, p.doDeviceOnly(t, http.MethodGet, "/api/v1/containers/"+notebook+"/envelopes", nil)); code != http.StatusNotFound && code != http.StatusUnauthorized {
+					t.Errorf("the device fetches the key: %d %s", code, out)
+				}
+				if c.back == nil {
+					return
+				}
+				c.back(t, p, colleague, theirs)
+				if act(); envelopes(t, p, p.deviceID, notebook) != 0 || envelopes(t, p, theirs, notebook) != 1 {
+					t.Errorf("once the colleague can open it again: %d copies here, %d theirs; want 0, 1", envelopes(t, p, p.deviceID, notebook), envelopes(t, p, theirs, notebook))
+				}
+			})
+		}
+	}
+}
+
+// A personal notebook, made through the API, counts its owner's own other device. Every
+// notebook has its owner's membership row; without it the server hands out no key, so a copy counts
+// for nothing and both stay.
+func TestAPersonalNotebookCountsTheOwnersOtherDevice(t *testing.T) {
+	for _, row := range []bool{true, false} {
+		t.Run(map[bool]string{true: "with its owner's row", false: "without"}[row], func(t *testing.T) {
+			p, _ := pairedOnly(t)
+			tablet, _, code := p.register(t, p.mintToken(t), bytes.Repeat([]byte{2}, 32))
+			if code != http.StatusOK {
+				t.Fatalf("register=%d", code)
+			}
+			code, out := status(t, p.do(t, http.MethodPost, "/api/v1/containers", []byte(`{"kind":"workbook"}`), true, false))
+			var notebook struct{ ID string }
+			if code != http.StatusOK || json.Unmarshal([]byte(out), &notebook) != nil {
+				t.Fatalf("create=%d %s", code, out)
+			}
+			if !row {
+				if _, err := p.db.Exec(`DELETE FROM memberships WHERE container_id=?`, notebook.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wrapTo(t, p, notebook.ID, p.deviceID)
+			wrapTo(t, p, notebook.ID, tablet)
+			if code, out := status(t, p.do(t, http.MethodPut, "/api/v1/devices/"+p.deviceID+"/containers", []byte(`[]`), true, false)); code != http.StatusNoContent {
+				t.Fatalf("deselect=%d %s", code, out)
+			}
+			want := map[bool]int{true: 0, false: 1}[row]
+			if here, there := envelopes(t, p, p.deviceID, notebook.ID), envelopes(t, p, tablet, notebook.ID); here != want || there != 1 {
+				t.Fatalf("after deselecting on the phone: phone %d, tablet %d; want %d, 1", here, there, want)
+			}
+			res := p.do(t, http.MethodDelete, "/api/v1/devices/"+tablet, nil, true, false)
+			res.Body.Close()
+			if kept := res.Header.Get("X-Kynotes-Kept-Keys"); res.StatusCode != http.StatusNoContent || kept != "1" || envelopes(t, p, tablet, notebook.ID) != 1 {
+				t.Fatalf("removing the tablet=%d kept=%q copies=%d", res.StatusCode, kept, envelopes(t, p, tablet, notebook.ID))
+			}
+		})
+	}
+}
+
+// resetPassword resets the account's password: by an administrator, or ("recover") with its recovery code.
+func resetPassword(t *testing.T, p *pairClient, path string) {
+	t.Helper()
+	salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	if path == "recover" {
+		recovery, hash, err := auth.NewRecoveryCode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.db.Exec(`UPDATE users SET recovery_hash=?,password_admin_known=0 WHERE id=?`, hash, pairUser); err != nil {
+			t.Fatal(err)
+		}
+		body := `{"username":"pair","recoveryCode":` + quote(recovery) + `,"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"` + salt + `","iterations":600000}`
+		if code, out := status(t, p.do(t, http.MethodPost, "/api/v1/auth/recover", []byte(body), false, false)); code != http.StatusOK {
+			t.Fatalf("recover=%d %s", code, out)
+		}
+	} else {
+		admin := p.addAdmin(t, "ops")
+		admin.stepUp(t)
+		body := `{"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"` + salt + `","iterations":600000}`
+		if code, out := status(t, admin.do(t, http.MethodPost, "/api/v1/admin/users/"+pairUser+"/password", []byte(body), true, false)); code != http.StatusNoContent {
+			t.Fatalf("admin reset=%d %s", code, out)
+		}
+	}
+}
+
+// A person's own identity counts as another copy only while its private key can still be recovered
+// after the operation. A password reset takes the password's copy of it away, so without a recovery
+// copy the phone's envelope is the last one that anyone could open; a deselection leaves it.
+func TestAnIdentityCountsOnlyWhileItsKeyCanBeRecovered(t *testing.T) {
+	for _, recoverable := range []bool{false, true} {
+		for _, path := range []string{"admin", "recover", "deselect"} {
+			t.Run(map[bool]string{false: "password copy only", true: "recovery copy too"}[recoverable]+"/"+path, func(t *testing.T) {
+				p, _ := pairedOnly(t)
+				identity := p.createIdentity(t)
+				if recoverable {
+					if _, err := p.db.Exec(`UPDATE user_identities SET recovery_id='rcv_keep',recovery_alg='aes-256-gcm',recovery_wrapped_key=? WHERE user_id=?`, bytes.Repeat([]byte{9}, 76), pairUser); err != nil {
+						t.Fatal(err)
+					}
+				}
+				notebook := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+				wrapTo(t, p, notebook, p.deviceID)
+				wrapTo(t, p, notebook, identity)
+				want := 0
+				if path == "deselect" {
+					if code, out := status(t, p.do(t, http.MethodPut, "/api/v1/devices/"+p.deviceID+"/containers", []byte(`[]`), true, false)); code != http.StatusNoContent {
+						t.Fatalf("deselect=%d %s", code, out)
+					}
+				} else {
+					resetPassword(t, p, path)
+					if !recoverable {
+						want = 1
+					}
+				}
+				if here, there := envelopes(t, p, p.deviceID, notebook), envelopes(t, p, identity, notebook); here != want || there != 1 {
+					t.Fatalf("after %s: phone %d, identity %d; want %d, 1", path, here, there, want)
+				}
+			})
+		}
+	}
+}
+
 // An administrator password reset and an account recovery revoke every paired device; each keeps a
 // device's envelope that is the last copy of a key, and deletes one another member's live device
 // still holds. A copy on a revoked device (the editor's old tablet) counts for nothing: nobody can
@@ -152,27 +545,7 @@ func TestResetAndRecoveryKeepTheLastCopyOfAKey(t *testing.T) {
 			stale := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner", editor.id: "editor"})
 			wrapTo(t, p, stale, p.deviceID)
 			wrapTo(t, p, stale, oldTablet)
-			salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
-			if path == "recover" {
-				recovery, hash, err := auth.NewRecoveryCode()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := p.db.Exec(`UPDATE users SET recovery_hash=?,password_admin_known=0 WHERE id=?`, hash, pairUser); err != nil {
-					t.Fatal(err)
-				}
-				body := `{"username":"pair","recoveryCode":` + quote(recovery) + `,"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"` + salt + `","iterations":600000}`
-				if code, out := status(t, p.do(t, http.MethodPost, "/api/v1/auth/recover", []byte(body), false, false)); code != http.StatusOK {
-					t.Fatalf("recover=%d %s", code, out)
-				}
-			} else {
-				admin := p.addAdmin(t, "ops")
-				admin.stepUp(t)
-				body := `{"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"` + salt + `","iterations":600000}`
-				if code, out := status(t, admin.do(t, http.MethodPost, "/api/v1/admin/users/"+pairUser+"/password", []byte(body), true, false)); code != http.StatusNoContent {
-					t.Fatalf("admin reset=%d %s", code, out)
-				}
-			}
+			resetPassword(t, p, path)
 			if !revoked(t, p, p.deviceID) || envelopes(t, p, p.deviceID, only) != 1 || envelopes(t, p, p.deviceID, team) != 0 || envelopes(t, p, editorDevice, team) != 1 || envelopes(t, p, p.deviceID, stale) != 1 {
 				t.Fatalf("after %s: revoked=%v only=%d team(device)=%d team(editor)=%d stale(device)=%d", path, revoked(t, p, p.deviceID), envelopes(t, p, p.deviceID, only), envelopes(t, p, p.deviceID, team), envelopes(t, p, editorDevice, team), envelopes(t, p, p.deviceID, stale))
 			}
@@ -189,8 +562,18 @@ func TestResetAndRecoveryKeepTheLastCopyOfAKey(t *testing.T) {
 // deletes its copy, the second keeps the last one and says so. On PostgreSQL that is the advisory
 // lock; on SQLite, the immediate transaction.
 func TestTwoRemovalsAtOnceKeepTheLastCopy(t *testing.T) {
+	twoAtOnceKeepTheLastCopy(t, http.MethodDelete, "", "")
+}
+
+// The same for two devices that deselect the notebook at the same moment.
+func TestTwoDeselectionsAtOnceKeepTheLastCopy(t *testing.T) {
+	twoAtOnceKeepTheLastCopy(t, http.MethodPut, "/containers", "[]")
+}
+
+func twoAtOnceKeepTheLastCopy(t *testing.T, method, path, body string) {
+	t.Helper()
 	remove := func(p *pairClient, device string) (int, string, error) {
-		req, err := http.NewRequest(http.MethodDelete, p.url+"/api/v1/devices/"+device, nil)
+		req, err := http.NewRequest(method, p.url+"/api/v1/devices/"+device+path, strings.NewReader(body))
 		if err != nil {
 			return 0, "", err
 		}

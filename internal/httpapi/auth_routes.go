@@ -812,7 +812,8 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			if _, e := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, now, uid); e != nil {
 				return e
 			}
-			// The new password cannot re-wrap the identity: only its password copy goes (stripPasswordWrapTx).
+			// The new password cannot re-wrap the identity: only its password copy goes (stripPasswordWrapTx),
+			// before the copies are counted below.
 			if e := stripPasswordWrapTx(tx, uid, uid, RequestID(r)); e != nil {
 				return e
 			}

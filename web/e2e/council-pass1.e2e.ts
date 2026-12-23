@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { OWNER, adminConsole, adminSection, approve, createTeamFor, createUser, nameTeam, openNotebooks, person, signIn, signInAndChoose, vaultOf, withDialog } from "./people";
+import { OWNER, adminConsole, adminSection, approve, createTeamFor, createUser, nameTeam, openNotebooks, person, saved, signIn, signInAndChoose, vaultOf, withDialog } from "./people";
 
 // Regression checks for the hostile-review pass 1 client fixes.
 const TEMPORARY = "temporary horse battery staple";
@@ -12,9 +12,8 @@ async function newPage(page: Page, title: string) {
   const created = objectSave(page);
   await page.getByRole("button", { name: "New page" }).click();
   await created;
-  const titled = objectSave(page);
   await page.locator(".title-input").fill(title);
-  await titled;
+  await saved(page);
 }
 
 async function openTeam(page: Page, cid: string) {

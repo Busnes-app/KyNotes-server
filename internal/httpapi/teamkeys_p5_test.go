@@ -683,6 +683,10 @@ func TestAdminPasswordResetRevokesPairedDevices(t *testing.T) {
 	admin := p.addAdmin(t, "server-admin")
 	victim := p.addUser(t, "victim")
 	identity := victim.createIdentity(t)
+	// The recovery copy outlives the reset, so the identity's envelope is still another copy of the key.
+	if _, err := p.db.Exec(`UPDATE user_identities SET recovery_id='rcv_keep',recovery_wrapped_key=? WHERE user_id=?`, bytes.Repeat([]byte{9}, 76), victim.id); err != nil {
+		t.Fatal(err)
+	}
 	victim.deviceID, victim.deviceSecret, _ = victim.register(t, victim.mintToken(t), bytes.Repeat([]byte{5}, 32))
 	cid := seedContainer(t, p, "workbook", "", map[string]string{victim.id: "owner"})
 	for i, device := range []string{identity, victim.deviceID} {
