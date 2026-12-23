@@ -416,6 +416,7 @@ func TestAPhoneMakesOnlyAFirstKey(t *testing.T) {
 		"another member":           {`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES('mem_other',?,'` + bob.UserID + `','viewer','now')`, []string{own}, 403},
 		"a team":                   {`UPDATE containers SET kind='team' WHERE id=?`, []string{own}, 403},
 		"a team's notebook":        {`UPDATE containers SET team_id=(SELECT MIN(id) FROM containers WHERE owner_user_id='` + bob.UserID + `') WHERE id=?`, []string{own}, 403},
+		"a notebook shared before": {`UPDATE containers SET shared_generation=1 WHERE id=?`, []string{own}, 403},
 		"someone else's notebook":  {`UPDATE containers SET owner_user_id='` + bob.UserID + `' WHERE id=?`, []string{own}, 403},
 		"a copy for its own phone": {"", []string{own, envJSON(alice.ID, 2, 1)}, 400},
 		"no copy for its person":   {"", []string{envJSON(alice.ID, 2, 1)}, 400},
@@ -616,16 +617,20 @@ func TestAPhoneStoppedBeforeTheCommitWritesNothing(t *testing.T) {
 		}
 		return <-done
 	}
+	feedRead := func(moved string) string {
+		return `UPDATE server_settings SET value=CAST(CAST(value AS bigint)` + moved + ` AS text) WHERE key='` + storage.OrgFeedReadKey + `'`
+	}
 	stops := []struct{ stop, undo, code string }{
 		{`UPDATE devices SET revoked_at='` + time.Now().UTC().Format(time.RFC3339) + `' WHERE id='` + p.ID + `'`, `UPDATE devices SET revoked_at='' WHERE id='` + p.ID + `'`, "device_revoked"},
 		{`UPDATE users SET status='disabled' WHERE id='` + p.UserID + `'`, `UPDATE users SET status='active' WHERE id='` + p.UserID + `'`, "device_revoked"},
 		{`UPDATE orgs SET status='suspended' WHERE id='org_a'`, `UPDATE orgs SET status='active' WHERE id='org_a'`, "org_not_active"},
+		{feedRead(`-90000`), feedRead(`+90000`), "unavailable"}, // KyIdentity's answer is too old
 	}
 	for route, w := range writes {
 		method, _, _ := strings.Cut(route, " ")
 		for i, s := range stops {
 			if i > 0 && route != "PUT /api/v1/objects/{id}" && route != "PATCH /api/v1/uploads/{id}" && route != "DELETE /api/v1/comments/{id}" {
-				continue // one check (admitTx) decides all three
+				continue // one check (admitTx) decides them all
 			}
 			headers := saveHeaders(2, 2)
 			headers["X-Kynotes-Chunk-Index"] = w[2]
@@ -640,6 +645,17 @@ func TestAPhoneStoppedBeforeTheCommitWritesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+	// A role taken away while a chunk is on its way.
+	role := func(name string) string {
+		return `UPDATE memberships SET role='` + name + `' WHERE container_id='` + n.id + `' AND user_id='` + p.UserID + `'`
+	}
+	chunk := writes["PATCH /api/v1/uploads/{id}"]
+	if res := racing(p.nativeCreds, newContentRequest("PATCH", chunk[0], chunk[1], map[string]string{"X-Kynotes-Chunk-Index": chunk[2]}), role("viewer")); res.Code != 403 || authErrorCode(t, res) != "forbidden" || state() != before {
+		t.Errorf("a chunk of someone who may only read now: %d %s\n%s\n%s", res.Code, res.Body, before, state())
+	}
+	if _, err := f.db.Exec(role("owner")); err != nil {
+		t.Fatal(err)
 	}
 	// The key steps of a first sign-in, which the content above came after.
 	first := f.nativeLogin(t, "carol", delivered(true))
