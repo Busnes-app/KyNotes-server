@@ -408,7 +408,7 @@ func TestLoginIdentityErrorMintsNoSession(t *testing.T) {
 	if err := p.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
-	if res.StatusCode != http.StatusInternalServerError || len(res.Header.Values("Set-Cookie")) != 0 || after != before {
+	if res.StatusCode != http.StatusServiceUnavailable || len(res.Header.Values("Set-Cookie")) != 0 || after != before {
 		t.Fatalf("login=%d cookies=%v sessions %d->%d", res.StatusCode, res.Header.Values("Set-Cookie"), before, after)
 	}
 }

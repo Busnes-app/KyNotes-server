@@ -581,6 +581,17 @@ func TestAPhoneLearnsItsAccountIsGoneAfterThePurge(t *testing.T) {
 			ok200(t, "erase", p.update("user.erased", 5, false, nil))
 			return storage.EraseMembers(t.Context(), p.db)
 		},
+		// The record's time starts at the deletion, so the next sweep leaves it.
+		"person erased long after the phone was revoked": func(p *pauseFixture) error {
+			if _, err := p.db.Exec(`UPDATE devices SET revoked_at='2020-01-31T23:59:59Z'`); err != nil {
+				return err
+			}
+			ok200(t, "erase", p.update("user.erased", 5, false, nil))
+			if err := storage.EraseMembers(t.Context(), p.db); err != nil || !storage.OnPostgresTest() {
+				return err
+			}
+			return storage.SweepSharedState(t.Context(), p.db)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newPauseFixture(t)

@@ -415,7 +415,7 @@ func TestEraseMembersKilledBetweenBatchesFinishesNextRun(t *testing.T) {
 	}
 }
 
-// Erasing a member keeps, for each native device, its secret's hash and the day it ended, and nothing
+// Erasing a member keeps, for each native device, its secret's hash and the day of the deletion, and nothing
 // else: no device, person or org. Purging a whole org keeps nothing.
 func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 	for name, run := range map[string]func(*Store) error{
@@ -437,7 +437,7 @@ func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 				// IDs against the insertion order, so that the record and the delete must agree on a batch.
 				`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,platform,created_at,sso_issuer,revoked_at) VALUES
 ('zz_live','usr_bbb','k','f1','sha256:live','android','t','iss',''),
-('aa_revoked','usr_bbb','k','f2','sha256:revoked','ios','t','iss','2026-11-30T23:59:59Z'),
+('aa_revoked','usr_bbb','k','f2','sha256:revoked','ios','t','iss','2020-01-31T23:59:59Z'),
 ('mm_live','usr_bbb','k','f3','sha256:live-2','android','t','iss',''),
 ('mm_linked','usr_bbb','k','f4','sha256:linked','web','t','',''),
 ('nn_other','usr_aaa','k','f5','sha256:other','android','t','iss','')`,
@@ -482,7 +482,7 @@ func TestDeletedNativeDevicesLeaveOnlyAHashAndADay(t *testing.T) {
 				}
 				got[hash] = on
 			}
-			want := map[string]string{"sha256:live": today, "sha256:live-2": today, "sha256:revoked": "2026-11-30"}
+			want := map[string]string{"sha256:live": today, "sha256:live-2": today, "sha256:revoked": today}
 			if name == "org" {
 				want = nil
 			}

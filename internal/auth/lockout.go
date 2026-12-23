@@ -16,6 +16,7 @@ type Lockout struct {
 	db         *sql.DB
 	namespace  string
 	generation string
+	err        error
 	fallback   *Lockout
 	mu         sync.Mutex
 	items      map[string]lockEntry
@@ -26,10 +27,16 @@ type Lockout struct {
 func NewLockout(limit int, cooldown time.Duration, max int) *Lockout {
 	return &Lockout{items: make(map[string]lockEntry), limit: limit, cooldown: cooldown, max: max}
 }
+
+// Err is why the last Try or Reserve of a lockout from For refused when the database could not
+// answer: nothing was counted that the caller knows of, and it answers unavailable, not locked. Nil otherwise.
+func (l *Lockout) Err() error { return l.err }
+
 func (l *Lockout) Try(key string, now time.Time) bool {
 	if l.fallback != nil {
 		shared, err := l.shared()
 		if err != nil {
+			l.err = err
 			return false
 		}
 		if shared {
@@ -84,6 +91,7 @@ func (l *Lockout) Reserve(key string, now time.Time) bool {
 	if l.fallback != nil {
 		shared, err := l.shared()
 		if err != nil {
+			l.err = err
 			return false
 		}
 		if shared {
@@ -188,7 +196,7 @@ func (l *Lockout) reserveShared(key string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	generation, ok, err := storage.ReserveLockout(ctx, l.db, l.namespace, key, l.limit, l.max, l.cooldown)
-	l.generation = generation
+	l.generation, l.err = generation, err
 	return err == nil && ok
 }
 func (l *Lockout) releaseShared(key string, success bool) {

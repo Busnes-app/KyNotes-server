@@ -124,6 +124,50 @@ test("an address opened while its notebook loads opens its page", async ({ brows
   }
 });
 
+// The address changes in the moment the load ends. The browser reports a change a little later, so the app
+// may write its own address first ("late"), or hear of it before the finished load is in effect ("early").
+test("an address opened just as its notebook finishes loading opens its page", async ({ browser }) => {
+  const owner = await person(browser);
+  try {
+    await ensureSetup(browser);
+    await signIn(owner.page, OWNER.username, OWNER.password);
+    const { page } = owner;
+    const title = page.locator(".title-input");
+    await create(owner, `Address moment ${Date.now()}`);
+    const root = await page.evaluate(() => location.hash);
+    const container = root.split("/")[1]!;
+    await page.getByRole("button", { name: "New page", exact: true }).click();
+    await title.fill("Opened at the last moment");
+    await expect(page.locator(".save-state .ky-status")).toHaveText("Saved to server");
+    const address = await page.evaluate(() => location.hash);
+
+    for (const report of ["late", "early"]) {
+      const load = await hold(page, `/api/v1/containers/${container}/changes`);
+      await page.goto("about:blank");
+      await page.goto(`/${root}`);
+      await load.fetching;
+      await page.evaluate(([hash, when]) => {
+        const list = document.querySelector(".note-list")!;
+        const tell = () => window.dispatchEvent(new HashChangeEvent("hashchange"));
+        new MutationObserver((_, observer) => {
+          if (list.getAttribute("aria-busy") !== "false") return;
+          observer.disconnect();
+          location.hash = hash!;
+          if (when === "early") tell();
+          // The browser's own report is swallowed; "late" gets one well after the app has settled.
+          window.addEventListener("hashchange", (event) => { event.stopImmediatePropagation(); if (when === "late") setTimeout(tell, 200); }, { capture: true, once: true });
+        }).observe(list, { attributes: true });
+      }, [address, report]);
+      load.release();
+      await expect(title, report).toHaveValue("Opened at the last moment");
+      expect(await page.evaluate(() => location.hash), report).toBe(address);
+    }
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await owner.page.context().close();
+  }
+});
+
 // Every other address that can arrive during a load: Back and Forward, a page that is gone or was never
 // in this notebook, a notebook this person can't open, and another notebook.
 test("Back, Forward and unknown addresses during a load behave as they do after it", async ({ browser }) => {

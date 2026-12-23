@@ -185,7 +185,10 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		leaf, mid, agg := clientPrefix(r)
-		if !attempts.allow("start\x00"+leaf, float64(nativeAttempts)/60, nativeAttempts, time.Now()) {
+		if ok, err := attempts.allow("start\x00"+leaf, float64(nativeAttempts)/60, nativeAttempts, time.Now()); err != nil {
+			writeSignInBusy(w, r, "rate_limit", err)
+			return
+		} else if !ok {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "too many sign-in attempts")
 			return
@@ -265,7 +268,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		if err != nil {
-			writeInternal(w, r, "sso.native_start", err)
+			writeSignInBusy(w, r, "sso.native_start", err)
 			return
 		}
 		writeJSON(w, map[string]string{"authorize_url": target, "state": state})
@@ -276,7 +279,10 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			return
 		}
 		leaf, _, _ := clientPrefix(r)
-		if !attempts.allow("exchange\x00"+leaf, nativeExchangePerMinute/60.0, nativeExchangePerMinute, time.Now()) {
+		if ok, err := attempts.allow("exchange\x00"+leaf, nativeExchangePerMinute/60.0, nativeExchangePerMinute, time.Now()); err != nil {
+			writeSignInBusy(w, r, "rate_limit", err)
+			return
+		} else if !ok {
 			w.Header().Set("Retry-After", "60")
 			WriteError(w, r, 429, "rate_limited", "too many sign-in attempts")
 			return
@@ -372,7 +378,11 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 		// The account is known only from the redeemed ID token, so by now the IdP code is spent and
 		// the pending flow taken: retrying this exchange cannot succeed. No Retry-After; the client
 		// starts sign-in again from the start route.
-		if limit := cfg.RateLimit.LoginPerMinute; !attempts.allow("exchange-account\x00"+settings.IssuerURL+"\x00"+claims.Subject, float64(limit)/60, limit, time.Now()) {
+		limit := cfg.RateLimit.LoginPerMinute
+		if ok, err := attempts.allow("exchange-account\x00"+settings.IssuerURL+"\x00"+claims.Subject, float64(limit)/60, limit, time.Now()); err != nil {
+			writeLogged(w, r, http.StatusServiceUnavailable, "restart_sign_in", "sign-in temporarily unavailable; start sign-in again shortly", "rate_limit", err)
+			return
+		} else if !ok {
 			WriteError(w, r, 429, "restart_sign_in", "too many device sign-ins for this account; start sign-in again shortly")
 			return
 		}

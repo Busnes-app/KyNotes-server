@@ -415,6 +415,9 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	key := id + "\x00" + ClientIP(r)
 	if mutate {
 		if !lockout.Try(key, now) {
+			if lockout.Err() != nil { // the database could not answer: not a lock
+				return Device{}, codeUnavailable
+			}
 			return Device{}, codeUnauthenticated
 		}
 	} else if lockout.Locked(key, now) {
