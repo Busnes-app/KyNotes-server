@@ -129,10 +129,14 @@ func auditRefusal(db *sql.DB, r *http.Request, actor, event, container, object s
 	recordAuditOutcome(db, actor, event, container, object, outcome, code, RequestID(r))
 }
 
+// liveMember is one member (container, user) of a live notebook: neither it nor the team it is in is
+// deleted.
+const liveMember = ` FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at='' AND (c.team_id='' OR EXISTS(SELECT 1 FROM containers parent WHERE parent.id=c.team_id AND parent.deleted_at=''))`
+
 // memberTx returns the caller's role and the live container's current generation.
 // A historical child whose parent is absent or deleted is not a live notebook.
 func memberTx(tx *sql.Tx, cid, userID string) (role string, generation int64, err error) {
-	err = tx.QueryRow(`SELECT m.role,c.key_generation FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at='' AND (c.team_id='' OR EXISTS(SELECT 1 FROM containers parent WHERE parent.id=c.team_id AND parent.deleted_at=''))`, cid, userID).Scan(&role, &generation)
+	err = tx.QueryRow(`SELECT m.role,c.key_generation`+liveMember, cid, userID).Scan(&role, &generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = errNotMember
 	}
@@ -146,12 +150,11 @@ func canComment(role string) bool { return canEdit(role) || role == "commenter" 
 // checkRole admits userID's change to the live notebook cid when may allows their current role. Every
 // change to content, a browser's or a phone's, passes it (alone or in checkPage or checkUploader)
 // inside the transaction that stores it: a removal or a lower role may commit after the request came
-// in. Writers of one org take turns, so what it reads there stands until the commit. Three routes ask
-// more there themselves: a new page (memberTx: the parent lives too), deleting a notebook (its owner)
-// and deleting a comment (its author, or a steward).
+// in. Writers of one org take turns, so what it reads there stands until the commit. Two routes ask
+// there themselves: a new page (memberTx) and deleting a notebook (its owner, also below a deleted team).
 func checkRole(q rowQuerier, cid, userID string, may func(role string) bool) error {
 	var role string
-	if err := q.QueryRow(`SELECT m.role FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, userID).Scan(&role); err != nil {
+	if err := q.QueryRow(`SELECT m.role`+liveMember, cid, userID).Scan(&role); err != nil {
 		return err
 	}
 	if !may(role) {

@@ -382,15 +382,15 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		s, _ := auth.CallerFromContext(r)
 		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
-			var cid, author, role, deleted string
+			var cid, author, deleted string
 			// A server administrator has no notebook authority. A current approved member
 			// may delete its own comment; notebook owners/admins may delete any comment.
-			err := tx.QueryRow(`SELECT c.container_id,c.author_user_id,m.role,c.deleted_at FROM comments c JOIN containers n ON n.id=c.container_id AND n.deleted_at='' JOIN objects o ON o.id=c.object_id AND o.deleted_at='' JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? AND m.revoked_at='' AND m.approved=1 WHERE c.id=?`, s.UserID, id).Scan(&cid, &author, &role, &deleted)
+			err := tx.QueryRow(`SELECT c.container_id,c.author_user_id,c.deleted_at FROM comments c JOIN containers n ON n.id=c.container_id AND n.deleted_at='' JOIN objects o ON o.id=c.object_id AND o.deleted_at='' JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? AND m.revoked_at='' AND m.approved=1 WHERE c.id=?`, s.UserID, id).Scan(&cid, &author, &deleted)
 			if err != nil {
 				return err
 			}
-			if author != s.UserID && !isSteward(role) {
-				return errInsufficientRole
+			if err := checkRole(tx, cid, s.UserID, func(role string) bool { return author == s.UserID || isSteward(role) }); err != nil {
+				return err
 			}
 			if deleted != "" {
 				return nil

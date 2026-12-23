@@ -5,7 +5,8 @@ writer/steward role inside their immediate transaction (`memberTx`). A notebook 
 before that transaction, including deletion during body admission, takes no new page,
 section/group object or invitation. Child creation also rechecks the live parent's
 steward role in that transaction before inserting or copying memberships. `memberTx`
-refuses historical children whose parent is absent or deleted. Existing content, name
+refuses historical children whose parent is absent or deleted, and so does `checkRole`, the check of
+every other content change (both read `liveMember`). Existing content, name
 and key gates remain in force.
 Verify `TestDeletedNotebookRefusesContentKeysAndInvitations`,
 `TestInvitationRacingNotebookDeletionIsRefused`, `TestNewPageRacingNotebookDeletionIsRefused`,

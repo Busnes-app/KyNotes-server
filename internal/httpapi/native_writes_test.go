@@ -893,6 +893,8 @@ func TestAMemberRemovedOrDemotedBeforeTheCommitWritesNothing(t *testing.T) {
 		}{
 			{`UPDATE memberships SET role='viewer'` + member, `UPDATE memberships SET role='owner'` + member, 403},
 			{`UPDATE memberships SET revoked_at='2026-01-02T03:04:05Z'` + member, `UPDATE memberships SET revoked_at=''` + member, 404},
+			// The notebook is left below a team that is gone.
+			{`UPDATE containers SET team_id='gone' WHERE id='` + n.id + `'`, `UPDATE containers SET team_id='' WHERE id='` + n.id + `'`, 404},
 		} {
 			if c.code == 403 && route == "DELETE /api/v1/comments/{id}" {
 				continue // their own comment stays theirs to delete

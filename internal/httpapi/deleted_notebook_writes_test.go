@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -156,6 +157,35 @@ func TestHistoricalOrphanRefusesObjectsAndInvitations(t *testing.T) {
 			}
 			if code, out := status(t, p.do(t, http.MethodPost, "/api/v1/containers/"+child+"/invitations", []byte(`{"inviteeID":"`+outsider.id+`","role":"viewer"}`), true, false)); code != 404 {
 				t.Errorf("orphan invitation=%d %s", code, out)
+			}
+			// Nor does what the child already holds change.
+			held := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+			keyForTest(t, p.db, held, pairUser)
+			page, code := p.save(t, held, "", 1)
+			if code != 200 {
+				t.Fatalf("page: %d", code)
+			}
+			var up struct{ UploadID string }
+			code, out := status(t, p.do(t, http.MethodPost, "/api/v1/containers/"+held+"/uploads", []byte(`{"declaredBytes":4,"kind":"attachment"}`), true, false))
+			if err := json.Unmarshal([]byte(out), &up); code != 200 || err != nil {
+				t.Fatalf("upload: %d %s %v", code, out, err)
+			}
+			if _, err := p.db.Exec(`UPDATE containers SET team_id=? WHERE id=?`, parent, held); err != nil {
+				t.Fatal(err)
+			}
+			if _, code := p.save(t, held, page, 1); code != 404 {
+				t.Errorf("orphan page save=%d", code)
+			}
+			for _, c := range [][3]string{
+				{"POST", "/api/v1/objects/" + page + "/comments", `{"bodyCiphertext":"Y3Q=","keyGeneration":1}`},
+				{"DELETE", "/api/v1/objects/" + page, ""},
+				{"POST", "/api/v1/containers/" + held + "/uploads", `{"declaredBytes":4,"kind":"attachment"}`},
+				{"PATCH", "/api/v1/uploads/" + up.UploadID, "abcd"},
+				{"POST", "/api/v1/uploads/" + up.UploadID + "/finalize", `{"metadataCiphertext":"","keyGeneration":1}`},
+			} {
+				if code, out := status(t, p.do(t, c[0], c[1], []byte(c[2]), true, false)); code != 404 {
+					t.Errorf("orphan %s %s=%d %s", c[0], c[1], code, out)
+				}
 			}
 			var stored int
 			if err := p.db.QueryRow(`SELECT (SELECT COUNT(*) FROM objects WHERE container_id=?)+(SELECT COUNT(*) FROM invitations WHERE container_id=?)`, child, child).Scan(&stored); err != nil || stored != 0 {

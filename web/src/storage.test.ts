@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, queueSave, replaceQueuedSave, clearDeviceKey, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
+import { clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
 import { generateIdentity } from "./teamKeys";
 import { confirmFingerprintChange, PinConfirmation } from "./pins";
 import type { KeyState } from "./keyring";
@@ -279,6 +279,21 @@ describe("pending uploads", () => {
     expect((await pendingUploads(userID)).map((entry) => entry.uploadId)).toEqual(["upl_mine"]);
     await clearUpload(userID, "upl_mine");
     await clearUpload(other, "upl_theirs");
+    expect(await pendingUploads(userID)).toEqual([]);
+  });
+
+  it("are replaced only while still kept, so a cancelled one never comes back", async () => {
+    const old = job("upl_old", userID);
+    await putUpload(old);
+    expect(await replaceUpload(old, { ...old, nextChunk: 1 })).toBe(true);
+    expect(await pendingUploads(userID)).toMatchObject([{ uploadId: "upl_old", nextChunk: 1 }]);
+    expect(await replaceUpload(old, { ...old, uploadId: "upl_new" })).toBe(true);
+    // Another tab that also saw the old one end keeps nothing.
+    expect(await replaceUpload(old, { ...old, uploadId: "upl_second" })).toBe(false);
+    expect((await pendingUploads(userID)).map((entry) => entry.uploadId)).toEqual(["upl_new"]);
+    expect(await replaceUpload({ ...old, uploadId: "upl_new", owner: other }, job("upl_x", other))).toBe(false);
+    await clearUpload(userID, "upl_new");
+    expect(await replaceUpload({ ...old, uploadId: "upl_new" }, { ...old, uploadId: "upl_new", nextChunk: 1 })).toBe(false);
     expect(await pendingUploads(userID)).toEqual([]);
   });
 });

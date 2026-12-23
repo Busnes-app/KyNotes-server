@@ -18,6 +18,9 @@
   cancel take too; chunk and finalize re-check an editor-or-higher role (`checkUploader`), the 24-hour
   session cap (`uploadLive`) and, in their transaction, that the upload is still pending
   (`checkPending`, 410; `TestAChunkOfAnEndedUploadIsNotCounted`, `TestCancelAndFinalizeTakeTurnsWithChunks`).
+  Cancel and an over-quota finalize end only a pending upload and drop its file only when they did
+  (`TestAFinishedUploadIsNeitherCancelledNorOverQuota`). A 404 there means no such upload, never a
+  database error (`writeNoUpload`, 503): the browser takes it for the upload's end.
   Every content change passes `checkRole` (membership, role, live notebook; `checkPage` and
   `checkUploader` include it) inside the transaction that stores it, never only before it
   (`TestAMemberRemovedOrDemotedBeforeTheCommitWritesNothing`, PostgreSQL). Attachment reads need a live
@@ -527,7 +530,11 @@
   and `ink.test.ts`.
   Encrypted section anchors for comments remain. Attachment payloads and metadata are encrypted in the
   browser, and pending chunked uploads are persisted in the IndexedDB vault for
-  reload recovery, with visible progress, retry, and cancel controls. Inline
+  reload recovery, with visible progress, retry, and cancel controls. One the server ended (`uploadOver`:
+  404, 410, or a status that is neither pending nor finalized) goes up once more from the kept ciphertext
+  as a new upload; a refusal (`uploadRefusal`) says why and waits for Retry, and only the rest is
+  retried every 15 seconds. After `putUpload` a job changes only through `replaceUpload`, so a cancelled
+  one never comes back. Verify `drain.test.ts`, `storage.test.ts`, `web/e2e/attachment-retry.e2e.ts`. Inline
   images use encrypted attachment payloads and attachment-backed image blocks.
   BlockNote resolves each `attachment://` URL once, so `resolveFileUrl` waits for the open
   page's attachment list (`pageAttachments`, reset on page open, settled when the list loads or

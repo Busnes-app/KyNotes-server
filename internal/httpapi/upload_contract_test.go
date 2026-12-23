@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -636,5 +637,95 @@ func TestCancelAndFinalizeTakeTurnsWithChunks(t *testing.T) {
 	a, b := <-first, <-second
 	if a[0] != "200" || a != b {
 		t.Errorf("finalize twice: %s, %s", a, b)
+	}
+}
+
+// Only an upload that is still pending can be cancelled or fail for the quota: one another request
+// finished keeps its file and its answer.
+func TestAFinishedUploadIsNeitherCancelledNorOverQuota(t *testing.T) {
+	u := newUploadClient(t)
+	const finish = `{"metadataCiphertext":"","keyGeneration":1}`
+	full := func(data string) string {
+		t.Helper()
+		id := u.upload(t, 4, []byte(data))
+		if code, out := status(t, u.chunk(t, id, 0, data)); code != 200 {
+			t.Fatalf("chunk: %d %s", code, out)
+		}
+		return id
+	}
+	quota := func(n int) {
+		t.Helper()
+		if _, err := u.db.Exec(`UPDATE users SET quota_bytes=?`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hasFile := func(id string) bool {
+		part, err := u.blobs.Reopen(id)
+		if err == nil {
+			_ = part.Close()
+		}
+		return err == nil
+	}
+
+	done := full("abcd")
+	first := <-u.request(t, "POST", "/api/v1/uploads/"+done+"/finalize", finish)
+	if first[0] != "200" {
+		t.Fatalf("finalize: %s", first)
+	}
+	if res := <-u.request(t, "DELETE", "/api/v1/uploads/"+done, ""); res[0] != "204" {
+		t.Errorf("cancel of a finished upload: %s", res)
+	}
+	if again := <-u.request(t, "POST", "/api/v1/uploads/"+done+"/finalize", finish); again != first {
+		t.Errorf("finalize again after a cancel: %s, want %s", again, first)
+	}
+
+	// Over quota while another request ends the upload.
+	for _, c := range []struct{ status, digest, code string }{{"finalized", "1", "200"}, {"failed", "", "410"}} {
+		id := full("efgh")
+		quota(1)
+		unlock := lockUpload(id)
+		waiting := u.request(t, "POST", "/api/v1/uploads/"+id+"/finalize", finish)
+		waitForUploadLock(t, id, 2)
+		if _, err := u.db.Exec(`UPDATE upload_sessions SET status=?,finalized_digest=CASE WHEN ?='' THEN '' ELSE (SELECT finalized_digest FROM upload_sessions WHERE id=?) END WHERE id=?`, c.status, c.digest, done, id); err != nil {
+			t.Fatal(err)
+		}
+		unlock()
+		if res := <-waiting; res[0] != c.code || c.code == "200" && res != first {
+			t.Errorf("over quota, meanwhile %s: %s", c.status, res)
+		}
+		if !hasFile(id) {
+			t.Errorf("over quota, meanwhile %s: dropped a file that isn't its own", c.status)
+		}
+		quota(0)
+		if res := <-u.request(t, "DELETE", "/api/v1/uploads/"+id, ""); res[0] != "204" || !hasFile(id) {
+			t.Errorf("cancel of an upload that is %s: %s, file kept: %v", c.status, res, hasFile(id))
+		}
+		if now, _ := u.session(t, id); now != c.status {
+			t.Errorf("cancel made a %s upload %s", c.status, now)
+		}
+	}
+
+	id := full("ijkl")
+	quota(1)
+	if res := <-u.request(t, "POST", "/api/v1/uploads/"+id+"/finalize", finish); res[0] != "413" || !strings.Contains(res[1], "quota_exceeded") {
+		t.Errorf("over quota: %s", res)
+	}
+	if status, _ := u.session(t, id); status != "failed" || hasFile(id) {
+		t.Errorf("over quota left the upload %s, file kept: %v", status, hasFile(id))
+	}
+}
+
+// A database that can't say whether an upload exists isn't "not found": the browser takes that for its end.
+func TestAnUploadIsNotMissingWhileTheDatabaseIsAway(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeNoUpload(w, httptest.NewRequest("GET", "/", nil), context.DeadlineExceeded)
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Errorf("database away: %d %s", w.Code, w.Body)
+	}
+	for _, err := range []error{nil, sql.ErrNoRows} {
+		w = httptest.NewRecorder()
+		if writeNoUpload(w, httptest.NewRequest("GET", "/", nil), err); w.Code != 404 {
+			t.Errorf("%v: %d", err, w.Code)
+		}
 	}
 }

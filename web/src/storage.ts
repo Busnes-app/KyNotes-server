@@ -242,6 +242,23 @@ export async function pendingUploads(owner: string): Promise<PendingUpload[]> {
   const result = await new Promise<PendingUpload[]>((resolve, reject) => { const request = db.transaction("uploads").objectStore("uploads").getAll(); request.onsuccess = () => resolve(request.result as PendingUpload[]); request.onerror = () => reject(request.error); });
   db.close(); return owner ? result.filter((upload) => upload.owner === owner) : [];
 }
+/**
+ * Stores next in place of old in one step, only while old is still kept, and reports whether it was: a
+ * cancelled or finished upload, or one another tab replaced, never comes back.
+ */
+export async function replaceUpload(old: PendingUpload, next: PendingUpload): Promise<boolean> {
+  let kept = false;
+  await write("uploads", (store) => {
+    const read = store.get(old.uploadId);
+    read.onsuccess = guarded(store.transaction, () => {
+      kept = (read.result as PendingUpload | undefined)?.owner === old.owner;
+      if (!kept) return;
+      store.delete(old.uploadId);
+      store.put(next);
+    });
+  });
+  return kept;
+}
 /** Deletes uploadId only while it is owner's. */
 export async function clearUpload(owner: string, uploadId: string): Promise<void> {
   await write("uploads", (store) => {
