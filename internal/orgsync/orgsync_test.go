@@ -238,6 +238,35 @@ func TestRefreshSharesOneLaterRead(t *testing.T) {
 	}
 }
 
+// A listing cut short at its page bound is no refresh yet: the org the caller asks about may come
+// after it. A list that stops advancing fails instead of going round.
+func TestRefreshReadsTheListToItsEnd(t *testing.T) {
+	s := open(t)
+	orgs := []suitedir.Org{{ID: "org_a", Status: "active", Revision: 1, HomeRegion: "eu", Enabled: true},
+		{ID: "org_b", Status: "active", Revision: 2, HomeRegion: "eu", Enabled: true},
+		{ID: "org_c", Status: "suspended", Revision: 3, HomeRegion: "eu", Enabled: true}}
+	p := New(s.DB(), func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		if since == 0 {
+			return orgs[:2], 1, nil
+		}
+		return orgs[since:], 3, nil
+	})
+	if err := p.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := orgState(t, s, "org_c"); got != "suspended/eu/on/3" {
+		t.Fatalf("after a refresh org_c is %q, want suspended", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stuck := New(s.DB(), func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
+		return []suitedir.Org{{ID: "org_d", Status: "active", Revision: since + 1, HomeRegion: "eu", Enabled: true}}, since, nil
+	})
+	if err := stuck.Refresh(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("a list that does not advance: %v (context %v), want an error at once", err, ctx.Err())
+	}
+}
+
 // deletion_scheduled keeps the org's sessions, export_only or not.
 func TestPollKeepsSessionsForDeletion(t *testing.T) {
 	s := open(t)

@@ -46,7 +46,7 @@ func (p *Poller) acquire(ctx context.Context) error {
 
 func (p *Poller) release() { <-p.turn }
 
-// Poll asks for the orgs changed since the stored cursor and applies them in one transaction.
+// Poll asks for the orgs changed since the stored cursor and applies each listing in one transaction.
 func (p *Poller) Poll(ctx context.Context) error {
 	if err := p.acquire(ctx); err != nil {
 		return err
@@ -69,33 +69,41 @@ func (p *Poller) Refresh(ctx context.Context) error {
 	return p.poll(ctx)
 }
 
+// poll applies listings until one reaches the end. A listing cut short at its page bound is kept, so
+// the next poll goes on from there if this one fails.
 func (p *Poller) poll(ctx context.Context) error {
 	began := p.now()
-	err := p.apply(ctx)
-	if err == nil {
-		p.read = began
+	for {
+		done, err := p.apply(ctx)
+		if err != nil {
+			return err
+		}
+		if done {
+			p.read = began
+			return nil
+		}
 	}
-	return err
 }
 
-func (p *Poller) apply(ctx context.Context) error {
+// apply mirrors one listing and reports whether it reached the end.
+func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 	var since int64
 	if err := p.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(CAST(value AS BIGINT)),0) FROM server_settings WHERE key=?`, cursorKey).Scan(&since); err != nil {
-		return err
+		return false, err
 	}
 	orgs, next, err := p.list(ctx, since)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(orgs) == 0 {
 		// Standalone statements, so a no-op poll takes no writer lock. The stamp follows the
 		// cursor: an empty listing reached the end and vouches for every org.
 		if next != since {
 			if _, err = p.db.ExecContext(storage.AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, cursorKey, strconv.FormatInt(next, 10), p.now().UTC().Format(time.RFC3339)); err != nil {
-				return err
+				return false, err
 			}
 		}
-		return stampFeedRead(storage.AtomicWrite(ctx), p.db, p.now())
+		return true, stampFeedRead(storage.AtomicWrite(ctx), p.db, p.now())
 	}
 	changedOrgs := make([]string, len(orgs))
 	for i, o := range orgs {
@@ -103,15 +111,15 @@ func (p *Poller) apply(ctx context.Context) error {
 	}
 	tx, err := p.db.BeginTx(storage.OrgWrite(ctx, changedOrgs...), nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	tenancy, err := storage.TenancyOfContext(ctx, tx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if tenancy.Multi() && tenancy.StaffOrg == "" {
-		return errors.New("orgsync: staff org is not configured")
+		return false, errors.New("orgsync: staff org is not configured")
 	}
 	seen := p.now().UTC().Format(time.RFC3339)
 	serves := `SELECT count(*) FROM orgs o WHERE o.id=? AND o.status='active' AND o.enabled=1 AND ` + storage.InServedCell("o")
@@ -122,17 +130,17 @@ func (p *Poller) apply(ctx context.Context) error {
 		}
 		var before int
 		if err = tx.QueryRowContext(ctx, serves, o.ID).Scan(&before); err != nil {
-			return err
+			return false, err
 		}
 		var cell string
 		var revision int64
 		if err = tx.QueryRowContext(ctx, `SELECT home_region,revision FROM orgs WHERE id=?`, o.ID).Scan(&cell, &revision); err != nil && err != sql.ErrNoRows {
-			return err
+			return false, err
 		}
 		if tenancy.StaffOrg != "" && o.ID == tenancy.StaffOrg && (o.Status == "deleted" || o.Status == "deletion_scheduled") {
 			if o.Revision >= revision {
 				if err = storage.RecordAuditOutcomeTx(tx, "", "org.staff_delete_refused", "", o.ID, "denied", "status="+o.Status+",revision="+strconv.FormatInt(o.Revision, 10), "org-poll"); err != nil {
-					return err
+					return false, err
 				}
 			}
 			continue
@@ -141,47 +149,51 @@ func (p *Poller) apply(ctx context.Context) error {
 		// Cells: orgs never move. home_region is kept from first sight, since object keys and
 		// purge derive from it, and a listing in another cell stops the org until it is undone.
 		if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at WHERE excluded.revision>=orgs.revision`, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen); err != nil {
-			return err
+			return false, err
 		}
 		if cell != "" && cell != o.HomeRegion && o.Revision >= revision {
 			if err = storage.RecordAuditOutcomeTx(tx, "", "org.cell_move_refused", "", o.ID, "denied", "from="+cell+",to="+o.HomeRegion, "org-poll"); err != nil {
-				return err
+				return false, err
 			}
 		}
 		var after int
 		if err = tx.QueryRowContext(ctx, serves, o.ID).Scan(&after); err != nil {
-			return err
+			return false, err
 		}
 		// An org that stops serving is refused everywhere and keeps its sessions, devices,
 		// identities and envelopes, so a resume needs no new sign-in or re-linking (spec, Lifecycle).
 		if before == 1 && after == 0 {
 			if err = storage.RecordAuditOutcomeTx(tx, "", "org.stopped", "", o.ID, "success", "status="+o.Status+",enabled="+strconv.Itoa(enabled), "org-poll"); err != nil {
-				return err
+				return false, err
 			}
 		}
 		// A deleted org's sessions end with the change, and its devices answer as revoked.
 		if o.Status == "deleted" {
 			res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id IN (SELECT u.id FROM users u JOIN orgs o ON o.id=u.org_id WHERE o.id=? AND o.status='deleted')`, o.ID)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
 				if err = storage.RecordAuditOutcomeTx(tx, "", "org.sessions_ended", "", o.ID, "success", "status="+o.Status+",sessions="+strconv.FormatInt(n, 10), "org-poll"); err != nil {
-					return err
+					return false, err
 				}
 			}
 		}
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, cursorKey, strconv.FormatInt(next, 10), seen); err != nil {
-		return err
+		return false, err
 	}
 	// A listing cut short at its page bound (a cursor below its last revision) vouches for no org.
-	if next >= orgs[len(orgs)-1].Revision {
+	done = next >= orgs[len(orgs)-1].Revision
+	if done {
 		if err = stampFeedRead(ctx, tx, p.now()); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err == nil && !done && next <= since {
+		err = errors.New("orgsync: org list did not advance")
+	}
+	return done, err
 }
 
 // stampFeedRead records a feed read that reached the end, at the database's time.
