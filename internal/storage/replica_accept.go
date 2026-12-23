@@ -73,7 +73,7 @@ func AcceptReplicaConfig(ctx context.Context, db *sql.DB, key string, fields map
 	if _, err := tx.ExecContext(ctx, `UPDATE server_settings SET value=?,updated_at=? WHERE key='replica_config_fingerprint'`, string(encoded), time.Now().UTC().Format(time.RFC3339)); err != nil {
 		return err
 	}
-	// The fingerprint is keyed, so a changed "sso" may be the issuer or client: revoke SSO sessions and
+	// The fingerprint is keyed, so a changed "sso" may be the issuer or client: end SSO sessions and
 	// native devices, as a mutable-settings change does.
 	if changed["sso"] {
 		if err := RevokeSSOCredentialsTx(tx, time.Now().UTC().Format(time.RFC3339)); err != nil {

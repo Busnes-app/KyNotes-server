@@ -337,7 +337,7 @@ func RequireNativeDevice(db *sql.DB, next http.Handler) http.Handler {
 // Device failure codes. Only a caller with the device's secret gets a code other than
 // codeUnauthenticated, or codeUnavailable when the store failed: nothing else tells which device IDs
 // exist. CodeDeviceRevoked and CodeSessionExpired answer a native SSO device (devices.sso_issuer<>”)
-// alone. Only CodeDeviceRevoked makes an app wipe its key: a stopped org, an
+// alone, but any phone of an org or account gone for good hears CodeDeviceRevoked. Only CodeDeviceRevoked makes an app wipe its key: a stopped org, an
 // outage and an expired sign-in never answer it.
 const (
 	codeUnauthenticated = "unauthenticated"
@@ -449,7 +449,7 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	e := db.QueryRow(`SELECT d.id,d.user_id,d.secret_hash,u.status,d.revoked_at,u.org_id,d.sso_issuer,d.sso_issued_at,d.expires_at,d.hard_expires_at,d.sso_session_id,COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single'),COALESCE(s.id,''),COALESCE(s.created_at,''),COALESCE(s.expires_at,''),COALESCE(s.hard_expires_at,''),COALESCE(s.export_only,0),`+storage.OrgState("u.org_id")+` FROM devices d JOIN users u ON u.id=d.user_id AND u.account_kind='user' LEFT JOIN sessions s ON s.id=d.sso_session_id AND s.user_id=d.user_id AND s.revoked_at='' WHERE d.id=? AND d.platform<>'identity'`, id).Scan(&d.ID, &d.UserID, &stored, &status, &revoked, &d.OrgID, &issuer, &ssoIssuedAt, &expires, &hard, &ssoSessionID, &mode, &sID, &sCreated, &sExpires, &sHard, &sExportOnly, &orgState)
 	sum := sha256.Sum256([]byte(secret))
 	hash := "sha256:" + hex.EncodeToString(sum[:])
-	if errors.Is(e, sql.ErrNoRows) { // its account may have been erased: only its secret's holder learns it
+	if errors.Is(e, sql.ErrNoRows) { // its account or org may be gone for good: only its secret's holder learns it
 		ended, err := storage.DeviceEnded(r.Context(), db, hash)
 		switch {
 		case err != nil:
@@ -465,8 +465,10 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	native := issuer != ""
 	d.Native = native
 	multi := mode == "multi" || os.Getenv("KYNOTES_TENANCY") == "multi"
-	// A native device's refusal waits for its secret, so only its holder learns it was revoked.
-	if !native {
+	// A native device's refusal waits for its secret, so only its holder learns it was revoked. So does
+	// that of any device whose org is gone for good.
+	gone := orgState == storage.OrgStateDeleted
+	if !native && !gone {
 		if !standing(status) || revoked != "" {
 			return Device{}, codeUnauthenticated
 		}
@@ -503,13 +505,13 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 		if code := nativeDeviceState(status, revoked, orgState, expires, hard, ssoIssuedAt, now); code != "" {
 			return Device{}, code
 		}
+	} else if gone {
+		return Device{}, CodeDeviceRevoked
 	}
 	switch orgVerdict(status, orgState) {
 	case nil:
 	case ErrOrgUnknown:
 		return d, codeUnavailable
-	case ErrSignedOut: // a deleted org; a native device already answered device_revoked above
-		return Device{}, codeUnauthenticated
 	default:
 		return d, CodeOrgNotActive
 	}
@@ -550,7 +552,7 @@ func effectiveNativeLimits(expiresRaw, hardRaw string, issuedAt int64) (expires,
 }
 
 // nativeDeviceState is the verified-secret verdict on a native device: "" live, CodeDeviceRevoked
-// within the tombstone window of its revocation (or for a disabled account or a deleted org), CodeSessionExpired past
+// within the tombstone window of its revocation (or for a disabled account or an org whose purge has begun), CodeSessionExpired past
 // its idle or hard limit, and codeUnauthenticated once the tombstone has lapsed.
 func nativeDeviceState(status, revoked string, orgState int, expires, hard string, issuedAt int64, now time.Time) string {
 	if revoked != "" {

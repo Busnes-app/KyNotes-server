@@ -185,7 +185,7 @@ func TestARestoreReplayKeepsStopsRefused(t *testing.T) {
 		{"stale", 1, "eu", [4]int{503, 503, 503, 503}},
 		{"deletion_scheduled", 1, "eu", [4]int{403, 403, 404, 503}},
 		{"suspended", 1, "eu", refused},
-		{"deleted", 1, "eu", [4]int{401, 401, 404, 401}}, /* for good */
+		{"deleted", 1, "eu", refused},
 		{"active", 0, "eu", refused},
 		{"active", 1, "us", refused},
 		{"stale", 0, "eu", refused},

@@ -140,6 +140,7 @@ func (f *logoutFixture) mount(store *sso.Store) {
 	TeamKeyRoutes(mux, f.db)
 	CollabRoutes(mux, f.db, config.Defaults().Limits)
 	SuiteRoutes(mux, f.db, f.settings)
+	PushRoutes(mux, f.db)
 	mux.Handle("GET /protected", auth.RequireSession(f.db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })))
 	mux.Handle("GET /device-protected", auth.RequireDevice(f.db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })))
 	f.router = mux

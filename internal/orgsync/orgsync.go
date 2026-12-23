@@ -146,9 +146,11 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 			continue
 		}
 		// A listing never moves an org back to an older revision; an equal one is the same state.
+		// Deleted is final whatever is listed later: its purge deletes content and tells phones to
+		// erase theirs. Only a restored backup (stale) asks KyIdentity again.
 		// Cells: orgs never move. home_region is kept from first sight, since object keys and
 		// purge derive from it, and a listing in another cell stops the org until it is undone.
-		if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at WHERE excluded.revision>=orgs.revision`, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at WHERE excluded.revision>=orgs.revision AND (orgs.status<>'deleted' OR excluded.status='deleted')`, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen); err != nil {
 			return false, err
 		}
 		if cell != "" && cell != o.HomeRegion && o.Revision >= revision {
@@ -167,8 +169,8 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 				return false, err
 			}
 		}
-		// A deleted org's sessions and push subscriptions end with the change, and its devices answer as
-		// revoked.
+		// A deleted org's sessions and push subscriptions end with the change. Its native devices answer as
+		// revoked once its purge begins.
 		if o.Status == "deleted" {
 			const members = `user_id IN (SELECT u.id FROM users u JOIN orgs o ON o.id=u.org_id WHERE o.id=? AND o.status='deleted')`
 			if _, err := tx.ExecContext(ctx, `DELETE FROM web_push_subscriptions WHERE `+members, o.ID); err != nil {

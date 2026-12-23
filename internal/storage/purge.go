@@ -65,7 +65,7 @@ var purgeSteps = []purgeStep{
 	{"sessions", "id", "user_id IN " + orgUsers},
 	{"push_registrations", "device_id", "device_id IN " + orgDevices},
 	{"user_identities", "user_id", "user_id IN " + orgUsers},
-	{"devices", "id", "user_id IN " + orgUsers},
+	{"devices", "id", "user_id IN " + orgUsers}, // its phones still learn it (recordEndedDevices)
 	{"reminders", "id", "user_id IN " + orgUsers},
 	{"web_push_subscriptions", "id", "user_id IN " + orgUsers},
 	{"users", "id", "org_id=?"},
@@ -90,8 +90,8 @@ type queryRower interface {
 // progress is kept, so a run after the next complete read of a still deleted org goes on.
 var errPurgeStopped = errors.New("purge: the org is no longer deleted, or the directory was not read lately")
 
-// checkPurgeable is asked in every transaction of a purge and before every object it deletes: a later
-// listing can take the deletion back, and the read can become too old.
+// checkPurgeable is asked in every transaction of a purge and before every object it deletes: the read
+// can become too old, and a restored backup can put the org back.
 func checkPurgeable(ctx context.Context, q queryRower, org string) error {
 	var n int
 	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM orgs WHERE id=? AND `+orgPurgeable, org).Scan(&n); err != nil {
@@ -283,7 +283,7 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 		key = "(" + key + ")"
 	}
 	order := ""
-	if step == erasedDevices {
+	if step.table == "devices" {
 		order = " ORDER BY id" // recordEndedDevices and the delete take the same batch
 	}
 	batch := key + ` IN (SELECT ` + step.key + ` FROM ` + step.table + ` WHERE ` + step.scope + order + ` LIMIT ` + fmt.Sprint(purgeBatch) + `)`
@@ -301,7 +301,7 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 		if check != nil {
 			err = check(ctx, tx, org)
 		}
-		if err == nil && step == erasedDevices {
+		if err == nil && step.table == "devices" {
 			err = recordEndedDevices(ctx, tx, batch, args)
 		}
 		var res sql.Result
@@ -332,20 +332,23 @@ func purgeTable(ctx context.Context, db *sql.DB, step purgeStep, org, progress s
 	}
 }
 
-// EndedDeviceKeep is how long a removed native device is still answered device_revoked. It outlives
+// EndedDeviceKeep is how long a phone removed with its account or org is still answered device_revoked. It outlives
 // every native sign-in.
 const EndedDeviceKeep = 100 * 24 * time.Hour
 
 const day = "2006-01-02"
 
-// recordEndedDevices keeps the secret hashes of the native devices a batch is about to delete, with
-// the day of the deletion: the time until a record goes starts there, however long ago a device was revoked.
+// recordEndedDevices keeps the secret hashes of the phones a batch is about to delete, native or paired, with
+// the day of the deletion: the time until a record goes starts there, however long ago a device was
+// revoked, and again when a restored account is erased once more. Until its row goes, a device is judged
+// by it: the row, the org's tombstone and the purge's fence say the same before anything is deleted.
 func recordEndedDevices(ctx context.Context, tx *sql.Tx, batch string, args []any) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO ended_devices(secret_hash,ended_on) SELECT secret_hash,? FROM devices WHERE sso_issuer<>'' AND `+batch+` ON CONFLICT(secret_hash) DO NOTHING`, append([]any{time.Now().UTC().Format(day)}, args...)...)
+	_, err := tx.ExecContext(ctx, `INSERT INTO ended_devices(secret_hash,ended_on) SELECT secret_hash,? FROM devices WHERE platform<>'identity' AND `+batch+` ON CONFLICT(secret_hash) DO UPDATE SET ended_on=excluded.ended_on`, append([]any{time.Now().UTC().Format(day)}, args...)...)
 	return err
 }
 
-// DeviceEnded reports whether secretHash is a native device's whose row went with its erased account.
+// DeviceEnded reports whether secretHash is a phone's whose row went with its erased account
+// or its purged org.
 func DeviceEnded(ctx context.Context, db *sql.DB, secretHash string) (bool, error) {
 	var n int
 	err := db.QueryRowContext(ctx, `SELECT count(*) FROM ended_devices WHERE secret_hash=?`, secretHash).Scan(&n)
@@ -359,10 +362,6 @@ const (
 	ownedContainers = `(SELECT id FROM containers WHERE owner_user_id=?)`
 	ownedObjects    = `(SELECT o.id FROM objects o JOIN containers c ON c.id=o.container_id WHERE c.owner_user_id=?)`
 )
-
-// erasedDevices is the step that takes an erased member's devices, whose phones still learn it
-// (recordEndedDevices). A deleted org's purge records nothing: those phones keep their copy.
-var erasedDevices = purgeStep{"devices", "id", "user_id=?"}
 
 // eraseSteps are steps 4 and 5 of a member's Delete everything, by the member's ID: the
 // notebooks it still owns (no other approved member took them over), children first, then its
@@ -407,7 +406,7 @@ var eraseSteps = []purgeStep{
 	{"device_containers", "device_id,container_id", "device_id IN (SELECT id FROM devices WHERE user_id=?)"},
 	{"invitation_envelopes", "invitation_id,container_id", "device_id IN (SELECT id FROM devices WHERE user_id=?)"},
 	{"user_identities", "user_id", "user_id=?"},
-	erasedDevices,
+	{"devices", "id", "user_id=?"}, // its phones still learn it (recordEndedDevices)
 	{"memberships", "id", "user_id=?"},
 }
 

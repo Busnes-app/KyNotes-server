@@ -187,7 +187,7 @@ By default the restored sessions and paired devices keep working, which is what 
 rollback wants. Add `--revoke-credentials` when the copy is older than a revocation you need to
 keep: a stolen phone you unpaired, a session you ended, a share link you revoked. It applies what
 a capsule restore does to the staged copy: every session and paired device ends (users sign in and
-re-pair; a browser with push reminders on registers again at its next visit), share links and sealed share links are revoked, and pending invitations are deleted.
+re-pair, and the Android app keeps its copy when its own sign-in ends this way; a browser with push reminders on registers again at its next visit), share links and sealed share links are revoked, and pending invitations are deleted.
 
 Sealed capsules carry `secrets/vapid.key` (Web Push, created on first start), so a capsule
 restore keeps push reminders working once each browser has opened KyNotes again; an older capsule without it still restores. It is optional in a

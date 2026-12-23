@@ -1027,7 +1027,7 @@ func TestRecheckNativeDeviceTxKeepsTheWipeTiers(t *testing.T) {
 	}
 }
 
-// Accepting a changed issuer, client or disabling SSO revokes the native devices minted under the old
+// Accepting a changed issuer, client or disabling SSO ends, as expired, the native devices minted under the old
 // configuration, with their pending bindings and allowances; an unchanged save leaves them alone.
 func TestNativeDevicesDieWithTheSSOConfiguration(t *testing.T) {
 	f := nativeFixture(t)
@@ -1044,7 +1044,7 @@ func TestNativeDevicesDieWithTheSSOConfiguration(t *testing.T) {
 	if err := f.settings.Save(other); err != nil {
 		t.Fatal(err)
 	}
-	if res := f.asDevice(c, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "device_revoked" {
+	if res := f.asDevice(c, "GET", "/device-protected", ""); res.Code != 401 || authErrorCode(t, res) != "session_expired" {
 		t.Fatalf("device after a client rotation: %d %s", res.Code, res.Body)
 	}
 	var left int
