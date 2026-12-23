@@ -540,7 +540,9 @@
   newer version wins (`newestCopy`). Cache writes run in call order. Leaving the open page
   goes through `flushOpenPage`, which re-saves until the open page matches what was sent
   (`flushUntilStable`, at most 5 rounds); otherwise the page stays open and dirty, the error
-  says why, and a refused hash navigation restores the URL with `replaceState`. A notebook switch clears
+  says why, and a refused hash navigation restores the URL with `replaceState`. An address that changes
+  within the notebook still loading (`lateHash`) is followed once the load is done, before the
+  app writes its own; a later pick drops it (`web/e2e/notebook-load.e2e.ts`). A notebook switch clears
   the previous notebook's state, drops superseded loads and reapplies versions saved during
   the read (`carryAll` for pages, `carryVersions` for sections and groups; `writeObject`
   records every write made during a load). Verify `order.test.ts`, `pages.test.ts`, and `notes.test.ts`.
