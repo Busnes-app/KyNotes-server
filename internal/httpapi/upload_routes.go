@@ -312,6 +312,20 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 410, "gone", "upload session expired")
 			return
 		}
+		// A chunk that can't belong to the upload ends it. Its file goes only once that is recorded, or
+		// the upload would stay live without its earlier chunks.
+		tooLarge := func() {
+			if _, e := exec(`UPDATE upload_sessions SET status='failed' WHERE id=? AND status='pending'`, id); e != nil {
+				if !writeOrgRefusal(w, r, e) {
+					WriteError(w, r, 503, "unavailable", "upload unavailable")
+				}
+				return
+			}
+			if doomed, openErr := blobs.Reopen(id); openErr == nil {
+				_ = doomed.Abort()
+			}
+			WriteError(w, r, 413, "payload_too_large", "payload too large")
+		}
 		if idx < next {
 			if idx != next-1 {
 				writeUploadConflict(w, r, next)
@@ -341,11 +355,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if int64(len(body)) == 0 || received+int64(len(body)) > declared || (received+int64(len(body)) < declared && int64(len(body)) != chunk) {
-			_, _ = exec(`UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
-			if doomed, openErr := blobs.Reopen(id); openErr == nil {
-				_ = doomed.Abort()
-			}
-			WriteError(w, r, 413, "payload_too_large", "payload too large")
+			tooLarge()
 			return
 		}
 		tmp, e := blobs.Reopen(id)
@@ -369,11 +379,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if e != nil || n > chunk || received+n > declared || (received+n < declared && n != chunk) {
-			_, _ = exec(`UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
-			if doomed, openErr := blobs.Reopen(id); openErr == nil {
-				_ = doomed.Abort()
-			}
-			WriteError(w, r, 413, "payload_too_large", "payload too large")
+			tooLarge()
 			return
 		}
 		// The chunk counts only for a caller still admitted; otherwise its bytes stay an uncounted tail.

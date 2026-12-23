@@ -77,7 +77,7 @@ import { LinkRequests, LinkStatus, LinkThisBrowser, type Status as LinkRefusal }
 import { linkRefusal } from "./linkFlow";
 import { keysAllowed, memberKeyStatus, NO_FLOOR, ownCopyKeys, type KeyFloor, type MemberKeyStatus, openFirst, readKeys, reminderIDKey, WAITING_GENERATION, waitingKey, writeKey, type Keyring, type Member, type MemberKey, type ReportedContainer } from "./keyring";
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type InviteKeys, type KeyAPI, type KeySync, type PinStore } from "./keyService";
-import { attachmentStep, noteConflictMessage, notSaved, readyToSend, sealAttachment, uploadOver, uploadRefusal, type AttachmentFile } from "./drain";
+import { attachmentStep, liveUploadRows, noteConflictMessage, notSaved, readyToSend, sealAttachment, uploadOver, uploadRefusal, type AttachmentFile } from "./drain";
 import { mentionedUserIDs } from "./mentions";
 import { KeysWaitingError, sendComment, sendContainerName, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
 import { dropInvite, finalRefusal, inviteLink, keyRequestText, pendingInvite, sessionStore, takeInviteLink } from "./invitations";
@@ -3129,7 +3129,7 @@ function Workspace({
     const next = await sealUpload(container, job.objectID, job.objectVersion, plaintext, file);
     await deleteUpload(job.uploadId).catch(() => undefined);
     await clearUpload(auth.user.id, job.uploadId);
-    setUploadProgress((value) => { const rest = { ...value }; delete rest[job.uploadId]; return rest; });
+    dropUploadRow(job.uploadId);
     return next;
   }
   /** Sends the kept ciphertext of an upload the server has given up as a new upload, unless it was cancelled meanwhile. */
@@ -3142,7 +3142,7 @@ function Workspace({
       await deleteUpload(next.uploadId).catch(() => undefined);
       throw new Error("Upload cancelled");
     }
-    setUploadProgress((value) => { const rest = { ...value }; delete rest[job.uploadId]; return rest; });
+    dropUploadRow(job.uploadId);
     return next;
   }
   /** Streams what the server lacks of job and finalizes it. */
@@ -3188,7 +3188,7 @@ function Workspace({
       }
       await attachToObject(job.objectID, finalized.attachmentId, job.objectVersion);
       await clearUpload(auth.user.id, job.uploadId);
-      setUploadProgress((value) => { const next = { ...value }; delete next[job.uploadId]; return next; });
+      dropUploadRow(job.uploadId);
       return { id: finalized.attachmentId, keyGeneration: job.keyGeneration };
     } catch (error) {
       await uploadFailed(job, error);
@@ -3197,20 +3197,26 @@ function Workspace({
       sendingUploads.current.delete(job.uploadId);
     }
   }
-  /** Says why job isn't uploaded, and whether it goes on by itself; an upload no longer kept (cancelled, or replaced by a new one) says nothing. */
+  /** Says why job isn't uploaded, and whether it goes on by itself; one no longer kept (cancelled, or finished or replaced in another tab) says nothing and loses its row. */
   async function uploadFailed(job: PendingUpload, error: unknown) {
-    const kept = await pendingUploads(auth.user.id).catch(() => []);
-    if (cancelledUploads.current.has(job.uploadId) || !kept.some((entry) => entry.uploadId === job.uploadId)) return;
+    const kept = await pendingUploads(auth.user.id).catch(() => undefined);
+    if (!kept || cancelledUploads.current.has(job.uploadId)) return;
+    if (!kept.some((entry) => entry.uploadId === job.uploadId)) return dropUploadRow(job.uploadId);
     const refusal = uploadRefusal(error);
     if (refusal) refusedUploads.current.add(job.uploadId);
     setUploadProgress((value) => ({ ...value, [job.uploadId]: { name: job.name, uploaded: 0, total: job.payload.byteLength, failed: refusal ? "refused" : "waiting" } }));
     setError(refusal ? `Attachment not uploaded: ${job.name}. ${refusal}` : `Attachment waiting to resume: ${job.name}`);
   }
+  function dropUploadRow(uploadId: string) {
+    setUploadProgress((value) => { const rest = { ...value }; delete rest[uploadId]; return rest; });
+  }
   async function resumeUploads() {
     if (drainingUploads.current) return;
     drainingUploads.current = true;
     try {
-      for (const job of await pendingUploads(auth.user.id)) {
+      const kept = await pendingUploads(auth.user.id);
+      setUploadProgress((value) => liveUploadRows(value, kept, sendingUploads.current));
+      for (const job of kept) {
         // One this tab is sending needs no second sender, and a refused one waits for Retry.
         if (sendingUploads.current.has(job.uploadId) || refusedUploads.current.has(job.uploadId)) continue;
         try {
@@ -3225,14 +3231,14 @@ function Workspace({
     cancelledUploads.current.add(uploadId);
     try { await deleteUpload(uploadId); } catch { /* The server may already have expired it. */ }
     await clearUpload(auth.user.id, uploadId);
-    setUploadProgress((value) => { const next = { ...value }; delete next[uploadId]; return next; });
+    dropUploadRow(uploadId);
   }
   async function retryAttachmentUpload(uploadId: string) {
     if (sendingUploads.current.has(uploadId)) return;
     cancelledUploads.current.delete(uploadId);
     refusedUploads.current.delete(uploadId);
     const job = (await pendingUploads(auth.user.id)).find((entry) => entry.uploadId === uploadId);
-    if (!job) return;
+    if (!job) return dropUploadRow(uploadId);
     try {
       await uploadPending(job);
       setError(`Attachment uploaded: ${job.name}`);
