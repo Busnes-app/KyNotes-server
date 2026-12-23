@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -247,7 +248,7 @@ func TestAVisitRenewsPush(t *testing.T) {
 	if code := p.subscribe(p.cookies, annsPush); code != http.StatusNoContent || read() != first {
 		t.Errorf("the same sign-in: %d, %+v, want %+v", code, read(), first)
 	}
-	if _, err := p.db.Exec(`UPDATE web_push_subscriptions SET session_id='',sso_issuer='',sso_client_id='',sso_subject='',sso_sid='',sso_issued_at=0`); err != nil {
+	if _, err := p.db.Exec(`UPDATE web_push_subscriptions SET session_id='',sso_issuer='',sso_client_id='',sso_subject='',sso_sid='',sso_issued_at=0,ends_at=''`); err != nil {
 		t.Fatal(err)
 	}
 	res := p.signInWith("ann", map[string]any{"org_id": "org_a", "sid": "sid-later"})
@@ -264,6 +265,70 @@ func TestAVisitRenewsPush(t *testing.T) {
 	if !p.subscribed() {
 		t.Error("the logout of an earlier sign-in ended the push of the current one")
 	}
+}
+
+// A subscription from before migration 0045 names no sign-in, so the logout of its browser can't find it.
+// It has ended already, as has one an old server adds afterwards: neither gets a push until a visit.
+func TestPushFromBeforeTheUpdateHasEnded(t *testing.T) {
+	p := newPushFixture(t)
+	key, err := webpush.LoadKey(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, err := webpush.New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := newPushService(t)
+	sender.Client = webpush.NewClient(ps.srv.Client().Transport)
+	sender.Allow = func(endpoint string) bool { return strings.HasPrefix(endpoint, ps.srv.URL+"/") }
+	run := func(q string, args ...any) {
+		t.Helper()
+		if _, err := p.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := "migrations"
+	if storage.IsPostgres(p.db) {
+		files = "postgres"
+	}
+	migration, err := os.ReadFile("../storage/" + files + "/0045_push_sign_in.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ann string
+	if err := p.db.QueryRow(`SELECT user_id FROM web_push_subscriptions`).Scan(&ann); err != nil {
+		t.Fatal(err)
+	}
+	const old = `INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at) VALUES(?,?,?,'t')`
+	run(`DELETE FROM web_push_subscriptions`)
+	for _, column := range []string{"session_id", "sso_issuer", "sso_client_id", "sso_subject", "sso_sid", "sso_issued_at", "ends_at"} {
+		run(`ALTER TABLE web_push_subscriptions DROP COLUMN ` + column)
+	}
+	run(old, "wps_before", ann, ps.srv.URL+"/before")
+	run(string(migration))
+	run(old, "wps_after", ann, ps.srv.URL+"/after")
+
+	remind := func(before, after int) {
+		t.Helper()
+		now := time.Now()
+		addReminder(t, p.db, ann, reminderID, now.Add(-time.Second))
+		if err := sender.Fire(t.Context(), p.db, now); err != nil {
+			t.Fatal(err)
+		}
+		if ps.count("/before") != before || ps.count("/after") != after {
+			t.Errorf("pushes: %v, want %d and %d", ps.hits, before, after)
+		}
+	}
+	ok200(t, "logout", p.logoutNaming("org_a", "ann", "sid-browser", nil))
+	remind(0, 0)
+	res := p.signInWith("ann", map[string]any{"org_id": "org_a", "sid": "sid-later"})
+	run(`UPDATE web_push_subscriptions SET endpoint=? WHERE id='wps_before'`, annsPush)
+	if code := p.subscribe(res.Result().Cookies(), annsPush); code != http.StatusNoContent {
+		t.Fatalf("the next visit: %d", code)
+	}
+	run(`UPDATE web_push_subscriptions SET endpoint=? WHERE id='wps_before'`, ps.srv.URL+"/before")
+	remind(1, 0)
 }
 
 // A sign-out that commits while a registration is under way wins: the registration is refused and

@@ -125,8 +125,8 @@ the latest. While the organisation is stopped or the person is paused it is kept
 keeps the sign-in's names (issuer, client, subject, `sid`), because the session's own row goes sooner.
 The release that brings this (migration 0045) is not rolled out side by side: every old server, its reminder
 worker included, stops before the first new one starts (`docs/DEPLOYMENT.md`). An old one knows none of these
-rules and would send after a sign-out. As a safeguard on PostgreSQL, a row it adds anyway has already ended
-for the new servers; that doesn't stop an old server's own reminders.
+rules and would send after a sign-out. A subscription that names no sign-in, as every one from before this
+release, gets nothing until the browser's next signed-in visit renews it.
 
 ### Single sign-on and directory trust
 
