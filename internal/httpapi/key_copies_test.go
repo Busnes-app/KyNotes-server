@@ -265,6 +265,13 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 			exec(t, p, `UPDATE devices SET sso_session_id=? WHERE id=?`, id, device)
 		}
 	}
+	// wraps sets which copies of the colleague's private identity key the server holds.
+	wraps := func(alg string, main, recovery bool) func(*testing.T, *pairClient, member, string) {
+		return func(t *testing.T, p *pairClient, m member, _ string) {
+			key := map[bool][]byte{false: {}, true: bytes.Repeat([]byte{9}, 76)}
+			exec(t, p, `UPDATE user_identities SET wrap_alg=?,wrapped_private_key=?,recovery_id=?,recovery_wrapped_key=? WHERE user_id=?`, alg, key[main], map[bool]string{false: "", true: "rcv_colleague"}[recovery], key[recovery], m.id)
+		}
+	}
 	live := hosted(0, -time.Hour, 7*time.Hour, 23*time.Hour)
 	setStatus := func(t *testing.T, p *pairClient, user, to string) {
 		t.Helper()
@@ -282,6 +289,9 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 		kept     bool
 	}{
 		{"identity", true, nil, nil, false},
+		{"identity with only a recovery copy", true, wraps("none", false, true), nil, false},
+		{"identity in the suite keyring", true, wraps(keyringWrapAlg, true, false), nil, false},
+		{"identity nobody can recover", true, wraps("none", false, false), wraps("none", false, true), true},
 		{"paired device", false, nil, nil, false},
 		{"account disabled", true, func(t *testing.T, p *pairClient, m member, _ string) { setStatus(t, p, m.id, "disabled") },
 			func(t *testing.T, p *pairClient, m member, _ string) { setStatus(t, p, m.id, "active") }, true},
@@ -303,8 +313,9 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 		{"native device idle too long", false, native(20*days, from(-days), from(-time.Hour), from(10*days)), signedIn, true},
 		{"native device past its hard limit", false, native(20*days, from(-days), from(13*days), from(-time.Hour)), signedIn, true},
 		{"native device idle too long, longer limits stored", false, native(20*days, from(-15*days), from(15*days), from(70*days)), signedIn, true},
-		{"native device signed in over 30 days ago, longer limits stored", false, native(31*days, from(-days), from(29*days), from(59*days)), signedIn, true},
-		{"native device not used yet", false, native(time.Hour, "", from(14*days), from(30*days)), signedIn, true},
+		{"native device seen lately, longer limits stored that a sign-in check cuts", false, native(20*days, from(-2*days), from(15*days), from(70*days)), signedIn, true},
+		{"native device signed in over 30 days ago, longer limits stored", false, native(65*days, from(-days), from(20*days), from(25*days)), signedIn, true},
+		{"native device not used yet", false, native(time.Hour, "", from(14*days-time.Hour), from(30*days-time.Hour)), signedIn, true},
 		{"session device", false, session("", future, future), nil, false},
 		{"session idle too long", false, session("", past, future), session("", future, future), true},
 		{"session past its hard limit", false, session("", future, past), session("", future, future), true},
@@ -321,12 +332,12 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 			t.Run(c.name+"/"+by, func(t *testing.T) {
 				p, _ := pairedOnly(t)
 				colleague := p.addUser(t, "colleague")
-				var theirs string
+				var theirs, secret string
 				if c.identity {
 					theirs = colleague.createIdentity(t)
 				} else {
 					var code int
-					if theirs, _, code = colleague.register(t, colleague.mintToken(t), bytes.Repeat([]byte{4}, 32)); code != http.StatusOK {
+					if theirs, secret, code = colleague.register(t, colleague.mintToken(t), bytes.Repeat([]byte{4}, 32)); code != http.StatusOK {
 						t.Fatalf("register=%d", code)
 					}
 				}
@@ -336,6 +347,14 @@ func TestACopyNobodyCanOpenKeepsTheLastKey(t *testing.T) {
 				wrapTo(t, p, notebook, theirs)
 				if c.change != nil {
 					c.change(t, p, colleague, theirs)
+				}
+				// A copy counts only on a device the server itself still answers (asking marks it used).
+				cut := strings.Contains(c.name, "sign-in check cuts")
+				if !c.identity && (cut || !c.kept) {
+					phone := pairClient{url: p.url, deviceID: theirs, deviceSecret: secret}
+					if code, out := status(t, phone.doDeviceOnly(t, http.MethodGet, "/api/v1/containers", nil)); cut != (code == http.StatusUnauthorized) {
+						t.Fatalf("the colleague's device: %d %s", code, out)
+					}
 				}
 				act := func() string {
 					t.Helper()
@@ -429,6 +448,68 @@ func TestAPersonalNotebookCountsTheOwnersOtherDevice(t *testing.T) {
 	}
 }
 
+// resetPassword resets the account's password: by an administrator, or ("recover") with its recovery code.
+func resetPassword(t *testing.T, p *pairClient, path string) {
+	t.Helper()
+	salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	if path == "recover" {
+		recovery, hash, err := auth.NewRecoveryCode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.db.Exec(`UPDATE users SET recovery_hash=?,password_admin_known=0 WHERE id=?`, hash, pairUser); err != nil {
+			t.Fatal(err)
+		}
+		body := `{"username":"pair","recoveryCode":` + quote(recovery) + `,"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"` + salt + `","iterations":600000}`
+		if code, out := status(t, p.do(t, http.MethodPost, "/api/v1/auth/recover", []byte(body), false, false)); code != http.StatusOK {
+			t.Fatalf("recover=%d %s", code, out)
+		}
+	} else {
+		admin := p.addAdmin(t, "ops")
+		admin.stepUp(t)
+		body := `{"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"` + salt + `","iterations":600000}`
+		if code, out := status(t, admin.do(t, http.MethodPost, "/api/v1/admin/users/"+pairUser+"/password", []byte(body), true, false)); code != http.StatusNoContent {
+			t.Fatalf("admin reset=%d %s", code, out)
+		}
+	}
+}
+
+// A person's own identity counts as another copy only while its private key can still be recovered
+// after the operation. A password reset takes the password's copy of it away, so without a recovery
+// copy the phone's envelope is the last one that anyone could open; a deselection leaves it.
+func TestAnIdentityCountsOnlyWhileItsKeyCanBeRecovered(t *testing.T) {
+	for _, recoverable := range []bool{false, true} {
+		for _, path := range []string{"admin", "recover", "deselect"} {
+			t.Run(map[bool]string{false: "password copy only", true: "recovery copy too"}[recoverable]+"/"+path, func(t *testing.T) {
+				p, _ := pairedOnly(t)
+				identity := p.createIdentity(t)
+				if recoverable {
+					if _, err := p.db.Exec(`UPDATE user_identities SET recovery_id='rcv_keep',recovery_alg='aes-256-gcm',recovery_wrapped_key=? WHERE user_id=?`, bytes.Repeat([]byte{9}, 76), pairUser); err != nil {
+						t.Fatal(err)
+					}
+				}
+				notebook := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner"})
+				wrapTo(t, p, notebook, p.deviceID)
+				wrapTo(t, p, notebook, identity)
+				want := 0
+				if path == "deselect" {
+					if code, out := status(t, p.do(t, http.MethodPut, "/api/v1/devices/"+p.deviceID+"/containers", []byte(`[]`), true, false)); code != http.StatusNoContent {
+						t.Fatalf("deselect=%d %s", code, out)
+					}
+				} else {
+					resetPassword(t, p, path)
+					if !recoverable {
+						want = 1
+					}
+				}
+				if here, there := envelopes(t, p, p.deviceID, notebook), envelopes(t, p, identity, notebook); here != want || there != 1 {
+					t.Fatalf("after %s: phone %d, identity %d; want %d, 1", path, here, there, want)
+				}
+			})
+		}
+	}
+}
+
 // An administrator password reset and an account recovery revoke every paired device; each keeps a
 // device's envelope that is the last copy of a key, and deletes one another member's live device
 // still holds. A copy on a revoked device (the editor's old tablet) counts for nothing: nobody can
@@ -455,27 +536,7 @@ func TestResetAndRecoveryKeepTheLastCopyOfAKey(t *testing.T) {
 			stale := seedContainer(t, p, "workbook", "", map[string]string{pairUser: "owner", editor.id: "editor"})
 			wrapTo(t, p, stale, p.deviceID)
 			wrapTo(t, p, stale, oldTablet)
-			salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
-			if path == "recover" {
-				recovery, hash, err := auth.NewRecoveryCode()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := p.db.Exec(`UPDATE users SET recovery_hash=?,password_admin_known=0 WHERE id=?`, hash, pairUser); err != nil {
-					t.Fatal(err)
-				}
-				body := `{"username":"pair","recoveryCode":` + quote(recovery) + `,"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"` + salt + `","iterations":600000}`
-				if code, out := status(t, p.do(t, http.MethodPost, "/api/v1/auth/recover", []byte(body), false, false)); code != http.StatusOK {
-					t.Fatalf("recover=%d %s", code, out)
-				}
-			} else {
-				admin := p.addAdmin(t, "ops")
-				admin.stepUp(t)
-				body := `{"newAuthSecret":"` + strings.Repeat("d", 64) + `","newLoginSalt":"` + salt + `","iterations":600000}`
-				if code, out := status(t, admin.do(t, http.MethodPost, "/api/v1/admin/users/"+pairUser+"/password", []byte(body), true, false)); code != http.StatusNoContent {
-					t.Fatalf("admin reset=%d %s", code, out)
-				}
-			}
+			resetPassword(t, p, path)
 			if !revoked(t, p, p.deviceID) || envelopes(t, p, p.deviceID, only) != 1 || envelopes(t, p, p.deviceID, team) != 0 || envelopes(t, p, editorDevice, team) != 1 || envelopes(t, p, p.deviceID, stale) != 1 {
 				t.Fatalf("after %s: revoked=%v only=%d team(device)=%d team(editor)=%d stale(device)=%d", path, revoked(t, p, p.deviceID), envelopes(t, p, p.deviceID, only), envelopes(t, p, p.deviceID, team), envelopes(t, p, editorDevice, team), envelopes(t, p, p.deviceID, stale))
 			}

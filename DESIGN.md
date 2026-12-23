@@ -393,10 +393,13 @@ key rather than trusting client-provided identity fields.
 Revoking a device marks it revoked and deletes its server-side key envelopes,
 except the last copy of a notebook key: an envelope whose container and key
 generation keep no other envelope that someone can open now, on a signed-in device
-of an active account that is an approved member. That copy stays, so no change
+of an active account that is an approved member, or for such an account's identity
+while its private key can be recovered (password, recovery code or suite keyring; a
+password reset takes the password's copy away first). In doubt an envelope does not
+count, which only keeps more. That copy stays, so no change
 of access destroys a key; only erasing the account, or a rotation that replaces
 the key, removes it. Removing such a device answers 204 as any removal does, with
-`X-Kynotes-Kept-Keys`: the notebooks with some content that only the kept key opens. Deselecting a
+`X-Kynotes-Kept-Keys`: the notebooks a copy was kept for, also ones without content. Deselecting a
 notebook on a device deletes and keeps the same way; the device can fetch a kept
 copy only once the notebook is selected again. Disabling an account revokes
 its devices and sessions and deletes no envelope. The client must delete local key

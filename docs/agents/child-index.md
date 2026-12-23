@@ -354,8 +354,12 @@
   deadline over locks, statements and commit (`batchTxLimit` 1 s, or the org's wait); with a deadline,
   `lock_timeout` and `statement_timeout` follow what is left of it, and on PostgreSQL 17+ the server ends
   the whole transaction, COMMIT included, 500 ms past it (`transaction_timeout`). An answer that takes
-  headroom away (`takesAway`) is never dropped: kept in `Reporter.owed` (`revocation_busy`) and installed
-  first each round. `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
+  headroom away (`takesAway`) is never dropped: `lowerCap` lowers `org_pool.ceiling_bytes` at once in one
+  atomic statement without the org's key (it only lowers, only for the answered `seq`; never lock an
+  `org_pool` row in a save, or it would wait), and the rest is kept in `Reporter.owed` (`revocation_busy`)
+  and installed first each round (`TestAReducedGrantStopsGrowthBeforeTheNextRound`,
+  `TestLowerCapOnlyLowersTheAnsweredReport`). It is owed before the cap is lowered, so an error there costs
+  a round, not a minute, and no other org's report (`TestACapThatFailsToLowerIsTriedAgainNextRound`). `org_pool.answered_seq` (migration 0043) is the seq of the last installed answer: a row
   whose `seq` differs has an unanswered report, takes none of `nextReportAfter`'s shortcuts and, when
   attempted before this process started (`Reporter.since`), is due at once. Verify
   `TestReport*Busy*`, `TestReport*OutsideTheProtocol`, `TestBusyOrgsAreTriedEarliestExpiryFirst`,
@@ -629,11 +633,15 @@
   copy of its container's key generation outside those the change takes away (for the identity reset,
   the old identity too). Another copy counts only while someone can open it (`otherCopySQL`: device not
   revoked and still signed in, account active, membership
-  current and approved; in multi-tenant mode a paired device that is not native only with a live session, checked more
+  current and approved; an identity only while the server holds a copy of its private key that can be
+  recovered, under the password, the recovery code or the suite keyring, so a password reset and an
+  account recovery strip the password's copy before they count
+  (`TestAnIdentityCountsOnlyWhileItsKeyCanBeRecovered`); a native device not while it still has limits
+  stored from before they were shortened, which `effectiveNativeLimits` cuts at its next use; in multi-tenant mode a paired device that is not native only with a live session, checked more
   strictly than `sessionBounds`;
   `TestACopyNobodyCanOpenKeepsTheLastKey`, `TestAPersonalNotebookCountsTheOwnersOtherDevice`). Removing a device always answers 204 (installed clients
-  expect it); one that kept a copy adds `X-Kynotes-Kept-Keys: N`, the notebooks with some content
-  that only the kept key opens (a newer key generation may still open elsewhere), audited
+  expect it); one that kept a copy adds `X-Kynotes-Kept-Keys: N`, the notebooks a copy was
+  kept for, also ones without content (a newer key generation may still open elsewhere), audited
   `keys_kept=N`. Every caller holds a writer lock from its transaction's start, before the check
   reads: device removal and the identity reset `requestOrgTx` (the account's org lock), the
   administrator password reset and account recovery `dbTx` (the exclusive install lock). A
