@@ -14,8 +14,14 @@
   tests; password/OIDC login, password change, step-up, recover, device, pairing, and upload
   endpoints use in-memory token buckets. Upload retries are byte-checked, and preview uploads remain
   content-addressed without creating an attachment row. Chunks read their body before taking a
-  per-session lock (`lockUpload`); chunk and finalize re-check an editor-or-higher role
-  (`checkUploader`) and the 24-hour session cap (`uploadLive`). `quotaExceeded` charges object
+  per-session lock (`lockUpload`; in multi mode the upload's `storage.SessionLock`), which finalize and
+  cancel take too; chunk and finalize re-check an editor-or-higher role (`checkUploader`), the 24-hour
+  session cap (`uploadLive`) and, in their transaction, that the upload is still pending
+  (`checkPending`, 410; `TestAChunkOfAnEndedUploadIsNotCounted`, `TestCancelAndFinalizeTakeTurnsWithChunks`).
+  Every content change passes `checkRole` (membership, role, live notebook; `checkPage` and
+  `checkUploader` include it) inside the transaction that stores it, never only before it
+  (`TestAMemberRemovedOrDemotedBeforeTheCommitWritesNothing`, PostgreSQL). Attachment reads need a live
+  attachment and notebook (`TestADeletedAttachmentIsNoLongerServed`). `quotaExceeded` charges object
   saves, upload starts and finalizes to the target container's owner and team, counting live
   pending sessions. Admin settings/users,
   audit metadata, team membership, and encrypted comment reads/writes are

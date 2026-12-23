@@ -153,12 +153,12 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
-			var cid, role string
-			if e := tx.QueryRow(`SELECT c.container_id,m.role FROM conflicts c JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? WHERE c.id=? AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&cid, &role); e != nil {
+			var cid string
+			if e := tx.QueryRow(`SELECT container_id FROM conflicts WHERE id=?`, r.PathValue("id")).Scan(&cid); e != nil {
 				return e
 			}
-			if role != "owner" && role != "admin" && role != "editor" {
-				return errInsufficientRole
+			if e := checkRole(tx, cid, s.UserID, canEdit); e != nil {
+				return e
 			}
 			var seq int64
 			if e := tx.QueryRow(`UPDATE containers SET change_seq=change_seq+1,updated_at=? WHERE id=? RETURNING change_seq`, now, cid).Scan(&seq); e != nil {
@@ -186,12 +186,15 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role != "owner" && role != "admin" && role != "editor" {
+		if !canEdit(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		if e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+			if e := checkRole(tx, cid, s.UserID, canEdit); e != nil {
+				return e
+			}
 			var seq int64
 			if e := tx.QueryRow(`UPDATE containers SET change_seq=change_seq+1,updated_at=? WHERE id=? RETURNING change_seq`, now, cid).Scan(&seq); e != nil {
 				return e
@@ -293,7 +296,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role != "owner" && role != "admin" && role != "editor" {
+		if !canEdit(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
@@ -407,10 +410,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			writeTeamKeyError(w, r, e)
 			return
 		}
-		if e = tx.QueryRow(`SELECT role FROM memberships WHERE container_id=? AND user_id=? AND revoked_at=''`, cid, s.UserID).Scan(&role); e == nil && role != "owner" && role != "admin" && role != "editor" {
-			e = errInsufficientRole
-		}
-		if e != nil {
+		if e = checkRole(tx, cid, s.UserID, canEdit); e != nil {
 			refuse()
 			writeTeamKeyError(w, r, e)
 			return

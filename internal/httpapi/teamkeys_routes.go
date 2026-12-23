@@ -96,6 +96,8 @@ func teamKeyError(err error) (status int, code, message string) {
 		return 403, "forbidden", "insufficient role"
 	case errors.Is(err, errEnvelopeInvalid):
 		return 400, "invalid_request", "invalid request"
+	case errors.Is(err, errUploadGone):
+		return 410, "gone", "upload session expired"
 	case errors.Is(err, errMentionNotMember):
 		return 400, "invalid_request", "a mentioned user is not a member of this notebook"
 	case errors.Is(err, errEnvelopeExists):
@@ -137,7 +139,34 @@ func memberTx(tx *sql.Tx, cid, userID string) (role string, generation int64, er
 	return role, generation, err
 }
 
-func isSteward(role string) bool { return role == "owner" || role == "admin" }
+func isSteward(role string) bool  { return role == "owner" || role == "admin" }
+func canEdit(role string) bool    { return isSteward(role) || role == "editor" }
+func canComment(role string) bool { return canEdit(role) || role == "commenter" }
+
+// checkRole admits userID's change to the live notebook cid when may allows their current role. Every
+// change to content, a browser's or a phone's, passes it (alone or in checkPage or checkUploader)
+// inside the transaction that stores it: a removal or a lower role may commit after the request came
+// in. Writers of one org take turns, so what it reads there stands until the commit. Three routes ask
+// more there themselves: a new page (memberTx: the parent lives too), deleting a notebook (its owner)
+// and deleting a comment (its author, or a steward).
+func checkRole(q rowQuerier, cid, userID string, may func(role string) bool) error {
+	var role string
+	if err := q.QueryRow(`SELECT m.role FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, userID).Scan(&role); err != nil {
+		return err
+	}
+	if !may(role) {
+		return errInsufficientRole
+	}
+	return nil
+}
+
+// checkPage is checkRole for the live page oid; it returns the page's notebook.
+func checkPage(q rowQuerier, oid, userID string, may func(role string) bool) (cid string, err error) {
+	if err = q.QueryRow(`SELECT container_id FROM objects WHERE id=? AND deleted_at=''`, oid).Scan(&cid); err != nil {
+		return "", err
+	}
+	return cid, checkRole(q, cid, userID, may)
+}
 
 // insertEnvelopeTx stores one envelope in cid at generation for caller (holding
 // role there). The recipient must be a live device or identity of an active,

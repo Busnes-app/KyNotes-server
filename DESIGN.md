@@ -561,7 +561,10 @@ Self-hosting requirements:
 - Configurable per-user and per-team quotas.
 - Default 25 MB maximum attachment size.
 - Audit records for authentication, device enrollment/revocation, sharing,
-  recovery, and administrative changes.
+  recovery, the deletion of notebooks and comments, and administrative changes.
+  Saving a page or writing a comment leaves no audit record, from the browser or
+  a phone: there would be one every few seconds, and together they would record
+  a person's working habits.
 - Rate limits for login, pairing, uploads, and notifications.
 
 Administrators use administrator accounts, which are separate from everyday accounts for good: they

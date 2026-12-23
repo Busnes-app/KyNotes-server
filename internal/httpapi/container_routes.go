@@ -152,13 +152,12 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		// Every check runs in the write transaction: a rename, rotation or removal
 		// committed after the request arrived must refuse this write, not be overwritten.
 		if e = requestOrgTx(db, r, func(tx *sql.Tx) error {
-			var role string
-			var generation, shared int64
-			if e := tx.QueryRow(`SELECT m.role,c.key_generation,c.shared_generation FROM memberships m JOIN containers c ON c.id=m.container_id AND c.deleted_at='' WHERE m.container_id=? AND m.user_id=? AND m.revoked_at=''`, cid, s.UserID).Scan(&role, &generation, &shared); e != nil {
+			if e := checkRole(tx, cid, s.UserID, canEdit); e != nil {
 				return e
 			}
-			if role != "owner" && role != "admin" && role != "editor" {
-				return errInsufficientRole
+			var generation, shared int64
+			if e := tx.QueryRow(`SELECT key_generation,shared_generation FROM containers WHERE id=?`, cid).Scan(&generation, &shared); e != nil {
+				return e
 			}
 			if !current {
 				return errStaleClient
@@ -263,7 +262,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role != "owner" && role != "admin" && role != "editor" {
+		if !canEdit(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
@@ -282,7 +281,7 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			if err != nil {
 				return err
 			}
-			if role != "owner" && role != "admin" && role != "editor" {
+			if !canEdit(role) {
 				return errInsufficientRole
 			}
 			if e := tx.QueryRow(`UPDATE containers SET change_seq=change_seq+1,updated_at=? WHERE id=? AND deleted_at='' RETURNING change_seq`, now, cid).Scan(&seq); e != nil {

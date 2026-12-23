@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -778,6 +779,189 @@ func TestAPhoneOfAViewerOnlyReads(t *testing.T) {
 	}
 }
 
+// racing holds org_a's writer lock until req, already admitted, waits for it; then it applies change and
+// lets go. It holds nothing else: with the gate every writer shares, a phone's request would wait at
+// its device check already, and find the change there.
+func (f *logoutFixture) racing(t *testing.T, req *http.Request, change string) *httptest.ResponseRecorder {
+	t.Helper()
+	writer, err := f.db.BeginTx(storage.OrgWrite(t.Context(), "org_a"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hi, lo int64
+	err = writer.QueryRow(`SELECT classid,objid FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND objsubid=2`).Scan(&hi, &lo)
+	_ = writer.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true}) // takes no lock of its own
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SET TRANSACTION READ WRITE`); err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if err := tx.QueryRow(`SELECT pg_backend_pid() FROM (SELECT pg_advisory_xact_lock(CAST(CAST(CAST(? AS bigint) AS bit(32)) AS int),CAST(CAST(CAST(? AS bigint) AS bit(32)) AS int))) l`, hi, lo).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- f.send(req) }()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+		var waiting bool
+		err := f.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND CAST(? AS int)=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
+		if err != nil || time.Now().After(deadline) || len(done) > 0 {
+			t.Fatalf("%s %s did not wait for the writer lock (%v)", req.Method, req.URL, err)
+		}
+		if waiting {
+			break
+		}
+	}
+	if _, err := tx.Exec(change); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return <-done
+}
+
+// Someone removed from a notebook, or made a reader of it, after their request was admitted but before
+// it commits changes nothing in it, from the browser as from the phone.
+func TestAMemberRemovedOrDemotedBeforeTheCommitWritesNothing(t *testing.T) {
+	if !storage.OnPostgresTest() {
+		t.Skip("needs the org's writer lock: set KYNOTES_TEST_DATABASE_URL")
+	}
+	f := nativeApp(t, nil)
+	p := f.phone(t, "alice")
+	n := p.notebook(t)
+	writes := p.writes(t, n)
+	for _, other := range []string{"POST /api/v1/containers", "DELETE /api/v1/containers/{id}", "POST /api/v1/containers/{id}/key-rotations"} {
+		delete(writes, other) // another notebook
+	}
+	delete(writes, "DELETE /api/v1/uploads/{id}") // whoever began an upload may give it up
+	finalizes := []string{"POST /api/v1/uploads/{id}/finalize", "POST the same for a preview"}
+	for i, kind := range []string{"attachment", "preview"} {
+		var up struct{ UploadID string }
+		p.json(t, &up, "POST", "/api/v1/containers/"+n.id+"/uploads", `{"declaredBytes":4,"kind":"`+kind+`"}`, nil)
+		p.want(t, 200, "PATCH", "/api/v1/uploads/"+up.UploadID, "wxyz", map[string]string{"X-Kynotes-Chunk-Index": "0"})
+		writes[finalizes[i]] = [3]string{"/api/v1/uploads/" + up.UploadID + "/finalize", `{"metadataCiphertext":"","keyGeneration":2}`}
+	}
+	state := func() (out string) {
+		t.Helper()
+		if err := f.db.QueryRow(`SELECT (SELECT string_agg(id||':'||change_seq||':'||meta_version,',' ORDER BY id) FROM containers)||' '||(SELECT COUNT(*) FROM objects WHERE deleted_at='')||' '||(SELECT COUNT(*) FROM object_versions)||' '||(SELECT COUNT(*) FROM comments WHERE deleted_at='')||' '||(SELECT COUNT(*) FROM attachments)||' '||(SELECT string_agg(attachment_id||object_version,',' ORDER BY object_version) FROM attachment_refs)||' '||(SELECT string_agg(id||status||received_bytes,',' ORDER BY id) FROM upload_sessions)||' '||(SELECT COUNT(*) FROM conflicts WHERE resolved_at='')`).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	before := state()
+	member := ` WHERE container_id='` + n.id + `' AND user_id='` + p.UserID + `'`
+	for route, w := range writes {
+		method, _, _ := strings.Cut(route, " ")
+		for _, c := range []struct {
+			change, undo string
+			code         int
+		}{
+			{`UPDATE memberships SET role='viewer'` + member, `UPDATE memberships SET role='owner'` + member, 403},
+			{`UPDATE memberships SET revoked_at='2026-01-02T03:04:05Z'` + member, `UPDATE memberships SET revoked_at=''` + member, 404},
+		} {
+			if c.code == 403 && route == "DELETE /api/v1/comments/{id}" {
+				continue // their own comment stays theirs to delete
+			}
+			for by, sign := range map[string]func(*http.Request) *http.Request{
+				"phone":   p.nativeCreds.sign,
+				"browser": func(r *http.Request) *http.Request { return withCookies(r, p.browser) },
+			} {
+				headers := saveHeaders(2, 2)
+				headers["X-Kynotes-Chunk-Index"] = w[2]
+				res := f.racing(t, sign(newContentRequest(method, w[0], w[1], headers)), c.change)
+				if res.Code != c.code {
+					t.Errorf("%s, %s, %s: %d %s, want %d", route, by, c.change, res.Code, res.Body, c.code)
+				}
+				if after := state(); after != before {
+					t.Fatalf("%s, %s, %s changed something:\n%s\n%s", route, by, c.change, before, after)
+				}
+				if _, err := f.db.Exec(c.undo); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	// An upload that ended meanwhile, as by a cancel on another replica, takes no chunk and makes no attachment.
+	for _, route := range append(finalizes, "PATCH /api/v1/uploads/{id}") {
+		w := writes[route]
+		method, _, _ := strings.Cut(route, " ")
+		id := strings.Split(w[0], "/")[4]
+		res := f.racing(t, p.nativeCreds.sign(newContentRequest(method, w[0], w[1], map[string]string{"X-Kynotes-Chunk-Index": w[2]})), `UPDATE upload_sessions SET status='failed' WHERE id='`+id+`'`)
+		if res.Code != 410 {
+			t.Errorf("%s of an ended upload: %d %s", route, res.Code, res.Body)
+		}
+		if after := state(); after != strings.Replace(before, id+"pending", id+"failed", 1) {
+			t.Errorf("%s of an ended upload changed something:\n%s\n%s", route, before, after)
+		}
+		if _, err := f.db.Exec(`UPDATE upload_sessions SET status='pending' WHERE id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// None of the refusals was about the request.
+	for _, route := range []string{"PATCH /api/v1/containers/{id}", "PUT /api/v1/objects/{id}", "POST /api/v1/objects/{id}/comments", "DELETE /api/v1/objects/{id}"} {
+		method, _, _ := strings.Cut(route, " ")
+		if res := p.inBrowser(method, writes[route][0], writes[route][1], saveHeaders(2, 2)); res.Code >= 300 {
+			t.Errorf("%s afterwards: %d %s", route, res.Code, res.Body)
+		}
+	}
+}
+
+// A deleted page's attachments, and a deleted notebook's, are gone for everyone at once, not only after
+// the clean-up; one that another page also holds stays.
+func TestADeletedAttachmentIsNoLongerServed(t *testing.T) {
+	f := nativeApp(t, nil)
+	p := f.phone(t, "alice")
+	n := p.notebook(t)
+	var made struct{ ID, UploadID, AttachmentID, Digest string }
+	attach := func(content, page string) string {
+		t.Helper()
+		var preview string
+		for _, kind := range []string{"preview", "attachment"} {
+			p.json(t, &made, "POST", "/api/v1/containers/"+n.id+"/uploads", `{"declaredBytes":4,"kind":"`+kind+`"}`, nil)
+			p.want(t, 200, "PATCH", "/api/v1/uploads/"+made.UploadID, kind[:1]+content, map[string]string{"X-Kynotes-Chunk-Index": "0"})
+			p.json(t, &made, "POST", "/api/v1/uploads/"+made.UploadID+"/finalize", `{"metadataCiphertext":"","keyGeneration":2,"previewUploadId":"`+preview+`"}`, nil)
+			preview = made.UploadID
+		}
+		p.want(t, 204, "POST", "/api/v1/objects/"+page+"/attachments", `{"attachmentId":"`+made.AttachmentID+`","objectVersion":1}`, nil)
+		return made.AttachmentID
+	}
+	p.json(t, &made, "POST", "/api/v1/containers/"+n.id+"/objects", `{"kind":"note"}`, nil)
+	other := made.ID
+	lone, shared := attach("one", n.page), attach("two", n.page)
+	digest := made.Digest
+	p.want(t, 204, "POST", "/api/v1/objects/"+other+"/attachments", `{"attachmentId":"`+shared+`","objectVersion":1}`, nil)
+	served := func(when, id string, code int) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/attachments/" + id, "/api/v1/attachments/" + id + "/preview"} {
+			if res := p.call("GET", path, "", nil); res.Code != code {
+				t.Errorf("%s, phone, %s: %d %s, want %d", when, path, res.Code, res.Body, code)
+			}
+			if res := p.inBrowser("GET", path, "", nil); res.Code != code {
+				t.Errorf("%s, browser, %s: %d %s, want %d", when, path, res.Code, res.Body, code)
+			}
+		}
+	}
+	served("before", lone, 200)
+	served("before", shared, 200)
+	p.want(t, 204, "DELETE", "/api/v1/objects/"+n.page, "", nil)
+	served("page deleted", lone, 404)
+	served("page deleted", shared, 200)
+	byDigest := "/api/v1/containers/" + n.id + "/attachments/by-digest/" + digest
+	p.want(t, 200, "HEAD", byDigest, "", nil)
+	if _, err := f.db.Exec(`UPDATE containers SET deleted_at='2026-01-02T03:04:05Z' WHERE id=?`, n.id); err != nil {
+		t.Fatal(err) // as an older release left it: the notebook gone, its attachments still marked live
+	}
+	served("notebook deleted", shared, 404)
+	p.want(t, 404, "HEAD", byDigest, "", nil)
+}
+
 // A phone that is signed out, whose account is disabled or whose org stops after its request was
 // admitted but before the write commits changes nothing, on every route, and hears the same answer as
 // at the door: only a revocation or a disabled account is device_revoked.
@@ -806,38 +990,9 @@ func TestAPhoneStoppedBeforeTheCommitWritesNothing(t *testing.T) {
 		return
 	}
 	before := state()
-	// racing holds the org's writer lock until the request, its device already looked up, waits for a
-	// lock this transaction has; then it applies change and lets go.
 	racing := func(c nativeCreds, req *http.Request, change string) *httptest.ResponseRecorder {
 		t.Helper()
-		tx, err := f.db.BeginTx(storage.OrgWrite(t.Context(), "org_a"), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback()
-		var pid int
-		if err := tx.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid); err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan *httptest.ResponseRecorder, 1)
-		go func() { done <- f.send(c.sign(req)) }()
-		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(2 * time.Millisecond) {
-			var waiting bool
-			err := f.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND CAST(? AS int)=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
-			if err != nil || time.Now().After(deadline) || len(done) > 0 {
-				t.Fatalf("%s %s did not wait for the writer lock (%v)", req.Method, req.URL, err)
-			}
-			if waiting {
-				break
-			}
-		}
-		if _, err := tx.Exec(change); err != nil {
-			t.Fatal(err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
-		}
-		return <-done
+		return f.racing(t, c.sign(req), change)
 	}
 	feedRead := func(moved string) string {
 		return `UPDATE server_settings SET value=CAST(CAST(value AS bigint)` + moved + ` AS text) WHERE key='` + storage.OrgFeedReadKey + `'`

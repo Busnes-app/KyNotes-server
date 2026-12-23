@@ -21,8 +21,6 @@ import (
 // MaxCommentBytes caps one comment's ciphertext (owner decision Q7).
 const MaxCommentBytes = 64 << 10
 
-var errCommentPageGone = errors.New("comment page deleted")
-
 func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 	mux.Handle("GET /api/v1/containers/{id}/members", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.CallerFromContext(r)
@@ -292,7 +290,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role == "viewer" {
+		if !canComment(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
@@ -328,11 +326,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 				return e
 			}
 			// Again inside the write: a page deleted meanwhile has dropped its comments and takes no new one.
-			var live int
-			if e := tx.QueryRow(`SELECT COUNT(*) FROM objects WHERE id=? AND deleted_at=''`, oid).Scan(&live); e != nil || live == 0 {
-				if e == nil {
-					e = errCommentPageGone
-				}
+			if _, e := checkPage(tx, oid, s.UserID, canComment); e != nil {
 				return e
 			}
 			// Comments are stored writes like any other: charged to the notebook owner's and team's quota.
@@ -369,10 +363,6 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		if errors.Is(e, errQuota) {
 			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
-			return
-		}
-		if errors.Is(e, errCommentPageGone) {
-			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
 		if writeTeamKeyError(w, r, e) {

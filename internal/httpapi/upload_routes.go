@@ -33,7 +33,8 @@ type uploadLock struct {
 	users int
 }
 
-// lockUpload serializes the chunks of one upload session; its entry goes once unused.
+// lockUpload serializes the chunks, finalize and cancel of one upload session, which share its partial
+// file; its entry goes once unused.
 func lockUpload(id string) (unlock func()) {
 	uploadLocksMu.Lock()
 	l := uploadLocks[id]
@@ -52,6 +53,16 @@ func lockUpload(id string) (unlock func()) {
 		}
 		uploadLocksMu.Unlock()
 	}
+}
+
+// lockLocalUpload is lockUpload for a store on this server's own disk. In multi mode the upload's database
+// lock, which Reopen takes, does the same for every replica.
+func lockLocalUpload(db *sql.DB, id string) (unlock func(), err error) {
+	shared, err := storage.SharedMode(db)
+	if err != nil || shared {
+		return func() {}, err
+	}
+	return lockUpload(id), nil
 }
 
 func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.Config) {
@@ -87,6 +98,14 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
+		// Whoever began an upload may always give it up; that only frees its space. A chunk under way is
+		// counted before the file goes, or not at all.
+		unlock, e := lockLocalUpload(db, id)
+		if e != nil {
+			WriteError(w, r, 503, "unavailable", "upload unavailable")
+			return
+		}
+		defer unlock()
 		t, openErr := blobs.Reopen(id)
 		if e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			_, e := tx.Exec(`UPDATE upload_sessions SET status='failed',updated_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), id)
@@ -114,7 +133,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		var n int
-		if e := db.QueryRow(`SELECT COUNT(*) FROM blob_containers bc JOIN memberships m ON m.container_id=bc.container_id AND m.user_id=? WHERE bc.container_id=? AND bc.digest=? AND m.revoked_at=''`, s.UserID, r.PathValue("id"), r.PathValue("digest")).Scan(&n); e != nil || n == 0 {
+		if e := db.QueryRow(`SELECT COUNT(*) FROM blob_containers bc JOIN containers c ON c.id=bc.container_id AND c.deleted_at='' JOIN memberships m ON m.container_id=bc.container_id AND m.user_id=? WHERE bc.container_id=? AND bc.digest=? AND m.revoked_at=''`, s.UserID, r.PathValue("id"), r.PathValue("digest")).Scan(&n); e != nil || n == 0 {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
@@ -134,7 +153,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		if role != "owner" && role != "admin" && role != "editor" {
+		if !canEdit(role) {
 			WriteError(w, r, 403, "forbidden", "insufficient role")
 			return
 		}
@@ -347,6 +366,9 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			e = checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader))
 		}
 		if e == nil {
+			e = checkPending(tx, id)
+		}
+		if e == nil {
 			_, e = tx.Exec(`UPDATE upload_sessions SET received_bytes=received_bytes+?,next_chunk=next_chunk+1,updated_at=?,expires_at=? WHERE id=?`, n, now.Format(time.RFC3339), now.Add(uploadTTL(cfg)).Format(time.RFC3339), id)
 		}
 		if e == nil {
@@ -412,7 +434,13 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if over {
-			_, _ = blobExec(r, db, blobs, `UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
+			unlock, err := lockLocalUpload(db, id)
+			if err != nil {
+				WriteError(w, r, 503, "unavailable", "upload unavailable")
+				return
+			}
+			defer unlock()
+			_, _ = blobExec(r, db, blobs, `UPDATE upload_sessions SET status='failed' WHERE id=? AND status='pending'`, id)
 			if doomed, openErr := blobs.Reopen(id); openErr == nil {
 				_ = doomed.Abort()
 			}
@@ -445,6 +473,31 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 				}
 			}
 		}
+		unlock, e := lockLocalUpload(db, id)
+		if e != nil {
+			WriteError(w, r, 503, "unavailable", "upload unavailable")
+			return
+		}
+		defer unlock()
+		// A cancel or another finalize may have ended the upload while this request waited for its lock.
+		ended := func(q rowQuerier) bool {
+			if err := q.QueryRow(`SELECT status,finalized_digest FROM upload_sessions WHERE id=?`, id).Scan(&status, &finalized); err != nil {
+				WriteError(w, r, 500, "internal", "internal server error")
+				return true
+			}
+			if replay(q) {
+				return true
+			}
+			if status != "pending" {
+				writeTeamKeyError(w, r, errUploadGone)
+				return true
+			}
+			return false
+		}
+		_, object := blobs.(*requestObjects)
+		if !object && ended(db) {
+			return
+		}
 		tmp, e := blobs.Reopen(id)
 		if e != nil {
 			writeBlobError(w, r, e)
@@ -456,12 +509,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		exec := db.Exec
 		if b, ok := blobs.(*requestObjects); ok && b.upload != nil {
 			query, exec = b.upload, b.exec
-			// Another replica may have finalized while Reopen waited for its lock.
-			if err := query.QueryRow(`SELECT status,finalized_digest FROM upload_sessions WHERE id=?`, id).Scan(&status, &finalized); err != nil {
-				WriteError(w, r, 500, "internal", "internal server error")
-				return
-			}
-			if replay(query) {
+			if ended(query) {
 				return
 			}
 		}
@@ -484,6 +532,10 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			now := time.Now().UTC().Format(time.RFC3339)
 			e = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 				if e := checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader)); e != nil {
+					dropUnclaimed(tx, blobs, digest)
+					return e
+				}
+				if e := checkPending(tx, id); e != nil {
 					dropUnclaimed(tx, blobs, digest)
 					return e
 				}
@@ -524,6 +576,10 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 				return e
 			}
 			if e := checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader)); e != nil {
+				dropUnclaimed(tx, blobs, digest)
+				return e
+			}
+			if e := checkPending(tx, id); e != nil {
 				dropUnclaimed(tx, blobs, digest)
 				return e
 			}
@@ -574,7 +630,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		var digest string
-		if e := db.QueryRow(`SELECT a.blob_digest FROM attachments a JOIN memberships m ON m.container_id=a.container_id AND m.user_id=? WHERE a.id=? AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&digest); e != nil {
+		if e := db.QueryRow(`SELECT a.blob_digest FROM attachments a JOIN containers c ON c.id=a.container_id AND c.deleted_at='' JOIN memberships m ON m.container_id=a.container_id AND m.user_id=? WHERE a.id=? AND a.deleted_at='' AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&digest); e != nil {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
@@ -605,7 +661,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		var digest string
-		if e := db.QueryRow(`SELECT a.preview_digest FROM attachments a JOIN memberships m ON m.container_id=a.container_id AND m.user_id=? WHERE a.id=? AND a.preview_digest!='' AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&digest); e != nil {
+		if e := db.QueryRow(`SELECT a.preview_digest FROM attachments a JOIN containers c ON c.id=a.container_id AND c.deleted_at='' JOIN memberships m ON m.container_id=a.container_id AND m.user_id=? WHERE a.id=? AND a.deleted_at='' AND a.preview_digest!='' AND m.revoked_at=''`, s.UserID, r.PathValue("id")).Scan(&digest); e != nil {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
@@ -667,7 +723,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if writeTeamKeyError(w, r, requestOrgTx(db, r, func(tx *sql.Tx) error {
-			cid, e := pageEditorTx(tx, r.PathValue("id"), s.UserID)
+			cid, e := checkPage(tx, r.PathValue("id"), s.UserID, canEdit)
 			if e != nil {
 				return e
 			}
@@ -696,7 +752,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if writeTeamKeyError(w, r, requestOrgTx(db, r, func(tx *sql.Tx) error {
-			if _, e := pageEditorTx(tx, r.PathValue("id"), s.UserID); e != nil {
+			if _, e := checkPage(tx, r.PathValue("id"), s.UserID, canEdit); e != nil {
 				return e
 			}
 			_, e := tx.Exec(`DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), r.PathValue("attachmentId"))
@@ -706,16 +762,6 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-}
-
-// pageEditorTx returns oid's notebook when userID may edit it: sql.ErrNoRows for no member.
-func pageEditorTx(tx *sql.Tx, oid, userID string) (cid string, err error) {
-	var role string
-	err = tx.QueryRow(`SELECT o.container_id,m.role FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? WHERE o.id=? AND m.revoked_at=''`, userID, oid).Scan(&cid, &role)
-	if err == nil && role != "owner" && role != "admin" && role != "editor" {
-		err = errInsufficientRole
-	}
-	return cid, err
 }
 
 func writeUploadConflict(w http.ResponseWriter, r *http.Request, next int64) {
@@ -738,12 +784,21 @@ func checkUploader(q rowQuerier, cid, userID, scheme string) error {
 	if _, err := checkContainerKeyed(q, cid, userID, scheme); err != nil {
 		return err
 	}
-	var role string
-	if err := q.QueryRow(`SELECT role FROM memberships WHERE container_id=? AND user_id=? AND revoked_at=''`, cid, userID).Scan(&role); err != nil {
+	return checkRole(q, cid, userID, canEdit)
+}
+
+// errUploadGone: the upload was cancelled, failed or expired, or is already finished.
+var errUploadGone = errors.New("upload is not pending")
+
+// checkPending admits a change to upload id inside the transaction that stores it: cancelling, a
+// notebook's deletion and the clean-up end an upload while one of its requests is under way.
+func checkPending(tx *sql.Tx, id string) error {
+	var status string
+	if err := tx.QueryRow(`SELECT status FROM upload_sessions WHERE id=?`, id).Scan(&status); err != nil {
 		return err
 	}
-	if role != "owner" && role != "admin" && role != "editor" {
-		return errInsufficientRole
+	if status != "pending" {
+		return errUploadGone
 	}
 	return nil
 }
