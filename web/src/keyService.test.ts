@@ -997,6 +997,17 @@ describe("keys that changed since the pass or the dialog began", () => {
     expect(sent.map(({ path, envelopes }) => [path, generations(envelopes)])).toEqual(leaves);
   });
 
+  it("a key it opened stays known in this tab, though the pass then fails and storage keeps nothing", async () => {
+    const { state, store, pass } = await workspace();
+    await pass();
+    clearFloors();
+    store.saveKeyState.mockResolvedValue(false);
+    store.loadKeyState = async () => ({ mark: 0, digests: {} });
+    state.members.push(invitee); // misses key 2
+    await expect(pass({ stepUp: async () => { throw new Error("cancelled"); } })).rejects.toThrow("cancelled");
+    expect(floorOf(cnt)).toEqual({ shared: 1, generation: 2 });
+  });
+
   it("makes no next key once a later one is known, storage alone included", async () => {
     const { state, store, sent, pass } = await workspace();
     state.generation = 3; // a removal: 3 has no key yet

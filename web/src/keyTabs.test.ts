@@ -20,11 +20,14 @@ class FakeChannel {
 }
 
 /** One browser tab: its own copy of every module, over the vault and the channel all tabs share. As main.tsx wires them. */
-async function tab() {
+async function tab(user = me, name = "me") {
   vi.resetModules();
   const [floors, observe, outbound, storage, keyring] = [await import("./floors"), await import("./observe"), await import("./outbound"), await import("./storage"), await import("./keyring")];
-  const load = (id: string) => storage.getKeyState("me", me, id);
-  const sink = { load, save: (id: string, state: KeyState) => storage.storeKeyState("me", me, id, state) };
+  /** broken: this tab's vault takes nothing. */
+  const vault = { broken: false };
+  const load = (id: string) => storage.getKeyState(name, user, id);
+  const sink = { load, save: async (id: string, state: KeyState) => !vault.broken && storage.storeKeyState(name, user, id, state) };
+  const unmount = floors.setFloorKeeper({ userID: user, save: sink.save });
   const row = (keyGeneration: number) => ({ id: cnt, kind: "team", keyGeneration, sharedGeneration: 1 });
   /** Every key there is, so that only the floor decides. */
   const ring = new Map(Array.from({ length: 9 }, (_, n) => [n + 1, asContentKey(new Uint8Array(32).fill(n + 1))]));
@@ -33,7 +36,9 @@ async function tab() {
     return floor && keyring.keysAllowed(container, floor) ? keyring.writeKey(container, ring, floor) : undefined;
   } });
   return {
-    floors, storage, load,
+    floors, storage, load, vault,
+    /** main.tsx's signOut: the memory goes, then the workspace. */
+    signOut: () => { floors.clearFloors(); unmount(); },
     /** This tab opened a key and took it; stored false: the vault didn't keep it. */
     accept: async (mark: number, stored = true) => {
       if (stored) await sink.save(cnt, { mark, digests: {} });
@@ -102,6 +107,7 @@ describe("key memory across tabs and the vault", () => {
     const a = await tab(), b = await tab();
     await a.accept(2);
     b.floors.clearFloors(); // B heard that while it opened
+    b.vault.broken = !saved;
     FakeChannel.held = [];
     await a.accept(3, false);
     const broken = saved ? {} : { save: true as const };
@@ -125,6 +131,100 @@ describe("key memory across tabs and the vault", () => {
     await b.accept(4, saved);
     await b.listed(4, broken);
     expect(await b.writes(4)).toBe(true);
+  });
+
+  /** Every open tab is reloaded; the server lists this generation to the new one. */
+  const reloaded = async (keyGeneration: number) => {
+    await settled();
+    FakeChannel.open = [];
+    const next = await tab();
+    await next.listed(keyGeneration);
+    return next;
+  };
+  /** What a tab stores by itself, without being waited for, is done. */
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  // A takes key 3 and can't store it. The server goes back to 2 after both reloaded.
+  const reloads: Array<[string, { reported: boolean; listed: boolean }]> = [
+    ["A saw 3 reported first, B lists before the reload", { reported: true, listed: true }],
+    ["A saw 3 reported first, B reloads at once", { reported: true, listed: false }],
+    ["A made key 3 itself, B lists before the reload", { reported: false, listed: true }],
+    ["A made key 3 itself, B reloads at once", { reported: false, listed: false }],
+  ];
+  it.each(reloads)("a key one tab took and couldn't store is stored by the tab that hears of it (%s)", async (_name, { reported, listed }) => {
+    const a = await tab(), b = await tab();
+    await a.accept(2);
+    await b.listed(2);
+    a.vault.broken = true;
+    if (reported) await a.listed(3);
+    await a.accept(3, false);
+    if (listed) await b.listed(3);
+    const c = await reloaded(2);
+    expect(c.floors.floorOf(cnt)).toMatchObject({ shared: 1, generation: 3 });
+    expect(await c.writes(2)).toBe(false);
+    await c.accept(3);
+    await c.listed(3);
+    expect(await c.writes(3)).toBe(true);
+  });
+
+  it("a first key is stored for the tab that couldn't too, before the hearing tab has loaded the notebook", async () => {
+    const a = await tab();
+    await tab();
+    a.vault.broken = true;
+    await a.accept(1, false);
+    const c = await reloaded(0);
+    expect(c.floors.floorOf(cnt)).toEqual({ shared: 1, generation: 1 });
+  });
+
+  it("the tab that couldn't store its key, or what it heard, tries again when the notebook is listed", async () => {
+    const a = await tab();
+    await a.accept(2);
+    await a.accept(3, false);
+    await a.listed(3);
+    const b = await reloaded(3), c = await tab();
+    expect(await b.load(cnt)).toEqual({ mark: 3, digests: {} });
+    c.vault.broken = b.vault.broken = true;
+    await b.accept(4, false);
+    await settled();
+    expect((await c.load(cnt)).mark).toBe(3);
+    expect(c.floors.floorOf(cnt) ?? (await c.listed(3), c.floors.floorOf(cnt))).toMatchObject({ generation: 4 }); // memory has it
+    c.vault.broken = false;
+    await c.listed(3);
+    expect((await c.load(cnt)).mark).toBe(4);
+  });
+
+  it("a key retired by an earlier report, or by an older tab's number, stays so after a reload at once", async () => {
+    const a = await tab();
+    await a.listed(4); // no key here yet
+    await a.accept(3);
+    const b = await reloaded(3);
+    expect(await b.writes(3)).toBe(false);
+    await b.accept(4);
+    await b.listed(4);
+    olderTab().says(5);
+    expect(await (await reloaded(4)).writes(4)).toBe(false);
+  });
+
+  it("what another account's tab says, or anyone's after a sign-out, is neither heard nor stored", async () => {
+    const [mine, theirs] = [await tab(), await tab(`usr_${"d".repeat(26)}`, "them")];
+    await mine.storage.openVault("them");
+    await mine.accept(3);
+    await settled();
+    expect(theirs.floors.floorOf(cnt)).toBeUndefined();
+    expect(await theirs.load(cnt)).toEqual({ mark: 0, digests: {} });
+    await theirs.listed(2);
+    expect(await theirs.writes(2)).toBe(true);
+    // The same vault name for another account: nothing of the first one's memory is overwritten.
+    const renamed = await tab(`usr_${"e".repeat(26)}`, "me");
+    renamed.floors.raiseFloorIn(cnt, { shared: 1, generation: 9 });
+    await settled();
+    expect(await mine.load(cnt)).toEqual({ mark: 3, digests: {} });
+    const left = await tab();
+    left.signOut();
+    mine.vault.broken = true;
+    await mine.accept(4, false);
+    await settled();
+    expect((await mine.load(cnt)).mark).toBe(3);
   });
 
   it("a lower report doesn't replace an open higher one", async () => {
@@ -170,9 +270,13 @@ describe("key memory across tabs and the vault", () => {
     const a = await tab(), b = await tab();
     await a.accept(2);
     await b.listed(2);
+    FakeChannel.held = [];
     await a.listed(3, { save: true });
     expect((await b.load(cnt)).retired).toBeUndefined();
+    b.vault.broken = true;
+    FakeChannel.deliver();
     if (looked) expect(await b.writes(2)).toBe(false); // from A's message
+    b.vault.broken = false;
     await b.listed(2);
     expect(await b.load(cnt)).toEqual({ mark: 2, digests: {}, retired: 2 });
     const c = await tab();
@@ -185,8 +289,7 @@ describe("key memory across tabs and the vault", () => {
     const a = await tab(), b = await tab();
     b.floors.raiseFloorIn(cnt, { shared: 1, generation: 2 }); // taken here, and not stored
     expect(await b.writes(2)).toBe(true);
-    await a.accept(2, false);
-    await a.listed(3);
+    await a.storage.storeKeyState("me", me, cnt, { mark: 0, digests: {}, retired: 2 });
     expect(await a.load(cnt)).toEqual({ mark: 0, digests: {}, retired: 2 });
     expect(await b.writes(2)).toBe(false);
   });

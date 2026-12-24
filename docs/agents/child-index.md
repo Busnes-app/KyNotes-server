@@ -1194,11 +1194,14 @@
   `main.tsx` imports a raw container fetcher; the in-memory floor is one tab-wide store
   (`web/src/floors.ts`, add-only, cleared on sign-out) that every component and key decision reads at
   decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors-2`
-  BroadcastChannel (`{containerID, shared, generation, retired}`, numbers only) and other tabs merge it add-only
+  BroadcastChannel (`{userID, containerID, shared, generation, retired}`, no secret) and other tabs merge it add-only
   (and on `kynotes-floors`, as a generation marked `relayed`, for tabs of the version before; what such a tab
   says there itself counts as a server's report, once per number, never as a floor)
-  into a floor they already hold after validating the ID pattern and non-negative safe integers, and `syncContainerKeys` passes it through `onFloor` before any
-  envelope fetch and again once a minted key is opened; the post-mint ring opens from the accepted
+  into a floor they already hold after validating the ID pattern and non-negative safe integers; what is news to
+  them they store at once (`setFloorKeeper`, `keepNews`: a generation another tab accepted is this device's mark), a
+  message names the account and another account's is ignored, and `observe.ts` stores at each listing whatever the tab
+  holds above storage; and `syncContainerKeys` passes it through `onFloor` before any
+  envelope fetch, again once a minted key is opened, and with what an attempt accepted when it ends or throws; the post-mint ring opens from the accepted
   rows, never a re-fetch, so a pass that later throws still pauses writes), and a lower report is plan
   `rollback`: writes paused. `kind`/`teamId` are server claims for layout only and
   decide no key; every notebook gets a key pass. `keyring.test.ts` fails if a key module reads them.

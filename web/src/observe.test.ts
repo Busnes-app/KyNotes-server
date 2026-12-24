@@ -52,7 +52,7 @@ describe("observeContainer", () => {
     raiseFloorIn(cnt, { shared: 1, generation: 3 }); // accepted here, and the save failed
     await observeContainer(sink(), { id: cnt, keyGeneration: 4, sharedGeneration: 2 });
     expect(floorOf(cnt)).toEqual({ shared: 1, generation: 3, retired: 3 });
-    expect(await getKeyState("me", me, cnt)).toEqual({ mark: 2, digests: {}, retired: 3 });
+    expect(await getKeyState("me", me, cnt)).toEqual({ mark: 3, digests: {}, retired: 3 });
   });
 
   it("goes by the floor this tab holds when storage cannot be read, and leaves an unknown one unknown", async () => {
@@ -69,6 +69,8 @@ describe("observeContainer", () => {
   it("keeps exactly one floor map: main.tsx reads floors only through floors.ts", () => {
     const main = import.meta.glob<string>("./main.tsx", { query: "?raw", import: "default", eager: true })["./main.tsx"];
     expect(main).not.toMatch(/Record<string, KeyFloor>|floorsRef|putFloor/);
+    // What other tabs say is stored for the signed-in account.
+    expect(main).toContain("useEffect(() => setFloorKeeper({ userID: auth.user.id, save: pinStore.saveKeyState }), []);");
   });
 
   it("is the only path to the raw container fetchers", () => {

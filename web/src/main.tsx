@@ -82,7 +82,7 @@ import { PinnedKeys } from "./components/PinnedKeys";
 import { UnsentEdits } from "./components/UnsentEdits";
 import { ShareLinks } from "./components/ShareLinks";
 import { keepShareLabel } from "./shareLabels";
-import { clearFloors, floorOf, raiseFloorIn, useFloors } from "./floors";
+import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from "./floors";
 import { createKeyed, listContainers, newContainer, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, type PinChange } from "./pins";
 import { names, profile } from "./brand";
@@ -1189,6 +1189,8 @@ function Workspace({
   };
   // The outbound gate (outbound.ts) re-checks every ciphertext upload against this at send time.
   useEffect(() => setWriteKeySource({ writeKey: writeKeyFor, stored: pinStore.loadKeyState }), []);
+  // What other tabs say about this account's keys is stored here too (floors.ts).
+  useEffect(() => setFloorKeeper({ userID: auth.user.id, save: pinStore.saveKeyState }), []);
   // Notebooks whose migration marker (a v2 name carrying objects: 2) this device has seen, pinned in
   // its KeyState: their v1 objects, v1 names and unpinned v1 children are refused from then on.
   const migrated = useRef(new Set<string>());

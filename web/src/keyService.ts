@@ -95,8 +95,9 @@ const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item,
  * wraps for members missing a generation. A changed colleague key stops everything unless
  * the user confirms it. Another steward winning a race (409 already_exists), and keys that changed
  * before the upload (KeysWaitingError), are retried once from fresh server state. Key memory is written after every attempt, even one that throws.
- * onFloor receives the stored floor before any envelope fetch and again after a mint, so a pass
- * that later throws still leaves the caller's floor (merged with mergeFloor) at least as high; it returns that floor.
+ * onFloor receives the stored floor before any envelope fetch, again after a mint, and what an attempt
+ * accepted when it ends, also where it throws or the key memory can't be written, so the caller's floor
+ * (merged with mergeFloor) is at least as high; it returns that floor.
  */
 export async function syncContainerKeys(api: KeyAPI, containerID: string, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>, held?: Keyring, onFloor?: (containerID: string, floor: KeyFloor) => KeyFloor): Promise<KeySync> {
   const identity = caller.identity;
@@ -271,6 +272,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     try {
       outcome = await pass(attempt, latest);
     } finally {
+      if (latest.saved) onFloor?.(latest.saved.containerID, provenFloor(latest.saved.known));
       // A failing save never hides the pass's own error; it reads as keyStateSaved false.
       if (latest.saved) keyStateSaved = await store.saveKeyState(latest.saved.containerID, latest.saved.known).catch(() => false);
     }

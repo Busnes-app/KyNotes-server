@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { mergeFloor, retiredBy, type KeyFloor } from "./keyring";
+import { mergeFloor, retiredBy, type KeyFloor, type KeyState } from "./keyring";
 
 /**
  * This tab's one in-memory sharing floor per container, shared by every component. Add-only: a
@@ -28,9 +28,10 @@ const merge = (containerID: string, floor: KeyFloor) => {
 };
 
 /**
- * Other tabs of this origin hear every raise: numbers only, nothing secret. A message is another
- * tab's proven floor: validated here and merged add-only, in memory only. For a container this tab has not
- * loaded it is kept as a minimum applied when the stored floor loads; it never makes a floor known.
+ * Other tabs of this origin hear every raise: numbers and the account, nothing secret. A message is another
+ * tab's proven floor: validated here and merged add-only. For a container this tab has not loaded it is kept
+ * as a minimum applied when the stored floor loads; it never makes a floor known. What is news here is stored
+ * at once (keepNews), since the tab that says it may not have been able to. A tab of another account isn't heard.
  * A forged one can at most raise a floor (denial of service, never a key).
  */
 const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("kynotes-floors-2");
@@ -43,18 +44,35 @@ const containerIDPattern = /^cnt_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 if (channel) channel.onmessage = (event: MessageEvent) => {
   const { containerID, shared, generation, retired = 0 } = (event.data ?? {}) as Record<string, unknown>;
+  if (keeper && (event.data as { userID?: unknown } | null)?.userID !== keeper.userID) return;
   if (typeof containerID !== "string" || !containerIDPattern.test(containerID)) return;
   if (!count(shared) || !count(generation) || !count(retired)) return;
-  const isNew = generation > (heard(containerID).generation ?? 0);
+  const before = heard(containerID);
   hold(containerID, { shared, generation, retired });
-  if (isNew) useClaim(containerID);
+  if (generation > (before.generation ?? 0)) useClaim(containerID);
+  keepNews(containerID, before);
 };
 if (older) older.onmessage = (event: MessageEvent) => {
   const { containerID, shared, generation, relayed } = (event.data ?? {}) as Record<string, unknown>;
   if (relayed !== undefined || typeof containerID !== "string" || !containerIDPattern.test(containerID)) return;
   if (!count(shared) || !count(generation) || counted[containerID]?.has(generation)) return;
   (counted[containerID] ??= new Set()).add(generation);
+  const before = heard(containerID);
   reportedTo(containerID, generation);
+  keepNews(containerID, before);
+};
+/** Whose vault this tab stores key memory in: the mounted workspace's. None mounted, nothing is stored. */
+let keeper: { userID: string; save: (containerID: string, state: KeyState) => Promise<boolean> } | undefined;
+export function setFloorKeeper(next: NonNullable<typeof keeper>): () => void {
+  keeper = next;
+  return () => { if (keeper === next) keeper = undefined; };
+}
+/** What this device stores of a floor. Its generation was accepted in this browser, by this tab or another one: that is the mark. */
+export const floorState = ({ generation = 0, retired }: KeyFloor): KeyState => ({ mark: generation, digests: {}, ...(retired ? { retired } : {}) });
+/** Stores what this tab now holds above before. A failed save loses nothing: it stays in memory, and the next listing tries again (observe.ts). */
+const keepNews = (containerID: string, before: KeyFloor) => {
+  const now = heard(containerID);
+  if ((now.generation ?? 0) > (before.generation ?? 0) || (now.retired ?? 0) > (before.retired ?? 0)) void keeper?.save(containerID, floorState(now)).catch(() => false);
 };
 const heard = (containerID: string): KeyFloor => floors[containerID] ?? pending[containerID] ?? {};
 const hold = (containerID: string, floor: KeyFloor) => {
@@ -85,9 +103,11 @@ export function reportedTo(containerID: string, generation: number): KeyFloor {
 export const floorOf = (containerID: string): KeyFloor | undefined => floors[containerID];
 /** Raises this tab's floor and tells the others; returns it as it is now. */
 export function raiseFloorIn(containerID: string, floor: KeyFloor): KeyFloor {
+  const before = mergeFloor(heard(containerID), floor);
   merge(containerID, floor);
+  keepNews(containerID, before); // an open claim retired it
   const { shared = 0, generation = 0, retired = 0 } = floors[containerID];
-  channel?.postMessage({ containerID, shared, generation, retired });
+  channel?.postMessage({ userID: keeper?.userID, containerID, shared, generation, retired });
   older?.postMessage({ containerID, shared, generation: Math.max(generation, retired && retired + 1), relayed: true });
   return floors[containerID];
 }
