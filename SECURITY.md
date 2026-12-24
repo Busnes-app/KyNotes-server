@@ -38,7 +38,7 @@ days and coordinate a fix and disclosure.
   OIDC claims; global role claims and auto-provisioning never elevate an account. Directory deactivation or a role change revokes the account’s
   sessions and device credentials and preserves encrypted data; a higher active revision or role re-grant requires
   fresh credentials. Previously issued share links remain valid until expiry or
-  separate revocation; directory deactivation does not revoke them. A persistent
+  separate revocation; directory deactivation does not revoke them. They expire when the directory deletes their owner. A persistent
   login-proof cutoff rejects callbacks carrying
   pre-disable ID tokens after re-enablement. Durable issuer/subject revision fences survive replay expiry
   and user deletion. Local administrators cannot override an inactive directory

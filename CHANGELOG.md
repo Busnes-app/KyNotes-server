@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The share links of a person KyIdentity deletes stop working with that message, since nobody could revoke them any more. Whoever only had the link gets "not found"; the page itself stays in its notebook. The links of somebody who is disabled still work until they expire (7 days when made in KyNotes, 30 at most). No configuration or schema change.
+
 - Somebody who was disabled in KyIdentity before they first opened KyNotes now gets 403 `account_disabled` at sign-in instead of 500. In multi-tenant mode they can also sign in once they are enabled again; until now the message that enabled them was ignored, because they had no account here. If this has already happened to somebody, run **Resync** on the KyNotes connector in KyIdentity after the update. No configuration or schema change.
 
 - When KyIdentity deletes a person, KyNotes now frees their username at once, so somebody who comes back with a new account can sign in under the old name; until now that was refused. The new account starts empty. The deleted person's pages, comments and place in shared notebooks stay as they were and are shown as "Former member". Disabling somebody, or turning KyNotes off for them, keeps their name and data as before. Usernames that begin with `removed:` are reserved for such accounts. No configuration or schema change.

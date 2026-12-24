@@ -160,7 +160,7 @@ Known limitations are listed, not hidden: the server sees routing metadata, size
 removed members keep what they downloaded; deterministic attachment encryption reveals equal
 ciphertexts; the server can roll an object back to its own older revision or swap one page's
 comments and attachments among themselves; reminder push leaks reminder times to the server; and share links survive directory
-deactivation until they expire. Each is in
+deactivation until they expire, but not the deletion of their owner. Each is in
 [SECURITY.md](../SECURITY.md#trust-boundaries-and-limitations). After upgrading an
 existing database to sealed SSO secrets, `VACUUM FULL server_settings` on PostgreSQL
 rewrites the live table relation, but unlinked OS filesystem blocks, PostgreSQL WAL

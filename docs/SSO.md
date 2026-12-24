@@ -319,7 +319,8 @@ and check that this returns 0: `SELECT count(*) FROM users WHERE status='paused'
 Local status edits and OIDC auto-provisioning cannot override an inactive tombstone.
 Previously issued share links remain valid until expiry (30 days at most for a sealed link) or
 until their owner revokes them under Settings → Share links;
-directory deactivation does not revoke them. These links continue to provide
+directory deactivation does not revoke them. The links of a person KyIdentity deleted or erased expire with
+that message, because nobody could take them back. These links continue to provide
 server-mediated access to their ciphertext. Downloaded plaintext and client-held
 keys cannot be recalled by the server.
 

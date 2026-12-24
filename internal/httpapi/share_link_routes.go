@@ -81,7 +81,8 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 		err = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			var quota int64
 			var org string
-			if e := tx.QueryRow(`SELECT quota_bytes,org_id FROM users WHERE id=?`, s.UserID).Scan(&quota, &org); e != nil {
+			// The account may have been disabled or deleted since the request began: no link after that.
+			if e := tx.QueryRow(`SELECT quota_bytes,org_id FROM users WHERE id=? AND status='active'`, s.UserID).Scan(&quota, &org); e != nil {
 				return e
 			}
 			over, e := userQuotaExceeded(tx, limits, s.UserID, quota, "", int64(len(sealed)))
@@ -109,6 +110,10 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 			return
 		}
 		if writeQuota(w, r, false, err) {
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			auth.WriteAuthError(w, "unauthenticated", "authentication required")
 			return
 		}
 		if err != nil {

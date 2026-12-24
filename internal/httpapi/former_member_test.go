@@ -10,7 +10,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
@@ -28,6 +30,7 @@ func hostedDirectory(t *testing.T) (*logoutFixture, func(id, kind string, payloa
 		`UPDATE server_settings SET value='eu' WHERE key='region'`,
 		`INSERT INTO server_settings(key,value,updated_at) VALUES('cell:eu','','')`,
 		`INSERT INTO orgs(id,status,home_region) VALUES('org_a','active','eu'),('org_b','active','eu')`,
+		`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at) VALUES('org_a',1000000,'2999-01-01T00:00:00Z')`,
 	} {
 		if _, err := f.db.Exec(q); err != nil {
 			t.Fatal(err)
@@ -80,8 +83,28 @@ func TestADeletedPersonsUsernameIsFree(t *testing.T) {
 				}
 				return
 			}
-			cookies(signIn("anna-1", name, "org_a"))
+			ShareLinkRoutes(f.router.(*http.ServeMux), f.db, nil, config.Defaults().Limits)
+			share := func(who []*http.Cookie) string {
+				t.Helper()
+				body := fmt.Sprintf(`{"ciphertext":%q,"expiresAt":%q}`, strings.Repeat("A", 32), time.Now().Add(MaxShareLinkLifetime-time.Hour).UTC().Format(time.RFC3339))
+				res := f.send(withCookies(httptest.NewRequest(http.MethodPost, "/api/v1/share-links", strings.NewReader(body)), who))
+				var link struct{ Token string }
+				if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &link) != nil {
+					t.Fatalf("share: %d %s", res.Code, res.Body)
+				}
+				return "/api/v1/share-links/" + link.Token
+			}
+			links := map[string]string{"anna's": share(cookies(signIn("anna-1", name, "org_a")))}
 			ben := cookies(signIn("ben", "ben", "org_a"))
+			links["ben's"] = share(ben)
+			opens := func(when string, want map[string]int) { // without a sign-in
+				t.Helper()
+				for whose, code := range want {
+					if res := f.send(httptest.NewRequest(http.MethodGet, links[whose], nil)); res.Code != code {
+						t.Fatalf("%s, %s link: %d, want %d", when, whose, res.Code, code)
+					}
+				}
+			}
 			anna, _, _ := row("anna-1")
 			benID, _, _ := row("ben")
 			for _, q := range []string{
@@ -126,6 +149,7 @@ func TestADeletedPersonsUsernameIsFree(t *testing.T) {
 				if _, username, status := row("anna-1"); username != name || status == "active" || shown() != name {
 					t.Fatalf("%q: %s %s, shown as %q", reason, username, status, shown())
 				}
+				opens("disabled "+reason, map[string]int{"anna's": 200})
 			}
 			event("user.updated", name, 19, true)
 			pastCutoff() // a sign-in begun in the disabling's own second is refused
@@ -142,6 +166,7 @@ func TestADeletedPersonsUsernameIsFree(t *testing.T) {
 			if _, username, _ := row("anna-1"); username != "removed:"+anna || shown() != "Former member" {
 				t.Fatalf("a deletion left the username %q, shown as %q", username, shown())
 			}
+			opens("deleted", map[string]int{"anna's": 404, "ben's": 200})
 			again := cookies(signIn("anna-2", name, tc.org))
 			newID, username, status := row("anna-2")
 			if newID == anna || username != name || status != "active" {
@@ -193,17 +218,48 @@ func TestAnErasureForAnotherOrgFreesTheUsername(t *testing.T) {
 	if code := signIn("anna-1"); code != 302 {
 		t.Fatal(code)
 	}
+	if _, err := f.db.Exec(`INSERT INTO sealed_share_links(id,token_hash,ciphertext,expires_at,created_at,owner_user_id,org_id) SELECT 'shl_1','h',X'01','2999-01-01T00:00:00Z','t',id,org_id FROM users WHERE sso_subject='anna-1'`); err != nil {
+		t.Fatal(err)
+	}
 	p := directoryPayload("anna-1", "", 1, false)
 	p["org_id"] = "org_b"
 	if res := send("e1", "user.erased", p); res.Code != 200 {
 		t.Fatalf("%d %s", res.Code, res.Body)
 	}
 	var kept bool
-	if err := f.db.QueryRow(`SELECT username='removed:'||id AND status='disabled' FROM users WHERE sso_subject='anna-1'`).Scan(&kept); err != nil || !kept {
-		t.Fatalf("not kept, disabled and renamed: %v", err)
+	if err := f.db.QueryRow(`SELECT username='removed:'||id AND status='disabled' AND NOT EXISTS (SELECT 1 FROM sealed_share_links WHERE expires_at>?) FROM users WHERE sso_subject='anna-1'`, time.Now().UTC().Format(time.RFC3339)).Scan(&kept); err != nil || !kept {
+		t.Fatalf("not kept, disabled and renamed, its links ended: %v", err)
 	}
 	if code := signIn("anna-2"); code != 302 {
 		t.Fatalf("the new account: %d", code)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// A share request that was already running when its person was deleted makes no link.
+func TestADeletionStopsAShareThatIsRunning(t *testing.T) {
+	f, send := hostedDirectory(t)
+	ShareLinkRoutes(f.router.(*http.ServeMux), f.db, nil, config.Defaults().Limits)
+	in := f.signInWith("anna-1", map[string]any{"org_id": "org_a", "preferred_username": "anna"})
+	if in.Code != 302 {
+		t.Fatal(in.Code)
+	}
+	body := strings.NewReader(fmt.Sprintf(`{"ciphertext":%q,"expiresAt":%q}`, strings.Repeat("A", 32), time.Now().Add(time.Hour).UTC().Format(time.RFC3339)))
+	deleted := 0
+	res := f.send(withCookies(httptest.NewRequest(http.MethodPost, "/api/v1/share-links", readerFunc(func(p []byte) (int, error) {
+		if deleted == 0 { // the session was accepted, the body is still on its way
+			d := directoryPayload("anna-1", "", 1, false)
+			d["org_id"] = "org_a"
+			deleted = send("e1", "user.deleted", d).Code
+		}
+		return body.Read(p)
+	})), in.Result().Cookies()))
+	var links int
+	if err := f.db.QueryRow(`SELECT count(*) FROM sealed_share_links`).Scan(&links); err != nil || deleted != 200 || res.Code != 401 || links != 0 {
+		t.Fatalf("deletion %d, share %d %s, %d links (%v)", deleted, res.Code, res.Body, links, err)
 	}
 }
 
