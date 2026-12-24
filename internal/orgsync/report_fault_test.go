@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -231,6 +233,67 @@ func TestAnUnansweredReportOutlivesItsProcess(t *testing.T) {
 				reserve(t, r, "ups_new", 64) // growth that waits out the minute since the answered report
 				round(&Reporter{DB: r.DB, Dir: r.Dir, now: r.now}, 2, "an answered report after a restart")
 			})
+		}
+	}
+}
+
+// readThenGone hands over a whole answer and ends the process's work before any of it is stored.
+type readThenGone struct{ gone context.CancelFunc }
+
+func (g readThenGone) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	g.gone()
+	res.Body = io.NopCloser(bytes.NewReader(body))
+	return res, nil
+}
+
+// A lower answer that is lost with its server leaves the last ceiling, until the next server's first
+// round: that sends the unanswered report again without a wait.
+func TestALowerAnswerLostWithItsServerCountsAfterOneRound(t *testing.T) {
+	r := poolStore(t)
+	ceiling := int64(1 << 30)
+	pool := &fakePool{answer: func(rep map[string]any) map[string]any {
+		a := okAnswer(rep)
+		a["ceiling_bytes"] = ceiling
+		return a
+	}}
+	r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(451 * time.Second)
+	ceiling = 2 * flightBytes
+	ctx, gone := context.WithCancel(context.Background())
+	defer gone()
+	r.Dir.HTTP = &http.Client{Transport: readThenGone{gone}}
+	if err := r.Report(ctx); err == nil || ctx.Err() == nil || len(pool.requests) != 2 {
+		t.Fatalf("the answer was stored: %v, %d requests", err, len(pool.requests))
+	}
+	if _, err := r.DB.Exec(`UPDATE org_pool SET sent_at=sent_at-30 WHERE org_id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := poolVerdict(t, r, 2*flightBytes+1); got != "fits" {
+		t.Fatalf("lost with its server: %s", got)
+	}
+	now = now.Add(time.Second)
+	next := &Reporter{DB: r.DB, Dir: r.Dir, now: r.now}
+	next.Dir.HTTP = nil
+	if err := next.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for n, want := range map[int64]string{2 * flightBytes: "fits", 2*flightBytes + 1: "full"} {
+		if got := poolVerdict(t, r, n); got != want {
+			t.Errorf("after the next server's first round, %d more bytes: %s, want %s", n, got, want)
 		}
 	}
 }

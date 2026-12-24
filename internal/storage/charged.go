@@ -110,7 +110,8 @@ func clampedCharge(pg bool, expr string) string {
 
 // PoolRefuses reports whether n more bytes would leave the org's pool grant (tenancy N10, owner
 // decision 14): in multi mode a write that adds bytes passes only while the org's charged bytes
-// plus n are at most its grant's ceiling and the grant has not expired. No grant refuses growth.
+// plus n are at most the ceiling KyIdentity last answered, for 24 hours after the report it
+// answered (PoolGrant). Where that can't be told now, the error is a PoolWait, not a full pool.
 // Single mode, and a write that adds nothing, always pass.
 func PoolRefuses(db *sql.DB, q rowQuerier, org, skip string, n int64) (bool, error) {
 	return poolRefuses(db, q, org, skip, n, -1)
@@ -137,17 +138,17 @@ func poolRefuses(db *sql.DB, q rowQuerier, org, skip string, n, used int64) (boo
 			return false, nil
 		}
 	}
-	var ceiling int64
-	var expires string
-	err = q.QueryRow(`SELECT ceiling_bytes,expires_at FROM org_pool WHERE org_id=?`, org).Scan(&ceiling, &expires)
+	var g PoolGrant
+	err = q.QueryRow(`SELECT ceiling_bytes,expires_at,seq,answered_seq,granted_bytes,granted_at,granted_seq,sent_at,attempted_at,unixepoch() FROM org_pool WHERE org_id=?`, org).
+		Scan(&g.Ceiling, &g.Expires, &g.Seq, &g.AnsweredSeq, &g.Granted, &g.GrantedAt, &g.GrantedSeq, &g.SentAt, &g.Attempted, &g.Now)
 	if err == sql.ErrNoRows {
-		return true, nil
+		return true, poolSoon
 	}
 	if err != nil {
 		return false, err
 	}
-	if until, perr := time.Parse(time.RFC3339Nano, expires); perr != nil || !time.Now().Before(until) {
-		return true, nil
+	if _, err := g.Last(time.Now()); err != nil {
+		return true, err // before the sums below
 	}
 	if used < 0 {
 		used, err = OrgChargedBytes(db, q, org, skip)
@@ -155,5 +156,80 @@ func poolRefuses(db *sql.DB, q rowQuerier, org, skip string, n, used int64) (boo
 			return false, err
 		}
 	}
-	return n > ceiling || used > ceiling-n, nil
+	return g.refuses(used, n, time.Now())
+}
+
+// PoolGrantOutage is how long the last answered ceiling counts while KyIdentity answers no newer
+// report: 24 hours after that report was sent, in every suite app (owner decision, 2026-12-22).
+const PoolGrantOutage = 24 * time.Hour
+
+const (
+	// poolMaxAhead is how far ahead of the database's clock an answer may be dated, as orgFeedMaxAhead.
+	poolMaxAhead = 5 * time.Minute
+	// poolAnswerWait is how long a report may wait for its answer; longer than its request can take.
+	poolAnswerWait = 30 * time.Second
+	// poolSkew is how far ahead another server's clock may be for its attempted_at to count.
+	poolSkew = 5 * time.Second
+)
+
+// PoolWait refuses growth for now, not for good: KyIdentity's answer is on its way, or it has
+// answered none for a day. The client keeps what it wanted to store and asks again.
+type PoolWait struct{ RetryAfter time.Duration }
+
+func (PoolWait) Error() string { return "the organisation's storage grant is not known right now" }
+
+var (
+	poolSoon   = PoolWait{5 * time.Second} // an answer is due: reports go out each minute at the latest
+	poolOutage = PoolWait{5 * time.Minute}
+)
+
+// PoolGrant is an org_pool row: what KyIdentity last answered, and the report that may be out.
+type PoolGrant struct {
+	Ceiling          int64  // what may grow until the latest report is answered
+	Expires          string // of the answer Ceiling came from
+	Seq, AnsweredSeq int64
+	// The last answer (migration 0046), with the database's unix seconds.
+	Granted, GrantedAt, GrantedSeq, SentAt, Now int64
+	Attempted                                   string // the latest report by its server's clock; all that a server from before 0046 fills
+}
+
+// Last is the ceiling KyIdentity last answered, or a PoolWait where none counts now.
+func (g PoolGrant) Last(now time.Time) (int64, error) {
+	if g.GrantedSeq == 0 || g.GrantedSeq != g.AnsweredSeq { // never, to a server from before migration 0046, or before the org changed (orgsync.askAgain)
+		if until, err := time.Parse(time.RFC3339Nano, g.Expires); err != nil || !now.Before(until) {
+			return 0, poolSoon
+		}
+		return g.Ceiling, nil
+	}
+	switch {
+	case g.GrantedAt == 0: // a resync, or an answer to an org that was stopped then
+		return 0, poolSoon
+	case g.GrantedAt > g.Now+int64(poolMaxAhead/time.Second), g.Now-g.GrantedAt >= int64(PoolGrantOutage/time.Second):
+		return 0, poolOutage
+	}
+	return g.Granted, nil
+}
+
+// refuses is PoolRefuses for an org charged used bytes. A report on its way may have changed the grant
+// already, so until its answer, or poolAnswerWait, growth stays within what the report reserved.
+func (g PoolGrant) refuses(used, n int64, now time.Time) (bool, error) {
+	last, err := g.Last(now)
+	if err != nil {
+		return true, err
+	}
+	past := func(ceiling int64) bool { return n > ceiling || used > ceiling-n }
+	unanswered := g.Seq != g.AnsweredSeq
+	sent := g.SentAt
+	if at, err := time.Parse(time.RFC3339Nano, g.Attempted); err == nil && at.Before(now.Add(poolSkew)) {
+		sent = max(sent, at.Unix())
+	}
+	switch {
+	case past(last) && unanswered && g.GrantedSeq != g.AnsweredSeq: // last is only the reservation
+		return true, poolSoon
+	case past(last):
+		return true, nil
+	case unanswered && sent > g.Now-int64(poolAnswerWait/time.Second) && past(g.Ceiling):
+		return true, poolSoon
+	}
+	return false, nil
 }

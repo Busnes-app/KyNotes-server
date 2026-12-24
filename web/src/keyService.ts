@@ -2,7 +2,8 @@ import { bytesToHex } from "@noble/ciphers/utils.js";
 import { base64, sha256, type KeyRef } from "./crypto";
 import type { HeldIdentity, PublicIdentity } from "./identity";
 import type { Invitation } from "./api";
-import { guardContainer, keysAllowed, mergeFloor, newContainerKey, openKeyring, planSweep, raiseFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
+import { KeysWaitingError } from "./outbound";
+import { guardContainer, keysAllowed, mergeFloor, newContainerKey, openKeyring, planSweep, provenFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
 import { comparePins, confirmFingerprintChange, displayName, publicKeyBytes, sameKey, type PinChange, type PinConfirmation, type Pins } from "./pins";
 import type { PinsStored } from "./storage";
 
@@ -14,8 +15,9 @@ export type KeyAPI = {
   userIdentity: (userID: string) => Promise<PublicIdentity | undefined>;
   /** Proves the cached login secret again; envelope writes need a fresh user step-up. */
   stepUp: () => Promise<void>;
-  putEnvelopes: (containerID: string, envelopes: Envelope[]) => Promise<void>;
-  rotate: (containerID: string, expectedGeneration: number, envelopes: Envelope[]) => Promise<{ keyGeneration: number }>;
+  /** These two are asked at the outbound gate: KeysWaitingError when the server went back, or a key was retired, since the pass read them. */
+  wrap: (container: KeyedContainer, envelopes: Envelope[]) => Promise<void>;
+  rotate: (container: KeyedContainer, envelopes: Envelope[]) => Promise<{ keyGeneration: number }>;
 };
 /** This device's pins and per-container key memory. Writes return false when nothing was kept. */
 export type PinStore = {
@@ -66,7 +68,7 @@ export class UnvouchedRecipientError extends Error {
 /**
  * plan: "untrusted" the user declined a changed colleague key, or another pass pinned a
  * different key first; "pins-unsaved" this device could not keep a pin; "rollback" the server
- * reported an older sharing state than this device has seen. None of them shared anything. fresh: pinned by this call; changed: the
+ * reported an older sharing state than this device holds a key for. None of them shared anything. fresh: pinned by this call; changed: the
  * changed keys asked about; conflicts: generations whose envelope disagreed with an
  * accepted key (reported, never used or wrapped); known: the key memory written, and
  * keyStateSaved whether this device kept it. members and envelopes: what this pass last saw,
@@ -91,12 +93,13 @@ const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item,
  * members' identities and this device's pins. When the caller is an owner or admin whose
  * session may wrap, it then shares keys: the first mint, the re-mint after a removal, and
  * wraps for members missing a generation. A changed colleague key stops everything unless
- * the user confirms it. Another steward winning a race (409 already_exists) is retried
- * once from fresh server state. Key memory is written after every attempt, even one that throws.
- * onFloor receives the raised sharing floor before any envelope fetch, so a pass that later
- * throws still leaves the caller's floor (merged with mergeFloor) at least as high as stored.
+ * the user confirms it. Another steward winning a race (409 already_exists), and keys that changed
+ * before the upload (KeysWaitingError), are retried once from fresh server state. Key memory is written after every attempt, even one that throws.
+ * onFloor receives the stored floor before any envelope fetch, again after a mint, and what an attempt
+ * accepted when it ends, also where it throws or the key memory can't be written, so the caller's floor
+ * (merged with mergeFloor) is at least as high; it returns that floor.
  */
-export async function syncContainerKeys(api: KeyAPI, containerID: string, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>, held?: Keyring, onFloor?: (containerID: string, floor: KeyFloor) => void): Promise<KeySync> {
+export async function syncContainerKeys(api: KeyAPI, containerID: string, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>, held?: Keyring, onFloor?: (containerID: string, floor: KeyFloor) => KeyFloor): Promise<KeySync> {
   const identity = caller.identity;
   const me = identity && { ...identity, userId: caller.userId };
   const own = identity && { deviceId: identity.deviceId, publicKey: base64(identity.publicKey) };
@@ -109,12 +112,11 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
   /** latest receives the key memory of the newest keyring this attempt opened. */
   const pass = async (attempt: number, latest: Latest): Promise<Pass | "retry"> => {
     let container = await api.container(containerID);
-    // Sharing state never goes backwards on this device: persist what was seen before any use.
-    const prior = await store.loadKeyState(container.id);
-    const { rollback } = guardContainer(container, prior);
-    const known = raiseFloor(prior, container);
-    onFloor?.(container.id, { shared: known.shared, generation: known.generation });
-    if (known.shared !== prior.shared || known.generation !== prior.generation) await store.saveKeyState(container.id, known).catch(() => false);
+    // Sharing state never goes below what this device's accepted keys prove, nor below what the caller
+    // holds: storage may not have kept it.
+    const known = await store.loadKeyState(container.id);
+    const floor = mergeFloor(provenFloor(known), onFloor?.(container.id, provenFloor(known)) ?? {});
+    const { rollback } = guardContainer(container, floor);
     const envelopes = await api.envelopes(container.id);
     let seen: Envelope[] = envelopes;
     const members: MemberKey[] = await Promise.all((await api.members(container.id)).map(async (member) => ({ ...member, identity: member.userId === caller.userId && own ? own : await api.userIdentity(member.userId) })));
@@ -123,13 +125,13 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     const open = (pins: Pins, rows: Envelope[], ring?: Keyring): Promise<OpenedKeyring> =>
       openKeyring({ containerID: container.id, envelopes: rows, me, members, pins, known, held: ring ?? held, strict: caller.verify !== undefined });
     const trusted = (opened: OpenedKeyring): OpenedKeyring => {
-      latest.saved = { containerID: container.id, known: raiseFloor(opened.known, container) };
+      latest.saved = { containerID: container.id, known: opened.known };
       return opened;
     };
     /**
      * After a pin write failed or was refused: re-open against the pins actually stored. If that
      * still needs a first-contact pin, nothing new is adopted: only held keys matching the stored
-     * digests, and this device's prior key memory with the raised floor.
+     * digests, and this device's prior key memory.
      */
     const persistedOnly = async (): Promise<OpenedKeyring> => {
       const stored = await store.load();
@@ -148,7 +150,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // planSweep itself is idle for a caller who is not a steward with an identity.
     const plan = (opened: OpenedKeyring, rows: Envelope[] = envelopes): SweepPlan => {
       if (!me) return { kind: "idle" };
-      const next = planSweep({ container, me: caller.userId, members, envelopes: rows, ring: opened.ring, recoverable: caller.recoverable });
+      const next = planSweep({ container, me: caller.userId, members, envelopes: rows, ring: opened.ring, recoverable: caller.recoverable, retired: floor.retired });
       const grants = next.kind === "wrap" ? next.grants.filter((grant) => !opened.conflicts.includes(grant.generation)) : [];
       const work: SweepPlan = next.kind !== "wrap" ? next : grants.length ? { kind: "wrap", grants } : { kind: "idle" };
       // A caller that may not wrap only reports the work; a refused first key writes nothing, so it is still explained.
@@ -162,12 +164,12 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // Reads only: nothing is pinned, wrapped or minted against a rolled-back server.
     if (rollback) {
       const safe = opened.fresh.length ? await persistedOnly() : trusted(opened);
-      return { container, changed: [], conflicts: safe.conflicts, known: raiseFloor(safe.known, container), fresh: [], ring: safe.ring, plan: { kind: "rollback" }, minted: false, members, envelopes, deferred: false };
+      return { container, changed: [], conflicts: safe.conflicts, known: safe.known, fresh: [], ring: safe.ring, plan: { kind: "rollback" }, minted: false, members, envelopes, deferred: false };
     }
     let sweep = plan(opened);
     const changed: PinChange[] = [];
     const result = (rest: Omit<Pass, "container" | "changed" | "conflicts" | "known" | "fresh" | "members" | "envelopes" | "deferred">, fresh: MemberKey[], last = opened): Pass =>
-      ({ container, changed, conflicts: last.conflicts, known: raiseFloor(last.known, container), fresh: uniqueBy([...carried, ...fresh], (member) => member.userId), members, envelopes: seen, deferred, ...rest });
+      ({ container, changed, conflicts: last.conflicts, known: last.known, fresh: uniqueBy([...carried, ...fresh], (member) => member.userId), members, envelopes: seen, deferred, ...rest });
     /** A pass that stops on a pin it could not keep returns only what the stored pins vouch for. */
     const stopped = async (plan: KeySync["plan"], fresh: MemberKey[]): Promise<Pass> => {
       deferred = false; // nothing is offered while the pass stopped
@@ -224,17 +226,15 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     try {
       await api.stepUp();
       if (sweep.kind === "mint") {
-        const rotated = await api.rotate(container.id, container.keyGeneration, rows);
+        const rotated = await api.rotate(container, rows);
         container = { ...container, keyGeneration: rotated.keyGeneration, sharedGeneration: container.sharedGeneration || rotated.keyGeneration };
-        // Server-confirmed: publish and (in finally, even on a throw) persist the new floor at once.
-        latest.saved = { containerID: container.id, known: raiseFloor(latest.saved!.known, container) };
-        onFloor?.(container.id, { shared: container.sharedGeneration, generation: container.keyGeneration });
       } else {
-        await api.putEnvelopes(container.id, rows);
+        await api.wrap(container, rows);
       }
     } catch (error) {
       // already_exists: another steward rotated or wrapped first. Re-read once; the caller's container may be stale.
-      if (code(error) !== "already_exists" || attempt > 0) throw error;
+      // KeysWaitingError: nothing left; what changed is in the caller's floor, so the next attempt plans with it.
+      if ((code(error) !== "already_exists" && !(error instanceof KeysWaitingError)) || attempt > 0) throw error;
       carried.push(...fresh);
       return "retry";
     }
@@ -242,6 +242,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     seen = [...envelopes, ...rows];
     if (sweep.kind === "wrap") return result({ ring: opened.ring, plan: sweep, minted: false }, fresh);
     const after = trusted(await open(pins, seen, opened.ring));
+    onFloor?.(container.id, provenFloor(after.known));
     // One more plan in the same pass, never more: a steward who mints also wraps the older
     // generations members are missing (a reset member's team history). Its recipients were all
     // sealed for by the mint, so it asks nothing new; a changed or unstored pin, or a failed
@@ -254,7 +255,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       if (!unstored) {
         try {
           await api.stepUp();
-          await api.putEnvelopes(container.id, wrapped);
+          await api.wrap(container, wrapped);
           seen = [...seen, ...wrapped];
         } catch {
           // The next pass re-reads the server and wraps what is still missing.
@@ -271,6 +272,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     try {
       outcome = await pass(attempt, latest);
     } finally {
+      if (latest.saved) onFloor?.(latest.saved.containerID, provenFloor(latest.saved.known));
       // A failing save never hides the pass's own error; it reads as keyStateSaved false.
       if (latest.saved) keyStateSaved = await store.saveKeyState(latest.saved.containerID, latest.saved.known).catch(() => false);
     }
@@ -279,13 +281,14 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
 }
 
 export type InviteAPI = Pick<KeyAPI, "userIdentity" | "stepUp"> & {
-  invite: (containerID: string, inviteeID: string, role: string, envelopes: InvitationEnvelope[]) => Promise<Invitation>;
+  /** Asked at the outbound gate when it carries keys. */
+  invite: (container: ReportedContainer, inviteeID: string, role: string, envelopes: InvitationEnvelope[]) => Promise<Invitation>;
 };
 /**
  * sealed: the invitation carries the team's current key. Otherwise it went out without keys, and
  * a steward's sweep shares them after the invitee joins:
  * - cannot-wrap: this browser has no identity, or the session is single sign-on.
- * - rollback: the server reports an older sharing state than this device has seen (keysAllowed).
+ * - rollback: the server reports an older sharing state than this device holds a key for, or a generation it holds retired (keysAllowed).
  * - no-keys: this browser holds no current shared key for the team that this device accepted
  *   (stored digest), or this tab has not loaded the team's floor yet.
  * - no-identity: the invitee's key is not visible (no identity, or no shared notebook with you).
@@ -317,12 +320,12 @@ export type InviteTarget = { container: ReportedContainer; ring: Keyring; floor:
  */
 export async function inviteWithKeys(api: InviteAPI, target: InviteTarget, invitee: Member, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>): Promise<Invited> {
   const { container, ring } = target;
-  const plain = async (keys: Exclude<InviteKeys, "sealed">): Promise<Invited> => ({ invitation: await api.invite(container.id, invitee.userId, invitee.role, []), keys });
+  const plain = async (keys: Exclude<InviteKeys, "sealed">): Promise<Invited> => ({ invitation: await api.invite(container, invitee.userId, invitee.role, []), keys });
   if (!caller.identity || !caller.canWrap) return plain("cannot-wrap");
   if (!target.floor) return plain("no-keys");
   // This device's floor decides, never the server's sharing state alone.
   const state = await store.loadKeyState(container.id);
-  if (!keysAllowed(container, mergeFloor(target.floor, state))) return plain("rollback");
+  if (!keysAllowed(container, mergeFloor(target.floor, provenFloor(state)))) return plain("rollback");
   const key = container.sharedGeneration > 0 ? ring.get(container.keyGeneration) : undefined;
   // Only the key this device accepted for the generation leaves it, never one the caller merely holds.
   if (!key || state.digests[container.keyGeneration] !== bytesToHex(sha256(key))) return plain("no-keys");
@@ -350,10 +353,11 @@ export async function inviteWithKeys(api: InviteAPI, target: InviteTarget, invit
   }
   await api.stepUp();
   try {
-    return { invitation: await api.invite(container.id, invitee.userId, invitee.role, [{ ...sealed.envelope, containerId: container.id }]), keys: "sealed", recipient: member };
+    return { invitation: await api.invite(container, invitee.userId, invitee.role, [{ ...sealed.envelope, containerId: container.id }]), keys: "sealed", recipient: member };
   } catch (error) {
     // already_exists: a generation moved after this browser read it; the sweep shares the new key after accept.
-    if (code(error) === "already_exists") return plain("moved");
+    // KeysWaitingError: this browser learned of it first, while the dialogs were open.
+    if (code(error) === "already_exists" || error instanceof KeysWaitingError) return plain("moved");
     // invalid_request: the server refused the envelope (the invitee's device changed meanwhile).
     if (code(error) === "invalid_request") return plain("invalid-identity");
     throw error;

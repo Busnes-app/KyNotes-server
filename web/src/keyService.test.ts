@@ -1,11 +1,14 @@
 import { generatePQIdentityReady as generateIdentity } from "./pqIdentity";
 import "fake-indexeddb/auto";
 import { bytesToHex } from "@noble/ciphers/utils.js";
-import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { base64, sha256, type KeyRef } from "./crypto";
 import type { PublicIdentity } from "./identity";
-import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
+import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, provenFloor, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
+import { clearFloors, floorOf, raiseFloorIn, reportedTo } from "./floors";
+import { sendEnvelopes, sendInvitation, sendNextKey, setWriteKeySource } from "./outbound";
+import { observeContainer } from "./observe";
 import { confirmFingerprintChange, displayName, isPinConfirmation, type PinChange, type PinConfirmation, type Pins } from "./pins";
 
 import { clearAllDeviceKeys, getKeyState, getPins, storeConfirmedPin, openVault, storeKeyState, storePins, type PinsStored } from "./storage";
@@ -38,8 +41,8 @@ function server(users: User[], generation = 1, shared = 0) {
     members: async () => state.members.map((entry) => entry.member),
     userIdentity: async (id) => state.members.find((entry) => entry.member.userId === id)?.public,
     stepUp: vi.fn(async () => {}),
-    putEnvelopes: vi.fn(async (_cid, rows) => accept(rows, (row) => row.keyGeneration >= state.shared && row.keyGeneration <= state.generation && state.envelopes.some((e) => e.keyGeneration === row.keyGeneration))),
-    rotate: vi.fn(async (_cid, expected, rows) => {
+    wrap: vi.fn(async (_cid, rows) => accept(rows, (row) => row.keyGeneration >= state.shared && row.keyGeneration <= state.generation && state.envelopes.some((e) => e.keyGeneration === row.keyGeneration))),
+    rotate: vi.fn(async ({ keyGeneration: expected }, rows) => {
       if (expected !== state.generation) throw conflict();
       state.generation += 1;
       state.shared ||= state.generation;
@@ -66,7 +69,7 @@ const memoryStore = (initial: Pins = {}, known: KeyState = { mark: 0, digests: {
     confirm: vi.fn(async (confirmation: PinConfirmation, expected: string | undefined) => { if (!isPinConfirmation(confirmation) || pins[confirmation.userId] !== expected) return false; pins = { ...pins, [confirmation.userId]: confirmation.key }; verified = { ...verified, [confirmation.userId]: confirmation.key }; return true; }),
     verified: async () => verified,
     loadKeyState: async () => state,
-    saveKeyState: vi.fn(async (_cid: string, next: KeyState) => { state = next; return true; }),
+    saveKeyState: vi.fn(async (_cid: string, next: KeyState) => { state = { ...state, ...next, mark: Math.max(state.mark, next.mark), digests: { ...next.digests, ...state.digests } }; return true; }),
     get: () => pins,
     known: () => state,
   } satisfies PinStore & Record<string, unknown>;
@@ -145,12 +148,22 @@ describe("syncContainerKeys", () => {
     const pass = await syncContainerKeys(api, cnt, as(owner), store, () => true);
     expect(pass.minted).toBe(true);
     expect(api.rotate).toHaveBeenCalledTimes(2);
-    expect(api.putEnvelopes).toHaveBeenCalledTimes(1);
+    expect(api.wrap).toHaveBeenCalledTimes(1);
     expect(state.envelopes.filter((row) => row.deviceId === device).map((row) => row.keyGeneration).sort()).toEqual([2, 4]);
     expect(memberKeyStatus(pass.container, pass.members, pass.envelopes)[editor.member.userId]).toBe("has-key");
     const theirs = await syncContainerKeys(api, cnt, as(reset), memoryStore(), never);
     expect([...theirs.ring.keys()].sort()).toEqual([2, 4]);
     expect(theirs.ring.get(2)).toEqual(pass.ring.get(2));
+  });
+
+  it("a steward makes the next key for one this tab holds retired, also where that could not be stored", async () => {
+    const owner = user("owner", "b", "owner");
+    const { api } = server([owner]);
+    const store = memoryStore();
+    await syncContainerKeys(api, cnt, as(owner), store, never);
+    const pass = (retired?: number) => syncContainerKeys(api, cnt, as(owner), store, never, undefined, (_id, floor) => mergeFloor({ retired }, floor));
+    expect((await pass()).minted).toBe(false);
+    expect((await pass(2)).container.keyGeneration).toBe(3);
   });
 
   it("a mint's follow-up wrap is one write at most and never blocks the mint", async () => {
@@ -160,10 +173,10 @@ describe("syncContainerKeys", () => {
     await syncContainerKeys(api, cnt, as(owner), store, never);
     state.members.push(newcomer);
     state.generation += 1; // a removal and a newcomer at once
-    vi.mocked(api.putEnvelopes).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(api.wrap).mockRejectedValueOnce(new Error("offline"));
     const pass = await syncContainerKeys(api, cnt, as(owner), store, never);
     expect(pass.minted).toBe(true);
-    expect(api.putEnvelopes).toHaveBeenCalledTimes(1);
+    expect(api.wrap).toHaveBeenCalledTimes(1);
     expect(state.envelopes.filter((row) => row.deviceId === newcomer.held!.deviceId).map((row) => row.keyGeneration)).toEqual([4]);
     // The next pass wraps what is still missing.
     await syncContainerKeys(api, cnt, as(owner), store, never);
@@ -190,9 +203,9 @@ describe("syncContainerKeys", () => {
     const rotate = api.rotate;
     let raced = false;
     // The admin's browser mints between the owner's read and the owner's rotation.
-    const racing: KeyAPI = { ...api, rotate: async (cid, expected, rows) => {
+    const racing: KeyAPI = { ...api, rotate: async (container, rows) => {
       if (!raced) { raced = true; await syncContainerKeys(api, cnt, as(admin), memoryStore(), never); }
-      return rotate(cid, expected, rows);
+      return rotate(container, rows);
     } };
     const result = await syncContainerKeys(racing, cnt, as(owner), memoryStore(), never);
     expect(result.minted).toBe(false);
@@ -238,7 +251,7 @@ describe("syncContainerKeys", () => {
     expect(store.addFresh).not.toHaveBeenCalled();
     expect(store.confirm).not.toHaveBeenCalled();
     expect(api.stepUp).not.toHaveBeenCalled();
-    expect(api.putEnvelopes).not.toHaveBeenCalled();
+    expect(api.wrap).not.toHaveBeenCalled();
     expect(api.rotate).not.toHaveBeenCalled();
   });
 
@@ -271,7 +284,7 @@ describe("syncContainerKeys", () => {
     expect(steward.conflicts).toEqual([2]);
     expect(steward.ring.get(2)).not.toEqual(first.ring.get(2));
     expect(steward.plan).toEqual({ kind: "idle" });
-    expect(api.putEnvelopes).not.toHaveBeenCalled();
+    expect(api.wrap).not.toHaveBeenCalled();
   });
 
   it("refuses a changed steward-sender key until the reader confirms it", async () => {
@@ -345,43 +358,73 @@ const vault = (u: User): PinStore => ({
 describe("sharing-state rollback", () => {
   beforeEach(async () => { await clearAllDeviceKeys(); await openVault("me"); });
 
-  it("never writes, or reads below the first key, once this device has seen the notebook keyed, even after a reload", async () => {
+  it("never writes, or reads below the first key, once this device accepted a key of the notebook, even after a reload", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
     const { state, api } = server([owner, editor]);
     const ownerStore = memoryStore();
     await syncContainerKeys(api, cnt, as(owner), ownerStore, never);
     const seen = await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
-    expect(writeKey(seen.container, seen.ring, seen.known)).toEqual({ key: seen.ring.get(2), generation: 2 });
+    expect(writeKey(seen.container, seen.ring, provenFloor(seen.known))).toEqual({ key: seen.ring.get(2), generation: 2 });
     // The server now reports the notebook as never shared (legacy metadata).
     state.shared = 0;
     for (const who of [editor, owner]) {
       const store = who === editor ? vault(editor) : ownerStore;
       const after = await syncContainerKeys(api, cnt, as(who), store, never);
       expect(after.plan).toEqual({ kind: "rollback" });
-      expect(writeKey(after.container, after.ring, after.known)).toBeUndefined();
-      expect(readKeys(after.container, after.ring, 1, after.known)).toEqual([]);
+      expect(writeKey(after.container, after.ring, provenFloor(after.known))).toBeUndefined();
+      expect(readKeys(after.container, after.ring, 1, provenFloor(after.known))).toEqual([]);
     }
     // A steward is not tricked into minting a "first" key or uploading anything.
     expect(api.rotate).toHaveBeenCalledOnce();
-    expect(api.putEnvelopes).not.toHaveBeenCalled();
+    expect(api.wrap).not.toHaveBeenCalled();
     // Reload: only what storage kept.
     const known = await getKeyState("me", editor.member.userId, cnt);
-    expect(known).toMatchObject({ shared: 2, generation: 2 });
-    expect(writeKey({ id: cnt, keyGeneration: 2, sharedGeneration: 0 }, seen.ring, known)).toBeUndefined();
+    expect(known.mark).toBe(2);
+    expect(writeKey({ id: cnt, keyGeneration: 2, sharedGeneration: 0 }, seen.ring, provenFloor(known))).toBeUndefined();
   });
 
   it("refuses a lowered key generation, persisted across a reload", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
     const { state, api } = server([owner, editor]);
-    await syncContainerKeys(api, cnt, as(owner), memoryStore(), never);
-    state.generation = 3; // a removal: this device sees generation 3
+    const store = memoryStore();
+    await syncContainerKeys(api, cnt, as(owner), store, never);
+    await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
+    state.generation = 3; // a removal: the owner's browser mints generation 4, and this device takes its key
+    await syncContainerKeys(api, cnt, as(owner), store, never);
     await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
     state.generation = 2; // a colluding server rolls back to a generation a removed member holds
     const after = await syncContainerKeys(api, cnt, as(editor), vault(editor), never);
     expect(after.plan).toEqual({ kind: "rollback" });
     expect(after.ring.get(2)).toBeDefined();
-    expect(writeKey(after.container, after.ring, after.known)).toBeUndefined();
-    expect(writeKey(after.container, after.ring, await getKeyState("me", editor.member.userId, cnt))).toBeUndefined();
+    expect(writeKey(after.container, after.ring, provenFloor(after.known))).toBeUndefined();
+    expect(writeKey(after.container, after.ring, provenFloor(await getKeyState("me", editor.member.userId, cnt)))).toBeUndefined();
+  });
+
+  it.each([["the real next one", 3], ["one far too high", 4_000_000_000]])("after a higher generation, %s, writes nothing under the old key until a steward makes the next one", async (_name, reported) => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
+    const { state, api } = server([owner, editor]);
+    const stores = { owner: memoryStore(), editor: vault(editor) };
+    clearFloors();
+    /** As main.tsx: every container row passes the observer first. */
+    const listed = async (who: "owner" | "editor") => observeContainer({ load: stores[who].loadKeyState, save: stores[who].saveKeyState }, await api.container(cnt));
+    const sync = (who: "owner" | "editor") => syncContainerKeys({ ...api, container: () => listed(who) }, cnt, as(who === "owner" ? owner : editor), stores[who], never);
+    await sync("owner");
+    const seen = await sync("editor");
+    expect(writeKey(seen.container, seen.ring, provenFloor(seen.known))?.generation).toBe(2);
+    // The server names a higher generation and then the old one again, whose key a removed member may hold.
+    state.generation = reported;
+    await sync("editor");
+    await listed("owner");
+    state.generation = 2;
+    const after = await sync("editor");
+    expect(after.plan).toEqual({ kind: "idle" });
+    expect(after.ring.get(2)).toBeDefined(); // still reads
+    expect(writeKey(after.container, after.ring, provenFloor(after.known))).toBeUndefined();
+    // The owner's browser doesn't wrap the old key either: it makes the next one, for everybody.
+    const minted = await sync("owner");
+    expect(minted).toMatchObject({ minted: true, container: { keyGeneration: 3 } });
+    const open = await sync("editor");
+    expect(writeKey(open.container, open.ring, provenFloor(open.known))).toEqual({ key: minted.ring.get(3), generation: 3 });
   });
 });
 
@@ -406,10 +449,10 @@ describe("conflicting first pins", () => {
     expect(losers).toHaveLength(1);
     expect(losers[0].plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
     expect(api.rotate).toHaveBeenCalledOnce();
-    expect(api.putEnvelopes).not.toHaveBeenCalled();
+    expect(api.wrap).not.toHaveBeenCalled();
     // What was uploaded is sealed for the pin that won.
     const pinned = (await getPins("me", owner.member.userId))[editor.member.userId];
-    const sent = vi.mocked(api.rotate).mock.calls[0][2];
+    const sent = vi.mocked(api.rotate).mock.calls[0][1];
     expect(sent.map((row) => row.deviceId)).toContain(editor.public!.deviceId);
     expect([editor.public!.publicKey, substitute.public!.publicKey]).toContain(pinned);
   });
@@ -448,7 +491,7 @@ describe("keys from a refused first-contact sender", () => {
         envelopes: async () => [envelope],
         members: async () => [owner.member, editor.member],
         userIdentity: async (id) => (id === owner.member.userId ? sender.public : editor.public),
-        stepUp: vi.fn(async () => {}), putEnvelopes: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 2 })),
+        stepUp: vi.fn(async () => {}), wrap: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 2 })),
       };
     };
     const real = newContainerKey(), substituted = newContainerKey();
@@ -466,7 +509,7 @@ describe("keys from a refused first-contact sender", () => {
     expect(results[winner].ring.get(2)).toEqual(keys[winner]);
     // The loser returns no key for the generation, so nothing could be written with it.
     expect(results[loser].ring.get(2)).toBeUndefined();
-    expect(writeKey(results[loser].container, results[loser].ring, results[loser].known)).toBeUndefined();
+    expect(writeKey(results[loser].container, results[loser].ring, provenFloor(results[loser].known))).toBeUndefined();
     // Only the winner's key digest is remembered.
     const stored = await getKeyState("me", editor.member.userId, cnt);
     expect(stored.digests[2]).toBe(bytesToHex(sha256(keys[winner])));
@@ -508,37 +551,28 @@ describe("a pass that fails after raising the floor", () => {
     expect(mergeFloor(undefined, { shared: 2, generation: 2 })).toMatchObject({ shared: 2, generation: 2 });
   });
 
-  it.each<[string, { id: string; keyGeneration: number; sharedGeneration: number }, KeyState]>([
-    ["a rotation", { id: cnt, keyGeneration: 2, sharedGeneration: 2 }, { mark: 2, digests: {}, shared: 2, generation: 2 }],
-    ["first sharing", { id: cnt, keyGeneration: 1, sharedGeneration: 0 }, { mark: 0, digests: {} }],
-  ])("hands the raised floor to memory before the envelope fetch fails (%s)", async (_name, old, prior) => {
+  it("hands the stored floor to memory before the envelope fetch fails, whatever the server reports", async () => {
     const editor = user("editor", "c", "editor");
-    const raised = { id: cnt, keyGeneration: 3, sharedGeneration: old.sharedGeneration || 3 };
     const api: KeyAPI = {
-      container: async () => raised,
+      container: async () => ({ id: cnt, keyGeneration: 9, sharedGeneration: 9 }),
       envelopes: async () => { throw new Error("offline"); },
       members: async () => [editor.member], userIdentity: async () => editor.public,
-      stepUp: vi.fn(async () => {}), putEnvelopes: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 3 })),
+      stepUp: vi.fn(async () => {}), wrap: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 3 })),
     };
-    let memory: KeyFloor = { shared: prior.shared, generation: prior.generation };
-    const ring = new Map([[2, newContainerKey()]]);
-    // A never-shared notebook has no write key even before (the login key never seals).
-    expect(writeKey(old, ring, memory)).toEqual(old.sharedGeneration ? { key: ring.get(2), generation: 2 } : undefined);
-    await expect(syncContainerKeys(api, cnt, as(editor), memoryStore({}, prior), never, ring, (id, floor) => { expect(id).toBe(cnt); memory = mergeFloor(memory, floor); })).rejects.toThrow("offline");
-    expect(memory).toMatchObject({ generation: 3, shared: raised.sharedGeneration });
-    // The open notebook still holds the old container: nothing may be written under its key or the login key.
-    expect(writeKey(old, ring, memory)).toBeUndefined();
+    let memory: KeyFloor = {};
+    await expect(syncContainerKeys(api, cnt, as(editor), memoryStore({}, { mark: 3, digests: {} }), never, undefined, (id, floor) => { expect(id).toBe(cnt); return (memory = mergeFloor(memory, floor)); })).rejects.toThrow("offline");
+    expect(memory).toEqual({ shared: 1, generation: 3 });
   });
 });
 
 describe("a mint the server accepted", () => {
   const afterMint = (api: KeyAPI): KeyAPI => ({ ...api, envelopes: async (id) => { if (vi.mocked(api.rotate).mock.calls.length) throw new Error("offline"); return api.envelopes(id); } });
-  const check = async (api: KeyAPI, store: ReturnType<typeof memoryStore>, owner: User, old: { id: string; keyGeneration: number; sharedGeneration: number }, generation: number, shared: number) => {
-    let memory: KeyFloor = { shared: store.known().shared, generation: store.known().generation };
-    const result = await syncContainerKeys(afterMint(api), cnt, as(owner), store, never, undefined, (_id, floor) => { memory = mergeFloor(memory, floor); });
+  const check = async (api: KeyAPI, store: ReturnType<typeof memoryStore>, owner: User, old: { id: string; keyGeneration: number; sharedGeneration: number }, generation: number) => {
+    let memory: KeyFloor = provenFloor(store.known());
+    const result = await syncContainerKeys(afterMint(api), cnt, as(owner), store, never, undefined, (_id, floor) => (memory = mergeFloor(memory, floor)));
     expect(result.minted).toBe(true);
-    expect(store.known()).toMatchObject({ shared, generation, mark: generation });
-    expect(memory).toMatchObject({ shared, generation });
+    expect(store.known().mark).toBe(generation);
+    expect(memory).toEqual({ shared: 1, generation });
     expect(writeKey(old, result.ring, memory)).toBeUndefined();
     // The minted key is this browser's own and stays usable without a re-fetch.
     expect(writeKey(result.container, result.ring, memory)?.generation).toBe(generation);
@@ -547,7 +581,7 @@ describe("a mint the server accepted", () => {
   it("raises and publishes the floor with no post-mint fetch (first sharing)", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
     const { api } = server([owner, editor]);
-    await check(api, memoryStore(), owner, { id: cnt, keyGeneration: 1, sharedGeneration: 0 }, 2, 2);
+    await check(api, memoryStore(), owner, { id: cnt, keyGeneration: 1, sharedGeneration: 0 }, 2);
   });
 
   it("raises and publishes the floor with no post-mint fetch (re-mint after a removal)", async () => {
@@ -557,7 +591,7 @@ describe("a mint the server accepted", () => {
     await syncContainerKeys(api, cnt, as(owner), store, never);
     state.generation += 1;
     vi.mocked(api.rotate).mockClear();
-    await check(api, store, owner, { id: cnt, keyGeneration: 3, sharedGeneration: 2 }, 4, 2);
+    await check(api, store, owner, { id: cnt, keyGeneration: 3, sharedGeneration: 2 }, 4);
   });
 });
 
@@ -591,7 +625,7 @@ describe("inviteWithKeys", () => {
     const api: InviteAPI = {
       userIdentity: async (id) => (visible && id === invitee.member.userId ? invitee.public : undefined),
       stepUp: vi.fn(async () => {}),
-      invite: vi.fn(async (_cid: string, _id: string, _role: string, envelopes: InvitationEnvelope[]) => {
+      invite: vi.fn(async (_container: ReportedContainer, _id: string, _role: string, envelopes: InvitationEnvelope[]) => {
         if (refuseKeys && envelopes.length) throw conflict();
         calls.push({ envelopes });
         return { id: `inv_${"g".repeat(26)}`, token: "t".repeat(43), expiresAt: "2026-10-08T00:00:00Z" };
@@ -623,7 +657,8 @@ describe("inviteWithKeys", () => {
       [true, as(owner, false), target, "cannot-wrap"],
       [true, { userId: owner.member.userId, canWrap: true, recoverable: true }, target, "cannot-wrap"],
       [true, as(owner), { container: team, ring: new Map([[1, teamKey]]), floor: {} }, "no-keys"],
-      [true, as(owner), { container: { ...team, keyGeneration: 1, sharedGeneration: 0 }, ring: new Map([[1, teamKey]]), floor: {} }, "no-keys"],
+      // This device accepted a key for generation 2, so an unkeyed report is an older state.
+      [true, as(owner), { container: { ...team, keyGeneration: 1, sharedGeneration: 0 }, ring: new Map([[1, teamKey]]), floor: {} }, "rollback"],
       // The tab has not loaded this notebook's floor yet.
       [true, as(owner), { ...target, floor: undefined }, "no-keys"],
       // The held key is not the one this device accepted for the generation, or none was recorded.
@@ -637,7 +672,7 @@ describe("inviteWithKeys", () => {
     }
     // A never-shared team has no container key, even when this device recorded one for its generation.
     const { api, calls } = inviteAPI(true);
-    const recorded = memoryStore({}, { mark: 1, digests: { 1: bytesToHex(sha256(teamKey)) } });
+    const recorded = memoryStore({}, { mark: 0, digests: { 1: bytesToHex(sha256(teamKey)) } });
     expect((await inviteWithKeys(api, { container: { ...team, keyGeneration: 1, sharedGeneration: 0 }, ring: new Map([[1, teamKey]]), floor: {} }, invited, as(owner), recorded, never)).keys).toBe("no-keys");
     expect(calls).toEqual([{ envelopes: [] }]);
   });
@@ -645,19 +680,22 @@ describe("inviteWithKeys", () => {
   it("sends no keys for a team this device saw at a later sharing state; relabelling it personal changes nothing", async () => {
     const { api, calls } = inviteAPI();
     // The server rolled the generation back.
-    expect((await inviteWithKeys(api, { container: team, ring: target.ring, floor: {} }, invited, as(owner), memoryStore({}, { ...known, shared: 2, generation: 3 }), never)).keys).toBe("rollback");
+    expect((await inviteWithKeys(api, { container: team, ring: target.ring, floor: {} }, invited, as(owner), memoryStore({}, { ...known, mark: 3 }), never)).keys).toBe("rollback");
     expect(calls).toEqual([{ envelopes: [] }]);
     expect(api.stepUp).not.toHaveBeenCalled();
     // Relabelled personal, no teamId, same generations: kind decides nothing, so the keys are sealed as for the team.
     const relabelled = inviteAPI();
-    expect((await inviteWithKeys(relabelled.api, { container: { ...team, kind: "workbook" }, ring: target.ring, floor: {} }, invited, as(owner), memoryStore({}, { ...known, shared: 2, generation: 2 }), never)).keys).toBe("sealed");
+    expect((await inviteWithKeys(relabelled.api, { container: { ...team, kind: "workbook" }, ring: target.ring, floor: {} }, invited, as(owner), memoryStore({}, { ...known, mark: 2 }), never)).keys).toBe("sealed");
   });
 
   it("also honours this tab's in-memory floor when storage lags behind it", async () => {
     const { api, calls } = inviteAPI();
-    // The stored floor never caught up (a failed save); the tab saw generation 3.
+    // The stored floor never caught up (a failed save); the tab accepted generation 3.
     expect((await inviteWithKeys(api, { ...target, floor: { shared: 2, generation: 3 } }, invited, as(owner), keyed(), never)).keys).toBe("rollback");
-    expect(calls).toEqual([{ envelopes: [] }]);
+    // Nor does a retired key leave with an invitation, whether this tab or storage knows it.
+    expect((await inviteWithKeys(api, { ...target, floor: { shared: 1, generation: 2, retired: 2 } }, invited, as(owner), keyed(), never)).keys).toBe("rollback");
+    expect((await inviteWithKeys(api, target, invited, as(owner), memoryStore({}, { ...known, mark: 2, retired: 2 }), never)).keys).toBe("rollback");
+    expect(calls).toEqual([{ envelopes: [] }, { envelopes: [] }, { envelopes: [] }]);
     expect(api.stepUp).not.toHaveBeenCalled();
   });
 
@@ -736,9 +774,9 @@ describe("inviteWithKeys", () => {
     // The invitee's device changed between the lookup and the insert: the server answers invalid_request.
     const refused = inviteAPI();
     const invite = refused.api.invite;
-    refused.api.invite = vi.fn(async (cid: string, id: string, role: string, envelopes: InvitationEnvelope[]) => {
+    refused.api.invite = vi.fn(async (container: ReportedContainer, id: string, role: string, envelopes: InvitationEnvelope[]) => {
       if (envelopes.length) throw Object.assign(new Error("bad device"), { code: "invalid_request" });
-      return invite(cid, id, role, envelopes);
+      return invite(container, id, role, envelopes);
     });
     expect((await inviteWithKeys(refused.api, target, invited, as(owner), keyed(), never)).keys).toBe("invalid-identity");
     expect(refused.calls).toEqual([{ envelopes: [] }]);
@@ -893,5 +931,112 @@ describe("hosted invitations", () => {
     const accepted = api();
     expect((await inviteWithKeys(accepted, target, invitee.member, caller, store, () => true)).keys).toBe("sealed");
     expect((accepted.invite as Mock).mock.calls[0][3]).toHaveLength(1);
+  });
+});
+
+// The real outbound gate behind the pass and the invitation; what reaches fetch has left this browser.
+describe("keys that changed since the pass or the dialog began", () => {
+  const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), invitee = user("invitee", "f", "editor");
+  let unregister = () => {};
+  afterEach(() => { unregister(); clearFloors(); vi.unstubAllGlobals(); });
+
+  /** The owner's tab, as main.tsx wires it, after it made key 2. sent: the bodies of its requests that carried envelopes. */
+  async function workspace() {
+    clearFloors();
+    const { state, api } = server([owner, editor]);
+    const store = memoryStore();
+    const first = await syncContainerKeys(api, cnt, as(owner), store, never);
+    raiseFloorIn(cnt, provenFloor(first.known));
+    let ring = first.ring;
+    unregister = setWriteKeySource({ stored: store.loadKeyState, writeKey: (container) => { const floor = floorOf(container.id); return floor && writeKey(container, ring, floor); } });
+    const sent: Array<{ path: string; envelopes: Envelope[] }> = [];
+    vi.stubGlobal("document", { cookie: "" });
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      const container = { id: cnt, keyGeneration: state.generation, sharedGeneration: state.shared };
+      let answer: unknown = { id: `inv_${"g".repeat(26)}`, token: "t".repeat(43), expiresAt: "2026-10-08T00:00:00Z" };
+      if (path.endsWith("/key-rotations")) answer = await api.rotate({ ...container, keyGeneration: body.expectedGeneration }, body.envelopes);
+      if (path.endsWith("/envelopes")) await api.wrap(container, body.envelopes);
+      sent.push({ path: path.split("/").at(-1)!, envelopes: body.envelopes ?? [] });
+      return new Response(JSON.stringify(answer), { status: 200 });
+    }));
+    const gated: KeyAPI = { ...api, wrap: sendEnvelopes, rotate: sendNextKey };
+    return {
+      state, store, gated, sent, held: () => ring,
+      pass: async (over: Partial<KeyAPI> = {}) => {
+        const result = await syncContainerKeys({ ...gated, ...over }, cnt, as(owner), store, never, ring, raiseFloorIn);
+        ring = result.ring;
+        return result;
+      },
+    };
+  }
+  const generations = (rows: Envelope[]) => [...new Set(rows.map((row) => row.keyGeneration))];
+
+  it("wraps nothing for a server behind what this tab heard, though storage never kept it", async () => {
+    const { state, store, sent, pass } = await workspace();
+    raiseFloorIn(cnt, { shared: 1, generation: 3 }); // another tab took key 3
+    expect(store.known().mark).toBe(2);
+    state.members.push(invitee);
+    expect((await pass()).plan).toEqual({ kind: "rollback" });
+    // Nor when it only knows that 3 is retired.
+    clearFloors();
+    raiseFloorIn(cnt, { shared: 1, generation: 2, retired: 3 });
+    expect((await pass()).plan).toEqual({ kind: "rollback" });
+    expect(sent).toEqual([]);
+  });
+
+  it.each([
+    ["another tab took the next key", () => { raiseFloorIn(cnt, { shared: 1, generation: 3 }); }, { kind: "rollback" }, []],
+    ["the key was retired", () => { reportedTo(cnt, 3); }, { kind: "mint" }, [["key-rotations", [3]], ["envelopes", [2]]]],
+  ] as const)("sends no envelope sealed before %s during the step-up, and plans anew", async (_name, happens, plan, leaves) => {
+    const { state, sent, pass } = await workspace();
+    state.members.push(invitee); // misses key 2
+    let first = true;
+    const result = await pass({ stepUp: async () => { if (first) happens(); first = false; } });
+    expect(result.plan).toMatchObject(plan);
+    expect(sent.map(({ path, envelopes }) => [path, generations(envelopes)])).toEqual(leaves);
+  });
+
+  it("a key it opened stays known in this tab, though the pass then fails and storage keeps nothing", async () => {
+    const { state, store, pass } = await workspace();
+    await pass();
+    clearFloors();
+    store.saveKeyState.mockResolvedValue(false);
+    store.loadKeyState = async () => ({ mark: 0, digests: {} });
+    state.members.push(invitee); // misses key 2
+    await expect(pass({ stepUp: async () => { throw new Error("cancelled"); } })).rejects.toThrow("cancelled");
+    expect(floorOf(cnt)).toEqual({ shared: 1, generation: 2 });
+  });
+
+  it("makes no next key once a later one is known, storage alone included", async () => {
+    const { state, store, sent, pass } = await workspace();
+    state.generation = 3; // a removal: 3 has no key yet
+    let first = true;
+    const result = await pass({ stepUp: async () => { if (first) await store.saveKeyState(cnt, { mark: 4, digests: {} }); first = false; } });
+    expect(result.plan).toEqual({ kind: "rollback" });
+    expect(sent).toEqual([]);
+  });
+
+  it("wraps older keys for a new member while the current one is good", async () => {
+    const { state, sent, pass } = await workspace();
+    state.generation = 3;
+    await pass();
+    state.members.push(invitee);
+    await pass();
+    expect(sent.map(({ path, envelopes }) => [path, generations(envelopes).sort()])).toEqual([["key-rotations", [4]], ["envelopes", [2, 4]]]);
+  });
+
+  it.each([
+    ["the notebook's list named a later one", () => { reportedTo(cnt, 3); }],
+    ["another tab took the next one", () => { raiseFloorIn(cnt, { shared: 1, generation: 3 }); }],
+    ["another tab stored that it is retired", (store: ReturnType<typeof memoryStore>) => store.saveKeyState(cnt, { mark: 2, digests: {}, retired: 2 })],
+  ])("an invitation leaves without a key when, while its dialog was open, %s", async (_name, happens) => {
+    const { store, gated, sent, held } = await workspace();
+    const target: InviteTarget = { container: { id: cnt, kind: "team", keyGeneration: 2, sharedGeneration: 2 }, ring: held(), floor: floorOf(cnt) };
+    const api: InviteAPI = { userIdentity: async () => invitee.public, stepUp: gated.stepUp, invite: sendInvitation };
+    const invite = (ask: () => Promise<boolean>) => inviteWithKeys(api, target, invitee.member, { ...as(owner), verify: async () => false }, store, ask);
+    expect((await invite(async () => true)).keys).toBe("sealed");
+    expect((await invite(async () => { await happens(store); return true; })).keys).toBe("moved");
+    expect(sent.map(({ envelopes }) => envelopes.length)).toEqual([1, 0]);
   });
 });

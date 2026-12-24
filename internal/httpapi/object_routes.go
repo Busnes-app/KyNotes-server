@@ -372,10 +372,8 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		if over, err := quotaExceeded(db, db, limits, cid, "", tmp.Size()); err != nil || over {
 			_ = tmp.Abort()
-			if err != nil {
+			if !writeQuota(w, r, over, err) {
 				WriteError(w, r, 500, "internal", "internal server error")
-			} else {
-				WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
 			}
 			return
 		}
@@ -423,10 +421,8 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		}
 		if over, err := quotaExceeded(db, tx, limits, cid, "", size); err != nil || over {
 			refuse()
-			if err != nil {
+			if !writeQuota(w, r, over, err) {
 				WriteError(w, r, 500, "internal", "internal server error")
-			} else {
-				WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
 			}
 			return
 		}

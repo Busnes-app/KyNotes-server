@@ -190,11 +190,10 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 413, "payload_too_large", "payload too large")
 			return
 		}
-		if over, err := quotaExceeded(db, db, cfg.Limits, cid, "", in.DeclaredBytes); err != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
-			return
-		} else if over {
-			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
+		if over, err := quotaExceeded(db, db, cfg.Limits, cid, "", in.DeclaredBytes); err != nil || over {
+			if !writeQuota(w, r, over, err) {
+				WriteError(w, r, 500, "internal", "internal server error")
+			}
 			return
 		}
 		var fs syscall.Statfs_t
@@ -215,8 +214,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			_, e := tx.Exec(`INSERT INTO upload_sessions(id,user_id,container_id,kind,declared_bytes,chunk_bytes,expected_digest,created_at,updated_at,expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,(SELECT org_id FROM containers WHERE id=?))`, id, s.UserID, cid, in.Kind, in.DeclaredBytes, cfg.Limits.ChunkBytes, in.ExpectedDigest, now.Format(time.RFC3339), now.Format(time.RFC3339), now.Add(ttl).Format(time.RFC3339), cid)
 			return e
 		})
-		if errors.Is(e, errQuota) {
-			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
+		if writeQuota(w, r, false, e) {
 			return
 		}
 		if writeTeamKeyError(w, r, e) {
@@ -472,7 +470,9 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		over, err := quotaExceeded(db, db, cfg.Limits, cid, id, received)
 		if err != nil {
-			WriteError(w, r, 500, "internal", "internal server error")
+			if !writeQuota(w, r, false, err) { // 503 leaves the upload live
+				WriteError(w, r, 500, "internal", "internal server error")
+			}
 			return
 		}
 		if over {
@@ -594,8 +594,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 				_, e := tx.Exec(`UPDATE upload_sessions SET status='finalized',finalized_at=?,finalized_digest=?,updated_at=? WHERE id=?`, now, digest, now, id)
 				return e
 			})
-			if errors.Is(e, errQuota) {
-				WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
+			if writeQuota(w, r, false, e) {
 				return
 			}
 			if writeOrgRefusal(w, r, e) || writeTeamKeyError(w, r, e) {
@@ -657,8 +656,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			_, e = tx.Exec(`UPDATE upload_sessions SET status='finalized',finalized_at=?,finalized_digest=?,updated_at=? WHERE id=?`, now, digest, now, id)
 			return e
 		})
-		if errors.Is(e, errQuota) {
-			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
+		if writeQuota(w, r, false, e) {
 			return
 		}
 		if writeOrgRefusal(w, r, e) || writeTeamKeyError(w, r, e) {
@@ -862,8 +860,9 @@ func dropUnannouncedUpload(r *http.Request, db *sql.DB, id string) {
 }
 
 // quotaExceeded reports whether n more bytes in cid would exceed its owner's quota or, in a team,
-// the team's (IMPLEMENTATION_PLAN.md 1.14). Live pending uploads other than skip count at their
-// declared size, and each finalized preview's blob (cancelled or not) for as long as it is kept.
+// the team's (IMPLEMENTATION_PLAN.md 1.14), or the org's pool (a storage.PoolWait: not known now;
+// writeQuota). Live pending uploads other than skip count at their declared size, and each
+// finalized preview's blob (cancelled or not) for as long as it is kept.
 func quotaExceeded(db *sql.DB, q rowQuerier, limits config.Limits, cid, skip string, n int64) (bool, error) {
 	var owner, kind, team, org string
 	var userQuota int64

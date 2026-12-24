@@ -96,16 +96,95 @@ func TestOrgMemberWritesLandInItsOrg(t *testing.T) {
 	}
 }
 
-// The pool (owner decision 14): a write that adds bytes needs an unexpired grant with room for
-// it; without one it answers 413 quota_exceeded, while deletes still pass.
+// lastGrant gives org_b the last answered ceiling, from a report sent ago; out: a later report was sent
+// just now and may grow to its reservation only.
+func lastGrant(t *testing.T, p *pairClient, ceiling int64, ago time.Duration, out bool) {
+	t.Helper()
+	seq, reserved := 1, ceiling
+	if out {
+		seq, reserved = 2, 0
+	}
+	if _, err := p.db.Exec(`INSERT INTO org_pool(org_id,seq,answered_seq,granted_seq,ceiling_bytes,granted_bytes,granted_at,sent_at) VALUES('org_b',?1,1,1,?2,?3,unixepoch()-?4,unixepoch())
+ ON CONFLICT(org_id) DO UPDATE SET seq=excluded.seq,answered_seq=1,granted_seq=1,ceiling_bytes=excluded.ceiling_bytes,granted_bytes=excluded.granted_bytes,granted_at=excluded.granted_at,sent_at=excluded.sent_at`, seq, reserved, ceiling, int64(ago/time.Second)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Where the org's room can't be told now, every growing write answers 503 with Retry-After, which the
+// client waits out, never 413; the last answered ceiling serves an outage for 24 hours, up to itself.
+func TestPoolWaitsAnswer503(t *testing.T) {
+	p, b, cid, generation := orgBWriter(t)
+	lastGrant(t, p, 1<<30, 23*time.Hour, false)
+	oid, code := b.save(t, cid, "", generation)
+	if code != http.StatusOK {
+		t.Fatalf("a save 23 hours into an outage: %d", code)
+	}
+	gen := strconv.FormatInt(generation, 10)
+	writes := func() map[string]*http.Response {
+		req, _ := http.NewRequest(http.MethodPut, b.url+"/api/v1/objects/"+oid, strings.NewReader("ciphertext of a page"))
+		req.Header.Set("X-Kynotes-Key-Generation", gen)
+		req.Header.Set("X-Kynotes-Base-Version", "1")
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		for _, c := range b.hc.Jar.Cookies(req.URL) {
+			if c.Name == "csrf_token" {
+				req.Header.Set("X-CSRF-Token", c.Value)
+			}
+		}
+		saved, err := b.hc.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]*http.Response{
+			"save":    saved,
+			"comment": b.do(t, http.MethodPost, "/api/v1/objects/"+oid+"/comments", []byte(`{"bodyCiphertext":"Y3Q=","keyGeneration":`+gen+`}`), true, false),
+			"link":    b.do(t, http.MethodPost, "/api/v1/share-links", []byte(`{"ciphertext":"`+base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))+`","expiresAt":"`+time.Now().UTC().Add(time.Hour).Format(time.RFC3339)+`"}`), true, false),
+			"upload":  b.do(t, http.MethodPost, "/api/v1/containers/"+cid+"/uploads", []byte(`{"declaredBytes":64,"kind":"attachment"}`), true, false),
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		set   func()
+		retry string
+	}{
+		{"a day without an answer", func() { lastGrant(t, p, 1<<30, 24*time.Hour, false) }, "300"},
+		{"a report on its way", func() { lastGrant(t, p, 1<<30, time.Minute, true) }, "5"},
+		{"no answer yet", func() {
+			if _, err := p.db.Exec(`DELETE FROM org_pool`); err != nil {
+				t.Fatal(err)
+			}
+		}, "5"},
+	} {
+		c.set()
+		for name, res := range writes() {
+			after := res.Header.Get("Retry-After")
+			if code, body := status(t, res); code != http.StatusServiceUnavailable || errorCode(t, body) != "unavailable" || after != c.retry {
+				t.Errorf("%s: %s answers %d %s, Retry-After %q, want 503 and %s", c.name, name, code, body, after, c.retry)
+			}
+		}
+	}
+	lastGrant(t, p, 1, time.Minute, true) // past even the last ceiling
+	for name, res := range writes() {
+		if code, body := status(t, res); code != http.StatusRequestEntityTooLarge || errorCode(t, body) != "quota_exceeded" {
+			t.Errorf("full: %s answers %d %s", name, code, body)
+		}
+	}
+	// The same save again, once the answer is here.
+	lastGrant(t, p, 1<<30, 0, false)
+	if _, code := b.save(t, cid, oid, generation); code != http.StatusOK {
+		t.Fatalf("after the answer: %d", code)
+	}
+}
+
+// The pool (owner decision 14): a write that adds bytes needs a grant with room for it; past the
+// ceiling it answers 413 quota_exceeded, without a usable answer 503, while deletes still pass.
 func TestPoolGrantGatesGrowthOnly(t *testing.T) {
 	p, b, cid, generation := orgBWriter(t)
 	oid, code := b.save(t, cid, "", generation) // no grant yet
-	if code != http.StatusRequestEntityTooLarge {
+	if code != http.StatusServiceUnavailable {
 		t.Fatalf("a save with no grant: %d", code)
 	}
 	grant(t, p, "org_b", 1<<30, time.Now().Add(-time.Second))
-	if _, code = b.save(t, cid, oid, generation); code != http.StatusRequestEntityTooLarge {
+	if _, code = b.save(t, cid, oid, generation); code != http.StatusServiceUnavailable {
 		t.Fatalf("a save on an expired grant: %d", code)
 	}
 	grant(t, p, "org_b", 1, time.Now().Add(time.Hour)) // less than any write below: nothing is stored yet

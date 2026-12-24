@@ -361,8 +361,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		if writeStorageFull(w, r, e) {
 			return
 		}
-		if errors.Is(e, errQuota) {
-			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
+		if writeQuota(w, r, false, e) {
 			return
 		}
 		if writeTeamKeyError(w, r, e) {

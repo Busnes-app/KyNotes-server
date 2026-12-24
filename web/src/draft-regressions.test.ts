@@ -83,7 +83,7 @@ describe("object digest before the final outbound gate", () => {
   it.each(["floor", "unmount"])("refuses a send after %s changes while hashing", async (change) => {
     const key = newContainerKey(), container = { id: cnt, kind: "team", keyGeneration: 2, sharedGeneration: 2 };
     raiseFloorIn(cnt, { shared: 2, generation: 2 });
-    const unregister = setWriteKeySource(c => { const floor = floorOf(c.id); return floor && keysAllowed(c, floor) ? writeKey(c, new Map([[2, key]]), floor) : undefined; });
+    const unregister = setWriteKeySource({ writeKey: c => { const floor = floorOf(c.id); return floor && keysAllowed(c, floor) ? writeKey(c, new Map([[2, key]]), floor) : undefined; }, stored: async () => ({ mark: 0, digests: {} }) });
     const requests: RequestInit[] = [];
     vi.stubGlobal("document", { cookie: "" });
     vi.stubGlobal("fetch", async (_url: RequestInfo | URL, init?: RequestInit) => { if (init) requests.push(init); return new Response('{"version":4}'); });

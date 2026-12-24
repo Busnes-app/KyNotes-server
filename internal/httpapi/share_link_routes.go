@@ -22,6 +22,23 @@ import (
 
 var errQuota = errors.New("quota exceeded")
 
+// writeQuota answers a write its owner's, team's or org's storage refuses, and reports whether it
+// did. A storage.PoolWait is 503: the client keeps the write and sends it again after Retry-After.
+func writeQuota(w http.ResponseWriter, r *http.Request, over bool, err error) bool {
+	var wait storage.PoolWait
+	switch {
+	case errors.As(err, &wait):
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.RetryAfter/time.Second)))
+		w.Header().Set("Cache-Control", "no-store")
+		WriteError(w, r, http.StatusServiceUnavailable, "unavailable", "Your organization's storage limit can't be checked right now. Try again shortly.")
+	case errors.Is(err, errQuota), err == nil && over:
+		WriteError(w, r, http.StatusRequestEntityTooLarge, "quota_exceeded", "quota exceeded")
+	default:
+		return false
+	}
+	return true
+}
+
 // MaxShareLinkLifetime caps a sealed share link's expiry; GC deletes a link once it expires.
 const MaxShareLinkLifetime = 30 * 24 * time.Hour
 
@@ -91,8 +108,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 		if writeStorageFull(w, r, err) {
 			return
 		}
-		if errors.Is(err, errQuota) {
-			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
+		if writeQuota(w, r, false, err) {
 			return
 		}
 		if err != nil {
