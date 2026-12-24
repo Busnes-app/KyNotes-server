@@ -198,7 +198,7 @@ func TestReplicaUploadTurn(t *testing.T) {
 	if first == nil || take(b) != nil {
 		t.Fatal("a turn is taken twice, or not at all")
 	}
-	if _, err := a.Exec(`UPDATE replica_blob_publishes SET expires_at=1`); err != nil {
+	if _, err := a.ExecContext(AtomicWrite(ctx), `UPDATE replica_blob_publishes SET expires_at=1`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := hold(a, first); !errors.Is(err, ErrUploadTurnLost) {
@@ -216,7 +216,7 @@ func TestReplicaUploadTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Exec(`UPDATE replica_blob_publishes SET expires_at=1`); err != nil {
+	if _, err := a.ExecContext(AtomicWrite(ctx), `UPDATE replica_blob_publishes SET expires_at=1`); err != nil {
 		t.Fatal(err)
 	}
 	if take(a) != nil {

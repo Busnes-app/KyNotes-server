@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Multi-tenant: one person's slow request no longer holds up others. A paired phone's requests wait for nobody else's save, and its limit of 10 wrong secrets now counts attempts at the same moment on every replica in turn. While KyNotes waits for KyIdentity (the app list, a logout, the organization of a new sign-in) or for the object storage (uploads, saves), the request holds neither a request slot nor a database connection. The app list asks KyIdentity once per person at a time, gives up after 3 seconds and tries again 10 seconds after a failure. A passing storage error no longer ends an upload as "too large" or "digest mismatch": it is answered 503, and the same request can be sent again. If a server stops in the middle of an upload, that upload can go on after at most 6 minutes. No configuration or schema change.
+
 - The share links of a person KyIdentity deletes stop working with that message, since nobody could revoke them any more. Whoever only had the link gets "not found"; the page itself stays in its notebook. The links of somebody who is disabled still work until they expire (7 days when made in KyNotes, 30 at most). No configuration or schema change.
 
 - Multi-tenant: when KyIdentity erases a person for good, a message about them that arrives later no longer changes their account here, so the erasure always runs to its end. An erasure that an earlier version left unfinished is finished within minutes of the update; nothing has to be done. Somebody erased before they first opened KyNotes is refused at once, no longer only after the next read of KyIdentity's list. No configuration or schema change.
