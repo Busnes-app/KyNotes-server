@@ -487,10 +487,7 @@ func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUs
 		}
 	}
 	if gone {
-		// Nobody is left who could take the person's share links back, so they expire now. An hour ago is
-		// past on every replica's clock.
-		at := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
-		if _, err := db.Exec(`UPDATE sealed_share_links SET expires_at=? WHERE owner_user_id=? AND expires_at>?`, at, existingID, at); err != nil {
+		if err := endShareLinksTx(db, existingID); err != nil {
 			return "", "", err
 		}
 	}

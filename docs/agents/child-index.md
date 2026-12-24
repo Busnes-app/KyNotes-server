@@ -798,7 +798,8 @@
   KyIdentity holds everything behind a refused one; its logouts end the sign-ins. Verify `TestAnMFAReset*`. Deactivation
   revokes sessions/device credentials, except with `ky_reason` `org_not_active`, which pauses
   (`directoryUser.pauses`, `TestADirectoryUpdatePausesOrEndsAPerson`); existing share links retain their expiry. A deletion or an
-  erasure expires them at once (`TestADeletedPersonsUsernameIsFree`).
+  erasure expires them at once (`endShareLinksTx`), also when KyIdentity's list or a resumed erasure brings it
+  (`TestADeletedPersonsUsernameIsFree`, `TestTheErasedListEndsShareLinks`, `TestAnInterruptedErasureIsResumed`).
   `docs/SSO.md` owns the
   wire/upgrade contract; verify `TestDirectory*`. Tests cover real TLS/JWKS signatures,
   forged claims, metadata tampering, concurrent/restarted replay, and rollback.

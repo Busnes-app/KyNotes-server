@@ -80,10 +80,16 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 		now := time.Now().UTC().Format(time.RFC3339)
 		err = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
 			var quota int64
-			var org string
-			// The account may have been disabled or deleted since the request began: no link after that.
-			if e := tx.QueryRow(`SELECT quota_bytes,org_id FROM users WHERE id=? AND status='active'`, s.UserID).Scan(&quota, &org); e != nil {
+			var org, status string
+			e := tx.QueryRow(`SELECT quota_bytes,org_id,status FROM users WHERE id=?`, s.UserID).Scan(&quota, &org, &status)
+			// The account may have been paused, disabled or deleted since the request began: no link after that.
+			switch {
+			case errors.Is(e, sql.ErrNoRows) || e == nil && status != "active" && status != storage.AccountPaused:
+				return auth.ErrSignedOut
+			case e != nil:
 				return e
+			case status == storage.AccountPaused:
+				return auth.ErrOrgStopped
 			}
 			over, e := userQuotaExceeded(tx, limits, s.UserID, quota, "", int64(len(sealed)))
 			if e == nil && !over {
@@ -112,8 +118,8 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 		if writeQuota(w, r, false, err) {
 			return
 		}
-		if errors.Is(err, sql.ErrNoRows) {
-			auth.WriteAuthError(w, "unauthenticated", "authentication required")
+		if auth.SignedOut(err) || errors.Is(err, auth.ErrOrgStopped) {
+			auth.SessionFailure(w, err)
 			return
 		}
 		if err != nil {

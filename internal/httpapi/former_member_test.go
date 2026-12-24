@@ -290,10 +290,14 @@ func TestAnInterruptedErasureIsResumed(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+	shareLinkOf(t, f, id["anna"])
 	for range 2 {
 		for range 2 { // once it is marked erased, the job alone goes on with it
 			if err := ResumeErasures(t.Context(), f.db); err != nil {
 				t.Fatal(err)
+			}
+			if n := liveLinks(f); n != 0 {
+				t.Fatal("the share link works until the erasure is finished")
 			}
 		}
 		if err := storage.EraseMembers(t.Context(), f.db); err != nil {
@@ -315,6 +319,56 @@ func TestAnInterruptedErasureIsResumed(t *testing.T) {
 	}
 	if n := f.count(`SELECT count(*) FROM users WHERE auth_secret_hash<>'' AND (sso_subject='ben' AND status='active' OR sso_subject IN ('cleo','dora') AND status='disabled')`); n != 3 {
 		t.Errorf("%d of the 3 others are as they were", n)
+	}
+}
+
+// shareLinkOf gives user a share link that nobody took back.
+func shareLinkOf(t *testing.T, f *logoutFixture, user string) {
+	t.Helper()
+	if _, err := f.db.Exec(`INSERT INTO sealed_share_links(id,token_hash,ciphertext,expires_at,created_at,owner_user_id,org_id) SELECT 'shl_1','h',X'01','2999-01-01T00:00:00Z','t',id,org_id FROM users WHERE id=?`, user); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func liveLinks(f *logoutFixture) int {
+	return f.count(`SELECT count(*) FROM sealed_share_links WHERE expires_at>?`, time.Now().UTC().Format(time.RFC3339))
+}
+
+// KyIdentity's list of erased people ends the share links by itself, before the erasure is finished, and a
+// message about the same erasure that arrives afterwards leaves them ended.
+func TestTheErasedListEndsShareLinks(t *testing.T) {
+	const org = "0b0ad7a4-3c41-4f0e-9a39-0d2a9d4d6f01"
+	f, send := hostedDirectory(t)
+	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region) VALUES(?,'active','eu')`, org); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.signInWith("anna-1", map[string]any{"org_id": org, "preferred_username": "anna"}); res.Code != 302 {
+		t.Fatal(res.Code)
+	}
+	dir := erasedDirectory(t, func(w http.ResponseWriter, _ *http.Request) { feedNotice(w, "anna-1", org, 11) })
+	settings := f.settings.Load()
+	settings.IssuerURL = dir.Issuer
+	if err := f.settings.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	var anna string
+	if err := f.db.QueryRow(`UPDATE users SET sso_issuer=? WHERE sso_subject='anna-1' RETURNING id`, dir.Issuer).Scan(&anna); err != nil {
+		t.Fatal(err)
+	}
+	shareLinkOf(t, f, anna)
+	if err := PollErased(t.Context(), f.db, dir); err != nil {
+		t.Fatal(err)
+	}
+	if n := liveLinks(f); n != 0 {
+		t.Fatal("the share link works after the list was read")
+	}
+	p := directoryPayload("anna-1", "", 12, false)
+	p["org_id"] = org
+	if res := send("e1", "user.erased", p); res.Code != 200 {
+		t.Fatalf("%d %s", res.Code, res.Body)
+	}
+	if n := f.count(`SELECT count(*) FROM users WHERE id=? AND status='erased'`, anna); n != 1 || liveLinks(f) != 0 {
+		t.Fatalf("after the message: %d erased, %d live links", n, liveLinks(f))
 	}
 }
 
@@ -396,8 +450,23 @@ type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-// A share request that was already running when its person was deleted makes no link.
-func TestADeletionStopsAShareThatIsRunning(t *testing.T) {
+// A share request that was already running when its person was deleted, disabled or paused makes no link. Only
+// the pause keeps the sign-in, so it isn't answered as signed out.
+func TestAnEndStopsAShareThatIsRunning(t *testing.T) {
+	for _, tc := range []struct {
+		kind, reason, code string
+		status             int
+	}{
+		{"user.deleted", "", "unauthenticated", 401},
+		{"user.erased", "", "unauthenticated", 401},
+		{"user.updated", "", "unauthenticated", 401},
+		{"user.updated", "org_not_active", "org_not_active", 403},
+	} {
+		t.Run(tc.kind+" "+tc.reason, func(t *testing.T) { endDuringShare(t, tc.kind, tc.reason, tc.code, tc.status) })
+	}
+}
+
+func endDuringShare(t *testing.T, kind, reason, code string, status int) {
 	f, send := hostedDirectory(t)
 	ShareLinkRoutes(f.router.(*http.ServeMux), f.db, nil, config.Defaults().Limits)
 	in := f.signInWith("anna-1", map[string]any{"org_id": "org_a", "preferred_username": "anna"})
@@ -405,18 +474,21 @@ func TestADeletionStopsAShareThatIsRunning(t *testing.T) {
 		t.Fatal(in.Code)
 	}
 	body := strings.NewReader(fmt.Sprintf(`{"ciphertext":%q,"expiresAt":%q}`, strings.Repeat("A", 32), time.Now().Add(time.Hour).UTC().Format(time.RFC3339)))
-	deleted := 0
+	ended := 0
 	res := f.send(withCookies(httptest.NewRequest(http.MethodPost, "/api/v1/share-links", readerFunc(func(p []byte) (int, error) {
-		if deleted == 0 { // the session was accepted, the body is still on its way
+		if ended == 0 { // the session was accepted, the body is still on its way
 			d := directoryPayload("anna-1", "", 1, false)
 			d["org_id"] = "org_a"
-			deleted = send("e1", "user.deleted", d).Code
+			if reason != "" {
+				d["ky_reason"] = reason
+			}
+			ended = send("e1", kind, d).Code
 		}
 		return body.Read(p)
 	})), in.Result().Cookies()))
 	var links int
-	if err := f.db.QueryRow(`SELECT count(*) FROM sealed_share_links`).Scan(&links); err != nil || deleted != 200 || res.Code != 401 || links != 0 {
-		t.Fatalf("deletion %d, share %d %s, %d links (%v)", deleted, res.Code, res.Body, links, err)
+	if err := f.db.QueryRow(`SELECT count(*) FROM sealed_share_links`).Scan(&links); err != nil || ended != 200 || res.Code != status || errorCode(t, res.Body.String()) != code || links != 0 {
+		t.Fatalf("end %d, share %d %s, %d links (%v)", ended, res.Code, res.Body, links, err)
 	}
 }
 
