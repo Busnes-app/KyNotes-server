@@ -770,6 +770,13 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			writeSignInRestart(w, r, cfg, "user.auto_provision", err)
 			return
 		} else if err != nil {
+			// The database refuses a new account for somebody the directory has ended.
+			var ended int
+			if db.QueryRow(`SELECT count(*) FROM sso_directory_state WHERE issuer=? AND subject=? AND active=0`, settings.IssuerURL, claims.Subject).Scan(&ended) == nil && ended != 0 {
+				recordAuditOutcome(db, "", "auth.sso_refused", "", claims.Subject, "denied", "reason=account_disabled", RequestID(r))
+				WriteError(w, r, http.StatusForbidden, "account_disabled", "Account is disabled")
+				return
+			}
 			writeInternal(w, r, "user.auto_provision", err)
 			return
 		}

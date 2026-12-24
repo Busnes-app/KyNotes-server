@@ -299,6 +299,12 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		status = "ignored"
 		if mismatch {
 			err = storage.RecordAuditOutcomeTx(tx, "", "sso.webhook_org_mismatch", "", u.ID, "denied", "event="+event.ID, RequestID(r))
+		} else if prior > 0 {
+			// Ended before their first sign-in and enabled again: nothing else would let them in.
+			status = "applied"
+			if _, err = tx.Exec(`UPDATE sso_directory_state SET revision=?,digest=?,active=1,event_id=? WHERE issuer=? AND subject=?`, revision, incoming, event.ID, settings.IssuerURL, u.ID); err == nil {
+				err = storage.RecordAuditOutcomeTx(tx, "", "directory.apply", "", u.ID, "success", fmt.Sprintf("revision=%d,active=true,no_account,event=%s", revision, event.ID), RequestID(r))
+			}
 		}
 	} else if err == nil && revision > prior {
 		status = "applied"

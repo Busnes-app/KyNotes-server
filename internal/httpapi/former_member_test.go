@@ -376,3 +376,54 @@ func TestDirectoryEventsRepeatedLateAndAtOnce(t *testing.T) {
 		is(id("repeated"), "alice", "disabled")
 	}
 }
+
+// Somebody the directory has ended before their first sign-in is refused with that reason and gets
+// no account; enabled again, they get one.
+func TestSomebodyDisabledBeforeTheirFirstSignIn(t *testing.T) {
+	f, send := hostedDirectory(t)
+	signIn := func() *httptest.ResponseRecorder {
+		t.Helper()
+		return f.signInWith("cleo-1", map[string]any{"org_id": "org_a", "preferred_username": "cleo"})
+	}
+	event := func(version int64, active bool, org string, code int, status string) {
+		t.Helper()
+		p := directoryPayload("cleo-1", "cleo", version, active)
+		if org != "" {
+			p["org_id"] = org
+		}
+		res := send(fmt.Sprintf("c%d%t", version, active), "user.updated", p)
+		if res.Code != code || !strings.Contains(res.Body.String(), `"`+status+`"`) {
+			t.Fatalf("v%d: %d %s, want %d %s", version, res.Code, res.Body, code, status)
+		}
+	}
+	refused := func(when string) {
+		t.Helper()
+		if res := signIn(); res.Code != 403 || errorCode(t, res.Body.String()) != "account_disabled" {
+			t.Fatalf("%s: %d %s", when, res.Code, res.Body)
+		}
+	}
+	count := func(q string) (n int) {
+		t.Helper()
+		if err := f.db.QueryRow(q).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	event(9, true, "org_a", 200, "ignored") // nothing is on record for somebody never named here
+	event(10, false, "org_a", 200, "applied")
+	refused("disabled before the first sign-in")
+	if n := count(`SELECT count(*) FROM users WHERE sso_subject='cleo-1'`); n != 0 {
+		t.Fatalf("a refused sign-in made %d accounts", n)
+	}
+	if n := count(`SELECT count(*) FROM audit_events WHERE event='auth.sso_refused' AND outcome='denied'`); n != 1 {
+		t.Fatalf("%d audit records of the refusal", n)
+	}
+	event(11, true, "", 200, "ignored")
+	refused("an enabling that names no organization")
+	event(12, true, "org_a", 200, "applied")
+	event(11, false, "org_a", 422, "directory_version_conflict") // a late disabling
+	pastCutoff()                                                 // a sign-in begun in the disabling's own second is refused
+	if res := signIn(); res.Code != 302 {
+		t.Fatalf("enabled again: %d %s", res.Code, res.Body)
+	}
+}

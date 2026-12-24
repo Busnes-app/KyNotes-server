@@ -285,6 +285,8 @@ only `removed:` and its own ID as its username, notebooks and administration pag
 somebody new may sign in under the old name, also the same person with a new account. A disabling keeps
 the username. Somebody who signs in under it before the deletion has arrived gets 403
 `account_link_required`; it works afterwards. An account deleted before this version keeps its username.
+Somebody disabled before their first sign-in has no account here: a sign-in gets 403 `account_disabled`,
+and works once the directory has sent them as active again.
 No username may begin with `removed:`: an active update with one gets 422 `username_conflict`, a sign-in 403.
 A removal needs only the subject and a newer version. It succeeds whoever has the username it names, also
 when it names one KyNotes can't store: somebody disabled then keeps the name they had here, and the

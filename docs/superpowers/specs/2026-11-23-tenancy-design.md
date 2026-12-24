@@ -1256,6 +1256,7 @@ the tests record the multi-mode rows (`tenancy_mode`, `staff_org_id`, `region`) 
   user body, as KyIdentity sends it (`internal/sync/sync.go`, `OrgID`). A body naming another org
   or none applies a removal (with its revocations) and ignores anything else, audited
   `sso.webhook_org_mismatch`; an unknown subject is never created (answer `ignored`).
+  An `active: true` for somebody ended before their first sign-in is recorded, so that they can sign in.
   `user.erased`, the bare inactive user, is accepted for the account's own org: access ends as on
   deactivation and the subject goes into `erased_subjects`, so sign-in refuses it. Deleting its
   data is PR 4d. Single mode still refuses `user.erased` as unsupported.
