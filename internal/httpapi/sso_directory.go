@@ -178,6 +178,9 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		if kind == "user.erased" && tenancy.Multi() {
 			kind = "user.deleted" // its body is the bare inactive user; single mode still refuses it
 		}
+		if u.Active != nil && !*u.Active && !directoryIdentifier(u.UserName) {
+			u.UserName = "" // a removal needs the subject only: a name this server refuses must not stop it
+		}
 		revision, err = u.revision(kind)
 		if err != nil {
 			WriteError(w, r, 400, "invalid_event", "expected a versioned SCIM User")
@@ -355,10 +358,10 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 }
 
 // Why an active update is not applied: its username is taken here. No event can free the name of a local
-// administrator or of another issuer's account, so that is refused for good (422). One of this
-// issuer's may be about to change its name or to be removed: the sender repeats (503).
+// account or of another issuer's, so that is refused for good (422). One of this issuer's may be
+// about to change its name: the sender repeats (503).
 var (
-	errUsernameRefused = errors.New("the username belongs to a local administrator here, or to an account of another identity provider")
+	errUsernameRefused = errors.New("the username belongs to a local account here, or to an account of another identity provider")
 	errUsernameInUse   = errors.New("the username belongs to another person here")
 )
 
@@ -395,6 +398,22 @@ func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUs
 	username := strings.ToLower(u.UserName)
 	if username == "" {
 		username = existingUsername
+	}
+	if err == nil && username != existingUsername {
+		// Looked up, not learned from the UPDATE: on PostgreSQL its failure ends the transaction. Two
+		// changes at once can still both find the name free; the later one fails and its repeat sees it taken.
+		var holder string
+		switch e := db.QueryRow(`SELECT CASE WHEN coalesce(sso_subject,'')='' THEN '' ELSE sso_issuer END FROM users WHERE username=?`, username).Scan(&holder); {
+		case errors.Is(e, sql.ErrNoRows):
+		case e != nil:
+			return "", "", e
+		case !*u.Active:
+			username = existingUsername // a removal never fails over a name
+		case holder != issuer:
+			return "", "", errUsernameRefused
+		default:
+			return "", "", errUsernameInUse
+		}
 	}
 	role = u.localRole()
 	status := "disabled"

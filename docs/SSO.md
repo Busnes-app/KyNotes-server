@@ -275,12 +275,15 @@ took effect and applies the event if it did not. The sender may retain an uncert
 losing a response or seeing 500; follow its operator recovery process instead of assuming this
 endpoint automatically clears that fence.
 
-An active update whose username is taken here is not applied, code `username_conflict`: 503 with
-`Retry-After` while the name belongs to another person of the same issuer, whose new name or removal may
-be on its way; 422 when it belongs to a local administrator or to an account of another issuer, because
-no event can change that: give one of the two another username, then send the event again. Removing
-someone who has no account here succeeds whoever has their username, and that account stays as it
-is. Exact replay means identical body bytes, including ignored profile
+An active update whose username is taken here is not applied, code `username_conflict`, for a new person
+and for a new name of a known one: 503 with `Retry-After` while the name belongs to another person of
+the same issuer, whose new name may be on its way; 422 when it belongs to a local administrator, to an
+account of another issuer or, for a known person's new name, to any local account, because no event can
+change that: give one of the two another username, then send the event again. A removed person keeps
+their username here, so somebody new needs another one.
+A removal needs only the subject and a newer version. It succeeds whoever has the username it names, also
+when it names one KyNotes can't store: the person removed then keeps the name they had here, and the
+other account stays as it is. Exact replay means identical body bytes, including ignored profile
 fields and formatting; a changed resource needs a higher version.
 
 Disablement and deletion preserve the user row, ciphertext, memberships and

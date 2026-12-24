@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -499,4 +500,151 @@ func TestDirectoryRemovalOfAStrangerWithATakenUsername(t *testing.T) {
 	}
 	f.applied(f.send("rename", "user.updated", directoryPayload("alice", "alicia", 2, true)), "applied")
 	f.applied(f.send("add", "user.created", add), "applied")
+}
+
+// A known person's update names a username that somebody else has here. Their removal is applied all
+// the same: access ends, they keep their old name and the other account is untouched. A new name for an
+// active person is refused with its reason, and changes nothing.
+func TestDirectoryUpdateOfAKnownPersonWithATakenUsername(t *testing.T) {
+	f := newLogoutFixture(t)
+	settings := f.settings.Load()
+	settings.HMACSecret = strings.Repeat("s", 32)
+	if err := f.settings.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := f.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	toMultiMode(t, f.db, "org_staff")
+	exec(`UPDATE server_settings SET value='eu' WHERE key='region'`)
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('cell:eu','','')`)
+	exec(`INSERT INTO orgs(id,status,home_region) VALUES('org_a','active','eu')`)
+	row := func(username string) (s string) {
+		t.Helper()
+		if err := f.db.QueryRow(`SELECT username||'|'||role||'|'||status||'|'||coalesce(sso_subject,'')||'|'||sso_issuer||'|'||updated_at FROM users WHERE username=?`, username).Scan(&s); err != nil {
+			t.Fatalf("%s: %v", username, err)
+		}
+		return s
+	}
+	n := 0
+	for _, holder := range []struct {
+		who, kind, org, subject, issuer string
+		code                            int
+	}{
+		{"a local administrator", "admin", "org_staff", "", "", 422},
+		{"another issuer's account", "user", "org_a", "other", "https://former.example", 422},
+		{"a person of this issuer", "user", "org_a", "other", settings.IssuerURL, 503},
+	} {
+		name := "taken" + strconv.Itoa(holder.code) + holder.kind
+		exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,sso_subject,sso_issuer,created_at,updated_at,org_id) VALUES(?,?,'h','s',1,?,?,'active',?,?,'t','t',?)`, "usr_"+name, name, holder.kind, holder.kind, holder.subject, holder.issuer, holder.org)
+		before := row(name)
+		for _, event := range []struct{ kind, name, want string }{
+			{"user.updated", name, "disabled"},
+			{"user.deleted", name, "disabled"},
+			{"user.erased", name, "erased"},
+			{"user.updated", "a name\u200b", "disabled"},
+			{"user.updated", strings.Repeat("n", 257), "disabled"},
+		} {
+			t.Run(holder.who+"/"+event.kind+"/"+event.name[:5], func(t *testing.T) {
+				n++
+				subject := "alice" + strconv.Itoa(n)
+				if res := f.signInWith(subject, map[string]any{"org_id": "org_a"}); res.Code != 302 {
+					t.Fatalf("sign-in: %d %s", res.Code, res.Body)
+				}
+				exec(`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,created_at) SELECT ?,id,'k','f','h','t' FROM users WHERE sso_subject=?`, "dev_"+subject, subject)
+				state := func() (s string) {
+					t.Helper()
+					if err := f.db.QueryRow(`SELECT u.status||' '||(SELECT count(*) FROM sessions s WHERE s.user_id=u.id AND s.revoked_at='')||' '||(SELECT count(*) FROM devices d WHERE d.user_id=u.id AND d.revoked_at='')||' '||(SELECT count(*) FROM erased_subjects e WHERE e.subject=u.sso_subject) FROM users u WHERE u.sso_subject=? AND u.username=?`, subject, subject).Scan(&s); err != nil {
+						t.Fatal(err)
+					}
+					return s
+				}
+				send := func(kind, username string, version int64, active bool) *httptest.ResponseRecorder {
+					t.Helper()
+					p := directoryPayload(subject, username, version, active)
+					p["org_id"] = "org_a"
+					return sendDirectory(t, f.router, "/api/v1/sync/events", settings.HMACSecret, subject+strconv.FormatInt(version, 10), kind, p)
+				}
+				if event.name == name {
+					res := send("user.updated", name, 1, true)
+					if res.Code != holder.code || errorCode(t, res.Body.String()) != "username_conflict" || (res.Header().Get("Retry-After") != "") != (holder.code == 503) {
+						t.Fatalf("new name: %d %v %s, want %d username_conflict", res.Code, res.Header(), res.Body, holder.code)
+					}
+					if got := state(); got != "active 1 1 0" {
+						t.Fatalf("a refused new name: %s", got)
+					}
+				}
+				if res := send(event.kind, event.name, 2, false); res.Code != 200 || !strings.Contains(res.Body.String(), `"applied"`) {
+					t.Fatalf("removal: %d %s", res.Code, res.Body)
+				}
+				want := event.want + " 0 0 0"
+				if event.want == "erased" {
+					want = "erased 0 0 1"
+				}
+				if got := state(); got != want {
+					t.Fatalf("after the removal: %s, want %s", got, want)
+				}
+				if after := row(name); after != before {
+					t.Fatalf("the name's holder changed from %s to %s", before, after)
+				}
+			})
+		}
+	}
+	// A free name is still taken over, by a removal too.
+	if res := f.signInWith("zoe", map[string]any{"org_id": "org_a"}); res.Code != 302 {
+		t.Fatalf("sign-in: %d %s", res.Code, res.Body)
+	}
+	for version, name := range []string{"Zoe-New", "zoe-gone"} {
+		p := directoryPayload("zoe", name, int64(version+1), version == 0)
+		p["org_id"] = "org_a"
+		if res := sendDirectory(t, f.router, "/api/v1/sync/events", settings.HMACSecret, name, "user.updated", p); res.Code != 200 {
+			t.Fatalf("free name: %d %s", res.Code, res.Body)
+		}
+		row(strings.ToLower(name))
+	}
+}
+
+// Somebody takes the name between the look and the change. The event is undone and answered 503; its
+// repeat sees the name taken, so a removal is applied and a new name refused with its reason.
+func TestDirectoryUpdateWhoseUsernameIsTakenMeanwhile(t *testing.T) {
+	f := newDirectoryFixture(t)
+	if !storage.IsPostgres(f.db) {
+		t.Skip("SQLite has one writer at a time")
+	}
+	conn, err := f.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, active := range []bool{true, false} {
+		name := fmt.Sprintf("late-%t", active)
+		hook := func(q string) error {
+			if !strings.HasPrefix(q, "UPDATE users SET username=") {
+				return nil
+			}
+			f.faults.statement.Store(nil)
+			return conn.Raw(func(c any) error { // past the driver's writer locks, which would wait for the event
+				_, err := pgdialect.PgxConn(c).Exec(t.Context(), `INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,sso_subject,sso_issuer,created_at,updated_at) VALUES($1,$1,'h','s',1,$1,$2,'t','t')`, name, directoryIssuer)
+				return err
+			})
+		}
+		f.faults.statement.Store(&hook)
+		update := directoryPayload("alice", name, 2, active)
+		f.undone(f.send(name, "user.updated", update), 1)
+		if f.faults.statement.Load() != nil {
+			t.Fatal("the change was never reached")
+		}
+		res := f.send(name, "user.updated", update)
+		if !active {
+			f.applied(res, "applied")
+			if got := f.state(); got != "revision=2 disabled live=0" {
+				t.Fatal(got)
+			}
+		} else if res.Code != 503 || errorCode(t, res.Body.String()) != "username_conflict" {
+			t.Fatalf("repeat: %d %s", res.Code, res.Body)
+		}
+	}
 }
