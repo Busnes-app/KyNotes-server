@@ -89,7 +89,7 @@ import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./
 import { names, profile } from "./brand";
 import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
-import { awaitsKeys, compareLabel, keysToCome, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
+import { awaitsKeys, compareLabel, keysToCome, newTeamNotebook, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
   decryptComment,
   decryptAttachment,
@@ -2350,15 +2350,16 @@ function Workspace({
    * Creates a notebook, mints its first key before anything is written (the user's click is the consent;
    * an SSO session confirms the rotation with KySignOn) and seals its name with that key. The login key
    * never seals. A notebook whose mint or naming failed is deleted while still empty (createKeyed); if that
-   * is refused it stays unnamed and read-only until its owner reopens it.
+   * is refused it stays unnamed and read-only until its owner reopens it. people: who else gets its key; with
+   * anybody else among its members it is not created.
    */
-  async function createNamed(create: () => Promise<Container>, name: string): Promise<Container> {
+  async function createNamed(create: () => Promise<Container>, name: string, people: ReadonlySet<string> = new Set()): Promise<Container> {
     // Checked before anything is created: a refused mint must not leave an unnamed notebook behind.
     if (!(await heldIdentity())) throw new Error(NO_KEY_HERE);
     if (liveRef.current === undefined) await refreshIdentity().catch(() => undefined);
     if (!recoverable(liveRef.current)) throw new Error(UNRECOVERABLE);
     const named = await createKeyed(create, async (created) => {
-      const container = await syncKeys(created, false, () => false, true);
+      const container = await syncKeys(created, false, () => false, true, people);
       const write = writeKeyFor(container);
       if (!write) throw new Error(NOT_KEYED);
       // Empty, so already migrated: its first name carries the marker.
@@ -2405,7 +2406,9 @@ function Workspace({
     if (!name) return;
     setBusy(true);
     try {
-      await chooseNotebook(await createNamed(() => newContainer(floorSink, "workbook", teamContainer.id), name));
+      const people = (await members(teamContainer.id)).filter((member) => member.userId !== auth.user.id && member.approved !== false);
+      if (people.length && !confirm(newTeamNotebook(people))) return;
+      await chooseNotebook(await createNamed(() => newContainer(floorSink, "workbook", teamContainer.id), name, new Set(people.map((member) => member.userId))));
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to create team notebook");
     } finally {
@@ -2769,6 +2772,14 @@ function Workspace({
       draining.current = false;
     }
   }
+  /** The background pass before something queued is sent. While it can only wait for somebody else's browser, one look at this browser's envelopes does instead. */
+  async function passToSend(container: Container): Promise<Container> {
+    if (auth.sso && floorFor(container) && !writeKeyFor(container)) {
+      const mine = identityRef.current;
+      if (!mine || ownEnvelopes(await keyAPI.envelopes(container.id), mine.deviceId) === ownSeen.current.get(container.id)) return container;
+    }
+    return syncKeys(container, true);
+  }
   /**
    * A queued save as it may be sent now (readyToSend against the container's current state and
    * this tab's floor), re-sealed for the current write key if needed; undefined keeps it queued.
@@ -2780,7 +2791,7 @@ function Workspace({
       // A recovered cache is not writer authority. Unknown/read-only membership
       // leaves the draft local; a later promotion can make it sendable again.
       const role = (await members(found.id)).find((member) => member.userId === auth.user.id)?.role;
-      return role && writer(role) ? syncKeys(found, true) : undefined;
+      return role && writer(role) ? passToSend(found) : undefined;
     }));
     const container = await synced.get(item.containerID)!;
     if (!container) return undefined;
@@ -3345,7 +3356,7 @@ function Workspace({
     try {
       if (tries > 1) throw new KeysWaitingError();
       // Before the first chunk: the job must still be sealed for this notebook's current key and floor.
-      const container = await syncKeys(await currentContainer(job.containerID), true);
+      const container = await passToSend(await currentContainer(job.containerID));
       const step = await attachmentStep(job, container, floorFor(container), writeKeyFor(container), ringsRef.current[container.id] ?? noKeys, waitingRef.current);
       if (step.kind === "wait") throw new KeysWaitingError();
       if (step.kind === "reseal") return await uploadPending(await resealUpload(job, container, step.plaintext, step.file), tries + 1, restarted);
@@ -3607,11 +3618,12 @@ function Workspace({
       );
     }
   }
-  /** Re-reads the team's members and runs the key pass on it and its workspaces; `share` as in syncKeys. */
-  async function reloadTeamMembers(team: Container, share = false) {
-    for (const child of items.filter((entry) => entry.teamId === team.id)) await syncKeys(child, false, () => false, share);
+  /** Re-reads the team's members and runs the key pass on it and its workspaces, which shares with only, if named (syncKeys). */
+  async function reloadTeamMembers(team: Container, only?: ReadonlySet<string>) {
+    const share = only !== undefined;
+    for (const child of items.filter((entry) => entry.teamId === team.id)) await syncKeys(child, false, () => false, share, only);
     // The key pass can take a while (each SSO wrap asks KySignOn): apply it only to the notebook still open.
-    const synced = await syncKeys(team, false, () => false, share);
+    const synced = await syncKeys(team, false, () => false, share, only);
     setSelected((value) => (value?.id === synced.id ? synced : value));
     const people = await members(team.id);
     if (selectedRef.current?.id === team.id) setMembersForTeam(people);
@@ -3621,8 +3633,9 @@ function Workspace({
     setBusy(true);
     try {
       await approveMember(selected.id, userID);
-      // "Approve and share keys" is explicit intent: an SSO steward wraps too (each write asks KySignOn).
-      await reloadTeamMembers(selected, true);
+      // "Approve and share keys" is explicit intent, for the person named beside it: an SSO steward wraps too (each write
+      // asks KySignOn). Where others wait as well, everybody is named first.
+      await reloadTeamMembers(selected, new Set([userID]));
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to approve");
     } finally {

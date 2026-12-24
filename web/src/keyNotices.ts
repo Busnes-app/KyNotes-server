@@ -72,6 +72,9 @@ export function waitingNotice(input: { steward: boolean | undefined; held: boole
   return input.recoverable ? { text: STEWARD_UNKEYED } : { text: UNRECOVERABLE, action: "settings" };
 }
 
+/** Asked before a notebook inside a team is made: its key goes to the whole team at once. */
+export const newTeamNotebook = (people: readonly Recipient[]): string =>
+  `The keys of the new notebook go to everybody in this team: ${recipients(people)}. Create it?`;
 /** This person said no to these colleagues' keys: they are offered for comparison, never for plain sharing. */
 export const compareNotice = (declined: readonly Recipient[]): string =>
   `The encryption key of ${recipients(declined)} changed or is not verified. Compare fingerprints before this notebook's keys are exchanged with them.`;

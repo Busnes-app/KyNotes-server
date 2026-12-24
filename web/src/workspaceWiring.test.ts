@@ -21,7 +21,13 @@ describe("workspace keys after P5", () => {
     expect(create.indexOf("throw new Error(NO_KEY_HERE)")).toBeLessThan(create.indexOf("createKeyed(create,"));
     // A failed mint or naming deletes the still-empty notebook (observe.ts createKeyed, M2).
     expect(create).toContain("}, deleteContainer);");
-    expect(create).toContain("const container = await syncKeys(created, false, () => false, true);");
+    expect(create).toContain("const container = await syncKeys(created, false, () => false, true, people);");
+    // Nobody but the people named beforehand gets the first key: none for a notebook of one's own.
+    expect(create).toContain("people: ReadonlySet<string> = new Set()");
+    const inTeam = block("  async function newTeamWorkspace(");
+    expect(inTeam.indexOf("confirm(newTeamNotebook(people))")).toBeGreaterThan(-1);
+    expect(inTeam.indexOf("confirm(newTeamNotebook(people))")).toBeLessThan(inTeam.indexOf("createNamed("));
+    expect(inTeam).toContain("name, new Set(people.map((member) => member.userId)))");
     expect(create).toContain("if (!write) throw new Error(NOT_KEYED);");
     expect(main.match(/createNamed\(/g)).toHaveLength(4); // the definition, a notebook, a team notebook, one more for a team's people
     // Every creation goes through createNamed.
@@ -50,11 +56,11 @@ describe("workspace keys after P5", () => {
     expect(main).not.toMatch(/void settleIdentity\(/);
   });
 
-  it("an approval shares keys for the team and its workspaces, as an SSO steward too", () => {
-    expect(block("  async function approve(")).toContain("await reloadTeamMembers(selected, true);");
+  it("an approval shares keys for the team and its workspaces with the person approved only, as an SSO steward too", () => {
+    expect(block("  async function approve(")).toContain("await reloadTeamMembers(selected, new Set([userID]));");
     const reload = block("  async function reloadTeamMembers(");
-    expect(reload).toContain("await syncKeys(child, false, () => false, share)");
-    expect(reload).toContain("await syncKeys(team, false, () => false, share)");
+    expect(reload).toContain("await syncKeys(child, false, () => false, share, only)");
+    expect(reload).toContain("await syncKeys(team, false, () => false, share, only)");
   });
 
   it("never tells an owner to wait for a team owner; copy follows the member list (keyNotices.ts)", () => {
@@ -239,6 +245,13 @@ describe("sharing keys after somebody joined", () => {
     expect(opened).not.toContain("loadContainers(");
     expect(opened).toContain("await selectContainer(listed, { container: listed.id, section: sectionID, page: selectedNoteRef.current?.id }, false, true);");
     expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded)");
+  });
+
+  it("what is queued starts a full key pass only when one can bring the key", () => {
+    const pass = block("  async function passToSend(");
+    expect(pass).toContain("if (auth.sso && floorFor(container) && !writeKeyFor(container)) {");
+    expect(pass).toContain("if (!mine || ownEnvelopes(await keyAPI.envelopes(container.id), mine.deviceId) === ownSeen.current.get(container.id)) return container;");
+    expect(main.match(/passToSend\(/g)).toHaveLength(3); // its definition, the drain, an upload
   });
 
   it("a notebook that is gone ends its wait: the line, the look and the reset notice", () => {
