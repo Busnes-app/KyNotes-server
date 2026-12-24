@@ -285,7 +285,7 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   const [hanas] = await Promise.all([start(hana, "Hana's own"), start(ivo, "Ivo's own")]);
   let link = "";
   await openNotebooks(hana.page);
-  await answering(hana, [NAME, idPrompt(ivos.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], () => hana.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  await answering(hana, [NAME, { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await hana.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(hana.page, ivos.id); });
   const cid = cidOf(hana.page);
   await join(ivo, link);
   await expect(ivo.page.getByText("You joined the team.")).toBeVisible();
@@ -367,7 +367,7 @@ test("a notebook opened before its first key opens by itself, and a name that co
   await expect(setUp(kai.page)).toBeVisible();
   let link = "";
   const option = async (name: string) => { await kai.page.getByRole("button", { name: "Notebook options" }).click(); await kai.page.locator("#notebook-menu").getByRole("button", { name }).click(); };
-  const invite = async (id: string) => answering(kai, [idPrompt(id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], () => option("Add person"));
+  const invite = async (id: string) => answering(kai, [{ type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await option("Add person"); await choose(kai.page, id); });
   await invite(leas.id);
   const leasLink = link;
   await invite(monas.id);
