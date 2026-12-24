@@ -29,6 +29,9 @@ import (
 )
 
 func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) error {
+	if err := refusePasswordBootstrap(); err != nil {
+		return err
+	}
 	c, in, err := readReplicaInputs(c)
 	if err != nil {
 		return err
@@ -85,9 +88,6 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	}
 	// Every destructive run first proves this database still holds the store's lineage (KyNotes H2).
 	holds := func(ctx context.Context) error { return blobstore.CheckLineage(ctx, store.DB(), readControl) }
-	if err := ensureStaffBootstrap(store.DB(), c, in.Tenancy); err != nil {
-		return fmt.Errorf("staff bootstrap: %w", err)
-	}
 	auth.SetCSRFKey(c.Secrets.PairingSecret)
 	fixed := sso.NewFixedStore(in.SSO)
 	push, err := webpush.New(in.VAPID)

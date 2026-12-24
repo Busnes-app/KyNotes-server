@@ -22,6 +22,7 @@ func Middleware(log *logging.Logger, max int64) func(http.Handler) http.Handler 
 }
 func MiddlewareWithProxies(log *logging.Logger, max int64, proxies []*net.IPNet) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
+		next = limitBody(max, next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			id := ""
 			if ip := remoteIP(r); trusted(ip, proxies) {
@@ -42,17 +43,24 @@ func MiddlewareWithProxies(log *logging.Logger, max int64, proxies []*net.IPNet)
 					_ = debug.Stack()
 				}
 			}()
-			if max > 0 && r.Body != nil && !ciphertextRequest(r) {
-				if r.ContentLength > max {
-					WriteError(rw, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
-					return
-				}
-				r.Body = http.MaxBytesReader(rw, r.Body, max)
-			}
 			r2 := r.WithContext(ctx)
 			next.ServeHTTP(rw, r2)
 		})
 	}
+}
+
+// limitBody refuses a request body over max bytes; 0 is no limit. Ciphertext routes have their own.
+func limitBody(max int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if max > 0 && r.Body != nil && !ciphertextRequest(r) {
+			if r.ContentLength > max {
+				WriteError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, max)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func ciphertextRequest(r *http.Request) bool {

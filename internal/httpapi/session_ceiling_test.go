@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -109,40 +108,6 @@ func TestMultiModeHTTPSessionCeiling(t *testing.T) {
 			t.Fatalf("refreshed %s on export_only=%#v, want MaxAge in (%d, %d]", name, c, 60*60-60, 60*60)
 		}
 	}
-
-	// 3. Hosted multi-mode staff-admin password login: 8 h idle / 24 h hard, cookie MaxAge 24 h.
-	staffSecret := strings.Repeat("b", 64)
-	staffHash := testAuthSecretHash(t, staffSecret)
-	salt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
-	if _, err := f.db.Exec(
-		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,created_at,updated_at,org_id) VALUES('usr_staff_login','stafflogin',?,?,600000,'admin','admin','active','2026-12-11T00:00:00Z','2026-12-11T00:00:00Z','org_staff')`,
-		staffHash, salt,
-	); err != nil {
-		t.Fatal(err)
-	}
-	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"stafflogin","authSecret":"`+staffSecret+`"}`))
-	loginReq.Header.Set("Content-Type", "application/json")
-	loginRes := f.send(loginReq)
-	if loginRes.Code != http.StatusOK {
-		t.Fatalf("staff multi password login: %d %s", loginRes.Code, loginRes.Body.String())
-	}
-	for _, name := range []string{"kynotes_session", "csrf_token"} {
-		c := responseCookie(loginRes, name)
-		if c == nil || c.MaxAge != 24*60*60 {
-			t.Fatalf("staff password cookie %s=%#v, want MaxAge=%d", name, c, 24*60*60)
-		}
-	}
-	if err := json.Unmarshal(loginRes.Body.Bytes(), &payload); err != nil {
-		t.Fatal(err)
-	}
-	expAt, _ = time.Parse(time.RFC3339, payload.ExpiresAt)
-	hardAt, _ = time.Parse(time.RFC3339, payload.HardExpiresAt)
-	if d := time.Until(expAt); d < 7*time.Hour+55*time.Minute || d > 8*time.Hour+5*time.Minute {
-		t.Fatalf("staff password expiresAt=%v (in %v), want ~8h", expAt, d)
-	}
-	if d := time.Until(hardAt); d < 23*time.Hour+55*time.Minute || d > 24*time.Hour+5*time.Minute {
-		t.Fatalf("staff password hardExpiresAt=%v (in %v), want ~24h", hardAt, d)
-	}
 }
 
 func TestMultiModeDeviceRegisterRefusesUnboundPairing(t *testing.T) {
@@ -160,8 +125,12 @@ func TestMultiModeDeviceRegisterRefusesUnboundPairing(t *testing.T) {
 		t.Fatal("unbound pairing token succeeded in multi mode")
 	}
 
-	// Pairing token from a non-SSO session must also be refused in multi mode.
+	// Pairing token from a non-SSO session must also be refused in multi mode. No browser route mints one
+	// for such a session any more, so its row loses the binding after the token was made.
 	tok2 := p.mintToken(t)
+	if _, err := p.db.Exec(`UPDATE sessions SET sso_issuer='',sso_client_id='',sso_subject=''`); err != nil {
+		t.Fatal(err)
+	}
 	_, _, code = p.register(t, tok2, bytes.Repeat([]byte{8}, 32))
 	if code == http.StatusOK {
 		t.Fatal("non-SSO session pairing token succeeded in multi mode")
@@ -312,6 +281,27 @@ func TestMultiModeSessionEndpointRewritesPreUpgradeSessionCookie(t *testing.T) {
 	}
 }
 
+// confirmed posts body as an SSO session that has confirmed exactly this request with KyIdentity.
+func (p *pairClient) confirmed(t *testing.T, path string, body []byte) *http.Response {
+	t.Helper()
+	code, answer := status(t, p.do(t, http.MethodPost, path, body, true, false))
+	var asked struct {
+		Error struct{ Code, Challenge string }
+	}
+	if json.Unmarshal([]byte(answer), &asked) != nil || code != http.StatusForbidden || asked.Error.Code != "sso_step_up_required" {
+		t.Fatalf("%s asked for no confirmation: %d %s", path, code, answer)
+	}
+	if _, err := p.db.Exec(`UPDATE users SET sso_issuer='https://id.example',sso_subject=id WHERE id=(SELECT user_id FROM sessions WHERE id=(SELECT session_id FROM sso_stepup WHERE id=?))`, asked.Error.Challenge); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.db.Exec(`UPDATE sso_stepup SET verified=1,proof_iat=? WHERE id=?`, time.Now().Unix(), asked.Error.Challenge); err != nil {
+		t.Fatal(err)
+	}
+	p.grant = asked.Error.Challenge
+	defer func() { p.grant = "" }()
+	return p.do(t, http.MethodPost, path, body, true, false)
+}
+
 func TestMultiModeLinkRoutesEnforceSessionLiveCeiling(t *testing.T) {
 	commitment, newcomerKey, approverKey := firstLinkVector(t)
 	bundleBody := []byte(`{"bundle":` + quote(b64(bytes.Repeat([]byte{6}, linkBundleBytes))) + `}`)
@@ -401,7 +391,7 @@ func TestMultiModeLinkRoutesEnforceSessionLiveCeiling(t *testing.T) {
 			toMultiMode(t, trusted.db, "org_staff")
 			tc.stale(t, trusted, `SELECT newcomer_session_id FROM link_requests WHERE id=?`, id)
 
-			if code, body := status(t, trusted.do(t, http.MethodPost, linkPath(id, "/approve"), bundleBody, true, false)); code != http.StatusNotFound {
+			if code, body := status(t, trusted.confirmed(t, linkPath(id, "/approve"), bundleBody)); code != http.StatusNotFound {
 				t.Fatalf("approve admitted stale newcomer (%s): %d %s", tc.name, code, body)
 			}
 		})
@@ -429,7 +419,7 @@ func TestMultiModeLinkRoutesEnforceSessionLiveCeiling(t *testing.T) {
 		if code, body := status(t, newcomer.do(t, http.MethodPost, linkPath(id, "/reveal"), []byte(`{"newcomerKey":`+quote(b64(newcomerKey))+`}`), true, false)); code != http.StatusNoContent {
 			t.Fatalf("reveal refused live approver: %d %s", code, body)
 		}
-		if code, body := status(t, trusted.do(t, http.MethodPost, linkPath(id, "/approve"), bundleBody, true, false)); code != http.StatusNoContent {
+		if code, body := status(t, trusted.confirmed(t, linkPath(id, "/approve"), bundleBody)); code != http.StatusNoContent {
 			t.Fatalf("approve refused live pre-upgrade newcomer: %d %s", code, body)
 		}
 	})

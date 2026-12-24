@@ -26,6 +26,7 @@ import (
 )
 
 type pairClient struct {
+	grant                                                         string // a confirmed step-up sent with each request (confirmed)
 	hc                                                            *http.Client
 	db                                                            *sql.DB
 	url, csrf, container, deviceID, deviceSecret, root, sessionID string
@@ -69,6 +70,11 @@ func mintClientSession(t *testing.T, p *pairClient, userID string) {
 		t.Fatalf("mint session %s: %v", userID, err)
 	}
 	p.sessionID = s.ID
+	if tenancy, err := storage.TenancyOf(p.db); err != nil {
+		t.Fatal(err)
+	} else if tenancy.Multi() {
+		ssoSessions(t, p.db)
+	}
 	u, err := url.Parse(p.url)
 	if err != nil {
 		t.Fatal(err)
@@ -149,6 +155,9 @@ func (p *pairClient) do(t *testing.T, method, path string, body []byte, csrf, de
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set(keySchemeHeader, keySchemeShared) // a current web client
+	if p.grant != "" {
+		req.Header.Set("X-Kynotes-Step-Up", p.grant)
+	}
 	for _, c := range p.hc.Jar.Cookies(req.URL) {
 		req.AddCookie(c)
 		if csrf && c.Name == "csrf_token" {

@@ -3,7 +3,6 @@ import { adminSSO, serviceStatus, type SSOSettings } from "../api";
 import { staffAudit, staffOrgs, staffUsers, type StaffOrg, type StaffUser } from "../staffAPI";
 import { AppFrame, NavItem } from "./AppNav";
 import { Appearance } from "./Appearance";
-import { AdminBackup } from "./AdminBackup";
 import { OfficeNetworks } from "./OfficeNetworks";
 import type { IconName } from "../NavIcon";
 import { names } from "../brand";
@@ -14,16 +13,16 @@ const sections = [
   ["orgs", "Organizations", "team", "Organization status and shared storage-pool metadata."],
   ["users", "Users", "users", `Select an organization to inspect its accounts. ${names.account} manages customer accounts.`],
   ["sso", "Single sign-on", "sso", "Shared sign-in configuration is managed by the deployment."],
-  ["backups", "Backups", "backups", "Platform recovery configuration and scheduled backups."],
   ["audit", "Audit log", "audit", "Platform events or one organization's metadata-only audit history."],
   ["server", "Server", "server", "Health, readiness and platform office-network settings."],
 ] as const satisfies ReadonlyArray<readonly [string, string, IconName, string]>;
-type Section = (typeof sections)[number][0] | "account" | "appearance";
+type Section = (typeof sections)[number][0] | "appearance";
 const bytes = (value: number) => `${value.toLocaleString()} B`;
 const failure = (error: unknown) => error instanceof Error ? error.message : "Metadata could not be read. Refresh to try again.";
 
-export function StaffConsole({ username, sso, onLogout, password }: { username: string; sso: boolean; onLogout: () => void; password: ReactNode }) {
-  const settings = [...(sso ? [] : [["account", "Account"] as const]), ["appearance", "Appearance"] as const];
+/** Staff sign in with the identity provider only, so there is no password to change; their server is backed up with its database. */
+export function StaffConsole({ username, onLogout }: { username: string; onLogout: () => void }) {
+  const settings = [["appearance", "Appearance"]] as const;
   const fromHash = (): Section => [...sections, ...settings].find(([id]) => location.hash === `#${id}`)?.[0] ?? "orgs";
   const [section, setSection] = useState<Section>(fromHash);
   const [refresh, setRefresh] = useState(0);
@@ -73,9 +72,9 @@ export function StaffConsole({ username, sso, onLogout, password }: { username: 
     settings={{ items: settings.map(([id, label]) => ({ href: `#${id}`, label, current: section === id })), current: settings.some(([id]) => id === section) }}
     nav={<>{sections.map(([id, label, icon]) => <NavItem key={id} icon={icon} label={label} href={`#${id}`} current={section === id} />)}</>}>
     <section className="page-view admin-view" hidden={!settings.some(([id]) => id === section)} aria-labelledby="staff-settings-heading">
-      <header className="ky-page-head"><div><h1 id="staff-settings-heading" className="ky-page-title">Settings</h1><p className="ky-page-lede">Your administrator account and browser appearance.</p></div></header>
+      <header className="ky-page-head"><div><h1 id="staff-settings-heading" className="ky-page-title">Settings</h1><p className="ky-page-lede">How {names.notes} looks in this browser.</p></div></header>
       <nav className="ky-settings-tabs" aria-label="Settings sections">{settings.map(([id, label]) => <a key={id} className="ky-nav-item" href={`#${id}`} aria-current={section === id ? "page" : undefined}>{label}</a>)}</nav>
-      {!sso && <div hidden={section !== "account"}>{password}</div>}<div hidden={section !== "appearance"}><Appearance /></div>
+      <div hidden={section !== "appearance"}><Appearance /></div>
     </section>
     {sections.map(([id, title, , lede]) => <section key={id} id={id} className="page-view admin-view" hidden={section !== id} aria-labelledby={`staff-${id}-heading`}>
       <header className="ky-page-head"><div><h1 id={`staff-${id}-heading`} className="ky-page-title">{title}</h1><p className="ky-page-lede">{lede}</p></div><button className="secondary" type="button" onClick={() => setRefresh((value) => value + 1)}>Refresh</button></header>
@@ -84,7 +83,6 @@ export function StaffConsole({ username, sso, onLogout, password }: { username: 
       {id === "users" && <><label className="field">Organization<select value={selectedOrg} onChange={(event) => setSelectedOrg(event.target.value)} disabled={choices.length === 0}><option value="">Select an organization</option>{choices.map((org) => <option key={org.id} value={org.id}>{org.id}</option>)}</select></label><Metadata state={users.scope === selectedOrg ? users.state : { kind: "loading" }} empty={selectedOrg ? "No accounts in this organization." : "Select an organization to view accounts."}>{(value) => <Table label="Organization accounts"><thead><tr><th scope="col">Account</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Stored</th></tr></thead><tbody>{value.map((user) => <tr key={user.id}><th scope="row">{user.username}</th><td>{user.accountKind === "admin" ? "Administrator" : "Everyday"}</td><td><span className="ky-status" data-ky-status={user.status === "active" ? "success" : undefined}>{user.status}</span></td><td>{bytes(user.usedBytes)}</td></tr>)}</tbody></Table>}</Metadata></>}
       {id === "audit" && <><label className="field">Audit scope<select value={auditOrg} onChange={(event) => setAuditOrg(event.target.value)}><option value="">Platform</option>{choices.map((org) => <option key={org.id} value={org.id}>{org.id}</option>)}</select></label><Metadata state={audit.scope === auditOrg ? audit.state : { kind: "loading" }} empty="No audit events recorded.">{(value) => <div className="audit-log">{value.map((entry, index) => <div className="audit-row" key={`${entry.at}-${index}`}><strong>{entry.event}</strong><span>{entry.outcome} · {entry.at}</span></div>)}</div>}</Metadata></>}
       {id === "sso" && (signOn.kind === "ready" ? <dl className="status-list"><div><dt>Status</dt><dd>{signOn.value.enabled ? "Enabled" : "Disabled"}</dd></div><div><dt>Issuer</dt><dd>{signOn.value.issuerUrl}</dd></div><div><dt>Client</dt><dd>{signOn.value.clientId}</dd></div></dl> : <p role={signOn.kind === "failed" ? "alert" : "status"}>{signOn.kind === "failed" ? signOn.message : "Loading sign-in configuration…"}</p>)}
-      {id === "backups" && <AdminBackup username={username} />}
       {id === "server" && <><p role="note" className="admin-note">Staff administration does not grant access to notes or content keys.</p><dl className="status-list"><div><dt>Health</dt><dd><Probe ok={status?.health} /></dd></div><div><dt>Readiness</dt><dd><Probe ok={status?.ready} /></dd></div></dl><OfficeNetworks username={username} /></>}
     </section>)}
   </AppFrame>;

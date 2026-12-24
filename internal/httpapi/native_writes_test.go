@@ -490,6 +490,10 @@ func TestAPhoneReachesOnlyItsOwnRoutes(t *testing.T) {
 			if res.Code < 400 {
 				t.Errorf("%s: %d %s", route, res.Code, res.Body)
 			}
+		case passwordRoutes[route]:
+			if res.Code != 404 {
+				t.Errorf("%s: %d %s", route, res.Code, res.Body)
+			}
 		case refused == auth.NativeDeviceRoutes[route]:
 			t.Errorf("%s from a phone: %d %s, allowed %v", route, res.Code, res.Body, auth.NativeDeviceRoutes[route])
 		}

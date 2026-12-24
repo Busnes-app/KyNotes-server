@@ -888,9 +888,9 @@ the sessions and is audited. Single mode reads no org claim and answers as befor
 
 ## Tenancy amendment, PR 3c (multi-mode refusals)
 
-In multi mode only the staff org's administrator accounts use a password: for any other account,
-login parameters, login and recovery answer exactly as for an unknown name. First-run setup, the
-administrator SSO save and pairing, and apply-setup answer 404. `KYNOTES_SSO_ISSUER`,
+In multi mode nobody uses a password, staff administrators included: login parameters, login,
+password change, password step-up and recovery answer 404, as do first-run setup, the
+administrator SSO save and pairing, and apply-setup. `KYNOTES_SSO_ISSUER`,
 `KYNOTES_SSO_CLIENT_ID`, `KYNOTES_SSO_CLIENT_SECRET` and `KYNOTES_SSO_HMAC_SECRET`, which fix the
 identity provider in multi mode, are refused in single mode. Single mode is unchanged.
 
@@ -1142,15 +1142,13 @@ provider proof, native-PG recovery transport and final assembly remain launch pr
 
 ### Host staff and replica maintenance preparation
 
-Recorded multi-mode host account creation targets only the retained staff org on an exact
-existing PostgreSQL schema. Derived proof/salt/iterations enter through bounded stdin JSON;
-DSN and install identity enter through environment. The account and platform audit commit
-before emitting a recovery code. Customer/everyday creation and raw password argv are refused.
-The future startup bootstrap adapter creates one dedicated staff administrator across replicas,
-with password work before N3 and an in-lock emptiness/binding recheck; it refuses everyday
-bootstrap variables. Single-mode account creation remains unchanged.
+A staff administrator's account is created at the first browser sign-in of an identity of the staff
+organization that carries `kynotes.admin`, bound to issuer and subject, under the staff
+organization's write lock; a user name in use is refused, never taken over. Multi mode refuses the
+`user` command and a start with `BOOTSTRAP_ADMIN_PASS` or an everyday bootstrap variable.
+Single-mode account creation remains unchanged.
 
-A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user add`
+A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user`
 before they run (`config.MultiOnlyCommand`); `pg-backup`/`pg-restore` stay for single-tenant restores.
 
 Explicit `accept-replica-config --confirm-stopped` reads deployment settings without local

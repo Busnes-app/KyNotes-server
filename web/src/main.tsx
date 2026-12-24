@@ -126,7 +126,7 @@ import { MAX_GROUP_DEPTH, ancestors, blockRange, displayLevels, dropBefore, grou
 import { readChoice, saveChoice } from "./ky-ui/theme";
 import { watchForUpdate } from "./ky-ui/update";
 import { stepUpAsking } from "./stepup";
-import { clearSignInPath, currentSignInPath, lastSignInPath, rememberSignInPath, signInFailed, startSignIn } from "./signIn";
+import { clearSignInPath, currentSignInPath, lastSignInPath, rememberSignInPath, signInFailed, signInFailure, startSignIn } from "./signIn";
 import { beginKeyringSignIn, forgetKeyring, keyringIdentity, restartAfterRefusal, takeKeyringFragment, unlockKek, wipeKeyring, type LockReason, type StartDeps } from "./appKeyring";
 import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
@@ -767,7 +767,7 @@ function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: Reac
     <AuthScreen tagline={`Sign in with your ${names.account}.`}>
       {notice}
       <div className="ky-auth-card">
-        <p role={signedOut && !retryFailed ? "status" : "alert"}>{signedOut && !retryFailed ? `You signed out of ${names.notes}.` : `${names.notes} couldn’t complete sign-in.`}</p>
+        <p role={signedOut && !retryFailed ? "status" : "alert"}>{signedOut && !retryFailed ? `You signed out of ${names.notes}.` : signInFailure(`${names.notes} couldn’t complete sign-in.`)}</p>
         <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void retry()}>
           {signedOut && !retryFailed ? "Sign in" : "Try again"}
         </button>
@@ -1003,7 +1003,7 @@ function Login({
         </form>
         {!sessionUser && (mode === "manual-sso" || mode === "email") && (
           <>
-            {signInFailed() && <p role="alert">{names.notes} couldn’t complete single sign-on.</p>}
+            {signInFailed() && <p role="alert">{signInFailure(`${names.notes} couldn’t complete single sign-on.`)}</p>}
             <button type="button" className="ky-auth-link" onClick={() => startSignIn({ returnTo: signInFailed() ? lastSignInPath() : currentSignInPath() })}>Sign in with single sign-on</button>
           </>
         )}
@@ -3957,6 +3957,7 @@ function Workspace({
             onAuthSecret={onAuthSecret}
             identityState={identityState}
             sso={Boolean(auth.sso)}
+            hosted={auth.hosted === true}
             heldIdentity={heldIdentity}
             identityStore={identityStore}
             stepUp={keyAPI.stepUp}
@@ -4117,6 +4118,7 @@ function SettingsView({
   keysFor,
   identityState,
   sso,
+  hosted,
   heldIdentity,
   identityStore,
   stepUp,
@@ -4141,6 +4143,8 @@ function SettingsView({
   identityState: IdentityStatus | "unknown";
   /** A single sign-on session: it creates its key from the notebook list, not with a password. */
   sso: boolean;
+  /** A hosted member signs in with the identity provider only: no password to set. */
+  hosted: boolean;
   heldIdentity: () => Promise<HeldIdentity | undefined>;
   identityStore: IdentityStore;
   stepUp: () => Promise<void>;
@@ -4187,9 +4191,9 @@ function SettingsView({
       {/* Every tab stays mounted, so a recovery code or link code on screen survives a tab switch. */}
       {justLinked && <p role="status">{justLinked === "restored" ? RECOVERY_RESTORED : "Linked. This browser now holds your encryption key."}</p>}
       <div className="settings-content" hidden={tab !== "account"}>
-        <div id="password">
+        {!hosted && <div id="password">
           <PasswordSettings username={username} userID={userID} everyday onAuthSecret={onAuthSecret} onIdentityCreated={onIdentityChanged} />
-        </div>
+        </div>}
         <section id="device" className="config-card">
           <h2>Trusted Device & SSO</h2>
           <p className="config-muted">

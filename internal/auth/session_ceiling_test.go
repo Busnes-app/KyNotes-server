@@ -73,6 +73,15 @@ func reqWithCookies(cookies []*http.Cookie) *http.Request {
 	return r
 }
 
+// mintSSOTestSession is MintSession for a sign-in through KyIdentity, the only kind multi mode serves.
+func mintSSOTestSession(db *sql.DB, w http.ResponseWriter, user string, insecure bool, now time.Time) (Session, error) {
+	s, err := MintSession(db, w, user, insecure, now)
+	if err == nil {
+		_, err = db.Exec(`UPDATE sessions SET sso_issuer='https://id.example',sso_client_id='kynotes',sso_subject='sub_'||user_id WHERE id=?`, s.ID)
+	}
+	return s, err
+}
+
 func TestMultiModeWebSessionCeilingAndBoundaries(t *testing.T) {
 	db, closeDB := openCeilingFixture(t, true)
 	defer closeDB()
@@ -80,7 +89,7 @@ func TestMultiModeWebSessionCeilingAndBoundaries(t *testing.T) {
 
 	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	w := httptest.NewRecorder()
-	s, err := MintSession(db, w, "usr_multi", false, base)
+	s, err := mintSSOTestSession(db, w, "usr_multi", false, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +248,7 @@ func TestMultiModeCapsPreUpgradeSessions(t *testing.T) {
 
 	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	w := httptest.NewRecorder()
-	s, err := MintSession(db, w, "usr_old", true, base)
+	s, err := mintSSOTestSession(db, w, "usr_old", true, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +273,7 @@ func TestMultiModeCapsPreUpgradeSessions(t *testing.T) {
 
 	// Pre-upgrade export-only row carrying 7 d hard must expire at 1 h.
 	wExp := httptest.NewRecorder()
-	sExp, err := MintSession(db, wExp, "usr_old_exp", true, base)
+	sExp, err := mintSSOTestSession(db, wExp, "usr_old_exp", true, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +294,7 @@ func TestPreUpgradeSessionRejectedAfterEightIdleHours(t *testing.T) {
 
 	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	w := httptest.NewRecorder()
-	s, err := MintSession(db, w, "usr_leg_web", true, base)
+	s, err := mintSSOTestSession(db, w, "usr_leg_web", true, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +532,7 @@ func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
 	t.Run("E2-then-E1", func(t *testing.T) {
 		t.Cleanup(func() { beforeSessionRenew = nil })
 		w := httptest.NewRecorder()
-		s, err := MintSession(db, w, "usr_cas", true, base)
+		s, err := mintSSOTestSession(db, w, "usr_cas", true, base)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -553,7 +562,7 @@ func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
 	t.Run("E1-then-E2", func(t *testing.T) {
 		t.Cleanup(func() { beforeSessionRenew = nil })
 		w := httptest.NewRecorder()
-		s, err := MintSession(db, w, "usr_cas", true, base)
+		s, err := mintSSOTestSession(db, w, "usr_cas", true, base)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -588,7 +597,7 @@ func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
 	t.Run("E1-then-E2-hard-cap", func(t *testing.T) {
 		t.Cleanup(func() { beforeSessionRenew = nil })
 		w := httptest.NewRecorder()
-		s, err := MintSession(db, w, "usr_cas", true, base)
+		s, err := mintSSOTestSession(db, w, "usr_cas", true, base)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -629,7 +638,7 @@ func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(func() { beforeSessionRenew = nil })
 			w := httptest.NewRecorder()
-			s, err := MintSession(db, w, "usr_cas", true, base)
+			s, err := mintSSOTestSession(db, w, "usr_cas", true, base)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -665,7 +674,7 @@ func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
 	t.Run("concurrent-revocation", func(t *testing.T) {
 		t.Cleanup(func() { beforeSessionRenew = nil })
 		w := httptest.NewRecorder()
-		s, err := MintSession(db, w, "usr_cas", true, base)
+		s, err := mintSSOTestSession(db, w, "usr_cas", true, base)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -691,7 +700,7 @@ func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
 	t.Run("concurrent-expiry", func(t *testing.T) {
 		t.Cleanup(func() { beforeSessionRenew = nil })
 		w := httptest.NewRecorder()
-		s, err := MintSession(db, w, "usr_cas", true, base)
+		s, err := mintSSOTestSession(db, w, "usr_cas", true, base)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -719,7 +728,7 @@ func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
 		t.Cleanup(func() { beforeSessionRenew = nil })
 		// Succeeds after 2 consecutive earlier advances.
 		w := httptest.NewRecorder()
-		s, err := MintSession(db, w, "usr_cas", true, base)
+		s, err := mintSSOTestSession(db, w, "usr_cas", true, base)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -755,7 +764,7 @@ func TestWebSessionRenewalCompareAndSwap(t *testing.T) {
 
 		// Continuous conflicts stop after bounded retries (1 initial + 3 retries) and return the final stored ExpiresAt.
 		wExh := httptest.NewRecorder()
-		sExh, err := MintSession(db, wExh, "usr_cas", true, base)
+		sExh, err := mintSSOTestSession(db, wExh, "usr_cas", true, base)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -339,6 +339,7 @@ func TestReportInstallsAroundARowHeldOutsideTheProtocol(t *testing.T) {
 // after the retry minute) installs it, so growth is refused from then on. Until then org_b can grow
 // only within the cap its report reserved, inside the old grant.
 func TestAnAnswerThatTakesAGrantAwayIsInstalledAtTheNextRound(t *testing.T) {
+	unhurriedBatch(t)
 	r, logs, pool, now := busyStore(t, "org_b")
 	ctx := context.Background()
 	if err := r.Report(ctx); err != nil {
@@ -392,6 +393,7 @@ func TestAnAnswerThatTakesAGrantAwayIsInstalledAtTheNextRound(t *testing.T) {
 // all before the next round. What the lower ceiling leaves can still be used. The save has changed
 // the org's usage, whose row a storage report must then not wait for.
 func TestAReducedGrantStopsGrowthBeforeTheNextRound(t *testing.T) {
+	unhurriedBatch(t)
 	for _, c := range []struct {
 		name   string
 		answer func(rep map[string]any) map[string]any
@@ -491,6 +493,7 @@ func TestAReducedGrantStopsGrowthBeforeTheNextRound(t *testing.T) {
 // kept: the next round tries again instead of a new report a minute later. Neither round lets the
 // one org's error keep another from its cap or its report.
 func TestACapThatFailsToLowerIsTriedAgainNextRound(t *testing.T) {
+	unhurriedBatch(t)
 	r, _, pool, now := busyStore(t, "org_b", "org_c")
 	ctx := context.Background()
 	*now = time.Now() // the quota check reads the real clock

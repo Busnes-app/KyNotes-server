@@ -46,7 +46,7 @@ test("staff console selects an org, ignores late replies and exposes no customer
     await page.reload(); // A hash-only navigation does not re-fetch the session marker.
     await expect(page.getByRole("heading", { name: "Organizations", exact: true })).toBeVisible();
     await expect(page.getByRole("region", { name: "Organization directory" })).toContainText("org_a");
-    await expect(page.getByRole("link", { name: "Teams", exact: true })).toHaveCount(0);
+    for (const name of ["Teams", "Backups"]) await expect(page.getByRole("link", { name, exact: true })).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("staff-orgs-desktop-light.png"), fullPage: true });
     await page.getByRole("button", { name: "org_b", exact: true }).click();
     await expect(page.getByText("org_b-account", { exact: true })).toBeVisible();
@@ -69,6 +69,9 @@ test("staff console selects an org, ignores late replies and exposes no customer
     await page.getByRole("combobox", { name: "Audit scope", exact: true }).selectOption("org_b");
     await expect(page.getByText("customer.event", { exact: true })).toBeVisible();
     await expect(page.getByText("platform.event", { exact: true })).toHaveCount(0);
+    await page.goto("/#appearance");
+    await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+    await expect(page.locator("input[type=password]")).toHaveCount(0);
     await page.getByRole("link", { name: "Server", exact: true }).click();
     const server = page.locator("section#server");
     await expect(server.getByText("Checking…", { exact: true })).toHaveCount(2);

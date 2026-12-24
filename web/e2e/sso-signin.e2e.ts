@@ -100,6 +100,14 @@ test("a replayed callback's retry screen starts no sign-in by itself, so it cann
   expect(new URL(page.url()).search).toBe("?sso_failed=1");
 });
 
+test("a refused administrator reads why, in place of the plain failure", async ({ page }) => {
+  await signInMode(page, "hosted");
+  await page.goto("/?sso_failed=admin_role_on_everyday_account");
+  await expect(page.getByRole("alert")).toContainText("a separate KyIdentity account for administration");
+  await expect(page.getByRole("alert")).not.toContainText("couldn’t complete sign-in");
+  await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+});
+
 test("hosted shows retry when the keyring start fails and never falls back to a GET start", async ({ page }) => {
   await signInMode(page, "hosted");
   let launches = 0;

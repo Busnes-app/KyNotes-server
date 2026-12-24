@@ -46,28 +46,46 @@ func dummyVerifier() (string, error) {
 	return dummyHash, nil
 }
 
-// singleModeOnly answers 404 in multi mode (tenancy N5) for a route that sets up or configures a
-// single-tenant install: first-run setup, the admin SSO writes and apply-setup. A hosted install
-// takes its identity provider from the environment and its customers from KyIdentity.
-func singleModeOnly(db *sql.DB, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tenancy, err := storage.TenancyOf(db)
-		switch {
-		case err != nil:
-			WriteError(w, r, 500, "internal", "internal server error")
-		case tenancy.Multi():
-			WriteError(w, r, 404, "not_found", "not found")
-		default:
-			next.ServeHTTP(w, r)
-		}
-	})
+// singleModeOnly answers 404 in multi mode (tenancy N5), before the body is read, for a route that sets
+// up or configures a single-tenant install (first-run setup, the admin SSO writes, apply-setup) or that
+// takes a password or a recovery code. A hosted install takes its identity provider from the
+// environment, and everybody, staff administrators included, signs in and confirms with KyIdentity.
+// refuseSingleModeRoutes answers first for a process in multi mode; this also covers the recorded mode.
+func singleModeOnly(db *sql.DB, next http.Handler) http.Handler { return singleModeRoute{db, next} }
+
+type singleModeRoute struct {
+	db   *sql.DB
+	next http.Handler
 }
 
-// passwordAccount limits the password paths (login parameters, login, recovery) to the accounts
-// that may use a password. In multi mode (tenancy N5) that is the staff org's administrator
-// accounts alone: any other account is not found, so it gets the unknown name's synthetic
-// salt, dummy verification and "invalid credentials", and reveals nothing. Single mode: all.
-const passwordAccount = ` AND (COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR (account_kind='admin' AND org_id=(SELECT value FROM server_settings WHERE key='staff_org_id')))`
+func (s singleModeRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	tenancy, err := storage.TenancyOf(s.db)
+	switch {
+	case err != nil:
+		WriteError(w, r, 500, "internal", "internal server error")
+	case hostedClient(tenancy):
+		WriteError(w, r, 404, "not_found", "not found")
+	default:
+		s.next.ServeHTTP(w, r)
+	}
+}
+
+// refuseSingleModeRoutes gives everybody the 404 of mux's singleModeOnly routes in multi mode ahead of
+// next: before a size check, admission, a rate limit, a sign-in or the database.
+func refuseSingleModeRoutes(mux *http.ServeMux, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hostedClient(storage.Tenancy{}) {
+			if h, pattern := mux.Handler(r); pattern != "" {
+				if _, single := h.(singleModeRoute); single {
+					r.Pattern = pattern // for the access log
+					WriteError(w, r, 404, "not_found", "not found")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 // hostedClient: the browser runs its hosted key rules (owner D8: verified recipients, no unpinned
 // steward). The process's own KYNOTES_TENANCY counts as well as the recorded mode, so a database
@@ -208,7 +226,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		var salt string
 		var iterations int
-		if err := db.QueryRow(`SELECT login_salt,login_iterations FROM users WHERE username=?`+passwordAccount, strings.ToLower(in.Username)).Scan(&salt, &iterations); err != nil {
+		if err := db.QueryRow(`SELECT login_salt,login_iterations FROM users WHERE username=?`, strings.ToLower(in.Username)).Scan(&salt, &iterations); err != nil {
 			if !errors.Is(err, sql.ErrNoRows) {
 				writeUnavailable(w, r, "auth.login_params", err)
 				return
@@ -218,8 +236,8 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		writeJSON(w, map[string]any{"loginSalt": salt, "iterations": iterations})
 	}
-	mux.HandleFunc("POST /api/v1/auth/login-params", handleLoginParams)
-	mux.HandleFunc("POST /api/auth/login-params", handleLoginParams)
+	mux.Handle("POST /api/v1/auth/login-params", singleModeOnly(db, http.HandlerFunc(handleLoginParams)))
+	mux.Handle("POST /api/auth/login-params", singleModeOnly(db, http.HandlerFunc(handleLoginParams)))
 
 	handleLogin := func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -244,7 +262,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		var id, stored, status, role, kind string
 		var known int
-		err := db.QueryRow(`SELECT id,auth_secret_hash,status,role,account_kind,password_admin_known FROM users WHERE username=?`+passwordAccount, strings.ToLower(in.Username)).Scan(&id, &stored, &status, &role, &kind, &known)
+		err := db.QueryRow(`SELECT id,auth_secret_hash,status,role,account_kind,password_admin_known FROM users WHERE username=?`, strings.ToLower(in.Username)).Scan(&id, &stored, &status, &role, &kind, &known)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			loginLockout.Release(key)
 			writeUnavailable(w, r, "auth.login", err)
@@ -315,8 +333,8 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, out)
 	}
-	mux.HandleFunc("POST /api/v1/auth/login", handleLogin)
-	mux.HandleFunc("POST /api/auth/login", handleLogin)
+	mux.Handle("POST /api/v1/auth/login", singleModeOnly(db, http.HandlerFunc(handleLogin)))
+	mux.Handle("POST /api/auth/login", singleModeOnly(db, http.HandlerFunc(handleLogin)))
 
 	handleSession := auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
@@ -564,11 +582,11 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
-	mux.Handle("POST /api/v1/auth/password", auth.RequireAccount(db, changePassword))
+	mux.Handle("POST /api/v1/auth/password", singleModeOnly(db, auth.RequireAccount(db, changePassword)))
 	// Replaces a verifier stretched with fewer than auth.LoginIterations, once, from the browser that
 	// just proved the password. It revokes nothing and keeps password_admin_known: no new party
 	// learns anything, and a password change through here gains nothing POST /auth/password lacks.
-	mux.Handle("POST /api/v1/auth/login-upgrade", auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/auth/login-upgrade", singleModeOnly(db, auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -680,7 +698,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
-	})))
+	}))))
 	mux.Handle("POST /api/v1/auth/logout-all", auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
@@ -705,7 +723,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 	// Step-up re-proves the login secret for this session. The browser derives
 	// it from the typed password exactly as at login; the server never sees
 	// the password.
-	mux.Handle("POST /api/v1/auth/step-up", auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/auth/step-up", singleModeOnly(db, auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -790,9 +808,9 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, map[string]any{"identity": identity})
-	})))
+	}))))
 
-	mux.HandleFunc("POST /api/v1/auth/recover", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /api/v1/auth/recover", singleModeOnly(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Username, RecoveryCode, NewAuthSecret, NewLoginSalt string
 			Iterations                                          int `json:"iterations"`
@@ -820,7 +838,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		var uid, stored string
-		e := db.QueryRow(`SELECT id,recovery_hash FROM users WHERE username=?`+passwordAccount, strings.ToLower(in.Username)).Scan(&uid, &stored)
+		e := db.QueryRow(`SELECT id,recovery_hash FROM users WHERE username=?`, strings.ToLower(in.Username)).Scan(&uid, &stored)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			recoveryLockout.Release(key)
 			writeUnavailable(w, r, "account.recovery", e)
@@ -907,7 +925,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		recoveryLockout.Success(key)
 		writeJSON(w, map[string]string{"recoveryCode": nextCode})
-	})
+	})))
 }
 
 // signOutUnfinished answers a sign-out whose revocation did not commit: every session it was to end

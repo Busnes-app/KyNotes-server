@@ -471,8 +471,12 @@ func duration(name, value string) error {
 	return nil
 }
 
-// MultiOnlyCommand refuses, in a release build, the maintenance commands that act only on a
-// multi-tenant install (owner, 28 Nov), and in a hosted build everything single-tenant. pg-backup and pg-restore stay: docs/RESTORE.md uses them.
+// capsuleCommands work on the capsules of a single-tenant install.
+var capsuleCommands = []string{"deposit", "export-capsule", "backup-drill", "restore"}
+
+// MultiOnlyCommand refuses capsuleCommands in multi mode; in a release build also the maintenance
+// commands that act only on a multi-tenant install (owner, 28 Nov), and in a hosted build everything
+// single-tenant. pg-backup and pg-restore stay: docs/RESTORE.md uses them.
 func MultiOnlyCommand(args []string) error {
 	// A hosted build runs the server (flags only) and hostedCommands, all in multi mode.
 	if HostedBuild {
@@ -481,7 +485,13 @@ func MultiOnlyCommand(args []string) error {
 		}
 		return tenancyEnv()
 	}
-	if multiTenantBuild || len(args) == 0 {
+	if len(args) == 0 {
+		return nil
+	}
+	if os.Getenv("KYNOTES_TENANCY") == "multi" && slices.Contains(capsuleCommands, args[0]) {
+		return fmt.Errorf("%s: not available in multi mode, where the database is backed up instead", args[0])
+	}
+	if multiTenantBuild {
 		return nil
 	}
 	switch {

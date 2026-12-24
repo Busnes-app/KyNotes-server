@@ -398,6 +398,9 @@ func resolveSession(db *sql.DB, r *http.Request, now time.Time, renew bool) (Ses
 	if !ok || sessionExpired(now, effectiveExpires, effectiveHard, multi) {
 		return Session{}, nil, ErrSignedOut
 	}
+	if multi && s.SSOIssuer == "" {
+		return Session{}, nil, ErrSignedOut // a password sign-in from before multi mode refused them (N5)
+	}
 	if err := orgVerdict(status, orgState); err != nil {
 		return Session{}, nil, err
 	}

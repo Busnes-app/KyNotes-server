@@ -141,6 +141,15 @@ func toMultiMode(t *testing.T, db *sql.DB, staffOrg string) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+	ssoSessions(t, db)
+}
+
+// ssoSessions makes every test sign-in one through KyIdentity, the only kind multi mode serves.
+func ssoSessions(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE sessions SET sso_issuer='https://id.example',sso_client_id='kynotes',sso_subject=user_id,sso_app_admin=(SELECT CASE WHEN account_kind='admin' THEN 1 ELSE 0 END FROM users WHERE id=sessions.user_id) WHERE sso_issuer=''`); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // addAdminInOrg creates an administrator account in org and signs it in.

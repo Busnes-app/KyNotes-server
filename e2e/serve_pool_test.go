@@ -61,13 +61,13 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 	}
 	await(func() bool { return f.polls.Load() > 0 })
 
-	// Login debits an atomic row, so hold the loopback client's bucket, not just the writer gate.
+	// Starting a confirmation debits an atomic row before it asks for the session, so hold the loopback client's bucket, not just the writer gate.
 	tx, err := f.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	key := storage.StateHash("http\x00login\x00127.0.0.1")
+	key := storage.StateHash("http\x00auth\x00127.0.0.1")
 	if _, err := tx.ExecContext(ctx, `INSERT INTO replica_rates(key_hash,tat_us) VALUES(?,0) ON CONFLICT(key_hash) DO UPDATE SET tat_us=0`, key); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 		elapsed     time.Duration
 		err         error
 	}
-	login := func(path string, body io.Reader, results chan<- result) {
+	post := func(path string, body io.Reader, results chan<- result) {
 		start := time.Now()
 		resp, err := client.Post(base+path, "application/json", body)
 		if err != nil {
@@ -107,15 +107,15 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 		results <- result{resp.StatusCode, resp.Header.Get("Retry-After"), string(raw), time.Since(start), err}
 	}
 	admitted := make(chan result, 2)
-	const loginPath = "/api/v1/auth/login-params"
+	const confirmPath = "/api/v1/auth/oidc/step-up"
 	for range cap(admitted) {
-		go login(loginPath, nil, admitted)
+		go post(confirmPath, nil, admitted)
 	}
 	await(func() bool { return activity() >= cap(admitted) })
 
 	burst := make(chan result, 8)
 	for range cap(burst) {
-		go login("/api/auth/login-params", nil, burst)
+		go post(confirmPath, nil, burst)
 	}
 	for _, path := range []string{"/livez", "/readyz", "/healthz"} {
 		resp, err := client.Get(base + path)
@@ -126,6 +126,12 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s became unavailable under API saturation: %d", path, resp.StatusCode)
 		}
+	}
+	// A route this mode doesn't have is refused before it asks for a slot.
+	gone := make(chan result, 1)
+	post("/api/v1/auth/login-params", strings.NewReader(`{"username":"fixture"}`), gone)
+	if got := <-gone; got.err != nil || got.status != http.StatusNotFound {
+		t.Fatalf("password route under API saturation: %+v", got)
 	}
 	var refused int
 	var longestWait time.Duration
@@ -149,13 +155,16 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
+	served := func(got result) bool {
+		return got.err == nil && got.status == http.StatusUnauthorized && strings.Contains(got.body, `"code":"unauthenticated"`)
+	}
 	for range cap(admitted) {
-		if got := <-admitted; got.err != nil || got.status != http.StatusBadRequest || !strings.Contains(got.body, `"code":"invalid_request"`) {
+		if got := <-admitted; !served(got) {
 			t.Fatalf("admitted request did not finish after lock release: %+v", got)
 		}
 	}
-	login(loginPath, strings.NewReader(`{"username":"fixture"}`), admitted)
-	if got := <-admitted; got.err != nil || got.status != http.StatusOK {
+	post(confirmPath, strings.NewReader(`{}`), admitted)
+	if got := <-admitted; !served(got) {
 		t.Fatalf("admission did not recover: %+v", got)
 	}
 }

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -87,6 +88,16 @@ func signInRoute(store *sso.Store, domains *signInDomains) http.HandlerFunc {
 type browserSSOResponse struct {
 	http.ResponseWriter
 	failed bool
+	reason string // for the sign-in page: "1", or a code it explains (refuseSignIn)
+}
+
+// refuseSignIn answers 403 code; a browser's page load goes to the sign-in page, which explains the codes
+// of ssoKindMessages: only somebody with the administrator role, or an administrator without it, gets one.
+func refuseSignIn(w http.ResponseWriter, r *http.Request, code, message string) {
+	if browser, ok := w.(*browserSSOResponse); ok && ssoKindMessages[code] != "" {
+		browser.reason = code
+	}
+	WriteError(w, r, http.StatusForbidden, code, message)
 }
 
 func (w *browserSSOResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -95,7 +106,7 @@ func (w *browserSSOResponse) WriteHeader(status int) {
 	if status >= 400 {
 		w.failed = true
 		w.Header().Del("Content-Type")
-		w.Header().Set("Location", "/?sso_failed=1")
+		w.Header().Set("Location", "/?sso_failed="+cmp.Or(w.reason, "1"))
 		status = http.StatusSeeOther
 	}
 	w.ResponseWriter.WriteHeader(status)
