@@ -778,8 +778,18 @@
   Identical retries acknowledge without reapplying; stale/conflicting writes return
   422 because the sender treats create/409 as success. Signed `user.readback`
   binds purpose and subject in the body and audits the subject/event ID; sender
-  automation remains unsupported. Configuration storage errors return 500;
-  only a successful probe proving changed settings returns 422. Deactivation
+  automation remains unsupported. Database errors return 503 with `Retry-After`, within 4 s of the
+  request's arrival (`directoryDeadline`, outside admission; 500 ms are kept for the commit); 500 only
+  for a commit whose result is unknown (`storage.CommitRefused`), since KyIdentity then holds the
+  person's later messages. Verify `TestDirectoryEvent*`, `TestDirectoryTimeIncludesTheWaitForAPlace`;
+  an active update whose username is taken gets `username_conflict`, 503 while another event may free the name
+  and 422 when none can. A removal depends on nothing in the event but the subject and the version: it is
+  applied whoever has the name it brings, and when that name can't be stored; keep it so for every new field
+  (`TestDirectoryRemovalOfAStrangerWithATakenUsername`, `TestDirectoryUpdateOfAKnownPersonWithATakenUsername`,
+  `TestDirectoryUpdateWhoseUsernameIsTakenMeanwhile`, `TestDirectoryNeverAdoptsTheLocalAdministratorByUsername`);
+  only a successful probe proving changed settings returns 422. `user.mfa_reset` moves only the
+  stored version and is never refused for its version, event ID or organisation (`ignored`), as
+  KyIdentity holds everything behind a refused one; its logouts end the sign-ins. Verify `TestAnMFAReset*`. Deactivation
   revokes sessions/device credentials, except with `ky_reason` `org_not_active`, which pauses
   (`directoryUser.pauses`, `TestADirectoryUpdatePausesOrEndsAPerson`); existing share links retain their expiry.
   `docs/SSO.md` owns the

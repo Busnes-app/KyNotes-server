@@ -137,7 +137,8 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 		if err = tx.QueryRowContext(ctx, `SELECT home_region,revision FROM orgs WHERE id=?`, o.ID).Scan(&cell, &revision); err != nil && err != sql.ErrNoRows {
 			return false, err
 		}
-		if tenancy.StaffOrg != "" && o.ID == tenancy.StaffOrg && (o.Status == "deleted" || o.Status == "deletion_scheduled") {
+		staff := tenancy.StaffOrg != "" && o.ID == tenancy.StaffOrg
+		if staff && (o.Status == "deleted" || o.Status == "deletion_scheduled") {
 			if o.Revision >= revision {
 				if err = storage.RecordAuditOutcomeTx(tx, "", "org.staff_delete_refused", "", o.ID, "denied", "status="+o.Status+",revision="+strconv.FormatInt(o.Revision, 10), "org-poll"); err != nil {
 					return false, err
@@ -150,10 +151,13 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 		// erase theirs. Only a restored backup (stale) asks KyIdentity again.
 		// Cells: orgs never move. home_region is kept from first sight, since object keys and
 		// purge derive from it, and a listing in another cell stops the org until it is undone.
-		if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at WHERE excluded.revision>=orgs.revision AND (orgs.status<>'deleted' OR excluded.status='deleted')`, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen); err != nil {
+		// Staff: KyIdentity gives the staff org a region of its own ("local"), not the cell this
+		// database binds it to, and sells it no apps. Its region and enabled say nothing here; only
+		// its status stops it.
+		if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN ?=1 THEN orgs.enabled WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at WHERE excluded.revision>=orgs.revision AND (orgs.status<>'deleted' OR excluded.status='deleted')`, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen, staff); err != nil {
 			return false, err
 		}
-		if cell != "" && cell != o.HomeRegion && o.Revision >= revision {
+		if !staff && cell != "" && cell != o.HomeRegion && o.Revision >= revision {
 			if err = storage.RecordAuditOutcomeTx(tx, "", "org.cell_move_refused", "", o.ID, "denied", "from="+cell+",to="+o.HomeRegion, "org-poll"); err != nil {
 				return false, err
 			}

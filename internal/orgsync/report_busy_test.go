@@ -40,17 +40,21 @@ func busyStore(t *testing.T, orgs ...string) (*Reporter, *bytes.Buffer, *fakePoo
 	return r, &logs, pool, &now
 }
 
-// holdOrgs opens a writer transaction on orgs, as a save would, and keeps it until release.
+// holdOrgs opens a writer transaction on orgs, as a save would, and keeps it until release. A round
+// that gave up on the key may still be queued for it at the server, and gets it for a moment when the
+// save lets go: release waits until that is over (gateFreed).
 func holdOrgs(t *testing.T, db *sql.DB, orgs ...string) (release func()) {
 	t.Helper()
 	tx, err := db.BeginTx(storage.OrgWrite(context.Background(), orgs...), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var once sync.Once
-	release = func() { once.Do(func() { _ = tx.Rollback() }) }
-	t.Cleanup(release)
-	return release
+	t.Cleanup(func() { _ = tx.Rollback() })
+	return func() {
+		t.Helper()
+		_ = tx.Rollback()
+		gateFreed(t, db, 0)
+	}
 }
 
 func skipped(t *testing.T, logs *bytes.Buffer) map[string]string {
@@ -472,6 +476,7 @@ func TestAReducedGrantStopsGrowthBeforeTheNextRound(t *testing.T) {
 			if err := save.Rollback(); err != nil {
 				t.Fatal(err)
 			}
+			gateFreed(t, r.DB, 0)
 			check("once the key is free")
 			// The next process has nothing in memory: the lower cap is in the database, and its first
 			// round reports again rather than wait for the retry minute.

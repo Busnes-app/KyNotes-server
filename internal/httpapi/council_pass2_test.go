@@ -172,14 +172,28 @@ func TestDirectoryNeverAdoptsTheLocalAdministratorByUsername(t *testing.T) {
 	}
 	router := http.NewServeMux()
 	SSORoutes(router, db, cfg, store)
-	for i, kind := range []string{"user.updated", "user.deleted"} {
-		res := sendDirectory(t, router, "/sync/events", secret, "evt-"+kind, kind, directoryPayload("subject-x", "admin", int64(i+1), kind == "user.updated"))
-		if res.Code == http.StatusOK {
-			t.Fatalf("%s adopted the local administrator: %s", kind, res.Body.String())
+	// Adding somebody with that name is refused for good; removing them is recorded, or KyIdentity
+	// would repeat it for ever. Neither touches the administrator.
+	send := func(subject, kind string, version int64, active bool, want int) {
+		t.Helper()
+		body := directoryPayload(subject, "admin", version, active)
+		body["org_id"] = "org_a"
+		res := sendDirectory(t, router, "/sync/events", secret, subject+kind, kind, body)
+		if res.Code != want || want == 422 && errorCode(t, res.Body.String()) != "username_conflict" {
+			t.Fatalf("%s %s: %d %s, want %d", subject, kind, res.Code, res.Body, want)
+		}
+		var ended int
+		if err := db.QueryRow(`SELECT count(*) FROM sso_directory_state WHERE subject=? AND revision=? AND active=0`, subject, version).Scan(&ended); err != nil || (ended == 1) != (want == 200) {
+			t.Fatalf("%s %s: %d removals recorded (%v)", subject, kind, ended, err)
+		}
+		var bound, role, status string
+		if err := db.QueryRow(`SELECT coalesce(sso_subject,''),role,status FROM users WHERE id=?`, adminID).Scan(&bound, &role, &status); err != nil || bound != "" || role != "admin" || status != "active" {
+			t.Fatalf("%s %s: local administrator changed: %q %s %s %v", subject, kind, bound, role, status, err)
 		}
 	}
-	var subject, role, status string
-	if err := db.QueryRow(`SELECT coalesce(sso_subject,''),role,status FROM users WHERE id=?`, adminID).Scan(&subject, &role, &status); err != nil || subject != "" || role != "admin" || status != "active" {
-		t.Fatalf("local administrator changed: %q %s %s %v", subject, role, status, err)
-	}
+	send("subject-x", "user.updated", 1, true, 422)
+	send("subject-x", "user.deleted", 2, false, 200)
+	send("subject-y", "user.updated", 1, false, 200)
+	toMultiMode(t, db, "org_staff")
+	send("subject-z", "user.erased", 1, false, 200)
 }

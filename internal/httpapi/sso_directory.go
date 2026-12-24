@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +41,11 @@ type directoryUser struct {
 	} `json:"meta"`
 }
 
+// eventMFAReset says that an administrator reset the person's second factor. KyIdentity ends their
+// sign-ins with ordinary back-channel logouts; the event itself changes neither account nor sign-ins.
+// It must be answered 200 whatever its version: KyIdentity holds everything behind one that was refused.
+const eventMFAReset = "user.mfa_reset"
+
 func directoryIdentifier(s string) bool { return applysetup.Identifier(s) }
 
 func (u directoryUser) revision(kind string) (int64, error) {
@@ -48,7 +54,7 @@ func (u directoryUser) revision(kind string) (int64, error) {
 		return 0, errors.New("invalid versioned user")
 	}
 	switch kind {
-	case "user.created", "user.updated":
+	case "user.created", "user.updated", eventMFAReset:
 	case "user.deleted":
 		if *u.Active {
 			return 0, errors.New("active deletion")
@@ -73,6 +79,29 @@ func (u directoryUser) localRole() string {
 	return "user"
 }
 
+// KyIdentity waits 5 s for an answer. directoryTime counts from the request's arrival, waiting for
+// admission included; directoryCommitTime of it is kept for the commit.
+const (
+	directoryTime       = 3500 * time.Millisecond
+	directoryCommitTime = 500 * time.Millisecond
+)
+
+var directoryPaths = []string{"/api/v1/sync/events", "/api/sync/events", "/sync/events"}
+
+const directoryReadbackPath = "/api/v1/sync/readback"
+
+// directoryDeadline ends a directory request's database work at directoryTime (NewRouter).
+func directoryDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slices.Contains(directoryPaths, r.URL.Path) || r.URL.Path == directoryReadbackPath {
+			ctx, cancel := context.WithTimeout(r.Context(), directoryTime)
+			defer cancel()
+			r = r.WithContext(ctx)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func registerDirectorySync(mux RouteMux, db *sql.DB, cfg config.Config, settings *sso.Store) {
 	verify := syncauth.Middleware(func(r *http.Request) ([]byte, error) {
 		return []byte(r.Context().Value(syncSettingsKey{}).(sso.SSOSettings).HMACSecret), nil
@@ -86,10 +115,10 @@ func registerDirectorySync(mux RouteMux, db *sql.DB, cfg config.Config, settings
 		})
 	}
 	apply := wrap(func(w http.ResponseWriter, r *http.Request) { directoryRequest(w, r, db, cfg, settings, false) })
-	for _, path := range []string{"/api/v1/sync/events", "/api/sync/events", "/sync/events"} {
+	for _, path := range directoryPaths {
 		mux.Handle("POST "+path, apply)
 	}
-	mux.Handle("POST /api/v1/sync/readback", wrap(func(w http.ResponseWriter, r *http.Request) { directoryRequest(w, r, db, cfg, settings, true) }))
+	mux.Handle("POST "+directoryReadbackPath, wrap(func(w http.ResponseWriter, r *http.Request) { directoryRequest(w, r, db, cfg, settings, true) }))
 }
 
 func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg config.Config, store *sso.Store, readback bool) {
@@ -105,9 +134,27 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		WriteError(w, r, 400, "invalid_request", "failed to read event")
 		return
 	}
-	tenancy, err := storage.TenancyOf(db)
+	// KyIdentity repeats after a 503. A 500, or no answer within 5 s, holds every later message about
+	// this person until an operator looks, so it is left for a commit whose result is unknown.
+	unavailable := func(err error) { writeUnavailable(w, r, "directory.sync", err) }
+	commit := func(tx *sql.Tx) bool {
+		if at, ok := r.Context().Deadline(); ok && time.Until(at) < directoryCommitTime {
+			unavailable(errors.New("no time left to commit")) // the deferred Rollback undoes it
+			return false
+		}
+		switch err := tx.Commit(); {
+		case err == nil:
+			return true
+		case storage.CommitRefused(err):
+			unavailable(err)
+		default: // a repeat is harmless: the revision and the digest were stored with the change, or nothing was
+			writeLogged(w, r, http.StatusInternalServerError, "sync_failed", "the event may not have been applied", "directory.sync", err)
+		}
+		return false
+	}
+	tenancy, err := storage.TenancyOfContext(r.Context(), db)
 	if err != nil {
-		WriteError(w, r, 500, "sync_failed", "configuration lookup failed")
+		unavailable(err)
 		return
 	}
 	var u directoryUser
@@ -131,6 +178,9 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		if kind == "user.erased" && tenancy.Multi() {
 			kind = "user.deleted" // its body is the bare inactive user; single mode still refuses it
 		}
+		if u.Active != nil && !*u.Active && !directoryIdentifier(u.UserName) {
+			u.UserName = "" // a removal needs the subject only: a name this server refuses must not stop it
+		}
 		revision, err = u.revision(kind)
 		if err != nil {
 			WriteError(w, r, 400, "invalid_event", "expected a versioned SCIM User")
@@ -141,9 +191,9 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		WriteError(w, r, 400, "invalid_event", "directory issuer and event ID required")
 		return
 	}
-	tx, err := db.BeginTx(r.Context(), nil)
+	tx, err := db.BeginTx(storage.OrgWriteWithin(r.Context(), directoryTime), nil) // no org: the install lock
 	if err != nil {
-		WriteError(w, r, 500, "sync_failed", "transaction failed")
+		unavailable(err)
 		return
 	}
 	defer tx.Rollback()
@@ -151,7 +201,7 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	var storedHMAC string
 	var shared int
 	if err = tx.QueryRow(`SELECT CASE WHEN COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND ?=1 THEN 1 ELSE (SELECT count(*) FROM server_settings WHERE key='sso_issuer_url' AND value=?) END, COALESCE((SELECT value FROM server_settings WHERE key='sso_hmac_secret'),''), CASE WHEN COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND ?=1 THEN 1 ELSE 0 END`, fixedSettings, settings.IssuerURL, fixedSettings).Scan(&current, &storedHMAC, &shared); err != nil {
-		WriteError(w, r, 500, "sync_failed", "configuration lookup failed")
+		unavailable(err)
 		return
 	}
 	if current == 1 && shared == 0 && !store.HMACMatches(storedHMAC, settings.HMACSecret) {
@@ -165,53 +215,58 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	var digest string
 	err = tx.QueryRow(`SELECT revision,digest FROM sso_directory_state WHERE issuer=? AND subject=?`, settings.IssuerURL, u.ID).Scan(&prior, &digest)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		WriteError(w, r, 500, "sync_failed", "state lookup failed")
+		unavailable(err)
 		return
 	}
 	if readback {
 		var status, role, kind string
 		err = tx.QueryRow(`SELECT status,role,account_kind FROM users WHERE sso_issuer=? AND sso_subject=?`, settings.IssuerURL, u.ID).Scan(&status, &role, &kind)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			WriteError(w, r, 500, "sync_failed", "account lookup failed")
+			unavailable(err)
 			return
 		}
 		observed := map[string]any{"subject": u.ID, "present": err == nil, "active": status == "active", "role": role, "accountKind": kind, "version": ""}
 		if prior > 0 {
 			observed["version"] = fmt.Sprintf(`W/"%d"`, prior)
 		}
-		if err = storage.RecordAuditOutcomeTx(tx, "", "directory.readback", "", u.ID, "success", event.ID, RequestID(r)); err == nil {
-			err = tx.Commit()
-		}
-		if err != nil {
-			WriteError(w, r, 500, "sync_failed", "readback audit failed")
+		if err = storage.RecordAuditOutcomeTx(tx, "", "directory.readback", "", u.ID, "success", event.ID, RequestID(r)); err != nil {
+			unavailable(err)
 			return
 		}
-		writeJSON(w, observed)
+		if commit(tx) {
+			writeJSON(w, observed)
+		}
 		return
 	}
 	sum := sha256.Sum256(append([]byte(event.Type+"\n"), body...))
 	incoming := hex.EncodeToString(sum[:])
 	// 409 on user.created is treated as success by the sender; use 422 for conflicts.
+	reset := event.Type == eventMFAReset
 	if revision < prior || (revision == prior && incoming != digest) {
+		if reset {
+			writeJSON(w, map[string]any{"status": "ignored", "eventId": event.ID, "version": u.Meta.Version})
+			return
+		}
 		WriteError(w, r, 422, "directory_version_conflict", "stale or conflicting resource version")
 		return
 	}
 	if _, err = tx.Exec(`DELETE FROM sso_sync_events WHERE expires_at < ?`, time.Now().Unix()); err != nil {
-		WriteError(w, r, 500, "sync_failed", "replay pruning failed")
+		unavailable(err)
 		return
 	}
 	var oldIssuer, oldDigest string
 	err = tx.QueryRow(`SELECT issuer,digest FROM sso_sync_events WHERE event_id=?`, event.ID).Scan(&oldIssuer, &oldDigest)
-	if err == nil && (oldIssuer != settings.IssuerURL || oldDigest != incoming) {
+	// KyIdentity sends a reset whose outcome it doesn't know again with the same ID and a new version.
+	if err == nil && !reset && (oldIssuer != settings.IssuerURL || oldDigest != incoming) {
 		WriteError(w, r, 422, "event_conflict", "event ID already used")
 		return
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		WriteError(w, r, 500, "sync_failed", "replay lookup failed")
+		unavailable(err)
 		return
 	}
 	if _, err = tx.Exec(`INSERT INTO sso_sync_events(event_id,expires_at,issuer,digest) VALUES(?,?,?,?) ON CONFLICT(event_id) DO NOTHING`, event.ID, event.At.Add(syncauth.DefaultWindow).Unix(), settings.IssuerURL, incoming); err != nil {
-		WriteError(w, r, 500, "sync_failed", "replay admission failed")
+		unavailable(err)
 		return
 	}
 	status := "already_applied"
@@ -227,7 +282,20 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		}
 	}
 	mismatch := tenancy.Multi() && (u.OrgID == "" || accountOrg != "" && u.OrgID != accountOrg)
-	if err == nil && revision > prior && tenancy.Multi() && *u.Active && (mismatch || accountOrg == "") {
+	if err == nil && revision > prior && reset {
+		switch {
+		case mismatch:
+			status = "ignored"
+			err = storage.RecordAuditOutcomeTx(tx, "", "sso.webhook_org_mismatch", "", u.ID, "denied", "event="+event.ID, RequestID(r))
+		case prior == 0: // nobody the directory has named here
+			status = "ignored"
+		default: // active, revoked_before and the account stay as they are
+			status = "applied"
+			if _, err = tx.Exec(`UPDATE sso_directory_state SET revision=?,digest=?,event_id=? WHERE issuer=? AND subject=?`, revision, incoming, event.ID, settings.IssuerURL, u.ID); err == nil {
+				err = storage.RecordAuditOutcomeTx(tx, "", "directory.apply", "", u.ID, "success", fmt.Sprintf("revision=%d,mfa_reset,event=%s", revision, event.ID), RequestID(r))
+			}
+		}
+	} else if err == nil && revision > prior && tenancy.Multi() && *u.Active && (mismatch || accountOrg == "") {
 		status = "ignored"
 		if mismatch {
 			err = storage.RecordAuditOutcomeTx(tx, "", "sso.webhook_org_mismatch", "", u.ID, "denied", "event="+event.ID, RequestID(r))
@@ -271,22 +339,35 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			err = storage.RecordAuditOutcomeTx(tx, "", "directory.apply", "", u.ID, "success", fmt.Sprintf("revision=%d,active=%t,role=%s,event=%s", revision, *u.Active, role, event.ID)+note, RequestID(r))
 		}
 	}
-	if err == nil {
-		err = tx.Commit()
+	switch {
+	case errors.Is(err, errUsernameRefused):
+		writeLogged(w, r, http.StatusUnprocessableEntity, "username_conflict", err.Error(), "directory.sync", err)
+		return
+	case errors.Is(err, errUsernameInUse):
+		w.Header().Set("Retry-After", "5")
+		writeLogged(w, r, http.StatusServiceUnavailable, "username_conflict", err.Error(), "directory.sync", err)
+		return
+	case err != nil:
+		unavailable(err)
+		return
 	}
-	if err != nil {
-		WriteError(w, r, 500, "sync_failed", "directory event was not applied")
+	if !commit(tx) {
 		return
 	}
 	writeJSON(w, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version})
 }
 
+// Why an active update is not applied: its username is taken here. No event can free the name of a local
+// account or of another issuer's, so that is refused for good (422). One of this issuer's may be
+// about to change its name: the sender repeats (503).
+var (
+	errUsernameRefused = errors.New("the username belongs to a local account here, or to an account of another identity provider")
+	errUsernameInUse   = errors.New("the username belongs to another person here")
+)
+
 // syncSingleUser applies u and returns the role it stored, with an audit note when that differs
 // from the directory's.
 func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUser) (role, note string, err error) {
-	if u.ID == "" {
-		return "", "", errors.New("missing directory subject")
-	}
 	var existingID, existingUsername, existingRole, existingKind, existingStatus, existingSubject, existingIssuer string
 	err = db.QueryRow(`SELECT id, username, role, account_kind, status, coalesce(sso_subject,''),sso_issuer FROM users WHERE sso_subject=? AND sso_issuer=?`, u.ID, issuer).Scan(&existingID, &existingUsername, &existingRole, &existingKind, &existingStatus, &existingSubject, &existingIssuer)
 	if errors.Is(err, sql.ErrNoRows) && u.UserName != "" {
@@ -296,18 +377,43 @@ func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUs
 		return "", "", err
 	}
 	if err == nil && existingSubject != "" && (existingSubject != u.ID || existingIssuer != issuer) {
-		return "", "", errors.New("directory subject conflict")
+		if !*u.Active {
+			return u.localRole(), "", nil // the username is another person's: the one removed has no account here
+		}
+		if existingIssuer != issuer {
+			return "", "", errUsernameRefused
+		}
+		return "", "", errUsernameInUse
 	}
 	// A local administrator account (the break-glass one) is never taken over by a username match:
 	// linking, demoting or disabling it is for the operator, not a directory user who shares its name.
 	if err == nil && existingSubject == "" && existingKind == auth.KindAdmin {
-		return "", "", errors.New("directory subject conflict")
+		if !*u.Active {
+			return u.localRole(), "", nil
+		}
+		return "", "", errUsernameRefused
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	username := strings.ToLower(u.UserName)
 	if username == "" {
 		username = existingUsername
+	}
+	if err == nil && username != existingUsername {
+		// Looked up, not learned from the UPDATE: on PostgreSQL its failure ends the transaction. Two
+		// changes at once can still both find the name free; the later one fails and its repeat sees it taken.
+		var holder string
+		switch e := db.QueryRow(`SELECT CASE WHEN coalesce(sso_subject,'')='' THEN '' ELSE sso_issuer END FROM users WHERE username=?`, username).Scan(&holder); {
+		case errors.Is(e, sql.ErrNoRows):
+		case e != nil:
+			return "", "", e
+		case !*u.Active:
+			username = existingUsername // a removal never fails over a name
+		case holder != issuer:
+			return "", "", errUsernameRefused
+		default:
+			return "", "", errUsernameInUse
+		}
 	}
 	role = u.localRole()
 	status := "disabled"

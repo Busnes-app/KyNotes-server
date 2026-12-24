@@ -990,7 +990,10 @@ and KyMessages-Native's merged implementations:
   share links, SSO sign-in and the `export_only` session.
 - **C4, no moves.** The poll keeps an org's `home_region` from first sight. A listing in any
   other cell, served here or not, stops the org with its sessions and audits
-  `org.cell_move_refused`; the org serves again once the listing is undone. Its objects stay
+  `org.cell_move_refused`; the org serves again once the listing is undone. The staff org is the
+  exception: KyIdentity lists it in the region `local` whatever the cell is called, so the poll
+  leaves its region and `enabled` alone and only its status stops it
+  (`TestPollStopsTheStaffOrgOnlyByItsStatus`); a start turns on one an earlier release turned off. Its objects stay
   readable and purgeable in their cell (`TestPollRefusesToMoveAnOrgBetweenServedCells`,
   `TestAMovedOrgsObjectsStayReadableAndPurged`).
 - **App prefix (owner, 2026-11-28).** Every object key KyNotes writes, reads, lists or deletes

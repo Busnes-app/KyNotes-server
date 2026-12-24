@@ -12,8 +12,6 @@ import (
 	"sort"
 	"sync"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 //go:embed migrations/*.sql

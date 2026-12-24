@@ -71,7 +71,7 @@ func TestSyncSignaturesAndAtomicReplay(t *testing.T) {
 	}
 	// A database failure must roll back both admission and user creation.
 	refuseTrigger(t, db, "fail_sync", "BEFORE INSERT", "users", "", "fixture")
-	if res := send(router, "/api/v1/sync/events", body, headers); res.Code != 500 {
+	if res := send(router, "/api/v1/sync/events", body, headers); res.Code != 503 {
 		t.Fatalf("want failed apply, got %d", res.Code)
 	}
 	var count int
@@ -105,7 +105,7 @@ func TestSyncSignaturesAndAtomicReplay(t *testing.T) {
 	// A trusted event can provision a local username, but cannot steal an existing subject binding.
 	conflict := directoryPayload("other-subject", "alice", 1, true)
 	conflict["eventId"], conflict["eventType"] = "conflict", "user.updated"
-	if code := postSyncEvent(t, router, "/sync/events", secret, conflict); code != 500 {
+	if code := postSyncEvent(t, router, "/sync/events", secret, conflict); code != 503 {
 		t.Fatalf("rebound subject: %d", code)
 	}
 	var role string

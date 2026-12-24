@@ -167,7 +167,7 @@ func TestDirectoryDisablePreservesDataAndRevokesSessionDeviceCredentials(t *test
 	}
 	// Audit failure must also roll back status, credential revocation, revision and replay.
 	refuseTrigger(t, f.db, "fail_directory_audit", "BEFORE INSERT", "audit_events", `NEW.event='directory.apply'`, "fixture")
-	send("disable", 1, false, 500)
+	send("disable", 1, false, 503)
 	if f.protected(cookies) != 204 || f.protected(local.Result().Cookies()) != 204 {
 		t.Fatal("failed transaction revoked credentials")
 	}
@@ -283,7 +283,7 @@ func TestDirectoryRejectsMalformedAndChangedConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	res = sendDirectory(t, router, "/sync/events", secret, "storage-failure", "user.updated", directoryPayload("subject", "alice", 2, false))
-	if res.Code != 500 {
+	if res.Code != 503 {
 		t.Fatalf("configuration storage failure: %d %s", res.Code, res.Body.String())
 	}
 
@@ -321,7 +321,7 @@ func TestDirectoryReadbackAuthenticationAndAudit(t *testing.T) {
 	}
 	refuseTrigger(t, db, "fail_readback_audit", "BEFORE INSERT", "audit_events", `NEW.event='directory.readback'`, "fixture")
 	res := sendDirectory(t, router, "/api/v1/sync/readback", secret, "read", "user.readback", map[string]string{"subject": "alice"})
-	if res.Code != 500 || strings.Contains(res.Body.String(), `"present"`) {
+	if res.Code != 503 || strings.Contains(res.Body.String(), `"present"`) {
 		t.Fatalf("unaudited observation %d %s", res.Code, res.Body.String())
 	}
 }

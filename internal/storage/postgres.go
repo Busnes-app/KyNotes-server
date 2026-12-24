@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/storage/pgdialect"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed postgres/*.sql
@@ -52,6 +54,24 @@ func AtomicWrite(ctx context.Context) context.Context { return pgdialect.AtomicW
 
 // WriteBusy reports a write that timed out waiting for a lock or its deadline: retryable.
 func WriteBusy(err error) bool { return pgdialect.Busy(err) }
+
+// CommitRefused reports a failed Commit that certainly stored nothing: the transaction was over
+// already, or the database refused it. Any other error leaves the result unknown.
+func CommitRefused(err error) bool {
+	if errors.Is(err, sql.ErrTxDone) || pgdialect.CommitRefused(err) {
+		return true
+	}
+	// The driver rolls a refused COMMIT back. Not I/O errors: the commit may be on disk.
+	var lite *sqlite.Error
+	if !errors.As(err, &lite) {
+		return false
+	}
+	switch lite.Code() & 0xff {
+	case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CONSTRAINT:
+		return true
+	}
+	return false
+}
 
 // IsPostgres reports whether db is a PostgreSQL store's handle, for code that holds only the
 // *sql.DB and must skip a SQLite-only mechanism.
