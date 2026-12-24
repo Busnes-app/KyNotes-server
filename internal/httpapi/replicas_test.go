@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
+	"github.com/Busnes-app/kynotes-server/internal/orgsync"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 	"github.com/Busnes-app/kynotes-server/internal/webpush"
 )
@@ -434,6 +436,60 @@ func TestReplicaReadinessPingsAndDrainsWithoutChangingLiveness(t *testing.T) {
 	if probe("/readyz") != 503 || probe("/livez") != 200 {
 		t.Fatal("database loss did not remove readiness only")
 	}
+}
+
+// A hosted server says when no replica has read KyIdentity's organisations for five minutes, stays
+// ready meanwhile, and takes the word back with the next complete read. A server without the org list
+// (self-hosted) never says it, however old the stamp in its database.
+func TestReadyzSaysWhenNoReplicaReadsTheOrgList(t *testing.T) {
+	grace := orgFeedGrace
+	t.Cleanup(func() { orgFeedGrace = grace })
+	p := newPairClient(t, strings.Repeat("p", 32))
+	exec := func(q string, args ...any) error { _, err := p.db.Exec(q, args...); return err }
+	poll := orgsync.New(p.db, func(_ context.Context, since int64) ([]suitedir.Org, int64, error) { return nil, since, nil })
+	replica := func(wait time.Duration, extra ...any) func(when, body string) {
+		db := p.db
+		if storage.OnPostgresTest() {
+			db = replicaDB(t, p.db)
+		}
+		orgFeedGrace = wait
+		h := NewRouter(logging.New(io.Discard, "info", "json"), config.Defaults().Server.MaxRequestBytes, func() bool { return true }, append(extra, db, config.Defaults())...)
+		return func(when, body string) {
+			t.Helper()
+			res := httptest.NewRecorder()
+			h.ServeHTTP(res, httptest.NewRequest("GET", "/readyz", nil))
+			if got := strings.TrimSpace(res.Body.String()); res.Code != 200 || got != body {
+				t.Errorf("%s: %d %s, want 200 %s", when, res.Code, got, body)
+			}
+		}
+	}
+	const well, failing = `{"status":"ready"}`, `{"status":"ready","tenancy_sync":"failing"}`
+	if !storage.OnPostgresTest() { // SQLite is always self-hosted
+		setFeedAge(t, exec, storage.OrgFeedMaxAge)
+		replica(0)("self-hosted on SQLite", well)
+		return
+	}
+	one, other, started, alone := replica(0, poll), replica(0, poll), replica(time.Hour, poll), replica(0)
+	each := func(when, body string) {
+		t.Helper()
+		one(when+", one replica", body)
+		other(when+", the other replica", body)
+		started(when+", just started", well)
+		alone(when+", no org list", well)
+		time.Sleep(1100 * time.Millisecond) // expire the documented one-second cache
+	}
+	setFeedAge(t, exec, storage.OrgFeedLateAfter-30*time.Second)
+	each("some polls missed", well)
+	setFeedAge(t, exec, storage.OrgFeedLateAfter+30*time.Second)
+	each("late", failing)
+	if err := poll.Poll(t.Context()); err != nil { // any one replica's read counts for all
+		t.Fatal(err)
+	}
+	each("recovered", well)
+	if err := exec(`DELETE FROM server_settings WHERE key=?`, storage.OrgFeedReadKey); err != nil {
+		t.Fatal(err)
+	}
+	each("never read", failing)
 }
 
 // The shared directory is a test fixture for the blob seam, not a hosted-volume backend.

@@ -437,7 +437,11 @@
   Reminders claim for two minutes before sending and delete only their own token; rescheduling
   clears the claim. `SessionLock` pins all request SQL/transactions to one connection;
   worker heartbeats use their own idle lock connection, never a request lease. PostgreSQL
-  `/readyz` adds a one-second cached ping; `/livez` stays independent of the database.
+  `/readyz` adds a one-second cached ping; `/livez` stays independent of the database. Hosted (a router with the
+  `orgsync.Poller`), its 200 adds `"tenancy_sync":"failing"` once no replica has read the org feed to its end for
+  `storage.OrgFeedLateAfter` (`OrgFeedLate`: the one stamp all replicas share, the DB clock, never before this
+  server has run that long). It stays 200, a question without an answer keeps the last word, and the exact field
+  is what the monitoring matches (`TestReadyzSaysWhenNoReplicaReadsTheOrgList`, `TestLateQuestionWithoutAnAnswerKeepsTheLast`).
   `VerifyReplicaConfig` prepares keyed, value-free per-field startup comparison; the app
   enumerates shared fields, and startup invocation stays gated until phase 6. `ResetTenancyAfterRestore`
   is PG restore preparation: use the credential-revocation transaction, retain erased-subject
@@ -847,7 +851,7 @@
 - `internal/httpapi` serves public `GET /healthz` as cached `ky.health/1`: startup
   readiness and SQLite ping determine 200/503; the response exposes fixed check
   names and statuses only. `GET /livez` keeps the alive-only 200 response, and
-  `/readyz` keeps its existing startup-readiness response. A router without a
+  `/readyz` keeps its existing startup-readiness response (replicas: above). A router without a
   database checks startup only. Unlabelled routes, including probes, bypass
   session resolution in the rate-limit middleware even when sent a cookie.
 - Backups use `ky-primitives/recoveryclient` through `internal/backup`; HTTP admin,
@@ -1421,12 +1425,15 @@
   somebody who isn't there yet (else 90 seconds, and on return to the tab, `passDue`). A look is one request; the key pass follows only when this
   browser's own envelopes changed (`ownEnvelopes`) or an invited person is there (looked for until a pass has worked, `passForJoined`), and never without an identity here, on a rollback or
   once the server says the notebook is gone (`awaitsKeys`, `goneNotebook`). Before a notebook's first key everybody waits but its steward. One background pass runs at a time (`passLane`).
-  The click shares with the people named beside the button only (`Caller.only`; somebody new defers it and is named first), and ends when another
+  The click shares with the people named beside the button only (`Caller.only`; somebody new defers it and is named first). "Approve and share keys" is
+  for the person approved, and a notebook made inside a team asks first, naming everybody who gets its key (`newTeamNotebook`; with anybody else among its
+  members it is not created). The click ends when another
   notebook is opened: asked again before each dialog, and by the `outbound.ts` gate before and after the account confirmation (`SupersededError`; `actionFetch` then gives the confirmation back, but asks and gives back nothing once a sign-out began).
   What a pass says is one function (`passNotices`): everybody the button beside it gives keys to is named. Older keys that a mint could not hand on stay on offer (`KeySync.deferred`).
   The dialogs name the notebook. "Compare fingerprints" shares nothing unless its label says so (`compareLabel`); a declined key stays
   behind that button, in every notebook, until the person compares it again.
   The first keys of a notebook open it in place (`openUnlocked`): this one only, from Settings too. Where only its name was missing, only that is read again (`openName`).
+  A queued edit or upload of a notebook this browser has no key for looks at its own envelopes only, under single sign-on, instead of running a full pass (`passToSend`).
   From the start of a sign-out, or once the workspace is closed, a key pass asks, stores, raises and sends nothing, also with an answer that arrives later (`over`, `whileThere.ts`); an edit refused then stays sealed in this browser.
   Envelopes sealed by an owner who is gone open only below this browser's mark, so the next owner reads the
   older pages after their own "Set up keys". Verify `bash e2e/check-browsers.sh`.
