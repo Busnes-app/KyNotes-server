@@ -132,13 +132,15 @@ func TestNoStorageCallHoldsASlotOrAConnection(t *testing.T) {
 // Only a wrong size or digest ends an upload. Whatever else goes wrong at the storage is 503, changes
 // nothing, and the same request succeeds afterwards.
 func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
+	var u *uploadClient
+	var stores storage.ObjectStores
 	type fault struct {
 		method, path string // "LIST" is a GET of the bucket
-		answer       string // "500", "404", "cut" (the answer breaks off) or "other" (other bytes)
+		answer       string // "500", "404", "cut" (the answer breaks off), "other" (other bytes) or "turn" (another replica took the upload over)
 	}
 	var active atomic.Pointer[fault]
 	var hits atomic.Int32
-	u, stores := storedUploads(t, func(w http.ResponseWriter, r *http.Request) bool {
+	u, stores = storedUploads(t, func(w http.ResponseWriter, r *http.Request) bool {
 		f := active.Load()
 		method := r.Method
 		if r.URL.Query().Has("list-type") {
@@ -159,6 +161,11 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 		case "other":
 			w.Header().Set("Content-Length", "4")
 			_, _ = w.Write([]byte("zzzz"))
+		case "turn":
+			if _, err := u.db.Exec(`UPDATE replica_blob_publishes SET lease_id='another' WHERE digest LIKE 'upload/%'`); err != nil {
+				t.Error(err)
+			}
+			return false
 		}
 		return true
 	})
@@ -216,10 +223,16 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 		{"finalize of a known file", duplicate, fault{"GET", blobs, "500"}},
 		{"finalize of a known file", duplicate, fault{"GET", blobs, "cut"}},
 		{"finalize of a known file", duplicate, fault{"GET", blobs, "other"}},
+		{"chunk", chunk, fault{"PUT", parts, "turn"}},
+		{"finalize", finalize, fault{"PUT", blobs, "turn"}},
+		{"finalize of a known file", duplicate, fault{"HEAD", blobs, "turn"}},
 	} {
 		t.Run(fmt.Sprintf("%s, %s %s", c.name, c.fault.method, c.fault.answer), func(t *testing.T) {
 			id, send := c.setup(t)
 			before := u.parts(t, stores, id)
+			if c.fault == (fault{"PUT", parts, "turn"}) {
+				before = 1 // stored, but not counted: sent again, it is the same
+			}
 			_, received := u.session(t, id)
 			hits.Store(0)
 			active.Store(&c.fault)
@@ -232,6 +245,9 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 			}
 			if state, now := u.session(t, id); code != 503 || retry == "" || state != "pending" || now != received || u.parts(t, stores, id) != before {
 				t.Fatalf("%d %s, Retry-After %q; upload %s with %d bytes and %d parts", code, out, retry, state, now, u.parts(t, stores, id))
+			}
+			if _, err := u.db.Exec(`DELETE FROM replica_blob_publishes WHERE lease_id='another'`); err != nil {
+				t.Fatal(err)
 			}
 			if code, out := status(t, send()); code != 200 {
 				t.Fatalf("sent again: %d %s", code, out)

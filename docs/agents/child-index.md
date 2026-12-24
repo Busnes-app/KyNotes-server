@@ -126,7 +126,12 @@
   `storage.IsPostgres(db)`: `storage.CleanupFor(db)` for comment and sealed-link cleanup,
   `checkDatabaseBudget`. Opening PostgreSQL retries a refused or unroutable first connection for up to
   30 seconds (`pingUntilReachable`; a new pod's address can be refused until NetworkPolicy admits it) and
-  returns any other error at once. With `KYNOTES_TEST_DATABASE_URL` set (a UTF8, C-locale PostgreSQL),
+  returns any other error at once. Never send a setting as a startup parameter (`cfg.RuntimeParams`):
+  PgBouncer drops it. `setSession` sets the limits after connecting, reads them back and refuses the
+  connection otherwise (`ErrSession`); `openPostgresBound` adds `statement_timeout` for a serving replica
+  only, and `migratePostgres` lifts the limits for its own connection, which it then drops. Verify
+  `go test ./internal/storage/pgdialect`, `TestStartWaitsForAnotherMigration` and
+  `TestReplicaOpenVerifiesImmutableTenancy`. With `KYNOTES_TEST_DATABASE_URL` set (a UTF8, C-locale PostgreSQL),
   every `storage.Open(path)` in a test opens a schema named after the path; ci.yml `postgres` runs
   the store-using suites that way, without `internal/backup` and `cmd/kynotes-server` (capsules and
   offline commands work on the SQLite file) or `internal/mirror` (off in multi mode). A test about SQLite itself calls
@@ -631,7 +636,8 @@
   `keyring.ts`, not a content key); `main.tsx` reconciles `{id, at}` only after a work-queue load that read
   every personal notebook and object (`planReconcile` does nothing on a partial load), deletes before puts.
   Sign-out drops the browser's subscription; an account with push off drops one another account left.
-  Server: `internal/httpapi/reminder_routes.go` (everyday session, CSRF, caps 10/500, `409 already_exists`),
+  Server: `internal/httpapi/reminder_routes.go` (everyday session, CSRF, caps 10/500, `409 already_exists`; an
+  endpoint moves to another account only with its keys, of which a hash is kept, else `409 subscription_in_use`),
   `internal/webpush` (endpoint allowlist `ParseEndpoint` checked at PUT and before every send; VAPID key
   `secrets/vapid.key`; `Fire` once a minute from `internal/app`, drained before SQLite closes). A
   subscription belongs to its sign-in (migration 0045): the PUT rechecks the session in its transaction and
@@ -971,7 +977,7 @@
   (`writeSignInBusy`, logged); the store keeps its 5 s budget, which now holds no lock wait. Every
   failure after the one-use state is spent (a failed take, which may have committed, or a
   provision/mint/keyring-binding write that hits `lock_timeout`, `storage.WriteBusy`) is terminal
-  (`writeSignInRestart`): clear the state cookie and answer 400 `invalid_state` "start sign-in
+  (`writeSignInRestart`; two first sign-ins of one person share the account, `TestSimultaneousFirstSignIns`): clear the state cookie and answer 400 `invalid_state` "start sign-in
   again", no-store, no `Retry-After`, never 500. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
   `TestPostgresPendingLoginInstallCap`, `TestPostgresWriteBusyClassifiesLockTimeout`,
   `TestReplicaSSOSignInWhileInstallWriterHeld`, `TestReplicaSSOPendingCapIsInstallWide` and
