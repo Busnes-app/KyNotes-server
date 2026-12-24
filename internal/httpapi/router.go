@@ -60,7 +60,7 @@ func NewRouter(log *logging.Logger, max int64, ready func() bool, extras ...any)
 	if slots > 0 {
 		next = limitDatabaseRequests(log, slots, max, cfg.Server, db, next)
 	}
-	next = refuseSingleModeRoutes(mux.ServeMux, limitBody(max, next))
+	next = refuseSingleModeRoutes(mux.ServeMux, limitBody(max, directoryDeadline(next)))
 	return SecurityHeaders(MiddlewareWithProxies(log, 0, proxies)(AccessLog(log, next)))
 }
 

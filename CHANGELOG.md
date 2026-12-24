@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Directory updates from KyIdentity (`/api/v1/sync/events`, `/api/v1/sync/readback`) are now answered 503 `unavailable` with `Retry-After`, within 4 seconds, when the database fails or is busy; it used to be 500. Nothing of the update is stored then, and KyIdentity sends it again by itself. 500 `sync_failed` is left for a commit whose result is unknown; sending the update again is safe there too. Removing someone who has no account here no longer fails when their username belongs to another person here. No configuration or schema change.
+
+- Multi-tenant: the staff organization is no longer turned off by the organization list from KyIdentity when the server's first cell isn't called `local`; only its status stops it. One that was turned off serves again after the next start. No configuration or schema change.
+
 - Multi-tenant: nobody signs in with a password any more, staff administrators included. Sign-in, password change, confirmation by password and recovery by code answer 404, sessions that began with a password end with the update, and the `user` command and a start with `BOOTSTRAP_ADMIN_PASS` are refused. A staff administrator's account is now created at their first sign-in with KyIdentity: use a separate KyIdentity account of the staff organization with the `kynotes.admin` role. When such a sign-in is refused, the sign-in page says why. Backup capsules, deposits, pairing and drills are off there too, routes and commands: the server is backed up with its database. These routes, like first-run setup and the sign-in settings, now answer 404 to everybody before the size, the rate or a sign-in is checked. No account is deleted. Before updating, remove `BOOTSTRAP_ADMIN_PASS` from the environment. Single-tenant installs change nothing.
 
 - Changing the server's default theme (`PATCH /api/v1/admin/settings`) now asks the administrator for a fresh confirmation, as every other administrative change does, in single-tenant installs too. No page in KyNotes sends this request; a script that does has to confirm first.

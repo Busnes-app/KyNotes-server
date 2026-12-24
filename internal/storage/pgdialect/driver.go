@@ -153,7 +153,8 @@ type conn struct {
 	readOnly  bool
 	lockKey   int64
 	inTx      bool
-	txTimeout bool // the server has transaction_timeout (setLockTimeout)
+	txCtx     context.Context // of a transaction begun with a deadline, else nil (within)
+	txTimeout bool            // the server has transaction_timeout (setLockTimeout)
 }
 
 func (c *conn) Prepare(query string) (driver.Stmt, error) {
@@ -190,6 +191,10 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		}
 	}
 	c.inTx = true
+	c.txCtx = nil
+	if _, ok := ctx.Deadline(); ok {
+		c.txCtx = ctx
+	}
 	return &txn{tx: tx, c: c}, nil
 }
 
@@ -208,6 +213,16 @@ func (t *txn) Rollback() error {
 	return t.tx.Rollback()
 }
 
+// within gives a statement sent without a context (tx.Exec, tx.QueryRow) the deadline its transaction
+// was begun with: database/sql waits for a running statement before it rolls back, so one that hangs
+// would otherwise outlast the deadline (KyNotes).
+func (c *conn) within(ctx context.Context) context.Context {
+	if c.inTx && c.txCtx != nil && ctx.Done() == nil {
+		return c.txCtx
+	}
+	return ctx
+}
+
 // autoWrap reports whether a statement must run in its own locked transaction: a write
 // outside a transaction on a read-write pool.
 func (c *conn) autoWrap(ctx context.Context, query string) bool {
@@ -215,6 +230,7 @@ func (c *conn) autoWrap(ctx context.Context, query string) bool {
 }
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	ctx = c.within(ctx)
 	run := func() (driver.Result, error) {
 		q, a := bind(query, args)
 		return c.inner.ExecContext(ctx, q, a)
@@ -255,6 +271,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	ctx = c.within(ctx)
 	query, args = bind(query, args)
 	if !c.autoWrap(ctx, query) {
 		return c.inner.QueryContext(ctx, query, args)

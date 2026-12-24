@@ -260,10 +260,14 @@ fence survives replay expiry, process restart and local account deletion.
 Stale revisions, differing content at the same revision, reused event IDs with
 changed contents, and a configuration change during admission return 422.
 The sender treats create/409 as successful, so 409 cannot express these failures.
-A database/audit failure returns 500 and leaves the event retryable. The sender
-may retain an uncertainty fence after losing a response or seeing 500; follow its
-operator recovery process instead of assuming this endpoint automatically clears
-that fence. Exact replay means identical body bytes, including ignored profile
+When the database fails or is busy the event is rolled back and answered 503 `unavailable` with
+`Retry-After`: send it again. The answer comes within 4 seconds of the request, waiting included.
+500 `sync_failed` is left for one case, a commit whose result is unknown (the connection was lost
+while it ran). Sending the event again is safe there too: it answers `already_applied` if the commit
+took effect and applies the event if it did not. The sender may retain an uncertainty fence after
+losing a response or seeing 500; follow its operator recovery process instead of assuming this
+endpoint automatically clears that fence. Removing someone who has no account here succeeds also when
+their username belongs to another person here, whose account stays as it is. Exact replay means identical body bytes, including ignored profile
 fields and formatting; a changed resource needs a higher version.
 
 Disablement and deletion preserve the user row, ciphertext, memberships and
@@ -315,7 +319,8 @@ one audited transaction. The `directory.readback` audit records the probed subje
 in `object_id` and the signed event ID in `reason_code`. Version is empty when no versioned event has applied;
 a deleted local account may report absent with a retained version. Missing and
 inactive accounts never imply ciphertext deletion. Invalid signatures return 401,
-malformed probes 400, and unavailable audit/storage 500 without an observation.
+malformed probes 400, and unavailable audit/storage 503 without an observation (500 when only the
+result of the audit's commit is unknown).
 Read-only probes may be repeated within their signature window. The current
 KySignOn suite sender does **not** call this endpoint: its readback remains
 unsupported until an adapter is added. A signed operator probe can inspect state;

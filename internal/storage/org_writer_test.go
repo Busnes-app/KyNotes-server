@@ -3,14 +3,19 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestPostgresOrgWriterGlobalGate(t *testing.T) {
@@ -422,5 +427,65 @@ func TestADeadlineBoundsAWritersStatementsOnTheServer(t *testing.T) {
 				t.Fatalf("lock_timeout %q, want at most what is left of 3s", lock)
 			}
 		})
+	}
+}
+
+// A statement sent without a context ends with the deadline its transaction was begun with, though
+// database/sql waits for it before it rolls back. A transaction without a deadline is left alone.
+func TestATransactionsDeadlineEndsAStatementWithoutAContext(t *testing.T) {
+	a, _ := sharedReplicas(t)
+	for _, send := range map[string]func(*sql.Tx) error{
+		"exec":  func(tx *sql.Tx) error { _, err := tx.Exec(`SELECT pg_sleep(20)`); return err },
+		"query": func(tx *sql.Tx) error { var s string; return tx.QueryRow(`SELECT pg_sleep(20)`).Scan(&s) },
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		tx, err := a.BeginTx(OrgWrite(ctx, "org-a"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		if err := send(tx); !WriteBusy(err) || time.Since(started) > 5*time.Second {
+			t.Fatalf("%v after %v", err, time.Since(started))
+		}
+		_ = tx.Rollback()
+	}
+	a.SetMaxOpenConns(1) // the second transaction runs on the connection the first one's deadline was for
+	short, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, ctx := range []context.Context{short, t.Context()} {
+		tx, err := a.BeginTx(OrgWrite(ctx, "org-a"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`SELECT 1`); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+	}
+}
+
+// Only an answer of the server that it refused the COMMIT is certain. A session it ended, or a
+// deadline, leaves the result unknown.
+func TestCommitRefusedOnlyWhenCertain(t *testing.T) {
+	for err, want := range map[error]bool{
+		sql.ErrTxDone:            true,
+		pgx.ErrTxCommitRollback:  true,
+		context.DeadlineExceeded: false,
+		io.ErrUnexpectedEOF:      false,
+		driver.ErrBadConn:        false,
+	} {
+		if CommitRefused(fmt.Errorf("commit: %w", err)) != want {
+			t.Errorf("%v: want %t", err, want)
+		}
+	}
+	for severity, want := range map[string]bool{"ERROR": true, "FATAL": false, "PANIC": false, "": false} {
+		if CommitRefused(&pgconn.PgError{Code: "57P01", SeverityUnlocalized: severity}) != want {
+			t.Errorf("severity %q: want %t", severity, want)
+		}
 	}
 }
