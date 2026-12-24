@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -63,5 +64,41 @@ func TestLockoutDropsExpiredLocksWhenFull(t *testing.T) {
 	}
 	if l.Try("live", later) || l.Try("new", later) {
 		t.Fatal("live locks evicted")
+	}
+}
+
+// However many come at once, a key gets limit wrong attempts; then the right secret is refused too.
+func TestLockoutAttempt(t *testing.T) {
+	l, now := NewLockout(3, time.Minute, 2), time.Unix(0, 0)
+	for range 2 {
+		if l.Attempt("x", false, now) {
+			t.Fatal("a wrong secret was accepted")
+		}
+	}
+	if !l.Attempt("x", true, now) || len(l.items) != 0 {
+		t.Fatal("a right one is accepted and clears the count")
+	}
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() { l.Attempt("x", false, now) })
+	}
+	wg.Wait()
+	if l.items["x"].Failures != 3 || l.Attempt("x", true, now.Add(59*time.Second)) || !l.Locked("x", now) {
+		t.Fatalf("after a burst: %+v", l.items["x"])
+	}
+	later := now.Add(time.Minute)
+	if l.Attempt("x", false, later); l.items["x"].Failures != 1 {
+		t.Fatalf("a new count after the lock: %+v", l.items["x"])
+	}
+	if !l.Attempt("x", true, later) {
+		t.Fatal("still locked after the cooldown")
+	}
+	// A table full of live locks counts no new key, and refuses nobody who has the right secret.
+	for range 3 {
+		l.Attempt("a", false, later)
+		l.Attempt("b", false, later)
+	}
+	if l.Attempt("c", false, later); len(l.items) != 2 || !l.Attempt("c", true, later) || l.Attempt("a", true, later) {
+		t.Fatalf("a full table: %+v", l.items)
 	}
 }

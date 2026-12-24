@@ -105,6 +105,62 @@ func ReserveLockout(ctx context.Context, db *sql.DB, namespace, key string, limi
 	return generation, true, tx.Commit()
 }
 
+// CountAttempt judges an attempt whose secret the caller has already compared, and says whether it is
+// accepted: right, and fewer than limit wrong ones came before it. The attempts of one key take their turn
+// at its lock on every replica, right and wrong alike and before the count is read, so a burst gets no
+// more guesses than the same attempts one by one. A right one writes nothing unless failures are
+// recorded; none waits for another key or for anybody's save.
+func CountAttempt(ctx context.Context, db *sql.DB, namespace, key string, limit, cap int, cooldown time.Duration, right bool) (bool, error) {
+	key = StateHash(key)
+	tx, err := db.BeginTx(KeyWrite(ctx, "lockout/"+namespace+"/"+key), nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var now, failures, until int64
+	var known, full bool
+	if err := tx.QueryRowContext(ctx, `SELECT t.n,l.key_hash IS NOT NULL,COALESCE(l.failures,0),COALESCE(l.locked_until,0) FROM (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS n) t LEFT JOIN replica_lockouts l ON l.namespace=? AND l.key_hash=?`, namespace, key).Scan(&now, &known, &failures, &until); err != nil {
+		return false, err
+	}
+	switch {
+	case until > now:
+		return false, nil
+	case right && !known:
+		return true, nil
+	case right:
+		if _, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE namespace=? AND key_hash=?`, namespace, key); err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
+	case until != 0:
+		failures = 0
+	}
+	if !known {
+		// The cap is soft: keys that race for the last places may overshoot it by their number.
+		if err := tx.QueryRowContext(ctx, `SELECT count(*)>=? FROM replica_lockouts WHERE namespace=?`, cap, namespace).Scan(&full); err != nil {
+			return false, err
+		}
+		if full {
+			// Ended locks go first, never a live one. SKIP LOCKED: this transaction waits for no other key.
+			res, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE (namespace,key_hash) IN (SELECT namespace,key_hash FROM replica_lockouts WHERE namespace=? AND locked_until<=? FOR UPDATE SKIP LOCKED)`, namespace, now)
+			if err != nil {
+				return false, err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				return false, err
+			}
+		}
+	}
+	failures, until = failures+1, 0
+	if failures >= int64(limit) {
+		until = now + int64(cooldown/time.Second)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO replica_lockouts(namespace,key_hash,failures,locked_until,generation) VALUES(?,?,?,?,?) ON CONFLICT(namespace,key_hash) DO UPDATE SET failures=excluded.failures,locked_until=excluded.locked_until,generation=excluded.generation`, namespace, key, failures, until, rand.Text()); err != nil {
+		return false, err
+	}
+	return false, tx.Commit()
+}
+
 // LockoutActive reports whether a key is currently locked out without reserving a failure.
 func LockoutActive(ctx context.Context, db *sql.DB, namespace, key string) (bool, error) {
 	var locked bool

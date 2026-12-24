@@ -470,24 +470,17 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	// learns that state, from the answer or from its time. An unknown ID takes no lockout entry, or
 	// anybody could fill that table.
 	key := id + "\x00" + ClientIP(r)
+	right := subtle.ConstantTimeCompare([]byte(hash), []byte(stored)) == 1
 	if mutate {
-		if !lockout.Try(key, now) {
-			if lockout.Err() != nil { // the database could not answer: not a lock
-				return Device{}, codeUnavailable
-			}
-			return Device{}, codeUnauthenticated
+		right = lockout.Attempt(key, right, now)
+		if lockout.Err() != nil { // the database could not answer: not a lock
+			return Device{}, codeUnavailable
 		}
-	} else if lockout.Locked(key, now) {
-		return Device{}, codeUnauthenticated
+	} else {
+		right = right && !lockout.Locked(key, now)
 	}
-	if subtle.ConstantTimeCompare([]byte(hash), []byte(stored)) != 1 {
-		if mutate {
-			lockout.Fail(key, now)
-		}
+	if !right {
 		return Device{}, codeUnauthenticated
-	}
-	if mutate {
-		lockout.Success(key)
 	}
 	if native {
 		if code := nativeDeviceState(status, revoked, orgState, expires, hard, ssoIssuedAt, now); code != "" {

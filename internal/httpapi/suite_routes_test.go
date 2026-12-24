@@ -3,13 +3,17 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/ids"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
@@ -132,12 +136,79 @@ func TestSuiteAppsEmptyWhenKyIdentityFails(t *testing.T) {
 	if !strings.Contains(logged.String(), "suite.apps") || strings.Contains(logged.String(), "carol") || strings.Contains(logged.String(), suiteSecret) {
 		t.Fatalf("log = %s", logged.String())
 	}
-	// A failure is not cached: the next request asks again.
+	// A failure is remembered for a moment, so that nobody asks a struggling KyIdentity again and again.
 	f.mu.Lock()
 	f.failing = false
 	f.mu.Unlock()
-	if apps := f.apps(cookies); len(apps) != 1 {
-		t.Fatalf("recovered apps = %v", apps)
+	if apps := f.apps(cookies); len(apps) != 0 || len(f.calls()) != 1 {
+		t.Fatalf("right after the failure: %v, asked %v", apps, f.calls())
+	}
+}
+
+// Everybody who wants the same list waits for one question; a failure counts for ten seconds, a list for a minute.
+func TestSuiteCacheAsksOnceAndRemembers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &suiteCache{entries: map[string]*suiteEntry{}}
+		var asked, yielded atomic.Int32
+		var fail atomic.Bool
+		get := func() int {
+			return len(c.get("ann", func() { yielded.Add(1) }, func() ([]suitedir.App, error) {
+				asked.Add(1)
+				time.Sleep(2 * time.Second)
+				if fail.Load() {
+					return nil, errors.New("down")
+				}
+				return []suitedir.App{{ID: "kypost"}}, nil
+			}))
+		}
+		var wg sync.WaitGroup
+		for range 5 {
+			wg.Go(func() {
+				if n := get(); n != 1 {
+					t.Errorf("%d apps", n)
+				}
+			})
+		}
+		wg.Wait()
+		if asked.Load() != 1 || yielded.Load() != 5 {
+			t.Fatalf("asked %d times, %d of 5 gave their slot back", asked.Load(), yielded.Load())
+		}
+		fail.Store(true)
+		time.Sleep(suiteAppsTTL - time.Second)
+		if n := get(); n != 1 || asked.Load() != 1 || yielded.Load() != 5 {
+			t.Fatalf("within the minute: %d apps, asked %d times", n, asked.Load())
+		}
+		time.Sleep(time.Second)
+		for range 2 {
+			if n := get(); n != 0 || asked.Load() != 2 {
+				t.Fatalf("a failure: %d apps, asked %d times", n, asked.Load())
+			}
+		}
+		fail.Store(false)
+		time.Sleep(suiteAppsRetry)
+		if n := get(); n != 1 || asked.Load() != 3 {
+			t.Fatalf("after the failure: %d apps, asked %d times", n, asked.Load())
+		}
+	})
+}
+
+// While KyIdentity is slow the request holds no slot, and it gives up after suiteAppsTimeout.
+func TestSuiteAppsHoldNoSlotAndGiveUp(t *testing.T) {
+	f := newSuiteFixture(t)
+	cookies := f.ssoCookies("dora")
+	f.mu.Lock()
+	f.logoutFixture.suite = func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	f.mu.Unlock()
+	slot, ctx := heldSlot(t)
+	start := time.Now()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- f.send(withCookies(httptest.NewRequestWithContext(ctx, "GET", "/api/v1/suite/apps", nil), cookies))
+	}()
+	slotGivenBack(t, slot, suiteAppsTimeout/2)
+	res := <-done
+	if took := time.Since(start); res.Code != 200 || strings.TrimSpace(res.Body.String()) != `{"apps":[]}` || took > 2*suiteAppsTimeout {
+		t.Fatalf("after %v: %d %s", took, res.Code, res.Body)
 	}
 }
 

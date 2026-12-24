@@ -82,9 +82,13 @@ func tenancyRefusal(ctx context.Context, db *sql.DB, t storage.Tenancy, claims *
 	}
 	var pollErr error
 	if mirrored == 0 && poller != nil {
+		retake := yieldAdmission(ctx) // KyIdentity is asked: no slot meanwhile
 		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_, pollErr = poller.Await(wait, claims.OrgID)
 		cancel()
+		if !retake() {
+			return "", "", errOrgUnknown
+		}
 		if err = read(); err != nil {
 			return "", "", err
 		}

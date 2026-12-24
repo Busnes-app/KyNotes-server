@@ -49,6 +49,9 @@ func OrgWriteWithin(ctx context.Context, wait time.Duration, orgs ...string) con
 	return pgdialect.OrgWriteWithin(ctx, wait, orgs...)
 }
 
+// KeyWrite scopes a transaction to one key of its own, without the install gate (pgdialect.KeyWrite).
+func KeyWrite(ctx context.Context, key string) context.Context { return pgdialect.KeyWrite(ctx, key) }
+
 // AtomicWrite marks a standalone statement that needs no advisory fence.
 func AtomicWrite(ctx context.Context) context.Context { return pgdialect.AtomicWrite(ctx) }
 
