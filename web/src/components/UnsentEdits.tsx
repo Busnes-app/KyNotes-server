@@ -20,7 +20,7 @@ export function UnsentEdits({ username, userID, keysFor, waitingHeld }: { userna
   const unsent = [...lost, ...previous];
   const open = (item: PendingSave) => openFirst(keysFor(item), (key) => decryptObject(key, item.containerID, item.id, item.payload, true));
   async function find(): Promise<{ lost: PendingSave[]; previous: PendingSave[] }> {
-    // Through the observer, like every container read: the generations it reports raise this device's floor.
+    // Through the observer, like every container read: this device's floor is loaded first.
     const sink = { load: (id: string) => getKeyState(username, userID, id), save: (id: string, state: KeyState) => storeKeyState(username, userID, id, state) };
     const live = await listContainers(sink).then((list) => new Set(list.map((entry) => entry.id)), () => undefined);
     const queued = (await pendingSaves().catch(() => [])).filter((item) => item.owner === userID);

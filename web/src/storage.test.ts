@@ -115,6 +115,13 @@ describe("vault writes follow the server and never fail it", () => {
 describe("pin and key-mark writes never downgrade", () => {
   beforeEach(clearAllDeviceKeys);
   const cnt = "cnt_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  /** What storeKeyState did before `retired`: every number by its maximum, and only the fields it knew. */
+  async function olderSave(state: KeyState & { shared: number; generation: number }) {
+    const row = (await vaultRow("alice")) as { keyStates?: { byContainer: Record<string, typeof state> } };
+    const prior = row.keyStates?.byContainer[cnt];
+    const next = { mark: Math.max(prior?.mark ?? 0, state.mark), digests: {}, shared: Math.max(prior?.shared ?? 0, state.shared), generation: Math.max(prior?.generation ?? 0, state.generation) };
+    await putVaultRow({ ...row, keyStates: { userID, byContainer: { [cnt]: next } } });
+  }
   it("adds first-contact pins without overwriting, and replaces one only through a confirmation", async () => {
     await openVault("alice");
     const key = (fill: number) => btoa(String.fromCharCode(...new Uint8Array(32).fill(fill)));
@@ -147,38 +154,76 @@ describe("pin and key-mark writes never downgrade", () => {
     await openVault("alice");
     expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: { 2: "aa" } })).toBe(true);
     expect(await storeKeyState("alice", userID, cnt, { mark: 2, digests: { 2: "bb", 3: "cc" } })).toBe(true);
-    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 3, digests: { 2: "aa", 3: "cc" }, shared: 0, generation: 0 });
+    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 3, digests: { 2: "aa", 3: "cc" } });
     expect(await getKeyState("alice", "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz", cnt)).toEqual({ mark: 0, digests: {} });
     await clearDeviceKey("alice");
     expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 0, digests: {} });
-  });
-  it("keeps the highest sharing state seen across a reload, so a rollback stays visible", async () => {
-    await openVault("alice");
-    expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {}, shared: 2, generation: 3 })).toBe(true);
-    // A later pass that saw a rolled-back server never lowers it.
-    expect(await storeKeyState("alice", userID, cnt, { mark: 0, digests: {}, shared: 0, generation: 1 })).toBe(true);
-    expect(await getKeyState("alice", userID, cnt)).toMatchObject({ shared: 2, generation: 3 });
   });
   it("keeps the content migration marker once seen, so an older name the server serves later is refused", async () => {
     await openVault("alice");
     expect((await getKeyState("alice", userID, cnt)).objects).toBeUndefined();
     expect(await storeKeyState("alice", userID, cnt, { mark: 0, digests: {}, objects: 2 })).toBe(true);
-    expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {}, shared: 2, generation: 3 })).toBe(true);
+    expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {} })).toBe(true);
     expect(await getKeyState("alice", userID, cnt)).toMatchObject({ mark: 3, objects: 2 });
   });
-  it("key memory keeps only generations, mark and digests", async () => {
+  it("keeps the highest retired generation", async () => {
+    await openVault("alice");
+    for (const retired of [2, 1, undefined]) expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {}, retired })).toBe(true);
+    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 3, digests: {}, retired: 2 });
+  });
+  it("reads a retired generation an unreleased build kept in the key state, and keeps it through a save", async () => {
+    await openVault("alice");
+    await storeKeyState("alice", userID, cnt, { mark: 2, digests: {} });
+    const row = await vaultRow("alice");
+    await putVaultRow({ ...row, keyStates: { userID, byContainer: { [cnt]: { mark: 2, digests: {}, retired: 2 } } } });
+    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 2, digests: {}, retired: 2 });
+    expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {} })).toBe(true);
+    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 3, digests: {}, retired: 2 });
+  });
+  it("a retirement is not carried over to another person on the same browser", async () => {
+    await openVault("alice");
+    expect(await storeKeyState("alice", userID, cnt, { mark: 2, digests: {}, retired: 2 })).toBe(true);
+    const next = `usr_${"z".repeat(26)}`;
+    expect(await storeKeyState("alice", next, cnt, { mark: 1, digests: {} })).toBe(true);
+    expect(await getKeyState("alice", next, cnt)).toEqual({ mark: 1, digests: {} });
+  });
+  it("takes the mark of an older build's record as retired when it had seen a higher generation, once", async () => {
+    await openVault("alice");
+    const read = () => getKeyState("alice", userID, cnt);
+    await olderSave({ mark: 2, digests: {}, shared: 1, generation: 4_000_000_000 });
+    expect(await read()).toEqual({ mark: 2, digests: {}, retired: 2 });
+    // The next key is not retired by that number, and a tab of the older build keeps the retirement.
+    expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {} })).toBe(true);
+    expect(await read()).toEqual({ mark: 3, digests: {}, retired: 2 });
+    expect(await storeKeyState("alice", userID, cnt, { mark: 0, digests: {}, retired: 3 })).toBe(true);
+    await olderSave({ mark: 3, digests: {}, shared: 1, generation: 3 });
+    expect(await read()).toEqual({ mark: 3, digests: {}, retired: 3 });
+    // The number it still holds from before is used up: written again after the next key, it retires nothing.
+    expect(await storeKeyState("alice", userID, cnt, { mark: 4, digests: {} })).toBe(true);
+    await olderSave({ mark: 2, digests: {}, shared: 1, generation: 4_000_000_000 });
+    expect(await read()).toEqual({ mark: 4, digests: {}, retired: 3 });
+    // Another one is news.
+    await olderSave({ mark: 2, digests: {}, shared: 1, generation: 4_000_000_001 });
+    expect(await read()).toEqual({ mark: 4, digests: {}, retired: 4 });
+    // One that had seen no more than its own key retires nothing.
+    await clearDeviceKey("alice");
+    await openVault("alice");
+    await olderSave({ mark: 3, digests: {}, shared: 1, generation: 3 });
+    expect(await read()).toEqual({ mark: 3, digests: {} });
+  });
+  it("key memory keeps only the mark and digests", async () => {
     await openVault("alice");
     await storeKeyState("alice", "usr_0123456789abcdefghjkmnpqrs", cnt, { mark: 2, digests: { 2: "aa" }, shared: 2, generation: 2, closed: 2, reopened: true } as KeyState);
-    expect(await getKeyState("alice", "usr_0123456789abcdefghjkmnpqrs", cnt)).toEqual({ mark: 2, digests: { 2: "aa" }, shared: 2, generation: 2 });
+    expect(await getKeyState("alice", "usr_0123456789abcdefghjkmnpqrs", cnt)).toEqual({ mark: 2, digests: { 2: "aa" } });
   });
 
-  it("ignores a closure and reopen mark an older build stored, and drops them on the next write", async () => {
+  it("keeps no number a server reported, nor a closure and a reopen mark, from an older build's record", async () => {
     await openVault("alice");
     const row = await vaultRow("alice");
-    await putVaultRow({ ...row, keyStates: { userID, byContainer: { [cnt]: { mark: 1, digests: { 1: "d1" }, shared: 2, generation: 3, closed: 2, reopened: true } } } });
-    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 1, digests: { 1: "d1" }, shared: 2, generation: 3 });
+    await putVaultRow({ ...row, keyStates: { userID, byContainer: { [cnt]: { mark: 1, digests: { 1: "d1" }, shared: 2, generation: 999999, closed: 2, reopened: true } } } });
+    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 1, digests: { 1: "d1" }, retired: 1 });
     await storeKeyState("alice", userID, cnt, { mark: 1, digests: {} });
-    expect((await vaultRow("alice"))?.keyStates.byContainer[cnt]).toEqual({ mark: 1, digests: { 1: "d1" }, shared: 2, generation: 3 });
+    expect((await vaultRow("alice"))?.keyStates.byContainer[cnt]).toEqual({ mark: 1, digests: { 1: "d1" }, generation: 2 });
   });
 });
 
@@ -327,7 +372,7 @@ describe("version 6 and 7 upgrades", () => {
     expect(await vaultRow("alice")).not.toHaveProperty("authSecret");
     expect(await vaultReady("alice")).toBe(true);
     expect(await getPins("alice", userID)).toEqual({ usr_b: "pin" });
-    expect(await getKeyState("alice", userID, CID)).toEqual({ mark: 2, digests: { 2: "d2" }, shared: 2, generation: 2 });
+    expect(await getKeyState("alice", userID, CID)).toEqual({ mark: 2, digests: { 2: "d2" } });
     expect(localStorage.getItem("kynotes-pending-saves")).toBeNull();
   }));
 
@@ -355,7 +400,7 @@ describe("version 6 and 7 upgrades", () => {
   it("a v6 database keeps its queue and vault, and drops only the login secret", () => fresh(async () => {
     expect(await pendingSaves()).toHaveLength(1);
     expect(Object.keys((await vaultRow("alice"))!).sort()).toEqual(["keyStates", "pins", "updatedAt", "username"]);
-    expect(await getKeyState("alice", userID, CID)).toEqual({ mark: 2, digests: { 2: "d2" }, shared: 2, generation: 2 });
+    expect(await getKeyState("alice", userID, CID)).toEqual({ mark: 2, digests: { 2: "d2" } });
   }, 6));
 });
 

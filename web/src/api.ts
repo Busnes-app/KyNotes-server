@@ -76,8 +76,13 @@ export function csrfToken(): string {
   return document.cookie.split("; ").find((v) => v.startsWith("csrf_token="))?.slice(11) ?? "";
 }
 
-// Both JSON operations and capsule downloads use this one bounded retry path.
-export async function actionFetch(path: string, init: RequestInit = {}): Promise<Response> {
+/** Refuses what is about to leave, by throwing. Every call that carries a container key, or something sealed with one, takes one (outbound.ts). */
+export type Gate = () => Promise<void>;
+
+// Both JSON operations and capsule downloads use this one bounded retry path. The gate is asked right before
+// each send: a confirmation can stay open for minutes.
+export async function actionFetch(path: string, init: RequestInit = {}, gate?: Gate): Promise<Response> {
+ await gate?.();
  const response = await fetch(path, init);
  if (response.status !== 403) return response;
  let detail: unknown;
@@ -87,10 +92,11 @@ export async function actionFetch(path: string, init: RequestInit = {}): Promise
  if (!("code" in error) || error.code !== "sso_step_up_required" || !("challenge" in error) || typeof error.challenge !== "string") return response;
  await confirmSSOAction(error.challenge, csrfToken());
  const headers = new Headers(init.headers); headers.set("X-Kynotes-Step-Up", error.challenge);
+ await gate?.();
  return fetch(path, { ...init, headers });
 }
 
-export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, init: RequestInit = {}, gate?: Gate): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
   headers.set("Accept", "application/json");
@@ -101,7 +107,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     headers.set("X-Kynotes-Key-Scheme", KEY_SCHEME);
     if (pageSession.mark && !headers.has(HEADER_SESSION_MARK)) headers.set(HEADER_SESSION_MARK, pageSession.mark);
   }
-  const response = await actionFetch(path, { ...init, headers, credentials: "include" });
+  const response = await actionFetch(path, { ...init, headers, credentials: "include" }, gate);
   if (!response.ok) {
     let detail: APIError = {};
     try { detail = await response.json() as APIError; } catch { /* opaque server error */ }
@@ -251,10 +257,10 @@ export function createContainer(kind = "workbook", teamId = "") {
 /** keyGeneration is the generation the name was sealed with; a shared container refuses any but the current one. */
 /** Owner only, and only within five minutes of sign-in (server rule); createKeyed's best-effort cleanup. */
 export const deleteContainer = (id: string) => request<void>(`/api/v1/containers/${encodeURIComponent(id)}`, { method: "DELETE" });
-export function updateContainer(id: string, metaCiphertext: string, baseVersion: number, keyGeneration: number) {
+export function updateContainer(gate: Gate, id: string, metaCiphertext: string, baseVersion: number, keyGeneration: number) {
   return request<{ metaVersion: number; changeSeq: number }>(`/api/v1/containers/${encodeURIComponent(id)}`, {
     method: "PATCH", body: JSON.stringify({ metaCiphertext, baseVersion, keyGeneration }),
-  });
+  }, gate);
 }
 
 export async function serviceStatus() {
@@ -333,8 +339,8 @@ export const cancelLinkRequest = (id: string, keepalive = false) => request<void
 export const cancelSSOStepUp = (challenge: string) => request<void>(`/api/v1/auth/oidc/step-up/${encodeURIComponent(challenge)}`, { method: "DELETE" });
 export const identityAPI: IdentityAPI = { myIdentity, putMyIdentity, stepUp: async (authSecret) => (await stepUp(authSecret))?.identity };
 export const containerEnvelopes = (containerID: string) => request<Envelope[]>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`);
-export const putEnvelopes = (containerID: string, envelopes: Envelope[]) => request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`, { method: "PUT", body: JSON.stringify({ envelopes }) });
-export const rotateKeys = (containerID: string, expectedGeneration: number, envelopes: Envelope[]) => request<{ keyGeneration: number }>(`/api/v1/containers/${encodeURIComponent(containerID)}/key-rotations`, { method: "POST", body: JSON.stringify({ expectedGeneration, envelopes }) });
+export const putEnvelopes = (gate: Gate, containerID: string, envelopes: Envelope[]) => request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`, { method: "PUT", body: JSON.stringify({ envelopes }) }, gate);
+export const rotateKeys = (gate: Gate, containerID: string, expectedGeneration: number, envelopes: Envelope[]) => request<{ keyGeneration: number }>(`/api/v1/containers/${encodeURIComponent(containerID)}/key-rotations`, { method: "POST", body: JSON.stringify({ expectedGeneration, envelopes }) }, gate);
 /** A colleague's public identity; undefined when they have none or the server will not show it. */
 export async function userIdentity(userID: string): Promise<PublicIdentity | undefined> {
   try { return await request<PublicIdentity>(`/api/v1/users/${encodeURIComponent(userID)}/identity`); }
@@ -346,14 +352,14 @@ export const notifications = () => request<Array<{ id: string; objectId: string;
 export const presence = (containerID: string) => request<Array<{ userId: string; state: string }>>(`/api/v1/presence?containerId=${encodeURIComponent(containerID)}`);
 export function updatePresence(containerID: string, state: "editing" | "viewing" | "idle") { return request<void>("/api/v1/presence", { method: "POST", body: JSON.stringify({ containerId: containerID, state }) }); }
 /** Envelopes need a fresh password step-up on the server, so a keyless invitation sends none. */
-export function inviteMember(containerID: string, inviteeID: string, role: string, envelopes: InvitationEnvelope[] = []) {
-  return request<Invitation>(`/api/v1/containers/${encodeURIComponent(containerID)}/invitations`, { method: "POST", body: JSON.stringify(envelopes.length ? { inviteeId: inviteeID, role, envelopes } : { inviteeId: inviteeID, role }) });
+export function inviteMember(gate: Gate, containerID: string, inviteeID: string, role: string, envelopes: InvitationEnvelope[] = []) {
+  return request<Invitation>(`/api/v1/containers/${encodeURIComponent(containerID)}/invitations`, { method: "POST", body: JSON.stringify(envelopes.length ? { inviteeId: inviteeID, role, envelopes } : { inviteeId: inviteeID, role }) }, gate);
 }
 export const acceptInvitation = (id: string, token: string) => request<void>(`/api/v1/invitations/${encodeURIComponent(id)}/accept`, { method: "POST", body: JSON.stringify({ token }) });
 export function removeMember(containerID: string, userID: string) { return request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/members/${encodeURIComponent(userID)}`, { method: "DELETE" }); }
 export const comments = (objectID: string): Promise<Comment[]> => request<Comment[]>(`/api/v1/objects/${encodeURIComponent(objectID)}/comments`).then(withGeneration);
 export const deleteComment = (id: string): Promise<void> => request<void>(`/api/v1/comments/${encodeURIComponent(id)}`, { method: "DELETE" });
-export function createComment(objectID: string, bodyCiphertext: string, keyGeneration: number, mentions: string[] = []) { return request<{ id: string }>(`/api/v1/objects/${encodeURIComponent(objectID)}/comments`, { method: "POST", body: JSON.stringify({ bodyCiphertext, keyGeneration, mentions }) }); }
+export function createComment(gate: Gate, objectID: string, bodyCiphertext: string, keyGeneration: number, mentions: string[] = []) { return request<{ id: string }>(`/api/v1/objects/${encodeURIComponent(objectID)}/comments`, { method: "POST", body: JSON.stringify({ bodyCiphertext, keyGeneration, mentions }) }, gate); }
 
 export async function changes(containerID: string, since = 0) {
   return request<{ changes: Change[]; nextCursor: string; hasMore: boolean }>(
@@ -381,7 +387,7 @@ export async function readObject(objectID: string, version?: number) {
   return { bytes: new Uint8Array(await response.arrayBuffer()), version: Number(response.headers.get("X-Kynotes-Version") ?? 0), keyGeneration, savedAt };
 }
 
-export async function saveObject(objectID: string, bytes: Uint8Array, baseVersion: number, keyGeneration: number, idempotencyKey: string) {
+export async function saveObject(gate: Gate, objectID: string, bytes: Uint8Array, baseVersion: number, keyGeneration: number, idempotencyKey: string) {
   return request<{ version: number; resourceId?: string; commitReceipt?: string }>(`/api/v1/objects/${encodeURIComponent(objectID)}`, {
     method: "PUT",
     body: bytes as unknown as BodyInit,
@@ -391,14 +397,14 @@ export async function saveObject(objectID: string, bytes: Uint8Array, baseVersio
       "X-Kynotes-Key-Generation": String(keyGeneration),
       "Idempotency-Key": idempotencyKey,
     },
-  });
+  }, gate);
 }
 
-export function createUpload(containerID: string, declaredBytes: number, expectedDigest: string) { return request<{ uploadId: string; chunkBytes: number; nextChunk: number }>(`/api/v1/containers/${encodeURIComponent(containerID)}/uploads`, { method: "POST", body: JSON.stringify({ declaredBytes, expectedDigest, kind: "attachment" }) }); }
+export function createUpload(gate: Gate, containerID: string, declaredBytes: number, expectedDigest: string) { return request<{ uploadId: string; chunkBytes: number; nextChunk: number }>(`/api/v1/containers/${encodeURIComponent(containerID)}/uploads`, { method: "POST", body: JSON.stringify({ declaredBytes, expectedDigest, kind: "attachment" }) }, gate); }
 export const uploadStatus = (uploadID: string) => request<{ uploadId: string; status: string; receivedBytes: number; nextChunk: number }>(`/api/v1/uploads/${encodeURIComponent(uploadID)}`);
 export const deleteUpload = (uploadID: string) => request<void>(`/api/v1/uploads/${encodeURIComponent(uploadID)}`, { method: "DELETE" });
-export function uploadChunk(uploadID: string, index: number, bytes: Uint8Array) { return request<{ receivedBytes: number; nextChunk: number }>(`/api/v1/uploads/${encodeURIComponent(uploadID)}`, { method: "PATCH", body: bytes as unknown as BodyInit, headers: { "Content-Type": "application/octet-stream", "X-Kynotes-Chunk-Index": String(index) } }); }
-export function finalizeUpload(uploadID: string, metadataCiphertext: string, keyGeneration: number) { return request<{ attachmentId: string; digest: string; bytes: number }>(`/api/v1/uploads/${encodeURIComponent(uploadID)}/finalize`, { method: "POST", body: JSON.stringify({ metadataCiphertext, keyGeneration }) }); }
+export function uploadChunk(gate: Gate, uploadID: string, index: number, bytes: Uint8Array) { return request<{ receivedBytes: number; nextChunk: number }>(`/api/v1/uploads/${encodeURIComponent(uploadID)}`, { method: "PATCH", body: bytes as unknown as BodyInit, headers: { "Content-Type": "application/octet-stream", "X-Kynotes-Chunk-Index": String(index) } }, gate); }
+export function finalizeUpload(gate: Gate, uploadID: string, metadataCiphertext: string, keyGeneration: number) { return request<{ attachmentId: string; digest: string; bytes: number }>(`/api/v1/uploads/${encodeURIComponent(uploadID)}/finalize`, { method: "POST", body: JSON.stringify({ metadataCiphertext, keyGeneration }) }, gate); }
 export function attachToObject(objectID: string, attachmentID: string, objectVersion: number) { return request<void>(`/api/v1/objects/${encodeURIComponent(objectID)}/attachments`, { method: "POST", body: JSON.stringify({ attachmentId: attachmentID, objectVersion }) }); }
 export const objectAttachments = (objectID: string) => request<Array<{ id: string; bytes: number; metadataCiphertext: string; keyGeneration?: number }>>(`/api/v1/objects/${encodeURIComponent(objectID)}/attachments`).then(withGeneration);
 export async function downloadAttachment(attachmentID: string) { const response = await fetch(`/api/v1/attachments/${encodeURIComponent(attachmentID)}`, { credentials: "include", headers: { Accept: "application/octet-stream" } }); if (!response.ok) throw new Error("Unable to download attachment"); return new Uint8Array(await response.arrayBuffer()); }

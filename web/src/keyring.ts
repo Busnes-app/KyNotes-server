@@ -33,35 +33,48 @@ export type OpenedKeyring = { ring: Keyring; pins: Pins; fresh: MemberKey[]; cha
 /**
  * What this device remembers per container: the highest generation it accepted from itself or a
  * current steward, the SHA-256 (hex) of every key it accepted (a different key for a known
- * generation is refused even after a reload), the floor, and objects: 2 once it saw the content
- * migration marker (v1 refused from then on). All of it only rises.
+ * generation is refused even after a reload), and objects: 2 once it saw the content
+ * migration marker (v1 refused from then on). retired: the mark at the time the server last reported a
+ * higher generation (retiredBy); no new content, no invitation and no first key is sealed with it or an older one, whatever
+ * is reported later. What was written with them stays readable, so a steward still wraps them for current members.
+ * All of it only rises. The generation a server merely reports is never kept: one that is too high would
+ * close the notebook for good, while a retired one of our own only costs the notebook a new key (planSweep).
  */
-export type KeyState = KeyFloor & { mark: number; digests: Record<number, string>; objects?: 2 };
-/** The highest sharedGeneration and keyGeneration this device has seen for a container; absent is 0. Only rises. */
-export type KeyFloor = { shared?: number; generation?: number };
+export type KeyState = { mark: number; digests: Record<number, string>; objects?: 2; retired?: number };
+/**
+ * The lowest sharedGeneration and keyGeneration this device believes for a container, and the highest
+ * generation it holds retired (provenFloor); absent is 0. Only rises.
+ */
+export type KeyFloor = { shared?: number; generation?: number; retired?: number };
 
 /** For containers this device never tracks (a container this tab has not loaded a floor for). */
 export const NO_FLOOR: KeyFloor = {};
 
-/** floor raised by what the server reports now: the value to persist before using the container. */
-export const raiseFloor = <T extends KeyFloor>(floor: T, container: KeyedContainer): T =>
-  ({ ...floor, shared: Math.max(floor.shared ?? 0, container.sharedGeneration), generation: Math.max(floor.generation ?? 0, container.keyGeneration) });
+/**
+ * The floor the accepted keys prove: the notebook has a key, and its generation is at least the mark. A
+ * retired generation holds without one: another tab may have accepted that key and not stored it.
+ */
+export const provenFloor = ({ mark, retired }: Pick<KeyState, "mark" | "retired">): KeyFloor => ({ ...(mark > 0 ? { shared: 1, generation: mark } : {}), ...(retired ? { retired } : {}) });
 
-/** Add-only merge of a floor into this device's in-memory one: no field ever falls. Only the two generations survive. */
-export const mergeFloor = <T extends KeyFloor>(floor: KeyFloor | undefined, next: T): T =>
-  ({ shared: Math.max(floor?.shared ?? 0, next.shared ?? 0), generation: Math.max(floor?.generation ?? 0, next.generation ?? 0) }) as T;
+/** This device's own generation, once the server reports a higher one: the notebook has moved on from it. Undefined otherwise. */
+export const retiredBy = (reported: number, { mark }: Pick<KeyState, "mark">): number | undefined => (mark > 0 && reported > mark ? mark : undefined);
+
+/** Add-only merge of a floor into this device's in-memory one: no field ever falls. Only the generations survive. */
+export const mergeFloor = <T extends KeyFloor>(floor: KeyFloor | undefined, next: T): T => {
+  const retired = Math.max(floor?.retired ?? 0, next.retired ?? 0);
+  return { shared: Math.max(floor?.shared ?? 0, next.shared ?? 0), generation: Math.max(floor?.generation ?? 0, next.generation ?? 0), ...(retired ? { retired } : {}) } as T;
+};
 
 /**
  * The one choke point for a server-reported container: sharing state never goes backwards on
- * this device. rollback is true when the server reports a lower sharedGeneration or
- * keyGeneration than this device has seen; nothing may be written then (writeKey), and reads
- * use the higher sharedGeneration, so a keyed container never reads a row below its first key.
+ * this device. rollback is true when the server reports a lower keyGeneration than one this device
+ * accepted a key for or holds retired, or no key at all after one; nothing may be written then (writeKey).
  */
 export function guardContainer<C extends KeyedContainer>(container: C, floor: KeyFloor): { container: C; rollback: boolean } {
   const shared = floor.shared ?? 0, generation = floor.generation ?? 0;
   return {
     container: { ...container, sharedGeneration: Math.max(container.sharedGeneration, shared), keyGeneration: Math.max(container.keyGeneration, generation) },
-    rollback: container.sharedGeneration < shared || container.keyGeneration < generation,
+    rollback: container.sharedGeneration < shared || container.keyGeneration < Math.max(generation, floor.retired ?? 0),
   };
 }
 /** A container as the server lists it; kind and teamId are server claims, for layout only. */
@@ -69,10 +82,11 @@ export type ReportedContainer = KeyedContainer & { kind: string; teamId?: string
 
 /**
  * Whether this device may hand out any key for the container now: not while the server reports an
- * older sharing state than this device has seen. kind and teamId are server claims and decide nothing.
+ * older sharing state than this device holds a key for, or a retired generation. kind and teamId are
+ * server claims and decide nothing.
  */
 export function keysAllowed(container: KeyedContainer, floor: KeyFloor): boolean {
-  return !guardContainer(container, floor).rollback;
+  return !guardContainer(container, floor).rollback && container.keyGeneration > (floor.retired ?? 0);
 }
 export type OpenKeyringInput = {
   containerID: string; envelopes: Envelope[]; me: Me | undefined; members: MemberKey[]; pins: Pins;
@@ -123,15 +137,18 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
   const open = async (alg: string, envelope: Uint8Array, generation: number, sender: Uint8Array) => {
     try { return asContentKey(await unwrapEnvelope(alg, envelope, me.privateKey, containerID, generation, me.deviceId, sender, me.orgId ?? "")); } catch { return undefined; }
   };
-  // Pass 1: self and current stewards; these alone raise the mark.
+  // Pass 1: self and current stewards; these alone raise the mark. For a PQ identity its v4 rows go first.
+  const pq = isPQPublic(me.publicKey);
+  const rows = pq ? [...envelopes.filter((row) => row.alg === ENVELOPE_ALG), ...envelopes.filter((row) => row.alg !== ENVELOPE_ALG)] : envelopes;
   const deferred: Array<{ alg: string; envelope: Uint8Array; generation: number }> = [];
-  for (const row of envelopes) {
+  for (const row of rows) {
     // v3 is sealed today; v2 rows written before it still open.
     if (row.deviceId !== me.deviceId || (row.alg !== ENVELOPE_ALG && row.alg !== AUTH_ENVELOPE_ALG && row.alg !== LEGACY_ENVELOPE_ALG)) continue;
     // A PQ identity opens classical rows only as history. Accepting one at the
     // write generation would let a future break of the retained classical key
-    // downgrade new writes, even though v4 itself cannot be forged.
-    if (isPQPublic(me.publicKey) && row.alg !== ENVELOPE_ALG && row.keyGeneration >= (known.generation ?? 0)) continue;
+    // downgrade new writes, even though v4 itself cannot be forged. Below the mark it
+    // can never be the write key, whatever generation the server reports.
+    if (pq && row.alg !== ENVELOPE_ALG && row.keyGeneration >= known.mark) continue;
     try {
       const envelope = fromBase64(row.envelope);
       const sender = envelopeSender(row.alg, envelope);
@@ -167,11 +184,12 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
 /**
  * The key new content in this container is sealed with: the container key at its current generation.
  * Never the login-derived key, which the server can derive (F1): a container that was never shared has
- * no write key until its first key is minted. undefined means read-only and "waiting for keys".
+ * no write key until its first key is minted, and a retired generation has none until a steward mints
+ * the next key. undefined means read-only and "waiting for keys".
  */
 export function writeKey(reported: KeyedContainer, ring: Keyring, floor: KeyFloor): WriteKey | undefined {
-  const { container, rollback } = guardContainer(reported, floor);
-  if (rollback || container.sharedGeneration === 0) return undefined;
+  const { container } = guardContainer(reported, floor);
+  if (!keysAllowed(reported, floor) || container.sharedGeneration === 0) return undefined;
   const key = ring.get(container.keyGeneration);
   return key && { key, generation: container.keyGeneration };
 }
@@ -199,7 +217,7 @@ export const reminderIDKey = (identity: Pick<Identity, "privateKey">): Uint8Arra
 
 /**
  * The one key a server row may be read with: the container key of the row's own generation, at or
- * above the first keyed generation (the higher of the server's report and this device's floor).
+ * above the first keyed generation the server reports, and none while it reports none after a key was accepted.
  * A missing, malformed, waiting or older generation gets no key; nothing else is ever tried.
  */
 export function readKeys(container: Pick<KeyedContainer, "sharedGeneration">, ring: Keyring, generation: number | undefined, floor: KeyFloor): KeyRef[] {
@@ -234,13 +252,13 @@ export type SweepPlan =
  * - Never shared: mint the first key for every member with an identity (the others are wrapped by a
  *   later sweep), but only once the caller's own identity is recoverable: a key only a browser holds
  *   would lose the notebook with the browser.
- * - Shared, current generation empty (after a removal): mint the next key.
+ * - Shared, current generation empty (after a removal), or retired on this device: mint the next key.
  * - Otherwise wrap every generation this browser holds for each member missing it.
  * Only keys this browser unwrapped are ever wrapped (P2 rule 7).
  * Members an administrator added wait for a steward's approval (spec A §4).
  */
-export function planSweep(input: { container: KeyedContainer; me: string; members: MemberKey[]; envelopes: Envelope[]; ring: Keyring; recoverable: boolean }): SweepPlan {
-  const { container, me, members, envelopes, ring } = input;
+export function planSweep(input: { container: KeyedContainer; me: string; members: MemberKey[]; envelopes: Envelope[]; ring: Keyring; recoverable: boolean; retired?: number }): SweepPlan {
+  const { container, me, members, envelopes, ring, retired = 0 } = input;
   const self = members.find((member) => member.userId === me);
   if (!self?.identity || !isSteward(self.role)) return { kind: "idle" };
   const keyed = members.filter((member) => member.identity && member.approved !== false);
@@ -248,7 +266,7 @@ export function planSweep(input: { container: KeyedContainer; me: string; member
   if (legacy.length) return { kind: "pq-upgrade", members: legacy.map((member)=>member.userId) };
   if (container.sharedGeneration > 0 && envelopes.some((row) => row.keyGeneration === container.keyGeneration && row.alg !== ENVELOPE_ALG)) return { kind: "mint", recipients: keyed };
   if (container.sharedGeneration === 0) return input.recoverable ? { kind: "mint", recipients: keyed } : { kind: "unrecoverable" };
-  if (!envelopes.some((row) => row.keyGeneration === container.keyGeneration)) return { kind: "mint", recipients: keyed };
+  if (container.keyGeneration <= retired || !envelopes.some((row) => row.keyGeneration === container.keyGeneration)) return { kind: "mint", recipients: keyed };
   const held = new Set(envelopes.map((row) => `${row.deviceId}:${row.keyGeneration}`));
   const grants = keyed.flatMap((member) => [...ring.keys()]
     .filter((generation) => generation >= container.sharedGeneration && generation <= container.keyGeneration)
