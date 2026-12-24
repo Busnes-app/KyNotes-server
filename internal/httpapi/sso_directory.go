@@ -486,6 +486,11 @@ func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUs
 			return "", "", err
 		}
 	}
+	if gone {
+		if err := endShareLinksTx(db, existingID); err != nil {
+			return "", "", err
+		}
+	}
 	// Update existing user
 	_, err = db.Exec(`UPDATE users SET username=?, role=?, status=?, sso_subject=?, sso_issuer=?, updated_at=? WHERE id=?`,
 		username, role, status, u.ID, issuer, now, existingID)

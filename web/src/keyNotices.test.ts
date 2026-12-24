@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { names } from "./brand";
-import { otherStewards, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, waitingNotice } from "./keyNotices";
+import { alsoWaiting, awaitsKeys, compareLabel, compareNotice, NOTEBOOK_GONE, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, waitingNotice } from "./keyNotices";
 
 const me = "usr_me";
 const base = { held: true, recoverable: true, shared: false, deferred: false, stewards: ["anna"], locked: false };
@@ -41,9 +41,42 @@ describe("key waiting copy", () => {
     const members = [{ userId: me, username: "me", role: "owner" }, { userId: "usr_a", username: "a\u202enna", role: "admin" }, { userId: "usr_b", username: "", role: "owner" }, { userId: "usr_c", username: "cleo", role: "editor" }] as const;
     expect(otherStewards(members, me)).toEqual(["a nna", "usr_b"]);
     expect(otherStewards(undefined, me)).toEqual([]);
-    expect(shareNotice(["ben", "cleo"])).toBe("ben and cleo can't read this notebook yet. Share its keys with them.");
+    // About to be trusted with keys: the ID first, so nobody is let in under a colleague's name.
+    const [anna, , cleo] = members.slice(1);
+    expect(shareNotice([anna, cleo])).toBe("usr_a · a nna and usr_c · cleo can't read this notebook yet. Share its keys with them.");
     expect(shareNotice([])).toBe("This notebook's keys are not set up or shared yet.");
-    expect(shareElsewhere("Plans", ["ben"])).toBe("ben can't read “Plans” until you share its keys.");
+    expect(shareElsewhere("Plans", [cleo])).toBe("usr_c · cleo can't read “Plans” until you share its keys.");
+    expect(waitingNotice({ ...base, steward: true, shared: true, deferred: true, people: [cleo] })).toEqual({ text: `${STEWARD_DEFERRED} The key also goes to usr_c · cleo.`, action: "setup" });
+    expect(compareNotice([cleo])).toMatch(/^The encryption key of usr_c · cleo changed or is not verified\./);
+    expect(alsoWaiting([anna])).toBe("usr_a · a nna can't read this notebook until then either.");
+    // Comparing shares nothing unless the button says so.
+    expect([compareLabel(true, false), compareLabel(false, false)]).toEqual(["Compare fingerprints", "Compare fingerprints"]);
+    expect(compareLabel(true, true)).toBe(`Compare fingerprints and share keys (confirm with ${names.account})`);
+  });
+});
+
+describe("a wait for keys", () => {
+  const open = { identity: true, shared: 1, steward: false as boolean | undefined, writable: false, rolledBack: false, gone: false };
+  it("also starts before the first key, for everybody but the steward who has yet to set it up", () => {
+    expect(awaitsKeys(open)).toBe(true);
+    expect(awaitsKeys({ ...open, shared: 0 })).toBe(true);
+    expect([true, undefined].map((steward) => awaitsKeys({ ...open, shared: 0, steward }))).toEqual([false, false]);
+    expect(awaitsKeys({ ...open, steward: true })).toBe(true);
+  });
+  it("ends with the key and with the notebook, and never starts where none can arrive", () => {
+    for (const end of [{ writable: true }, { gone: true }, { rolledBack: true }, { identity: false }]) expect(awaitsKeys({ ...open, ...end })).toBe(false);
+    for (const steward of [true, false, undefined]) expect(waitingNotice({ ...base, steward, gone: true })).toEqual({ text: NOTEBOOK_GONE });
+  });
+});
+
+describe("passNotices", () => {
+  const ben = { userId: "usr_b", username: "ben", role: "editor" as const }, cleo = { ...ben, userId: "usr_c", username: "cleo" };
+  const pass = { plan: { kind: "idle" as const }, waiting: [ben], deferred: true, minted: false, conflicts: [] };
+  it("says that nothing was shared only after a click to share that shared nothing", () => {
+    expect(passNotices(pass, [], true, true)).toEqual([PEOPLE_CHANGED]);
+    expect(passNotices(pass, [], true, false)).toEqual([]);
+    expect(passNotices({ ...pass, minted: true }, [], true, true)).toEqual([]);
+    expect(passNotices({ ...pass, waiting: [ben, cleo] }, [ben], true, true)).toEqual([compareNotice([ben]), alsoWaiting([cleo])]);
   });
 });
 
