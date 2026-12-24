@@ -457,7 +457,7 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			return
 		}
 		if code == "" {
-			WriteError(w, r, 400, "authorization_cancelled", "authorization was cancelled; return to KyNotes")
+			WriteError(w, r, 400, "authorization_cancelled", "authorization was cancelled; return to "+appBrandName(isHostedRequest(r.Context(), db)))
 			return
 		}
 		if transaction.Challenge != "" {
@@ -546,8 +546,9 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 				}
 				return
 			}
+			name := appBrandName(tenancy.Multi())
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte("<!doctype html><html lang=en><meta charset=utf-8><title>KyNotes confirmation</title><p>Identity confirmed. Return to KyNotes to finish the action.</p></html>"))
+			_, _ = w.Write([]byte("<!doctype html><html lang=en><meta charset=utf-8><title>" + name + " confirmation</title><p>Identity confirmed. Return to " + name + " to finish the action.</p></html>"))
 			return
 		}
 
