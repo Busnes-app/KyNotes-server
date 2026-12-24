@@ -108,6 +108,48 @@ func eraseSubjectTx(ctx context.Context, tx *sql.Tx, issuer, subject, org string
 	return eraseMemberTx(tx, user)
 }
 
+// ResumeErasures begins the erasure again of everybody in erased_subjects whose account isn't marked
+// erased: earlier versions let a directory event that arrived later set the status back, and
+// storage.EraseMembers, which finishes the erasure, then no longer found the account.
+func ResumeErasures(ctx context.Context, db *sql.DB) error {
+	tenancy, err := storage.TenancyOfContext(ctx, db)
+	if err != nil || !tenancy.Multi() {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT u.sso_issuer,e.subject,e.org_id,e.revision FROM erased_subjects e JOIN users u ON u.sso_subject=e.subject AND u.org_id=e.org_id WHERE u.status<>'erased'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type erasure struct {
+		issuer, subject, org string
+		revision             int64
+	}
+	var again []erasure
+	for rows.Next() {
+		var e erasure
+		if err := rows.Scan(&e.issuer, &e.subject, &e.org, &e.revision); err != nil {
+			return err
+		}
+		again = append(again, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, e := range again {
+		if err := dbTxContext(ctx, db, func(tx *sql.Tx) error {
+			if err := eraseSubjectTx(ctx, tx, e.issuer, e.subject, e.org, e.revision); err != nil {
+				return err
+			}
+			return storage.RecordAuditOutcomeTx(tx, "", "directory.erase_resume", "", "", "success", "", "erase-resume")
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // FinishRestoreReplay lifts a restore's replay gate (storage.RestoreReplayKey) once the org
 // and erased feeds, read from zero, list nothing past the stored cursors: every deleted org is
 // marked again and every erased subject fenced before any customer org serves. The elected

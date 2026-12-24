@@ -81,7 +81,7 @@ func TestADeletedPersonsUsernameIsFree(t *testing.T) {
 				return
 			}
 			cookies(signIn("anna-1", name, "org_a"))
-			ben := cookies(signIn("ben", "ben", "org_a"))
+			ben := cookies(signIn("ben", "gus", "org_a")) // listed after "Former member", but before the name in the row
 			anna, _, _ := row("anna-1")
 			benID, _, _ := row("ben")
 			for _, q := range []string{
@@ -103,6 +103,11 @@ func TestADeletedPersonsUsernameIsFree(t *testing.T) {
 					var rows []struct{ UserID, AuthorUserID, Username string }
 					if code != 200 || json.Unmarshal([]byte(body), &rows) != nil {
 						t.Fatalf("%s: %d %s", path, code, body)
+					}
+					if !slices.IsSortedFunc(rows, func(a, b struct{ UserID, AuthorUserID, Username string }) int {
+						return strings.Compare(strings.ToLower(a.Username), strings.ToLower(b.Username))
+					}) {
+						t.Fatalf("%s: not in the order of the names shown: %s", path, body)
 					}
 					for _, r := range rows {
 						if r.UserID == anna || r.AuthorUserID == anna {
@@ -154,21 +159,61 @@ func TestADeletedPersonsUsernameIsFree(t *testing.T) {
 			}
 
 			// The deletion again, and one that still names the person: the new account keeps its name.
-			event(tc.kind, "", 23, false)
-			event(tc.kind, name, 24, false)
-			event("user.updated", name, 25, false)
-			event("user.updated", "another name", 26, false)
-			if _, username, _ := row("anna-1"); username != "removed:"+anna {
-				t.Fatalf("a repeated deletion renamed the old account to %q", username)
+			ended := map[string]string{"user.deleted": "disabled", "user.erased": "erased"}[tc.kind]
+			stays := func(after string) {
+				t.Helper()
+				if _, username, status := row("anna-1"); username != "removed:"+anna || status != ended {
+					t.Fatalf("%s: the old account is %q, %s", after, username, status)
+				}
 			}
+			event(tc.kind, "", 23, false)
+			stays("the same deletion")
+			event(tc.kind, name, 24, false)
+			stays("a deletion with the name")
+			event("user.updated", name, 25, false)
+			stays("a late disabling")
+			event("user.updated", "another name", 26, false)
+			stays("a late disabling under another name")
 			if _, username, status := row("anna-2"); username != name || status != "active" {
 				t.Fatalf("a repeated deletion changed the new account: %s %s", username, status)
 			}
 			if tc.kind != "user.erased" {
 				return
 			}
-			// The erasure's second half still finds the account under its new name.
-			event("user.erased", "", 27, false)
+			// Whatever comes before the job has finished, the account stays erased and the job finds it.
+			for i, late := range []struct {
+				what, org, reason string
+				active, noFence   bool
+			}{
+				{what: "enabled", org: "org_a", active: true},
+				{what: "switched off", org: "org_a", reason: "org_not_active"},
+				{what: "enabled in another organization", org: "org_b", active: true},
+				{what: "disabled in another organization", org: "org_b"},
+				{what: "disabled while the job runs", org: "org_a", noFence: true},
+				{what: "enabled while the job runs", org: "org_a", active: true, noFence: true},
+			} {
+				if late.noFence { // the job deletes it before it scrubs the account
+					if _, err := f.db.Exec(`DELETE FROM sso_directory_state WHERE subject='anna-1'`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p := directoryPayload("anna-1", "anna-old", int64(30+i), late.active)
+				p["org_id"] = late.org
+				if late.reason != "" {
+					p["ky_reason"] = late.reason
+				}
+				want := "applied"
+				if late.active && late.org != "org_a" {
+					want = "ignored"
+				}
+				if res := send("late"+strconv.Itoa(i), "user.updated", p); res.Code != 200 || !strings.Contains(res.Body.String(), `"`+want+`"`) {
+					t.Fatalf("%s: %d %s", late.what, res.Code, res.Body)
+				}
+				stays(late.what)
+			}
+			if res := signIn("anna-1", "anna-old", "org_a"); res.Code != 403 {
+				t.Fatalf("the erased person signs in: %d %s", res.Code, res.Body)
+			}
 			if err := storage.EraseMembers(t.Context(), f.db); err != nil {
 				t.Fatal(err)
 			}
@@ -180,6 +225,112 @@ func TestADeletedPersonsUsernameIsFree(t *testing.T) {
 				t.Fatalf("the erasure changed the new account: %s %s", username, status)
 			}
 		})
+	}
+}
+
+// An earlier version let a late event take an account out of its erasure. The erasure then goes on, for
+// nobody else, and the notebook it shares passes to the one who still has it.
+func TestAnInterruptedErasureIsResumed(t *testing.T) {
+	f, send := hostedDirectory(t)
+	id := map[string]string{}
+	for _, s := range []string{"anna", "ben", "cleo", "dora"} {
+		if res := f.signInWith(s, map[string]any{"org_id": "org_a", "preferred_username": s}); res.Code != 302 {
+			t.Fatalf("%s: %d %s", s, res.Code, res.Body)
+		}
+		var user string
+		if err := f.db.QueryRow(`SELECT id FROM users WHERE sso_subject=?`, s).Scan(&user); err != nil {
+			t.Fatal(err)
+		}
+		id[s] = user
+	}
+	event := func(subject, kind, org string, version int64) {
+		t.Helper()
+		p := directoryPayload(subject, "", version, false)
+		p["org_id"] = org
+		if res := send(subject+strconv.FormatInt(version, 10), kind, p); res.Code != 200 {
+			t.Fatalf("%s %s: %d %s", subject, kind, res.Code, res.Body)
+		}
+	}
+	event("anna", "user.erased", "org_a", 1)
+	event("cleo", "user.updated", "org_a", 1) // only disabled
+	event("dora", "user.erased", "org_b", 1)  // another organization's erasure
+	for _, q := range []string{
+		`UPDATE users SET status='disabled',username='anna' WHERE sso_subject='anna'`,
+		`DELETE FROM sso_directory_state WHERE subject='anna'`,
+		`INSERT INTO erased_subjects(subject,org_id,revision) VALUES('dora','org_b',1)`,
+		`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at,org_id) VALUES('cnt_team','team','` + id["anna"] + `','t','t','org_a'),('cnt_own','workbook','` + id["anna"] + `','t','t','org_a')`,
+		`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES('m1','cnt_team','` + id["anna"] + `','owner','t'),('m2','cnt_team','` + id["ben"] + `','editor','t'),('m3','cnt_own','` + id["anna"] + `','owner','t')`,
+	} {
+		if _, err := f.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for range 2 {
+		for range 2 { // once it is marked erased, the job alone goes on with it
+			if err := ResumeErasures(t.Context(), f.db); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := storage.EraseMembers(t.Context(), f.db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for what, q := range map[string]string{
+		"anna's account is finished":  `SELECT count(*) FROM users WHERE id=? AND status='erased' AND username='removed:'||id AND auth_secret_hash='' AND sso_subject=''`,
+		"the shared notebook is kept": `SELECT count(*) FROM containers WHERE owner_user_id<>? AND id='cnt_team'`,
+		"the own notebook is gone":    `SELECT 1-count(*) FROM containers WHERE owner_user_id=? OR id='cnt_own'`,
+		"it was done once":            `SELECT count(*) FROM audit_events WHERE ?<>'' AND event='directory.erase_resume'`,
+	} {
+		if n := f.count(q, id["anna"]); n != 1 {
+			t.Errorf("%s: %d", what, n)
+		}
+	}
+	if n := f.count(`SELECT count(*) FROM containers WHERE id='cnt_team' AND owner_user_id=?`, id["ben"]); n != 1 {
+		t.Error("the shared notebook did not pass to ben")
+	}
+	if n := f.count(`SELECT count(*) FROM users WHERE auth_secret_hash<>'' AND (sso_subject='ben' AND status='active' OR sso_subject IN ('cleo','dora') AND status='disabled')`); n != 3 {
+		t.Errorf("%d of the 3 others are as they were", n)
+	}
+}
+
+// An erasure is on record for somebody who never signed in here too: nothing later lets them in.
+func TestSomebodyErasedBeforeTheirFirstSignIn(t *testing.T) {
+	f, send := hostedDirectory(t)
+	for v, kind := range []string{"user.erased", "user.updated"} {
+		p := directoryPayload("cleo-1", "cleo", int64(v+1), kind != "user.erased")
+		p["org_id"] = "org_a"
+		if res := send(kind, kind, p); res.Code != 200 || !strings.Contains(res.Body.String(), `"applied"`) {
+			t.Fatalf("%s: %d %s", kind, res.Code, res.Body)
+		}
+		if n := f.count(`SELECT count(*) FROM erased_subjects WHERE subject='cleo-1' AND org_id='org_a'`); n != 1 {
+			t.Fatalf("%s: the erasure is not on record", kind)
+		}
+		pastCutoff()
+		if res := f.signInWith("cleo-1", map[string]any{"org_id": "org_a", "preferred_username": "cleo"}); res.Code != 403 || errorCode(t, res.Body.String()) != "account_erased" {
+			t.Fatalf("after %s: %d %s", kind, res.Code, res.Body)
+		}
+	}
+	if n := f.count(`SELECT count(*) FROM users WHERE username='cleo'`); n != 0 {
+		t.Fatalf("%d accounts", n)
+	}
+}
+
+// A deletion that finds a local account by its username ends that one, and its name is free as well.
+func TestADeletionFreesALocalAccountsUsername(t *testing.T) {
+	f := newLogoutFixture(t)
+	settings := f.settings.Load()
+	settings.HMACSecret = strings.Repeat("s", 32)
+	if err := f.settings.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,created_at,updated_at) VALUES('usr_local','anna','h','s',600000,'user','user','active','t','t')`); err != nil {
+		t.Fatal(err)
+	}
+	if res := sendDirectory(t, f.router, "/api/v1/sync/events", settings.HMACSecret, "e1", "user.deleted", directoryPayload("anna-1", "anna", 1, false)); res.Code != 200 {
+		t.Fatalf("%d %s", res.Code, res.Body)
+	}
+	if n := f.count(`SELECT count(*) FROM users WHERE id='usr_local' AND username='removed:usr_local' AND status='disabled' AND sso_subject='anna-1'`); n != 1 {
+		t.Fatal("the account is not disabled and renamed")
 	}
 }
 
@@ -271,10 +422,22 @@ func TestTheNameOfADeletedAccountIsReserved(t *testing.T) {
 
 // Administration pages show a deleted person by the same words, in both modes.
 func TestAdministrationShowsAFormerMember(t *testing.T) {
+	for _, name := range []string{"removed:" + pairUser, pairUser} { // the bare ID is an earlier version's
+		t.Run(name, func(t *testing.T) { administrationShowsAFormerMember(t, name) })
+	}
+}
+
+func administrationShowsAFormerMember(t *testing.T, name string) {
 	tm := newTeam(t)
 	admin := tm.owner.addAdmin(t, "root")
-	if _, err := tm.owner.db.Exec(`UPDATE users SET username='removed:'||id WHERE id=?`, pairUser); err != nil {
+	if _, err := tm.owner.db.Exec(`UPDATE users SET username=? WHERE id=?`, name, pairUser); err != nil {
 		t.Fatal(err)
+	}
+	// In the order of the names shown, these stand before and after "Former member".
+	for _, n := range []string{"early", "fz", "removed"} {
+		if _, err := tm.owner.db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,created_at,updated_at) VALUES(?,?,'h','s',600000,'user','user','active','t','t')`, "usr_"+n, n); err != nil {
+			t.Fatal(err)
+		}
 	}
 	shown := func(who member, path string) {
 		t.Helper()
@@ -293,6 +456,13 @@ func TestAdministrationShowsAFormerMember(t *testing.T) {
 			default:
 				others++
 			}
+		}
+		var names []string
+		for _, r := range rows {
+			names = append(names, strings.ToLower(r.Username))
+		}
+		if !slices.IsSorted(names) {
+			t.Fatalf("%s: not in the order of the names shown: %q", path, names)
 		}
 		if former != 1 || path != "/api/v1/admin/teams" && others == 0 {
 			t.Fatalf("%s: %s", path, body)
@@ -421,6 +591,9 @@ func TestSomebodyDisabledBeforeTheirFirstSignIn(t *testing.T) {
 	event(11, true, "", 200, "ignored")
 	refused("an enabling that names no organization")
 	event(12, true, "org_a", 200, "applied")
+	if n := count(`SELECT count(*) FROM sso_directory_state WHERE subject='cleo-1' AND active=1 AND revoked_before>0`); n != 1 {
+		t.Fatal("the enabling forgot since when earlier sign-ins are refused")
+	}
 	event(11, false, "org_a", 422, "directory_version_conflict") // a late disabling
 	event(13, false, "org_a", 200, "applied")
 	refused("disabled again after an enabling")

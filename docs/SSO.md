@@ -287,6 +287,10 @@ the username. Somebody who signs in under it before the deletion has arrived get
 `account_link_required`; it works afterwards. An account deleted before this version keeps its username.
 Somebody disabled before their first sign-in has no account here: a sign-in gets 403 `account_disabled`,
 and works once the directory has sent them as active again.
+An erasure is final: a later event for an erased person is answered `applied` and changes nothing in their
+account, and somebody erased before their first sign-in gets 403 `account_erased`. The worker looks every
+minute for an erasure that an earlier version left unfinished, and finishes it (audit event
+`directory.erase_resume`).
 No username may begin with `removed:`: an active update with one gets 422 `username_conflict`, a sign-in 403.
 A removal needs only the subject and a newer version. It succeeds whoever has the username it names, also
 when it names one KyNotes can't store: somebody disabled then keeps the name they had here, and the

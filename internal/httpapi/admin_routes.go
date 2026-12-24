@@ -228,7 +228,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 		if serveStaffUsers(w, r, db) {
 			return
 		}
-		rows, err := db.Query(`SELECT id,` + shownNameSQL + `,role,account_kind,status,quota_bytes,created_at FROM users u ORDER BY username`)
+		rows, err := db.Query(`SELECT id,` + shownNameSQL + `,role,account_kind,status,quota_bytes,created_at FROM users u ORDER BY ` + shownOrderSQL)
 		if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
