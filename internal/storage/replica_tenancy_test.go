@@ -52,6 +52,20 @@ func TestReplicaOpenVerifiesImmutableTenancy(t *testing.T) {
 	} else {
 		s.Close()
 	}
+	// A staff org an earlier release's poll turned off serves again after a start; a customer org's
+	// switch, and a stop by status, stay.
+	if _, err := st.DB().Exec(`UPDATE orgs SET enabled=0,status='suspended'; INSERT INTO orgs(id,status,enabled,home_region) VALUES('org_a','active',0,'local')`); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := OpenPostgresReplica(context.Background(), u.String(), want, []string{"local"}); err != nil {
+		t.Fatal(err)
+	} else {
+		s.Close()
+	}
+	var orgs string
+	if err := st.DB().QueryRow(`SELECT string_agg(id||' '||status||' '||enabled,',' ORDER BY id) FROM orgs`).Scan(&orgs); err != nil || orgs != "org_a active 0,org_staff suspended 1" {
+		t.Fatalf("orgs after a start: %q %v", orgs, err)
+	}
 	for _, changed := range []struct {
 		t     Tenancy
 		cells []string

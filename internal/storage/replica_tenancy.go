@@ -94,6 +94,10 @@ func (s *Store) ensureReplicaTenancy(ctx context.Context, want replicaBinding) (
 		if !got.Binds(want.Tenancy, want.cells) {
 			return Tenancy{}, ErrTenancyMode
 		}
+		// An earlier release's poll could turn the staff org off (orgsync apply); only its status may stop it.
+		if _, err := tx.ExecContext(ctx, `UPDATE orgs SET enabled=1 WHERE id=? AND enabled<>1`, got.StaffOrg); err != nil {
+			return Tenancy{}, err
+		}
 		if err := seedOrgFeedRead(tx); err != nil {
 			return Tenancy{}, err
 		}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
+	"github.com/Busnes-app/kynotes-server/internal/orgsync"
 	"github.com/Busnes-app/kynotes-server/internal/sso"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
@@ -247,5 +250,45 @@ func TestAnErasureDuringTheFirstStaffSignInWins(t *testing.T) {
 	}
 	if n := f.count(`SELECT count(*) FROM users`); n != 0 {
 		t.Errorf("%d accounts", n)
+	}
+}
+
+// KyIdentity lists the staff org in the region "local" whatever this database's cell is called. Its
+// administrators sign in after that listing as before, and not while the org's status is a stop.
+func TestAStaffAdministratorSignsInWhateverTheCellIsCalled(t *testing.T) {
+	f := emptyCell(t)
+	for _, q := range []string{
+		`DELETE FROM server_settings WHERE key='cell:local'`,
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('cell:us-east-2','','t')`,
+		`UPDATE server_settings SET value='us-east-2' WHERE key='region'`,
+		`UPDATE orgs SET home_region='us-east-2'`,
+	} {
+		if _, err := f.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var listed suitedir.Org
+	poll := orgsync.New(f.db, func(context.Context, int64) ([]suitedir.Org, int64, error) {
+		return []suitedir.Org{listed}, listed.Revision, nil
+	})
+	for i, step := range []struct {
+		status  string
+		enabled bool
+		want    int
+	}{{"active", true, 302}, {"active", false, 302}, {"suspended", true, 403}, {"active", true, 302}} {
+		listed = suitedir.Org{ID: "org_staff", Status: step.status, Revision: int64(i + 1), HomeRegion: "local", Enabled: step.enabled}
+		if err := poll.Poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		in := f.signInWith("adm_boss", staffClaims(nil))
+		if in.Code != step.want {
+			t.Fatalf("step %d, %s: sign-in %d %s", i, step.status, in.Code, in.Body)
+		}
+		if step.want != http.StatusFound {
+			continue
+		}
+		if res := f.send(withCookies(httptest.NewRequest(http.MethodGet, "/api/v1/admin/orgs", nil), liveCookies(in))); res.Code != 200 {
+			t.Fatalf("step %d: administration %d %s", i, res.Code, res.Body)
+		}
 	}
 }

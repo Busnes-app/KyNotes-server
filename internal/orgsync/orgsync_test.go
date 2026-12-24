@@ -474,6 +474,60 @@ func TestPollRefusesStaffOrgDeletion(t *testing.T) {
 	}
 }
 
+// KyIdentity lists the staff org under a region of its own ("local"), not the cell this database binds
+// it to, and with whatever it says about apps. Neither turns it off here; only its status stops it.
+func TestPollStopsTheStaffOrgOnlyByItsStatus(t *testing.T) {
+	s := open(t)
+	for _, q := range []string{
+		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('region','eu','t'),('cell:eu','','t'),('staff_org_id','org_staff','t')`,
+		`INSERT INTO orgs(id,status,enabled,home_region) VALUES('org_staff','active',1,'eu'),('org_a','active',1,'eu')`,
+	} {
+		if _, err := s.DB().Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	dir := &fakeDirectory{}
+	p := New(s.DB(), dir.list)
+	for i, step := range []struct {
+		status, region string
+		enabled        bool
+		want           string
+	}{
+		{"active", "local", true, "active/eu/on/1"},
+		{"active", "local", false, "active/eu/on/2"},
+		{"active", "eu", false, "active/eu/on/3"},
+		{"suspended", "local", true, "suspended/eu/on/4"},
+		{"active", "local", false, "active/eu/on/5"},
+	} {
+		dir.orgs = []suitedir.Org{
+			{ID: "org_staff", Status: step.status, Revision: int64(i + 1), HomeRegion: step.region, Enabled: step.enabled},
+			{ID: "org_a", Status: "active", Revision: int64(i + 1), HomeRegion: "local", Enabled: true},
+		}
+		if err := p.Poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := orgState(t, s, "org_staff"); got != step.want {
+			t.Fatalf("step %d: staff org %s, want %s", i, got, step.want)
+		}
+	}
+	if got := orgState(t, s, "org_a"); got != "active/eu/off/5" {
+		t.Fatalf("a customer org listed in another cell: %s", got)
+	}
+	audits := func(event, org string) (n int) {
+		if err := s.DB().QueryRow(`SELECT count(*) FROM audit_events WHERE event=? AND object_id=?`, event, org).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := audits("org.cell_move_refused", "org_staff"); n != 0 {
+		t.Fatalf("%d refused moves of the staff org", n)
+	}
+	if n := audits("org.stopped", "org_staff"); n != 1 {
+		t.Fatalf("the staff org stopped %d times, want once by its status", n)
+	}
+}
+
 func TestPollNoopSkipsGlobalWriterLock(t *testing.T) {
 	s := open(t)
 	p := New(s.DB(), func(_ context.Context, since int64) ([]suitedir.Org, int64, error) {
