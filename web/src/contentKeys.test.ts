@@ -18,7 +18,7 @@ const ALLOWED_CASTS = new Set([
   "document.ts: case \"heading\": return [{ type: \"heading\", props: { level: Number(node.attrs?.level) || 1 }, content: content as never }];",
   "knowledge.ts: blocks.forEach((block) => visit(block as Parameters<typeof visit>[0]));", // plaintext text projection
   "api.ts: body: bytes as unknown as BodyInit,", // ciphertext request bodies
-  "api.ts: export function uploadChunk(uploadID: string, index: number, bytes: Uint8Array) { return request<{ receivedBytes: number; nextChunk: number }>(`/api/v1/uploads/${encodeURIComponent(uploadID)}`, { method: \"PATCH\", body: bytes as unknown as BodyInit, headers: { \"Content-Type\": \"application/octet-stream\", \"X-Kynotes-Chunk-Index\": String(index) } }); }",
+  "api.ts: export function uploadChunk(gate: Gate, uploadID: string, index: number, bytes: Uint8Array) { return request<{ receivedBytes: number; nextChunk: number }>(`/api/v1/uploads/${encodeURIComponent(uploadID)}`, { method: \"PATCH\", body: bytes as unknown as BodyInit, headers: { \"Content-Type\": \"application/octet-stream\", \"X-Kynotes-Chunk-Index\": String(index) } }, gate); }",
 ]);
 const bypasses = (files: Array<{ file: string; text: string }>) => files.flatMap(({ file, text }) =>
   text.split("\n").filter((line) => BYPASS.test(line)).map((line) => `${file}: ${line.trim()}`).filter((entry) => !ALLOWED_CASTS.has(entry)));

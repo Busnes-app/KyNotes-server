@@ -43,12 +43,8 @@ describe("floors across tabs", () => {
     a.raiseFloorIn(cnt, { shared: 2, generation: 2 });
     expect(b.floorOf(cnt)).toBeUndefined();
     // Held as a minimum: a lower stored floor loading later still comes out at the peer's floor.
-    b.publishFloor(cnt, { shared: 0, generation: 1 }, true);
+    b.raiseFloorIn(cnt, { shared: 0, generation: 1 });
     expect(b.floorOf(cnt)).toMatchObject({ shared: 2, generation: 2 });
-    // Unreadable storage keeps an unloaded container unknown, minimum or not.
-    a.raiseFloorIn(`cnt_${"b".repeat(26)}`, { shared: 3, generation: 3 });
-    b.publishFloor(`cnt_${"b".repeat(26)}`, { shared: 0, generation: 0 }, false);
-    expect(b.floorOf(`cnt_${"b".repeat(26)}`)).toBeUndefined();
     vi.stubGlobal("BroadcastChannel", undefined);
     const alone = await tab();
     alone.raiseFloorIn(cnt, { shared: 1, generation: 1 });
@@ -65,15 +61,58 @@ describe("floors across tabs", () => {
     // A message for a container not loaded yet is held as a minimum: also generations only.
     const other = `cnt_${"c".repeat(26)}`;
     FakeChannel.open[0].postMessage({ containerID: other, shared: 4, generation: 4, closed: 4 });
-    b.publishFloor(other, { shared: 1, generation: 1 }, true);
+    b.raiseFloorIn(other, { shared: 1, generation: 1 });
     expect(b.floorOf(other)).toEqual({ shared: 4, generation: 4 });
   });
 
-  it("the floor store reads and forwards only shared and generation", () => {
+  it("a retired generation reaches the other tabs, loaded or not", async () => {
+    vi.stubGlobal("BroadcastChannel", FakeChannel);
+    const [a, b, c] = [await tab(), await tab(), await tab()];
+    b.raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    a.raiseFloorIn(cnt, { shared: 1, generation: 2, retired: 2 });
+    c.raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    for (const one of [a, b, c]) expect(one.floorOf(cnt)).toEqual({ shared: 1, generation: 2, retired: 2 });
+    FakeChannel.open[0].postMessage({ containerID: cnt, shared: 1, generation: 2, retired: "9" });
+    b.raiseFloorIn(cnt, { shared: 1, generation: 2, retired: 1 });
+    expect(b.floorOf(cnt)?.retired).toBe(2);
+  });
+
+  it("a tab of the version before is told of a retirement as a generation it may not write below; its own number only retires", async () => {
+    vi.stubGlobal("BroadcastChannel", FakeChannel);
+    const a = await tab(), older = new FakeChannel("kynotes-floors"), heard: unknown[] = [];
+    older.onmessage = (event) => { heard.push(event.data); };
+    a.raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    a.raiseFloorIn(cnt, { shared: 1, generation: 2, retired: 2 });
+    a.raiseFloorIn(cnt, { shared: 1, generation: 5 });
+    expect(heard).toEqual([2, 3, 5].map((generation) => ({ containerID: cnt, shared: 1, generation, relayed: true })));
+    for (const data of [
+      { containerID: cnt, shared: 9, generation: 5 }, // what this tab knows already
+      { containerID: cnt, shared: 9, generation: 9, relayed: true }, // another new tab's: said better on the other channel
+      { containerID: cnt, shared: "9", generation: 9 },
+      { containerID: cnt, shared: 9, generation: 9.5 },
+      { containerID: cnt, shared: 9, generation: "9" },
+      { containerID: "cnt_../../x", shared: 9, generation: 9 },
+      { shared: 9, generation: 9 }, null, "cnt",
+    ]) older.postMessage(data);
+    expect(a.raiseFloorIn("cnt_../../x", { shared: 1, generation: 1 })).toEqual({ shared: 1, generation: 1 });
+    expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 5, retired: 2 });
+    older.postMessage({ containerID: cnt, shared: 9, generation: 9 });
+    expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 5, retired: 5 });
+    // The same number again is no news about the key after it. After a sign-out it is.
+    a.raiseFloorIn(cnt, { shared: 1, generation: 6 });
+    older.postMessage({ containerID: cnt, shared: 9, generation: 9 });
+    expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 6, retired: 5 });
+    a.clearFloors();
+    a.raiseFloorIn(cnt, { shared: 1, generation: 6 });
+    older.postMessage({ containerID: cnt, shared: 9, generation: 9 });
+    expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 6, retired: 6 });
+  });
+
+  it("the floor store reads and forwards only the generations", () => {
     const source = import.meta.glob<string>("./floors.ts", { query: "?raw", import: "default", eager: true })["./floors.ts"];
     const code = source.replace(/\/\*[^]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-    // Every floor field it destructures, builds or posts: the two generations and the container ID.
+    // Every floor field it destructures, builds or posts: the generations and the container ID.
     expect(code).not.toMatch(/\bclosed\b|\breopened\b|\.\.\.(?:floor|next|event\.data|data)\b/);
-    expect(code).toContain("const { containerID, shared, generation } = (event.data ?? {}) as Record<string, unknown>;");
+    expect(code).toContain("const { containerID, shared, generation, retired = 0 } = (event.data ?? {}) as Record<string, unknown>;");
   });
 });

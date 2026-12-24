@@ -6,7 +6,7 @@ import { hexToBytes as h } from "@noble/ciphers/utils.js";
 import v from "../../testdata/protocol/pq_vectors.json";
 import { ENVELOPE_ALG, ENVELOPE_BYTES, unwrapEnvelope, wrapEnvelope, wrapIdentity, unwrapIdentity } from "./teamKeys";
 import { generatePQIdentityReady, identityPublic } from "./pqIdentity";
-import { openKeyring, waitingKey, reminderIDKey } from "./keyring";
+import { newContainerKey, openKeyring, waitingKey, reminderIDKey, type Envelope } from "./keyring";
 
 describe("v4 X-Wing envelopes",()=>{
   it("opens the Go envelope with both signature halves, and binds tenant, container, generation and devices",async()=>{
@@ -37,14 +37,21 @@ describe("v4 X-Wing envelopes",()=>{
 
 import { sri } from "./pq";
 
-it("PQ identities open legacy history but refuse a classical envelope at the write generation",async()=>{
+it("PQ identities open legacy history but refuse a classical envelope at or above the highest accepted generation",async()=>{
   const old=legacyVectors.envelopes[0], me={...generatePQIdentityReady(h(old.recipientPrivateKey)),deviceId:old.recipientDeviceId,userId:`usr_${"a".repeat(26)}`};
   const sender=generatePQIdentityReady(h(old.senderPrivateKey));
   const member={userId:`usr_${"b".repeat(26)}`,username:"owner",role:"owner",identity:{deviceId:old.senderDeviceId,publicKey:base64(sender.publicKey)}};
   const row={deviceId:me.deviceId,keyGeneration:old.keyGeneration,alg:LEGACY_ENVELOPE_ALG,envelope:base64(h(old.envelope))};
-  const open=(generation:number)=>openKeyring({containerID:old.containerId,envelopes:[row],me,members:[member],pins:{},known:{generation,mark:0,digests:{}}});
+  const open=(mark:number,...more:Envelope[])=>openKeyring({containerID:old.containerId,envelopes:[row,...more],me,members:[member],pins:{},known:{mark,digests:{}}});
+  expect((await open(0)).ring.size).toBe(0);
   expect((await open(old.keyGeneration)).ring.size).toBe(0);
   expect((await open(old.keyGeneration+1)).ring.get(old.keyGeneration)).toEqual(h(old.contentKey));
+  // A new browser: the v4 envelope of the next generation proves the mark, wherever it stands in the list.
+  const key=newContainerKey(),next=old.keyGeneration+1;
+  const v4={deviceId:me.deviceId,keyGeneration:next,alg:ENVELOPE_ALG,envelope:base64(await wrapEnvelope(key,me.publicKey,old.containerId,next,me.deviceId,{deviceId:old.senderDeviceId,privateKey:sender.privateKey},""))};
+  const opened=await open(0,v4);
+  expect([...opened.ring.keys()].sort()).toEqual([old.keyGeneration,next]);
+  expect(opened.known.mark).toBe(next);
 });
 
 it("loadPQ clears a failed load promise so subsequent retries succeed", async () => {

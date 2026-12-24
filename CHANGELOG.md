@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A browser now remembers a notebook's key generation only from a key it has accepted, not from what the server reports. One wrong number can no longer close a notebook for good. Once the server has named a newer generation, a browser writes nothing more with its older key; the next key, which an owner's or administrator's browser makes by itself, opens the notebook for writing again. Each request that carries a notebook's key, or something sealed with it, is checked again right before it is sent. An envelope of an older encryption kind is accepted only for generations before the newest accepted key.
+
 - With Notes open in two tabs, a file one tab finished uploading, or started again, no longer stays listed as uploading or waiting in the other until a reload. When the server ends an upload because a chunk doesn't fit it, it removes the received part only after it has recorded that; while the database can't answer, it answers 503 and the upload can go on. No API route, configuration or schema change.
 
 - Hosted Android sign-in: the app's own sign-in now reads and writes what its person's browser does: notebooks, sections, pages, conflicts, comments and attachments, with the same roles, quotas and rate limits. It can make the first key of a new notebook that only its person is in. Members, invitations, teams, later keys, sharing, devices and account changes stay in the browser, and a fixed list of routes refuses everything else. Every write checks the device, the account and the organization again in the transaction that stores it, and its audit record names the device. A device paired by QR code still reads only the notebooks selected for it.

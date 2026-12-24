@@ -1,29 +1,29 @@
 import { containers, createContainer } from "./api";
-import { publishFloor } from "./floors";
-import { mergeFloor, type KeyFloor, type KeyState } from "./keyring";
+import { floorState, raiseFloorIn, reportedTo } from "./floors";
+import { provenFloor, type KeyState } from "./keyring";
 
-/** This device's key memory; the observed floor also goes to the tab-wide store (floors.ts). */
+/** This device's key memory; its floor goes to the tab-wide store (floors.ts). */
 export type FloorSink = {
-  load: (containerID: string) => Promise<KeyFloor>;
-  /** Add-only merge (storeKeyState); false or a throw means it was not kept. */
+  load: (containerID: string) => Promise<KeyState>;
   save: (containerID: string, state: KeyState) => Promise<boolean>;
 };
-type Reported = { id: string; keyGeneration?: number; sharedGeneration?: number };
 
 /**
- * Every container row the server sends passes here before anyone uses it: the generations it
- * reports raise this device's floor in memory (always) and in storage (add-only, best effort).
+ * Every container row the server sends passes here before anyone uses it: this device's stored
+ * floor is in memory first, together with what other tabs said. The generations the row reports are only a
+ * claim and raise nothing; but one higher than this device's own retires that (reportedTo), here and in
+ * storage, which also gets whatever this tab holds and storage doesn't: a key accepted or retired here or in
+ * another tab that could not be stored then. Storage that can't be read leaves the floor this tab holds;
+ * unknown stays unknown.
  */
-export async function observeContainer<C extends Reported>(sink: FloorSink, container: C): Promise<C> {
-  const seen = { shared: container.sharedGeneration ?? 0, generation: container.keyGeneration ?? 0 };
-  const stored = await sink.load(container.id).then((floor) => floor, () => undefined);
-  const floor = mergeFloor(stored, seen);
-  publishFloor(container.id, floor, stored !== undefined);
-  if (floor.shared !== (stored?.shared ?? 0) || floor.generation !== (stored?.generation ?? 0) || !stored)
-    await sink.save(container.id, { mark: 0, digests: {}, ...seen }).catch(() => false);
+export async function observeContainer<C extends { id: string; keyGeneration: number }>(sink: FloorSink, container: C): Promise<C> {
+  const stored = await sink.load(container.id).catch(() => undefined);
+  if (stored) raiseFloorIn(container.id, provenFloor(stored));
+  const floor = reportedTo(container.id, container.keyGeneration);
+  if ((floor.generation ?? 0) > (stored?.mark ?? 0) || (floor.retired ?? 0) > (stored?.retired ?? 0)) await sink.save(container.id, floorState(floor)).catch(() => false);
   return container;
 }
-export const observeContainers = <C extends Reported>(sink: FloorSink, list: C[]) => Promise.all(list.map((entry) => observeContainer(sink, entry)));
+export const observeContainers = <C extends { id: string; keyGeneration: number }>(sink: FloorSink, list: C[]) => Promise.all(list.map((entry) => observeContainer(sink, entry)));
 
 // The only callers of the raw container fetchers; every other module imports these instead (observe.test.ts).
 export const listContainers = async (sink: FloorSink) => observeContainers(sink, await containers());

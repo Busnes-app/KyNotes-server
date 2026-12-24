@@ -1131,7 +1131,7 @@
   `TestEnvelopeWriteAcceptsOnlyPQFormat`, `TestStoredV2RowsStillOpen` and the probe.
 - Team keys P3a (web): `web/src/keyring.ts` (pure: envelopes → generation keys, write key, exact-generation
   read key, steward sweep plan), `web/src/keyService.ts` (one sweep against an injected API: mint via
-  rotation, backfill wraps, one retry on 409) and `web/src/pins.ts` (add-only TOFU pins in the vault
+  rotation, backfill wraps, one retry on 409 or when the outbound gate refuses) and `web/src/pins.ts` (add-only TOFU pins in the vault
   record, local fingerprints; trust rules in the next bullet). Hosted (`tenancy` multi, owner D8): the
   caller's `KeyVerifier` (`confirmedPins` over `storage.getVerified`, the keys the user confirmed) must
   vouch for every recipient before `sealAll`/`inviteWithKeys` seal (`UnverifiedRecipientError`), and
@@ -1164,26 +1164,44 @@
   objects), and in-progress edits queue at generation 0, resealed on arrival, never uploaded at 0. The
   drain uploads an entry only through `readyToSend` (`web/src/drain.ts`): as is only when sealed for the
   current `writeKeyFor` generation, otherwise re-sealed from its own
-  generation's key first, or kept queued while no write key exists. Every container-key
-  ciphertext upload (object saves, attachment start/chunks/finalize, comments, container names) goes
-  through the `web/src/outbound.ts` gate, which re-checks the sealing generation against `floorOf` and
-  the workspace's `writeKeyFor` right before the request; pending attachments pass `attachmentStep`
-  (wait or reseal payload and metadata) before the first chunk, and `outbound.test.ts` fails if any other
-  module calls those API functions; queue
+  generation's key first, or kept queued while no write key exists. Everything that leaves with a
+  container key (object saves, attachment start/chunks/finalize, comments, container names, envelopes, first
+  and next keys, invitations) goes through the `web/src/outbound.ts` gate. Its API functions take the gate as
+  their first argument, and `actionFetch` asks it right before each send, also after a confirmation: what is
+  sealed must be at the workspace's `writeKeyFor` generation, and envelopes may go only to a server not behind
+  the floor, for a generation not retired; the floor there is `floorOf` raised to what storage holds. An
+  invitation it refuses goes out without keys ("moved"). `outbound.test.ts` lists these functions and fails
+  when a new one isn't among them, has no gate or is called from elsewhere. A link bundle carries the identity
+  key, no container key, and has its own confirmation. Pending attachments pass `attachmentStep`
+  (wait or reseal payload and metadata) before the first chunk; queue
   replacements go through `replaceQueuedSave` (compare-and-set). `api.ts`
   `serverGeneration` turns malformed server generations into `undefined`. The first mint re-seals the shown name and says so.
-  Rollback rule: `KeyState` also keeps the highest `shared`/`generation` the server reported (add-only,
-  persisted by `syncContainerKeys` before use); `writeKey`/`readKeys` require that floor and
+  Rollback rule: the floor is what accepted keys prove (`provenFloor` of `KeyState.mark`); generations a
+  server only reports are never stored or merged into it, but a higher one retires this device's own
+  (`reportedTo` in `floors.ts`, against the higher of the stored mark and what this tab holds or was told;
+  `observe.ts` raises the stored floor first, and records it also when another tab retired it): no new
+  content, no invitation and no first key is sealed with it or an older one, and `planSweep` mints the next
+  key; older generations are still wrapped for current members, for reading. A retired generation counts at
+  mark 0 too. The highest report above what a tab knew also retires the first lower key another tab names after
+  it, or the first key this tab knows at all, once. `storage.ts` keeps retirements beside the key states (`retirements`), where a tab of the version
+  before leaves them alone, writes `generation` (retired + 1) in the state for it, and takes the mark of a
+  state whose `generation` is higher as retired once per number (`used`; without a mark the number waits for the first); `keyTabs.test.ts` runs the orders
+  of two tabs, the vault and older saves; `writeKey`/`readKeys` require that floor and
   `guardContainer` applies it, `main.tsx` passes it only through `floorFor`, a thin lookup for every
   container (no loaded floor, no key; `ensureFloor` before first use; every server container read
   passes the observer (`web/src/observe.ts`: list, current, create, admin team list/create), which
-  raises the stored and in-memory floor before the row is used, and `observe.test.ts` fails if
+  loads the stored floor into memory before the row is used, and `observe.test.ts` fails if
   `main.tsx` imports a raw container fetcher; the in-memory floor is one tab-wide store
   (`web/src/floors.ts`, add-only, cleared on sign-out) that every component and key decision reads at
-  decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors`
-  BroadcastChannel (`{containerID, shared, generation}`, numbers only) and other tabs merge it add-only
-  into a floor they already hold after validating the ID pattern and non-negative safe integers, and `syncContainerKeys` raises it through `onFloor` before any
-  envelope fetch and again the moment `rotate` succeeds; the post-mint ring opens from the accepted
+  decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors-2`
+  BroadcastChannel (`{userID, containerID, shared, generation, retired}`, no secret) and other tabs merge it add-only
+  (and on `kynotes-floors`, as a generation marked `relayed`, for tabs of the version before; what such a tab
+  says there itself counts as a server's report, once per number, never as a floor)
+  into a floor they already hold after validating the ID pattern and non-negative safe integers; what is news to
+  them they store at once (`setFloorKeeper`, `keepNews`: a generation another tab accepted is this device's mark), a
+  message names the account and another account's is ignored, and `observe.ts` stores at each listing whatever the tab
+  holds above storage; and `syncContainerKeys` passes it through `onFloor` before any
+  envelope fetch, again once a minted key is opened, and with what an attempt accepted when it ends or throws; the post-mint ring opens from the accepted
   rows, never a re-fetch, so a pass that later throws still pauses writes), and a lower report is plan
   `rollback`: writes paused. `kind`/`teamId` are server claims for layout only and
   decide no key; every notebook gets a key pass. `keyring.test.ts` fails if a key module reads them.
@@ -1191,7 +1209,7 @@
   pass then stops before upload (plan `untrusted`). A pass that stops on a pin it could not keep
   (declined, unsaved or conflicting) re-opens against the stored pins (`persistedOnly`) and returns, and
   saves key memory from, only that; if a first-contact pin is still unstored it returns only held keys
-  matching the stored digests and re-saves the prior key memory with the raised floor, so a refused
+  matching the stored digests and re-saves the prior key memory, so a refused
   sender's key is never adopted or remembered and `keyStateSaved` reports that save.
   Server: containers report `sharedGeneration`; every content write and name change needs
   `X-Kynotes-Key-Scheme: shared-v2` (409 otherwise); meta `PATCH` must carry the current `keyGeneration` and checks role
