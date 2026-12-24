@@ -33,8 +33,7 @@ type uploadLock struct {
 	users int
 }
 
-// lockUpload serializes the chunks, finalize and cancel of one upload session, which share its partial
-// file; its entry goes once unused.
+// lockUpload is an upload's turn (takeUploadTurn) on a server of its own; its entry goes once unused.
 func lockUpload(id string) (unlock func()) {
 	uploadLocksMu.Lock()
 	l := uploadLocks[id]
@@ -53,16 +52,6 @@ func lockUpload(id string) (unlock func()) {
 		}
 		uploadLocksMu.Unlock()
 	}
-}
-
-// lockLocalUpload is lockUpload for a store on this server's own disk. In multi mode the upload's database
-// lock, which Reopen takes, does the same for every replica.
-func lockLocalUpload(db *sql.DB, id string) (unlock func(), err error) {
-	shared, err := storage.SharedMode(db)
-	if err != nil || shared {
-		return func() {}, err
-	}
-	return lockUpload(id), nil
 }
 
 // writeNoUpload answers an upload, or a membership, that wasn't read: 404 when there is none (err nil:
@@ -111,24 +100,24 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		// Whoever began an upload may always give it up; that only frees its space. A chunk under way is
 		// counted before the file goes, or not at all. An upload that is over stays as it is: a finished
 		// one still answers its finalize again, and the clean-up owns a failed one's file.
-		unlock, e := lockLocalUpload(db, id)
+		// With several replicas nobody waits for a slow chunk here: it finds the upload cancelled and
+		// drops the parts.
+		turn, e := takeUploadTurn(r, db, blobs, id, false)
 		if e != nil {
-			WriteError(w, r, 503, "unavailable", "upload unavailable")
+			writeUploadFault(w, r, e)
 			return
 		}
-		defer unlock()
-		t, openErr := blobs.Reopen(id)
+		if turn != nil {
+			defer turn.release()
+		}
 		var cancelled int64
-		if e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+		if e := blobTransaction(r, db, func(tx *sql.Tx) error {
 			res, e := tx.Exec(`UPDATE upload_sessions SET status='failed',updated_at=? WHERE id=? AND status='pending'`, time.Now().UTC().Format(time.RFC3339), id)
 			if e == nil {
 				cancelled, e = res.RowsAffected()
 			}
 			return e
 		}); e != nil {
-			if openErr == nil {
-				_ = t.Close()
-			}
 			if status, _, _ := teamKeyError(e); status == 500 {
 				WriteError(w, r, 503, "unavailable", "upload unavailable")
 			} else {
@@ -136,10 +125,8 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			}
 			return
 		}
-		if openErr == nil && cancelled == 1 {
-			_ = t.Abort()
-		} else if openErr == nil {
-			_ = t.Close()
+		if turn != nil && cancelled == 1 {
+			dropUpload(blobs, id)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
@@ -204,7 +191,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		id, _ := ids.Mint("ups")
 		now := time.Now().UTC()
 		ttl := uploadTTL(cfg)
-		e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+		e := blobTransaction(r, db, func(tx *sql.Tx) error {
 			if e := checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader)); e != nil {
 				return e
 			}
@@ -222,7 +209,6 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		tmp, e := blobs.NewTemp(id)
 		if e != nil {
-			releaseBlobs() // its connection may be the pool's only one
 			dropUnannouncedUpload(r, db, id)
 			writeBlobError(w, r, e)
 			return
@@ -273,37 +259,23 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 413, "payload_too_large", "payload too large")
 			return
 		}
-		var query rowQuerier = db
-		exec := db.Exec
-		begin := db.Begin
-		shared, err := storage.SharedMode(db)
-		if err != nil {
-			WriteError(w, r, 503, "unavailable", "upload unavailable")
+		releaseTransfer, ok := acquireUploadTransfer(w, r, blobs, s.UserID)
+		if !ok {
 			return
 		}
-		if shared {
-			lease, _, err := storage.SessionLock(r.Context(), db, uploadLockName(blobs, id), true)
-			if err != nil {
-				WriteError(w, r, 503, "unavailable", "upload busy")
-				return
-			}
-			defer lease.Release()
-			if b, ok := blobs.(*requestObjects); ok {
-				b.upload, b.inherited = lease, true
-			}
-			query = lease
-			exec = func(q string, args ...any) (sql.Result, error) { return lease.ExecOrg(s.OrgID, q, args...) }
-			begin = func() (*sql.Tx, error) { return lease.Begin(s.OrgID) }
-			r = r.WithContext(lease.Context)
-		} else {
-			defer lockUpload(id)()
+		defer releaseTransfer()
+		turn, e := takeUploadTurn(r, db, blobs, id, true)
+		if e != nil {
+			writeUploadFault(w, r, e)
+			return
 		}
-		if e := query.QueryRow(sessionSQL, id).Scan(&uid, &cid, &received, &next, &declared, &chunk, &created, &expires, &status); e != nil {
+		defer turn.release()
+		if e := db.QueryRow(sessionSQL, id).Scan(&uid, &cid, &received, &next, &declared, &chunk, &created, &expires, &status); e != nil {
 			writeNoUpload(w, r, e)
 			return
 		}
 		// A removal or demotion may have committed while the body streamed.
-		if writeTeamKeyError(w, r, checkUploader(query, cid, s.UserID, r.Header.Get(keySchemeHeader))) {
+		if writeTeamKeyError(w, r, checkUploader(db, cid, s.UserID, r.Header.Get(keySchemeHeader))) {
 			return
 		}
 		if !uploadLive(status, created, expires) {
@@ -313,15 +285,11 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		// A chunk that can't belong to the upload ends it. Its file goes only once that is recorded, or
 		// the upload would stay live without its earlier chunks.
 		tooLarge := func() {
-			if _, e := exec(`UPDATE upload_sessions SET status='failed' WHERE id=? AND status='pending'`, id); e != nil {
-				if !writeOrgRefusal(w, r, e) {
-					WriteError(w, r, 503, "unavailable", "upload unavailable")
-				}
+			if _, e := failUpload(r, db, turn, id); e != nil {
+				writeUploadFault(w, r, e)
 				return
 			}
-			if doomed, openErr := blobs.Reopen(id); openErr == nil {
-				_ = doomed.Abort()
-			}
+			dropUpload(blobs, id)
 			WriteError(w, r, 413, "payload_too_large", "payload too large")
 		}
 		if idx < next {
@@ -335,13 +303,18 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			}
 			tmp, openErr := blobs.Reopen(id)
 			if openErr != nil {
-				writeBlobError(w, r, openErr)
+				writeUploadFault(w, r, openErr)
 				return
 			}
 			previous := make([]byte, expected)
 			readN, readErr := tmp.ReadAt(previous, idx*chunk)
 			_ = tmp.Close()
-			if readErr != nil && readN != len(previous) || !bytes.Equal(body, previous) {
+			// Only a stored chunk of another size or content is a conflict (io.EOF: a shorter file).
+			if readErr != nil && readN != len(previous) && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, blobstore.ErrDigestMismatch) {
+				writeUploadFault(w, r, readErr)
+				return
+			}
+			if readN != len(previous) || !bytes.Equal(body, previous) {
 				writeUploadConflict(w, r, next)
 				return
 			}
@@ -358,7 +331,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		tmp, e := blobs.Reopen(id)
 		if e != nil {
-			writeBlobError(w, r, e)
+			writeUploadFault(w, r, e)
 			return
 		}
 		// A chunk written before a counter update that never committed is still in the file: drop it,
@@ -366,39 +339,43 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		if tmp.Size() > received {
 			e = tmp.Truncate(received)
 		}
-		if e != nil || tmp.Size() != received {
+		if e != nil {
+			_ = tmp.Close()
+			writeUploadFault(w, r, e)
+			return
+		}
+		if tmp.Size() != received {
 			_ = tmp.Close()
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
 		n, e := io.Copy(tmp, bytes.NewReader(body))
 		_ = tmp.Close()
-		if writeOrgRefusal(w, r, e) { // nothing was written: the same chunk may be sent again
-			return
-		}
-		if e != nil || n > chunk || received+n > declared || (received+n < declared && n != chunk) {
-			tooLarge()
+		if e != nil { // it isn't counted: the same chunk may be sent again
+			writeUploadFault(w, r, e)
 			return
 		}
 		// The chunk counts only for a caller still admitted; otherwise its bytes stay an uncounted tail.
 		now := time.Now().UTC()
-		tx, e := begin()
-		if e == nil {
-			defer tx.Rollback()
-			e = admitTx(r, tx)
-		}
-		if e == nil {
-			e = checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader))
-		}
-		if e == nil {
-			e = checkPending(tx, id)
-		}
-		if e == nil {
-			_, e = tx.Exec(`UPDATE upload_sessions SET received_bytes=received_bytes+?,next_chunk=next_chunk+1,updated_at=?,expires_at=? WHERE id=?`, n, now.Format(time.RFC3339), now.Add(uploadTTL(cfg)).Format(time.RFC3339), id)
-		}
-		if e == nil {
-			e = tx.Commit()
-		}
+		e = blobTransaction(r, db, func(tx *sql.Tx) error {
+			if e := turn.hold(tx); e != nil {
+				return e
+			}
+			if e := checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader)); e != nil {
+				return e
+			}
+			if e := checkPending(tx, id); e != nil {
+				return e
+			}
+			res, e := tx.Exec(`UPDATE upload_sessions SET received_bytes=received_bytes+?,next_chunk=next_chunk+1,updated_at=?,expires_at=? WHERE id=? AND next_chunk=?`, n, now.Format(time.RFC3339), now.Add(uploadTTL(cfg)).Format(time.RFC3339), id, next)
+			if e != nil {
+				return e
+			}
+			if counted, e := res.RowsAffected(); e != nil || counted == 1 {
+				return e
+			}
+			return storage.ErrUploadTurnLost // counted meanwhile by a replica of an earlier version
+		})
 		if writeTeamKeyError(w, r, e) {
 			return
 		}
@@ -427,7 +404,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		// A retry after a lost response: a finalized session answers as its finalize did.
-		replay := func(q rowQuerier) bool {
+		replay := func() bool {
 			if status != "finalized" || finalized == "" {
 				return false
 			}
@@ -436,19 +413,19 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 				return true
 			}
 			var att string
-			if q.QueryRow(`SELECT id FROM attachments WHERE container_id=? AND blob_digest=? AND deleted_at=''`, cid, finalized).Scan(&att) == nil {
+			if db.QueryRow(`SELECT id FROM attachments WHERE container_id=? AND blob_digest=? AND deleted_at=''`, cid, finalized).Scan(&att) == nil {
 				writeJSON(w, map[string]any{"attachmentId": att, "digest": finalized, "bytes": received})
 				return true
 			}
 			return false
 		}
 		// A cancel or another finalize may have ended the upload while this request waited for its lock.
-		ended := func(q rowQuerier) bool {
-			if err := q.QueryRow(`SELECT status,finalized_digest FROM upload_sessions WHERE id=?`, id).Scan(&status, &finalized); err != nil {
+		ended := func() bool {
+			if err := db.QueryRow(`SELECT status,finalized_digest FROM upload_sessions WHERE id=?`, id).Scan(&status, &finalized); err != nil {
 				WriteError(w, r, 500, "internal", "internal server error")
 				return true
 			}
-			if replay(q) {
+			if replay() {
 				return true
 			}
 			if status != "pending" {
@@ -457,7 +434,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			}
 			return false
 		}
-		if replay(db) {
+		if replay() {
 			return
 		}
 		if !uploadLive(status, created, expires) {
@@ -476,34 +453,25 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			return
 		}
 		if over {
-			unlock, err := lockLocalUpload(db, id)
+			turn, err := takeUploadTurn(r, db, blobs, id, true)
 			if err != nil {
-				WriteError(w, r, 503, "unavailable", "upload unavailable")
+				writeUploadFault(w, r, err)
 				return
 			}
-			defer unlock()
+			defer turn.release()
 			// Only the request that ends the upload drops its file: another finalize may have finished it.
-			var failed int64
-			res, e := blobExec(r, db, blobs, `UPDATE upload_sessions SET status='failed' WHERE id=? AND status='pending'`, id)
-			if e == nil {
-				failed, e = res.RowsAffected()
-			}
-			if writeOrgRefusal(w, r, e) {
-				return
-			}
+			failed, e := failUpload(r, db, turn, id)
 			if e != nil {
-				WriteError(w, r, 503, "unavailable", "upload unavailable")
+				writeUploadFault(w, r, e)
 				return
 			}
 			if failed == 0 {
-				if !ended(db) {
+				if !ended() {
 					WriteError(w, r, 503, "unavailable", "upload unavailable")
 				}
 				return
 			}
-			if doomed, openErr := blobs.Reopen(id); openErr == nil {
-				_ = doomed.Abort()
-			}
+			dropUpload(blobs, id)
 			WriteError(w, r, 413, "quota_exceeded", "quota exceeded")
 			return
 		}
@@ -533,49 +501,55 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 				}
 			}
 		}
-		unlock, e := lockLocalUpload(db, id)
-		if e != nil {
-			WriteError(w, r, 503, "unavailable", "upload unavailable")
+		releaseTransfer, ok := acquireUploadTransfer(w, r, blobs, s.UserID)
+		if !ok {
 			return
 		}
-		defer unlock()
-		_, object := blobs.(*requestObjects)
-		if !object && ended(db) {
+		defer releaseTransfer()
+		turn, e := takeUploadTurn(r, db, blobs, id, true)
+		if e != nil {
+			writeUploadFault(w, r, e)
+			return
+		}
+		defer turn.release()
+		if ended() {
 			return
 		}
 		tmp, e := blobs.Reopen(id)
 		if e != nil {
-			writeBlobError(w, r, e)
+			writeUploadFault(w, r, e)
 			return
 		}
-		// Reopen pins the upload connection in object mode. Failure updates and the
-		// preview lookup must use it too, including with a one-connection pool.
-		var query rowQuerier = db
-		exec := db.Exec
-		if b, ok := blobs.(*requestObjects); ok && b.upload != nil {
-			query, exec = b.upload, b.exec
-			if ended(query) {
+		mismatch := func(message string) {
+			if _, e := failUpload(r, db, turn, id); e != nil {
+				writeUploadFault(w, r, e)
 				return
 			}
+			WriteError(w, r, 422, "digest_mismatch", message)
 		}
 		if tmp.Size() != declared {
 			_ = tmp.Close()
-			_, _ = exec(`UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
-			WriteError(w, r, 422, "digest_mismatch", "ciphertext size mismatch")
+			mismatch("ciphertext size mismatch")
 			return
 		}
 		digest, size, e := tmp.Finalize(expected)
-		if writeOrgRefusal(w, r, e) { // the upload stays live: finalize may be sent again
+		if e != nil {
+			_ = tmp.Close()
+		}
+		if errors.Is(e, blobstore.ErrDigestMismatch) {
+			mismatch("ciphertext digest mismatch")
 			return
 		}
-		if e != nil {
-			_, _ = exec(`UPDATE upload_sessions SET status='failed' WHERE id=?`, id)
-			WriteError(w, r, 422, "digest_mismatch", "ciphertext digest mismatch")
+		if e != nil { // the upload stays live: finalize may be sent again
+			writeUploadFault(w, r, e)
 			return
 		}
 		if kind == "preview" {
 			now := time.Now().UTC().Format(time.RFC3339)
-			e = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+			e = blobTransaction(r, db, func(tx *sql.Tx) error {
+				if e := turn.hold(tx); e != nil {
+					return e
+				}
 				if e := checkUploader(tx, cid, s.UserID, r.Header.Get(keySchemeHeader)); e != nil {
 					dropUnclaimed(tx, blobs, digest)
 					return e
@@ -612,9 +586,12 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		now := time.Now().UTC().Format(time.RFC3339)
 		previewDigest := ""
 		if in.PreviewUploadID != "" {
-			_ = query.QueryRow(`SELECT finalized_digest FROM upload_sessions WHERE id=? AND user_id=? AND container_id=? AND kind='preview' AND status='finalized'`, in.PreviewUploadID, s.UserID, cid).Scan(&previewDigest)
+			_ = db.QueryRow(`SELECT finalized_digest FROM upload_sessions WHERE id=? AND user_id=? AND container_id=? AND kind='preview' AND status='finalized'`, in.PreviewUploadID, s.UserID, cid).Scan(&previewDigest)
 		}
-		e = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+		e = blobTransaction(r, db, func(tx *sql.Tx) error {
+			if e := turn.hold(tx); e != nil {
+				return e
+			}
 			if e := checkWriteGate(tx, cid, s.UserID, in.KeyGeneration, r.Header.Get(keySchemeHeader)); e != nil {
 				dropUnclaimed(tx, blobs, digest)
 				return e
@@ -849,6 +826,32 @@ func checkPending(tx *sql.Tx, id string) error {
 func uploadLive(status, created, expires string) bool {
 	now := time.Now()
 	return status == "pending" && !now.After(parseTime(expires)) && !now.After(parseTime(created).Add(uploadMaxLifetime))
+}
+
+// failUpload ends a pending upload in the request's turn, and says whether it was the one to end it.
+func failUpload(r *http.Request, db *sql.DB, turn *uploadTurn, id string) (ended int64, err error) {
+	err = blobTransaction(r, db, func(tx *sql.Tx) error {
+		if err := turn.hold(tx); err != nil {
+			return err
+		}
+		res, err := tx.Exec(`UPDATE upload_sessions SET status='failed' WHERE id=? AND status='pending'`, id)
+		if err == nil {
+			ended, err = res.RowsAffected()
+		}
+		return err
+	})
+	return ended, err
+}
+
+// dropUpload removes the file of an upload the request just ended. With an object store the end of the
+// turn deletes the parts (dropEndedParts).
+func dropUpload(blobs blobstore.Backend, id string) {
+	if _, object := blobs.(*requestObjects); object {
+		return
+	}
+	if t, err := blobs.Reopen(id); err == nil {
+		_ = t.Abort()
+	}
 }
 
 // dropUnannouncedUpload deletes an upload whose ID the client never got, so its declared bytes don't

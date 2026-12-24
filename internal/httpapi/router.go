@@ -56,7 +56,7 @@ func NewRouter(log *logging.Logger, max int64, ready func() bool, extras ...any)
 	exempt := loadExemptNetworks(cfg, db, log)
 	mux, _, _ := buildRoutes(ready, append(extras, exempt)...)
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
-	next := withBlobTransferLimiter(newBlobTransferLimiter(slots), rateLimitMiddlewareWith(cfg, db, exempt, mux.ServeMux))
+	next := withBlobTransferLimiter(slots, rateLimitMiddlewareWith(cfg, db, exempt, mux.ServeMux))
 	if slots > 0 {
 		next = limitDatabaseRequests(log, slots, max, cfg.Server, db, next)
 	}
@@ -129,7 +129,7 @@ func buildRoutes(ready func() bool, extras ...any) (*recordingMux, config.Config
 		TeamKeyRoutes(mux, db)
 		if blobs != nil {
 			ObjectRoutes(mux, db, blobs, cfg.Limits)
-			ShareLinkRoutes(mux, db, blobs, cfg.Limits)
+			ShareLinkRoutes(mux, db, cfg.Limits)
 			UploadRoutes(mux, db, blobs, cfg)
 		}
 	}

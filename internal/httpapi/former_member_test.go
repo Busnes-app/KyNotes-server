@@ -83,7 +83,7 @@ func TestADeletedPersonsUsernameIsFree(t *testing.T) {
 				}
 				return
 			}
-			ShareLinkRoutes(f.router.(*http.ServeMux), f.db, nil, config.Defaults().Limits)
+			ShareLinkRoutes(f.router.(*http.ServeMux), f.db, config.Defaults().Limits)
 			share := func(who []*http.Cookie) string {
 				t.Helper()
 				body := fmt.Sprintf(`{"ciphertext":%q,"expiresAt":%q}`, strings.Repeat("A", 32), time.Now().Add(MaxShareLinkLifetime-time.Hour).UTC().Format(time.RFC3339))
@@ -468,7 +468,7 @@ func TestAnEndStopsAShareThatIsRunning(t *testing.T) {
 
 func endDuringShare(t *testing.T, kind, reason, code string, status int) {
 	f, send := hostedDirectory(t)
-	ShareLinkRoutes(f.router.(*http.ServeMux), f.db, nil, config.Defaults().Limits)
+	ShareLinkRoutes(f.router.(*http.ServeMux), f.db, config.Defaults().Limits)
 	in := f.signInWith("anna-1", map[string]any{"org_id": "org_a", "preferred_username": "anna"})
 	if in.Code != 302 {
 		t.Fatal(in.Code)

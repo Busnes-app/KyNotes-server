@@ -140,8 +140,6 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		http.ServeContent(w, r, "", time.Time{}, f)
 	})))
 	mux.Handle("POST /api/v1/conflicts/{id}/resolve", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		blobs, releaseBlobs := requestBlobs(r, blobs)
-		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -152,7 +150,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
-		e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+		e := blobTransaction(r, db, func(tx *sql.Tx) error {
 			var cid string
 			if e := tx.QueryRow(`SELECT container_id FROM conflicts WHERE id=?`, r.PathValue("id")).Scan(&cid); e != nil {
 				return e
@@ -173,8 +171,6 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	mux.Handle("DELETE /api/v1/objects/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		blobs, releaseBlobs := requestBlobs(r, blobs)
-		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -191,7 +187,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
-		if e := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+		if e := blobTransaction(r, db, func(tx *sql.Tx) error {
 			if e := checkRole(tx, cid, s.UserID, canEdit); e != nil {
 				return e
 			}
@@ -391,7 +387,7 @@ func ObjectRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits conf
 			(*hook)()
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
-		tx, e := blobBegin(r, db, blobs)
+		tx, e := blobBegin(r, db)
 		if e != nil {
 			writeTeamKeyError(w, r, e)
 			return

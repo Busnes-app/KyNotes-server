@@ -2,8 +2,11 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -139,5 +142,108 @@ func TestReplicaBlobPublishLeaseFencesOrphanDropAndSweep(t *testing.T) {
 	}
 	if err := ReleaseBlobPublish(ctx, b, org, liveDigest, liveLease); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// One request at a time has an upload, on every replica: while it does no sweep ends the upload, and a turn
+// that ran out commits nothing.
+func TestReplicaUploadTurn(t *testing.T) {
+	a, b := sharedReplicas(t)
+	ctx := t.Context()
+	const id = "ups_turn"
+	take := func(db *sql.DB) *UploadTurn {
+		t.Helper()
+		turn, err := TakeUploadTurn(ctx, db, DefaultOrgID, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return turn
+	}
+	hold := func(db *sql.DB, turn *UploadTurn) (*sql.Tx, error) {
+		t.Helper()
+		tx, err := db.BeginTx(OrgWrite(ctx, DefaultOrgID), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback() })
+		err = turn.Hold(ctx, tx)
+		if err != nil {
+			_ = tx.Rollback()
+		}
+		return tx, err
+	}
+	for range 20 { // many at once: one gets it
+		var got atomic.Int32
+		var turn atomic.Pointer[UploadTurn]
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				if won, err := TakeUploadTurn(ctx, []*sql.DB{a, b}[i%2], DefaultOrgID, id); err != nil {
+					t.Error(err)
+				} else if won != nil {
+					got.Add(1)
+					turn.Store(won)
+				}
+			})
+		}
+		wg.Wait()
+		if got.Load() != 1 {
+			t.Fatalf("%d requests had the upload at once", got.Load())
+		}
+		if err := turn.Load().Release(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := take(a)
+	if first == nil || take(b) != nil {
+		t.Fatal("a turn is taken twice, or not at all")
+	}
+	if _, err := a.Exec(`UPDATE replica_blob_publishes SET expires_at=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hold(a, first); !errors.Is(err, ErrUploadTurnLost) {
+		t.Fatalf("a turn that ran out holds: %v", err)
+	}
+	second := take(b)
+	if second == nil {
+		t.Fatal("a turn that ran out still blocks")
+	}
+	if _, err := hold(a, first); !errors.Is(err, ErrUploadTurnLost) {
+		t.Fatalf("the earlier turn holds after the next began: %v", err)
+	}
+	// Running out during the commit lets nobody in before it ended.
+	tx, err := hold(b, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Exec(`UPDATE replica_blob_publishes SET expires_at=1`); err != nil {
+		t.Fatal(err)
+	}
+	if take(a) != nil {
+		t.Fatal("a turn began inside another one's commit")
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// The sweep's session lock, which replicas of an earlier version take for each request too.
+	lock, _, err := SessionLock(ctx, a, UploadLockName(DefaultOrgID, id), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if take(b) != nil {
+		t.Fatal("a turn began while the sweep works")
+	}
+	lock.Release()
+	third := take(b)
+	if third == nil {
+		t.Fatal("no turn after the sweep")
+	}
+	lock, _, err = SessionLock(ctx, a, UploadLockName(DefaultOrgID, id), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	if _, err := hold(b, third); !errors.Is(err, ErrUploadTurnLost) {
+		t.Fatalf("committed while the sweep works: %v", err)
 	}
 }
