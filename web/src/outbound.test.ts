@@ -6,7 +6,7 @@ import { keysAllowed, newContainerKey, WAITING_GENERATION, waitingKey, writeKey,
 import { generateIdentity } from "./teamKeys";
 import { confirmCheckCode, confirmTypedCheckCode, discardLinkKey, LINK_BUNDLE_BYTES, newLinkKey } from "./linking";
 import { openSession } from "./api";
-import { collectLinkBundle, KeysWaitingError, sendCiphertext, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendLinkBundle, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource } from "./outbound";
+import { collectLinkBundle, KeysWaitingError, SupersededError, sendCiphertext, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendLinkBundle, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource } from "./outbound";
 import type { PendingUpload } from "./storage";
 
 const confirmed = vi.hoisted(() => ({ during: () => {} }));
@@ -140,7 +140,7 @@ describe("outbound ciphertext gate", () => {
       fetches.mockImplementationOnce(async () => new Response(JSON.stringify({ error: { code: "sso_step_up_required", challenge: "c" } }), { status: 403 }));
       confirmed.during = () => { raiseFloorIn(cnt, later); };
       await expect(send()).rejects.toThrow(KeysWaitingError);
-      expect(fetches).toHaveBeenCalledOnce();
+      expect((fetches.mock.calls as unknown as [string, RequestInit][]).slice(1).map(([path, init]) => [init.method, path]), "only the confirmation is given back").toEqual([["DELETE", "/api/v1/auth/oidc/step-up/c"]]);
       clearFloors();
       raiseFloorIn(cnt, { shared: 1, generation: 2 });
       // A page whose server gave its session no mark reads the session before every write.
@@ -154,6 +154,21 @@ describe("outbound ciphertext gate", () => {
       fetches.mockImplementationOnce(async () => new Response(JSON.stringify({ sessionMark: "m" }), { status: 200 }));
       await openSession();
     });
+  });
+  it.each([
+    ["sendEnvelopes", (left: () => boolean) => sendEnvelopes(shared, [row], left)],
+    ["sendNextKey", (left: () => boolean) => sendNextKey(shared, [{ ...row, keyGeneration: 3 }], left)],
+  ] as const)("%s sends no key once the person left the notebook, also while the confirmation was open", async (_name, send) => {
+    ring.set(2, newContainerKey());
+    raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    await expect(send(() => true)).rejects.toThrow(SupersededError);
+    expect(fetches).not.toHaveBeenCalled();
+    let left = false;
+    fetches.mockImplementationOnce(async () => new Response(JSON.stringify({ error: { code: "sso_step_up_required", challenge: "c" } }), { status: 403 }));
+    confirmed.during = () => { left = true; };
+    await expect(send(() => left)).rejects.toThrow(SupersededError);
+    expect((fetches.mock.calls as unknown as [string, RequestInit][]).slice(1).map(([path, init]) => [init.method, path])).toEqual([["DELETE", "/api/v1/auth/oidc/step-up/c"]]);
+    confirmed.during = () => {};
   });
   it("an invitation without keys needs none", async () => {
     raiseFloorIn(cnt, retired);

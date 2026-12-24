@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { names } from "./brand";
-import { otherStewards, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, waitingNotice } from "./keyNotices";
+import { alsoWaiting, compareLabel, compareNotice, otherStewards, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, waitingNotice } from "./keyNotices";
 
 const me = "usr_me";
 const base = { held: true, recoverable: true, shared: false, deferred: false, stewards: ["anna"], locked: false };
@@ -41,9 +41,17 @@ describe("key waiting copy", () => {
     const members = [{ userId: me, username: "me", role: "owner" }, { userId: "usr_a", username: "a\u202enna", role: "admin" }, { userId: "usr_b", username: "", role: "owner" }, { userId: "usr_c", username: "cleo", role: "editor" }] as const;
     expect(otherStewards(members, me)).toEqual(["a nna", "usr_b"]);
     expect(otherStewards(undefined, me)).toEqual([]);
-    expect(shareNotice(["ben", "cleo"])).toBe("ben and cleo can't read this notebook yet. Share its keys with them.");
+    // About to be trusted with keys: the ID first, so nobody is let in under a colleague's name.
+    const [anna, , cleo] = members.slice(1);
+    expect(shareNotice([anna, cleo])).toBe("usr_a · a nna and usr_c · cleo can't read this notebook yet. Share its keys with them.");
     expect(shareNotice([])).toBe("This notebook's keys are not set up or shared yet.");
-    expect(shareElsewhere("Plans", ["ben"])).toBe("ben can't read “Plans” until you share its keys.");
+    expect(shareElsewhere("Plans", [cleo])).toBe("usr_c · cleo can't read “Plans” until you share its keys.");
+    expect(waitingNotice({ ...base, steward: true, shared: true, deferred: true, people: [cleo] })).toEqual({ text: `${STEWARD_DEFERRED} The key also goes to usr_c · cleo.`, action: "setup" });
+    expect(compareNotice([cleo])).toMatch(/^The encryption key of usr_c · cleo changed or is not verified\./);
+    expect(alsoWaiting([anna])).toBe("usr_a · a nna can't read this notebook until then either.");
+    // Comparing shares nothing unless the button says so.
+    expect([compareLabel(true, false), compareLabel(false, false)]).toEqual(["Compare fingerprints", "Compare fingerprints"]);
+    expect(compareLabel(true, true)).toBe(`Compare fingerprints and share keys (confirm with ${names.account})`);
   });
 });
 

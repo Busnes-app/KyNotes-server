@@ -1,5 +1,32 @@
 import { describe, expect, it } from "vitest";
-import { loadGate } from "./loadGate";
+import { loadGate, passDue, passLane } from "./loadGate";
+
+describe("background key passes", () => {
+  it("run one at a time: a look is dropped meanwhile, the newest refresh waits, and a failure blocks nothing", async () => {
+    const lane = passLane();
+    const ran: string[] = [];
+    const ends: Array<(ok: boolean) => void> = [];
+    const run = (name: string) => () => { ran.push(name); return new Promise<void>((resolve, reject) => { ends.push((ok) => ok ? resolve() : reject(new Error("offline"))); }); };
+    const settled = () => new Promise((resolve) => setTimeout(resolve));
+    lane.look(run("first"));
+    lane.look(run("dropped"));
+    lane.refresh(run("older"));
+    lane.refresh(run("newest"));
+    expect(ran).toEqual(["first"]);
+    ends[0](false);
+    await settled();
+    expect(ran).toEqual(["first", "newest"]);
+    ends[1](true);
+    await settled();
+    lane.look(run("next"));
+    expect(ran).toEqual(["first", "newest", "next"]);
+  });
+
+  it("follow a return to the tab soon while somebody waits, and otherwise only after a longer pause", () => {
+    expect([passDue(16_000, true), passDue(14_000, true)]).toEqual([true, false]);
+    expect([passDue(16_000, false), passDue(90_000, false), passDue(6 * 60_000, false)]).toEqual([false, false, true]);
+  });
+});
 
 describe("loadGate", () => {
   it("lets only the newest load finish, even for the same notebook", () => {

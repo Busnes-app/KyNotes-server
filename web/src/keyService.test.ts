@@ -821,6 +821,55 @@ describe("a steward who shares only on request (single sign-on)", () => {
     expect(api.stepUp).not.toHaveBeenCalled();
   });
 
+  it("names the people the waiting work is for, and gives keys to nobody else", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), ben = user("ben", "d", "editor"), late = user("ben", "e", "editor"), keyless = user("keyless", "f", "editor", false);
+    const { state, api } = server([owner, editor, keyless]);
+    const store = memoryStore();
+    const ids = (members: Array<{ userId: string }>) => members.map((member) => member.userId);
+    const first = await syncContainerKeys(api, cnt, as(owner, false), store, never);
+    expect(ids(first.waiting)).toEqual([editor.member.userId]);
+    expect((await syncContainerKeys(api, cnt, as(owner), store, never)).waiting).toEqual([]);
+    state.members = [owner, editor, ben];
+    const shownPeople = (await syncContainerKeys(api, cnt, as(owner, false), store, never)).waiting;
+    expect(ids(shownPeople)).toEqual([ben.member.userId]);
+    const only = new Set(ids(shownPeople));
+    // Somebody else joined after the names were shown: nobody gets a key until this person has seen them.
+    state.members = [owner, editor, ben, late];
+    const rows = state.envelopes.length;
+    const held = await syncContainerKeys(api, cnt, { ...as(owner), only }, store, never);
+    expect(held.deferred).toBe(true);
+    expect(ids(held.waiting)).toEqual([ben.member.userId, late.member.userId]);
+    expect(state.envelopes).toHaveLength(rows);
+    const agreed = await syncContainerKeys(api, cnt, { ...as(owner), only: new Set(ids(held.waiting)) }, store, never);
+    expect(agreed.deferred).toBe(false);
+    expect(agreed.waiting).toEqual([]);
+    expect(state.envelopes).toHaveLength(rows + 2);
+  });
+
+  it("holds a new key back too while it would reach somebody who was not named", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
+    const { api } = server([owner, editor]);
+    const held = await syncContainerKeys(api, cnt, { ...as(owner), only: new Set() }, memoryStore(), never);
+    expect(held.deferred).toBe(true);
+    expect(api.rotate).not.toHaveBeenCalled();
+  });
+
+  it("says which of those waiting have a key to compare first, also while it asks nothing", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), ben = user("ben", "d", "editor");
+    const { api } = server([owner, editor, ben]);
+    const old = base64(new Uint8Array(32).fill(9));
+    const store = memoryStore({ [editor.member.userId]: old, [ben.member.userId]: ben.public!.publicKey });
+    const quiet = await syncContainerKeys(api, cnt, as(owner, false), store, never);
+    expect(quiet.toCompare).toEqual([{ member: expect.objectContaining({ userId: editor.member.userId }), pinned: old }]);
+    // A hosted browser also compares a key it has only seen.
+    const hosted = await syncContainerKeys(api, cnt, { ...as(owner, false), verify: confirmedPins(store.verified) }, store, never);
+    expect(hosted.toCompare.map((change) => change.member.userId)).toEqual([editor.member.userId, ben.member.userId]);
+    // After a no, whoever waited is still known, so the next step can name them.
+    const refused = await syncContainerKeys(api, cnt, as(owner), store, never);
+    expect(refused.plan.kind).toBe("untrusted");
+    expect(refused.waiting.map((member) => member.userId)).toEqual([editor.member.userId, ben.member.userId]);
+  });
+
   it("offers nothing to share against a rolled-back server", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), late = user("late", "d", "editor");
     const { state, api } = server([owner, editor]);

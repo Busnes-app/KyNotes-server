@@ -47,8 +47,10 @@ export const confirmedPins = (load: () => Promise<Pins>): KeyVerifier => async (
  * recoverable: the account's identity has a password or recovery-code copy on the server (identity.ts recoverable); a first key waits for it.
  * verify (hosted, owner D8; Daybreak DB-H1, DB-H3): no key is sealed for a colleague it does not vouch
  * for, and no new key is taken from a steward this device never pinned; both go to the confirmation.
+ * only: the people the user was shown when they agreed to share. Work that would also give keys to
+ * somebody else writes nothing and is reported as deferred, so they are shown first.
  */
-export type Caller = { userId: string; identity?: HeldIdentity; canWrap: boolean; recoverable: boolean; verify?: KeyVerifier };
+export type Caller = { userId: string; identity?: HeldIdentity; canWrap: boolean; recoverable: boolean; verify?: KeyVerifier; only?: ReadonlySet<string> };
 
 /** The members verify does not vouch for (none without a verifier); this user's own identity is never asked about. */
 async function unvouched(caller: Caller, members: MemberKey[]): Promise<MemberKey[]> {
@@ -79,8 +81,12 @@ export type KeySync = {
   plan: SweepPlan | { kind: "untrusted"; members: string[] } | { kind: "pins-unsaved" } | { kind: "rollback" };
   fresh: MemberKey[]; changed: PinChange[]; conflicts: number[];
   members: MemberKey[]; envelopes: Envelope[];
-  /** A caller that may not wrap (canWrap false) would mint or wrap now: the UI offers to share on request. False when the pass stopped. */
+  /** A caller that may not wrap (canWrap false, or only) would mint or wrap now: the UI offers to share on request. False when the pass stopped. */
   deferred: boolean;
+  /** The colleagues the mint or wrap this pass did not write would give keys to, also when it stopped. */
+  waiting: MemberKey[];
+  /** Those of waiting whose key changed or was never compared: sharing asks about them first. */
+  toCompare: PinChange[];
 };
 type Pass = Omit<KeySync, "keyStateSaved">;
 type Latest = { saved?: { containerID: string; known: KeyState } };
@@ -147,6 +153,8 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       return { kind: "untrusted", members: members.filter((member) => stored.conflicts.includes(member.userId)).map((member) => displayName(member.username, member.userId)) };
     };
     let deferred = false;
+    let waiting: MemberKey[] = [];
+    let toCompare: PinChange[] = [];
     // planSweep itself is idle for a caller who is not a steward with an identity.
     const plan = (opened: OpenedKeyring, rows: Envelope[] = envelopes): SweepPlan => {
       if (!me) return { kind: "idle" };
@@ -154,8 +162,10 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       const grants = next.kind === "wrap" ? next.grants.filter((grant) => !opened.conflicts.includes(grant.generation)) : [];
       const work: SweepPlan = next.kind !== "wrap" ? next : grants.length ? { kind: "wrap", grants } : { kind: "idle" };
       // A caller that may not wrap only reports the work; a refused first key writes nothing, so it is still explained.
-      deferred = !caller.canWrap && (work.kind === "mint" || work.kind === "wrap");
-      return caller.canWrap || (work.kind === "unrecoverable" || work.kind === "pq-upgrade") ? work : { kind: "idle" };
+      waiting = uniqueBy(targets(work), (member) => member.userId);
+      const may = caller.canWrap && !(caller.only && waiting.some((member) => !caller.only!.has(member.userId)));
+      deferred = !may && (work.kind === "mint" || work.kind === "wrap");
+      return may || (work.kind === "unrecoverable" || work.kind === "pq-upgrade") ? work : { kind: "idle" };
     };
     const targets = (next: SweepPlan): MemberKey[] => (next.kind === "mint" ? next.recipients : next.kind === "wrap" ? next.grants.map((grant) => grant.member) : []).filter((member) => member.userId !== caller.userId);
 
@@ -164,22 +174,23 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // Reads only: nothing is pinned, wrapped or minted against a rolled-back server.
     if (rollback) {
       const safe = opened.fresh.length ? await persistedOnly() : trusted(opened);
-      return { container, changed: [], conflicts: safe.conflicts, known: safe.known, fresh: [], ring: safe.ring, plan: { kind: "rollback" }, minted: false, members, envelopes, deferred: false };
+      return { container, changed: [], conflicts: safe.conflicts, known: safe.known, fresh: [], ring: safe.ring, plan: { kind: "rollback" }, minted: false, members, envelopes, deferred: false, waiting: [], toCompare: [] };
     }
     let sweep = plan(opened);
     const changed: PinChange[] = [];
-    const result = (rest: Omit<Pass, "container" | "changed" | "conflicts" | "known" | "fresh" | "members" | "envelopes" | "deferred">, fresh: MemberKey[], last = opened): Pass =>
-      ({ container, changed, conflicts: last.conflicts, known: last.known, fresh: uniqueBy([...carried, ...fresh], (member) => member.userId), members, envelopes: seen, deferred, ...rest });
+    const result = (rest: Omit<Pass, "container" | "changed" | "conflicts" | "known" | "fresh" | "members" | "envelopes" | "deferred" | "waiting" | "toCompare">, fresh: MemberKey[], last = opened): Pass =>
+      ({ container, changed, conflicts: last.conflicts, known: last.known, fresh: uniqueBy([...carried, ...fresh], (member) => member.userId), members, envelopes: seen, deferred, waiting, toCompare, ...rest });
     /** A pass that stops on a pin it could not keep returns only what the stored pins vouch for. */
     const stopped = async (plan: KeySync["plan"], fresh: MemberKey[]): Promise<Pass> => {
       deferred = false; // nothing is offered while the pass stopped
       const safe = await persistedOnly();
       return result({ ring: safe.ring, plan, minted: false }, fresh, safe);
     };
+    const asking = async (members: MemberKey[]): Promise<PinChange[]> =>
+      uniqueBy([...comparePins(pins, members).changed, ...(await unvouched(checked, members)).map((member): PinChange => ({ member, pinned: pins[member.userId] }))], (change) => change.member.userId);
     // Each confirmation pins the member's current key, so a re-opened ring or re-planned sweep can only add new members.
     for (;;) {
-      const asked = (await unvouched(checked, targets(sweep))).map((member): PinChange => ({ member, pinned: pins[member.userId] }));
-      const pending = uniqueBy([...opened.changed, ...comparePins(pins, targets(sweep)).changed, ...asked], (change) => change.member.userId);
+      const pending = uniqueBy([...opened.changed, ...(await asking(targets(sweep)))], (change) => change.member.userId);
       if (!pending.length) break;
       changed.push(...pending);
       if ((await confirmChanged(pending)) !== true) return stopped({ kind: "untrusted", members: pending.map((change) => displayName(change.member.username, change.member.userId)) }, []);
@@ -192,6 +203,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       opened = await open(pins, envelopes);
       sweep = plan(opened);
     }
+    toCompare = await asking(waiting);
     const fresh = [...opened.fresh];
     const firstContact = opened.fresh.length ? pinFailure(await store.addFresh(opened.pins)) : undefined;
     // A refused first pin: the keys its sender sealed are never returned, adopted or remembered.
@@ -240,6 +252,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     }
     // The rows just accepted include this browser's own envelope for the new key: no re-fetch to fail.
     seen = [...envelopes, ...rows];
+    waiting = [];
     if (sweep.kind === "wrap") return result({ ring: opened.ring, plan: sweep, minted: false }, fresh);
     const after = trusted(await open(pins, seen, opened.ring));
     onFloor?.(container.id, provenFloor(after.known));
@@ -257,6 +270,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
           await api.stepUp();
           await api.wrap(container, wrapped);
           seen = [...seen, ...wrapped];
+          waiting = [];
         } catch {
           // The next pass re-reads the server and wraps what is still missing.
         }

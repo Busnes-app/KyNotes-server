@@ -123,7 +123,7 @@ describe("recovery code wiring (P5 Task 8)", () => {
   it("a reopened password session holds no login secret: it steps up by asking, and background passes never ask", () => {
     expect(main).toContain("if (await vaultReady(res.user.username)) setAuth({ username: res.user.username, authSecret: \"\", user: res.user });");
     expect(main).toContain("asked.current ??= stepUpAsking(auth.username).then((secret) => { onAuthSecret(secret); return secret; });\n      try { await stepUp(await asked.current); } catch (error) { asked.current = undefined; throw error; }");
-    expect(main).toContain("canWrap: share || (!auth.sso && (!background || auth.authSecret !== \"\"))");
+    expect(main).toContain("canWrap: share || (!only && !auth.sso && (!background || auth.authSecret !== \"\"))");
   });
 
   it("asks stewards to approve administrator-added members and to name a team an administrator created", () => {
@@ -189,9 +189,11 @@ describe("save queue wiring", () => {
     expect(read).toContain("unreadable += 1;");
     expect(read).not.toContain("Ignore an invalid local draft");
     const load = block("  async function loadContainer(");
-    // While a shared notebook's keys are missing the read-only notice explains it; with them the toast reports what stays unreadable.
-    expect(load).toContain("setUnread(objects.unreadable);");
-    expect(load).toContain("if (objects.unreadable && (keyed.sharedGeneration === 0 || writeKeyFor(keyed))) setError(unreadableNotice(objects.unreadable));");
+    // While a shared notebook's keys are missing the read-only notice explains what waits for them; what is damaged is reported all the same.
+    expect(load).toContain("setUnread(objects.keyless);");
+    expect(load).toContain("const reported = keyed.sharedGeneration === 0 || writeKeyFor(keyed) ? objects.unreadable : objects.unreadable - objects.keyless;\n      if (reported) setError(unreadableNotice(reported));");
+    expect(read).toContain("noKey = keyMissing(container, ringsRef.current[container.id] ?? noKeys, object.keyGeneration, floorFor(container) ?? NO_FLOOR);");
+    expect(read).toContain("if (noKey) keyless += 1;");
   });
 
   it("revokes the object URLs the editor resolved when the page closes", () => {
@@ -209,6 +211,40 @@ describe("save queue wiring", () => {
   });
 });
 
+describe("sharing keys after somebody joined", () => {
+  it("shares on a click for the people named beside the button only, and only while that notebook is open", () => {
+    const click = block("  async function shareKeysNow(");
+    expect(click).toContain("const named = new Set(keyMembers?.containerID === open.id ? keyMembers.waiting.map((member) => member.userId) : []);");
+    expect(click).toContain("await syncKeys(open, false, superseded, share, named)");
+    expect(click).not.toContain("declinedKeys");
+    const pass = block("  async function syncKeys(");
+    expect(pass).toContain("wrap: (at, rows) => sendEnvelopes(at, rows, left), rotate: (at, rows) => sendNextKey(at, rows, left)");
+    expect(pass).toContain("verify, only }");
+    // Asked again right before each of the two dialogs, after the fingerprints were computed; both name the notebook.
+    const ask = block("  function confirmChangedKeys(");
+    expect(ask.match(/if \(left\(\)\) return false;\n\s*const \w+ = confirm\(`[^`]*\$\{notebook\}/g)).toHaveLength(2);
+    expect(ask.match(/confirm\(/g)).toHaveLength(2);
+    // Comparing shares only where the button says so.
+    expect(main).toContain("onClick={() => void shareKeysNow(compareShares)}>{compareLabel(Boolean(auth.sso), compareShares)}</button>");
+  });
+
+  it("opens an unlocked notebook in place and reads no other one again", () => {
+    const opened = block("  async function openUnlocked(");
+    expect(opened).not.toContain("loadContainers(");
+    expect(opened).toContain("await selectContainer(listed, { container: listed.id, section: sectionID, page: selectedNoteRef.current?.id }, false, true);");
+    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded)");
+  });
+
+  it("a closed workspace, or one whose sign-out began, asks, keeps and raises nothing", () => {
+    expect(main).toContain("const over = () => closed.current || pageSessionLeaving();");
+    expect(main).toContain("const keyAPI: KeyAPI = whileThere<KeyAPI>({");
+    expect(main).toContain("const pinStore: PinStore = whileThere<PinStore>({");
+    // Every floor a pass raises goes through the one check.
+    expect(main.match(/\braiseFloorIn\(/g)).toHaveLength(1);
+    expect(main.match(/\braiseFloorIn\b/g)).toHaveLength(3); // its import, a comment and that call
+  });
+});
+
 describe("content v2 refusal point", () => {
   it("server copies open v1 only before the marker, and the pinned marker is loaded before any read", () => {
     const read = block("  async function readContainerObjects(");
@@ -218,7 +254,9 @@ describe("content v2 refusal point", () => {
     expect(load.indexOf("if ((await pinStore.loadKeyState(keyed.id)).objects === 2) migrated.current.add(keyed.id);")).toBeGreaterThan(-1);
     expect(load.indexOf("loadKeyState(keyed.id)")).toBeLessThan(load.indexOf("readContainerObjects(keyed)"));
     // A pinned notebook's name without the marker is refused, as a rollback.
-    expect(block("  async function loadContainers(")).toContain("if (migrated.current.has(item.id) && meta.objects !== 2) olderMeta = true;");
+    expect(block("  async function listedName(")).toContain("return migrated.current.has(container.id) && meta.objects !== 2 ? null : meta.name;");
+    expect(block("  async function loadContainers(")).toContain("if (name === null) olderMeta = true;");
+    expect(block("  async function openUnlocked(")).toContain("if (name === null) setError(OLDER_META);");
   });
 
   it("opens with v1 forced on only this browser's own copies, the name it then judges, and the pre-marker pass", () => {

@@ -1170,8 +1170,9 @@
   SHA-384 the build pins (`__PQ_ASSETS__`, `vite.config.ts`), and each build writes
   `kyverify-hashes.json` (KyVerify SRI form). Verify `keyService.test.ts` "hosted …" and `pq.test.ts`. Trust prompts and key notices name people
   only through `displayName(username, userId)`: one sanitized line, `<userId> · <name>`, ID first so a name
-  cannot pose as it, name capped at 64 characters. Only a notice that asks for no trust (who waits for whom:
-  `shareNotice`, `shareElsewhere`, `waitingNotice`) uses the bare `shortName`. Reads: `readKeys` opens a row only with
+  cannot pose as it, name capped at 64 characters. "Share keys" is such a trust decision too
+  (a fingerprint compared once counts in every notebook): `shareNotice`, `shareElsewhere` and `compareNotice` name people that way,
+  and only what asks for no trust (`waitingNotice`: whom to wait for) uses the bare `shortName`. Reads: `readKeys` opens a row only with
   the container key of its own generation at or above the first keyed generation (`sharedGeneration`); below it,
   in an unkeyed container or with a malformed generation it gives no key. `ownCopyKeys` adds the identity's
   waiting key for this browser's own generation-0 copies only. `KeyRef` is branded and minted only in
@@ -1409,12 +1410,20 @@
   closed step leaves a named notebook with one member and a banner with Add person). Self-hosted keeps the
   administrator's way. An owner whose browser would set up the new key itself is told so
   (`STEWARD_DEFERRED`), with the button in the same notice, never sent to another owner, and a browser that
-  holds none of a shared notebook's keys shows only the read-only notice, not `unreadableNotice`.
+  holds none of a shared notebook's keys shows only the read-only notice. `readContainerObjects` counts what only
+  waits for a key (`keyMissing`) apart from what is damaged; the damaged part is reported in every state.
   Sharing keys after somebody joined stays the steward's own step under single sign-on (fingerprint
   comparison, then the account confirmation); no background pass does it. The page only makes it easy to see:
-  the open notebook names who waits, `sharesDue` names the first one waiting in another notebook, and
-  `refreshKeysSoon` looks every 15 seconds (one request; the key pass follows only when there is something) while this browser waits for keys, or for an hour after it invited
-  somebody (else 90 seconds, and on return to the tab). The first keys of a notebook reload it (`openUnlocked`).
+  the open notebook names who waits (`KeySync.waiting`, the people the step gives keys to), `sharesDue` names the first one waiting in another notebook, and
+  `refreshKeysSoon` looks every 15 seconds while this browser waits for keys, or for an hour after it invited
+  somebody who isn't there yet (else 90 seconds, and on return to the tab, `passDue`). A look is one request; the key pass follows only when this
+  browser's own envelopes changed (`ownEnvelopes`) or an invited person is there, and never without an identity here or on a rollback. One background pass runs at a time (`passLane`).
+  The click shares with the people named beside the button only (`Caller.only`; somebody new defers it and is named first), and ends when another
+  notebook is opened: asked again before each dialog, and by the `outbound.ts` gate after the account confirmation (`SupersededError`; `actionFetch` then gives the confirmation back).
+  The dialogs name the notebook. "Compare fingerprints" shares nothing unless its label says so (`compareLabel`); a declined key stays
+  behind that button, in every notebook, until the person compares it again.
+  The first keys of a notebook open it in place (`openUnlocked`): this one only, from Settings too.
+  From the start of a sign-out, or once the workspace is closed, a key pass asks, stores, raises and sends nothing (`over`, `whileThere.ts`).
   Envelopes sealed by an owner who is gone open only below this browser's mark, so the next owner reads the
   older pages after their own "Set up keys". Verify `bash e2e/check-browsers.sh`.
   A replaced code stays valid in database backups; only a reset cuts it off. Awaiting Yoshi: D-P5-1

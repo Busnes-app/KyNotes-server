@@ -1,7 +1,7 @@
 import { generatePQIdentityReady as generateIdentity } from "./pqIdentity";
 import { beforeAll, describe, expect, it } from "vitest";
 import { asContentKey, base64, decryptNote, encryptNote, type KeyRef } from "./crypto";
-import { guardContainer, mergeFloor, memberKeyStatus, keysAllowed, NO_FLOOR, ownCopyKeys, provenFloor, newContainerKey, openFirst, openKeyring, planSweep, readKeys, sealFor, WAITING_GENERATION, waitingKey, writeKey, type Envelope, type KeyFloor, type Me, type MemberKey } from "./keyring";
+import { guardContainer, keyMissing, ownEnvelopes, type Keyring, mergeFloor, memberKeyStatus, keysAllowed, NO_FLOOR, ownCopyKeys, provenFloor, newContainerKey, openFirst, openKeyring, planSweep, readKeys, sealFor, WAITING_GENERATION, waitingKey, writeKey, type Envelope, type KeyFloor, type Me, type MemberKey } from "./keyring";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import vectors from "../../testdata/protocol/envelope_vectors.json";
 import { AUTH_ENVELOPE_ALG, wrapEnvelopeForVector, ENVELOPE_ALG, LEGACY_ENVELOPE_ALG } from "./teamKeys";
@@ -501,5 +501,28 @@ describe("key decisions read no server claim about kind", () => {
       // plan.kind and similar discriminants are fine; a container's kind or teamId is not.
       expect(code(start + rest.slice(0, rest.search(/\n {2}(?:async function|function|const) /))), start).not.toMatch(/\.teamId\b|\.kind\s*[!=]==?\s*["'](?:team|workbook|project|personal)["']/);
     }
+  });
+});
+
+describe("what a waiting browser looks at", () => {
+  const row = (deviceId: string, keyGeneration: number, envelope: string) => ({ deviceId, keyGeneration, alg: "a", envelope });
+
+  it("sees a change only in this browser's own envelopes, in any order", () => {
+    const mine = [row("me", 2, "x"), row("me", 1, "y")];
+    const before = ownEnvelopes([...mine, row("other", 2, "z")], "me");
+    expect(ownEnvelopes([row("other", 3, "new"), ...[...mine].reverse()], "me")).toBe(before);
+    expect(ownEnvelopes([...mine, row("me", 3, "new")], "me")).not.toBe(before);
+    expect(ownEnvelopes([mine[0], row("me", 1, "replaced")], "me")).not.toBe(before);
+    expect(ownEnvelopes([row("other", 2, "z")], "me")).toBe("");
+  });
+
+  it("calls a key missing only for a generation this notebook has had; any other row is damaged", () => {
+    const container = { sharedGeneration: 2, keyGeneration: 4 };
+    const ring = new Map([[3, newContainerKey()]]) as Keyring;
+    const missing = (generation: number | undefined, floor = {}) => keyMissing(container, ring, generation, floor);
+    expect([2, 4].map((generation) => missing(generation))).toEqual([true, true]);
+    expect([3, 1, 0, 5, 2.5, undefined].map((generation) => missing(generation))).toEqual([false, false, false, false, false, false]);
+    expect(missing(2, { shared: 3 })).toBe(false);
+    expect(keyMissing({ sharedGeneration: 0, keyGeneration: 1 }, new Map() as Keyring, 0, {})).toBe(false);
   });
 });

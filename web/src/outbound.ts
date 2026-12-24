@@ -16,6 +16,14 @@ export class KeysWaitingError extends Error {
   }
 }
 
+/** The person has left what they agreed to share for (another notebook, a sign-out): nothing was sent. */
+export class SupersededError extends Error {
+  constructor() {
+    super("Nothing was shared: another notebook was opened meanwhile.");
+    this.name = "SupersededError";
+  }
+}
+
 type WriteKeySource = { writeKey: (container: ReportedContainer) => WriteKey | undefined; stored: (containerID: string) => Promise<KeyState> };
 /** The mounted workspace's writeKeyFor and stored key memory; none mounted, nothing is sent. */
 let current: WriteKeySource | undefined;
@@ -45,9 +53,13 @@ export async function sendCiphertext(sealed: Sealed): Promise<void> {
   const floor = await floorNow(sealed.container.id);
   if (queuedSaveStep(floor, sealed.generation, current?.writeKey(sealed.container)) !== "send") throw new KeysWaitingError();
 }
-/** generation: the newest one the envelopes make usable. */
-async function sendKeys(container: KeyedContainer, generation: number): Promise<void> {
+/**
+ * generation: the newest one the envelopes make usable. superseded: whether the person's agreement still
+ * stands; asked last, so also after an account confirmation that stayed open for minutes.
+ */
+async function sendKeys(container: KeyedContainer, generation: number, superseded: () => boolean): Promise<void> {
   const floor = await floorNow(container.id);
+  if (superseded()) throw new SupersededError();
   if (!current || !floor || guardContainer(container, floor).rollback || generation <= (floor.retired ?? 0)) throw new KeysWaitingError();
 }
 
@@ -65,11 +77,11 @@ export const sendUploadChunk = (sealed: Sealed, uploadID: string, index: number,
 export const sendUploadFinal = (sealed: Sealed, uploadID: string, metadataCiphertext: string) =>
   finalizeUpload(() => sendCiphertext(sealed), uploadID, metadataCiphertext, sealed.generation);
 /** Keys members are missing, older ones included: what was written with them stays readable. */
-export const sendEnvelopes = (container: KeyedContainer, envelopes: Envelope[]) =>
-  putEnvelopes(() => sendKeys(container, container.keyGeneration), container.id, envelopes);
+export const sendEnvelopes = (container: KeyedContainer, envelopes: Envelope[], superseded: () => boolean = () => false) =>
+  putEnvelopes(() => sendKeys(container, container.keyGeneration, superseded), container.id, envelopes);
 /** The container's first key, or the next one. */
-export const sendNextKey = (container: KeyedContainer, envelopes: Envelope[]) =>
-  rotateKeys(() => sendKeys(container, container.keyGeneration + 1), container.id, container.keyGeneration, envelopes);
+export const sendNextKey = (container: KeyedContainer, envelopes: Envelope[], superseded: () => boolean = () => false) =>
+  rotateKeys(() => sendKeys(container, container.keyGeneration + 1, superseded), container.id, container.keyGeneration, envelopes);
 export const sendInvitation = (container: ReportedContainer, inviteeID: string, role: string, envelopes: InvitationEnvelope[]) =>
   inviteMember(async () => { for (const { keyGeneration } of envelopes) await sendCiphertext({ container, generation: keyGeneration }); }, container.id, inviteeID, role, envelopes);
 

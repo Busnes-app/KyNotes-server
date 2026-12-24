@@ -47,6 +47,8 @@ function belongsTo<T extends { sessionMark?: unknown; hardExpiresAt?: unknown; u
 }
 /** The page is signing out: its last requests are for the session it ends, and never reload it. */
 export const leavePageSession = () => { pageSession.leaving = true; };
+/** From the start of a sign-out on, before the page's own screens are gone. */
+export const pageSessionLeaving = () => pageSession.leaving;
 const otherSignIn = () => new APIRequestError("this page belongs to another sign-in", { error: { code: "session_changed" } }, 409);
 /**
  * A page without a mark reads its session before every write, since the server can't refuse one that
@@ -92,7 +94,11 @@ export async function actionFetch(path: string, init: RequestInit = {}, gate?: G
  if (!("code" in error) || error.code !== "sso_step_up_required" || !("challenge" in error) || typeof error.challenge !== "string") return response;
  await confirmSSOAction(error.challenge, csrfToken());
  const headers = new Headers(init.headers); headers.set("X-Kynotes-Step-Up", error.challenge);
- await gate?.();
+ try { await gate?.(); } catch (refused) {
+  // Confirmed and no longer wanted: given back, so it doesn't stay valid or stand in the way of the next one.
+  if (!pageSession.leaving) await cancelSSOStepUp(error.challenge).catch(() => undefined);
+  throw refused;
+ }
  return fetch(path, { ...init, headers });
 }
 

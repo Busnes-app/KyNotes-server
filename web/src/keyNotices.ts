@@ -25,13 +25,16 @@ const listOf = (people: readonly string[], word: "and" | "or") => people.length 
 /** The owners and admins other than me: whoever can share the notebook's keys with me. */
 export const otherStewards = (members: ReadonlyArray<Named> | undefined, me: string): string[] =>
   (members ?? []).filter((member) => member.userId !== me && isSteward(member.role)).map((member) => shortName(member.username, member.userId));
+type Recipient = Pick<Member, "userId" | "username">;
+/** People who are about to be trusted with keys: the user ID first, since a name alone can be anybody's. */
+const recipients = (people: readonly Recipient[]) => listOf(people.map((member) => displayName(member.username, member.userId)), "and");
 /** For the owner or admin whose browser can share: who can't read the notebook until it does. */
-export const shareNotice = (people: readonly string[]): string => people.length
-  ? `${listOf(people, "and")} can't read this notebook yet. Share its keys with them.`
+export const shareNotice = (people: readonly Recipient[]): string => people.length
+  ? `${recipients(people)} can't read this notebook yet. Share its keys with them.`
   : "This notebook's keys are not set up or shared yet.";
 /** The same for a notebook that isn't open. */
-export const shareElsewhere = (notebook: string, people: readonly string[]): string =>
-  `${listOf(people, "and")} can't read “${notebook}” until you share its keys.`;
+export const shareElsewhere = (notebook: string, people: readonly Recipient[]): string =>
+  `${recipients(people)} can't read “${notebook}” until you share its keys.`;
 
 export type WaitingNotice = { text: string; action?: "ask" | "settings" | "setup" };
 /**
@@ -39,8 +42,9 @@ export type WaitingNotice = { text: string; action?: "ask" | "settings" | "setup
  * told to ask an owner; an owner (every personal notebook's user) is pointed at what this browser lacks.
  * stewards: the others who can share the key; locked: pages here are sealed with keys this browser lacks, so they can't be read either.
  * deferred: this browser would set the key up now and offers its button (single sign-on asks first), so nobody else is needed.
+ * people: who gets that key with this step.
  */
-export function waitingNotice(input: { steward: boolean | undefined; held: boolean; recoverable: boolean; shared: boolean; deferred: boolean; stewards: readonly string[]; locked: boolean }): WaitingNotice {
+export function waitingNotice(input: { steward: boolean | undefined; held: boolean; recoverable: boolean; shared: boolean; deferred: boolean; stewards: readonly string[]; locked: boolean; people?: readonly Recipient[] }): WaitingNotice {
   const who = input.stewards.length ? listOf(input.stewards, "or") : "a team owner";
   if (input.steward === undefined) return { text: WAITING };
   if (!input.steward) return {
@@ -50,10 +54,21 @@ export function waitingNotice(input: { steward: boolean | undefined; held: boole
     action: "ask",
   };
   if (!input.held) return { text: STEWARD_NO_KEY, action: "settings" };
-  if (input.deferred) return { text: input.locked ? STEWARD_DEFERRED_LOCKED : STEWARD_DEFERRED, action: "setup" };
+  if (input.deferred) return { text: `${input.locked ? STEWARD_DEFERRED_LOCKED : STEWARD_DEFERRED}${input.people?.length ? ` The key also goes to ${recipients(input.people)}.` : ""}`, action: "setup" };
   if (input.shared && input.stewards.length) return { text: STEWARD_SHARED, action: "ask" };
   return input.recoverable ? { text: STEWARD_UNKEYED } : { text: UNRECOVERABLE, action: "settings" };
 }
+
+/** This person said no to these colleagues' keys: they are offered for comparison, never for plain sharing. */
+export const compareNotice = (declined: readonly Recipient[]): string =>
+  `The encryption key of ${recipients(declined)} changed or is not verified. Compare fingerprints before this notebook's keys are exchanged with them.`;
+/** The others who get their keys in the same step. */
+export const alsoWaiting = (people: readonly Recipient[]): string => `${recipients(people)} can't read this notebook until then either.`;
+/** The button beside a key to compare says so when it also shares. */
+export const compareLabel = (sso: boolean, shares: boolean): string =>
+  shares ? `Compare fingerprints and share keys (confirm with ${sso ? names.account : "your password"})` : "Compare fingerprints";
+/** Shown instead of sharing when somebody joined after the names were on the screen. */
+export const PEOPLE_CHANGED = "Nothing was shared: who waits for the keys changed meanwhile. Check the names and share again.";
 
 export const resetWhen = (at: string): string => new Date(at).toLocaleString();
 
