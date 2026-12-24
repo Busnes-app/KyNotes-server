@@ -304,7 +304,7 @@ type VaultIdentity = SealedIdentity | RawIdentity;
 /**
  * generation is for tabs and versions before Retirement: one above the retired generation, which they take
  * for the lowest to write at. They raise it to whatever a server reported to them, which retires the mark of
- * then (claimOf), and write that same number again with every save.
+ * then (claimOf), and write that same number again with every save. Without a key yet it is kept for the first.
  */
 type StoredKeyState = KeyState & { generation?: number };
 /**
@@ -509,7 +509,7 @@ const retirementOf = (record: VaultRecord, userID: string, containerID: string):
 };
 /** Numbers kept in used: an older version can only write one of the last few back. */
 const usedClaims = 32;
-/** The number in state an older version was told that hasn't retired anything yet. */
+/** The number in state an older version was told that hasn't retired anything yet. Without a key it waits for the first one. */
 const claimOf = ({ mark, generation = 0 }: StoredKeyState, { used = [] }: Retirement): number | undefined => (mark > 0 && generation > mark && !used.includes(generation) ? generation : undefined);
 
 /** This device's key memory for containerID (high-water mark, digests of accepted keys); empty when unknown. */
@@ -534,10 +534,11 @@ export async function storeKeyState(username: string, userID: string, containerI
     const past = retirementOf(record, userID, containerID);
     const claim = claimOf(prior, past);
     const retired = Math.max(past.retired, claim ? prior.mark : 0, state.retired ?? 0);
+    const waiting = prior.mark ? 0 : prior.generation ?? 0;
     const used = [...(past.used ?? []), ...(claim ? [claim] : [])].slice(-usedClaims);
     const next: StoredKeyState = {
       mark: Math.max(prior.mark, state.mark),
-      ...(retired ? { generation: retired + 1 } : {}),
+      ...(retired || waiting ? { generation: Math.max(retired && retired + 1, waiting) } : {}),
       digests: { ...state.digests, ...prior.digests },
       // The migration marker, once seen, stays.
       ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),

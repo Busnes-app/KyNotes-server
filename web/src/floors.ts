@@ -9,17 +9,21 @@ let floors: Readonly<Record<string, KeyFloor>> = {};
 /** Peer raises for containers this tab has not loaded: never a loaded floor, only a minimum applied on load. */
 let pending: Record<string, KeyFloor> = {};
 /**
- * The highest generation the server reported here above what this tab knew. It is used up by the first
- * key another tab names below it: that key may have been accepted before the report, so it is retired too.
- * Only once, so that a number that is far too high can't retire every key made after it.
+ * The highest generation the server reported here, or a tab of the version before said, above what this tab
+ * knew. It is used up by the first key another tab names below it, or by the first one this tab knows at all:
+ * that key may have been accepted before the report, so it is retired too. Only once, so that a number that
+ * is far too high can't retire every key made after it.
  */
 let claims: Record<string, number> = {};
+/** What tabs of the version before said: a number counts once, however often they repeat it. */
+let counted: Record<string, Set<number>> = {};
 const listeners = new Set<() => void>();
 const changed = () => { for (const listener of listeners) listener(); };
 const merge = (containerID: string, floor: KeyFloor) => {
-  const minimum = pending[containerID];
+  const minimum = pending[containerID], known = heard(containerID).generation;
   if (minimum) delete pending[containerID];
   floors = { ...floors, [containerID]: mergeFloor(mergeFloor(floors[containerID], floor), minimum ?? {}) };
+  if (!known) useClaim(containerID);
   changed();
 };
 
@@ -30,8 +34,10 @@ const merge = (containerID: string, floor: KeyFloor) => {
  * A forged one can at most raise a floor (denial of service, never a key).
  */
 const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("kynotes-floors-2");
-// -2: a tab still running an older build sends generations a server only reported on kynotes-floors. Nothing is
-// read there, but it is told what this tab knows, in its own terms: it stops writing below the generation.
+// -2: a tab still running the version before says one number on kynotes-floors, the higher of what it accepted
+// and what a server only reported to it. So it counts as a report here (reportedTo): it retires a key, and is
+// never a floor. That tab is told there what this one knows, in its own terms: it stops writing below the
+// generation. It reads no other field, so relayed marks our own messages for tabs like this one.
 const older = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("kynotes-floors");
 const containerIDPattern = /^cnt_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
@@ -41,15 +47,26 @@ if (channel) channel.onmessage = (event: MessageEvent) => {
   if (!count(shared) || !count(generation) || !count(retired)) return;
   const isNew = generation > (heard(containerID).generation ?? 0);
   hold(containerID, { shared, generation, retired });
-  if (isNew && claims[containerID] > generation) {
-    delete claims[containerID];
-    hold(containerID, { retired: generation });
-  }
+  if (isNew) useClaim(containerID);
+};
+if (older) older.onmessage = (event: MessageEvent) => {
+  const { containerID, shared, generation, relayed } = (event.data ?? {}) as Record<string, unknown>;
+  if (relayed !== undefined || typeof containerID !== "string" || !containerIDPattern.test(containerID)) return;
+  if (!count(shared) || !count(generation) || counted[containerID]?.has(generation)) return;
+  (counted[containerID] ??= new Set()).add(generation);
+  reportedTo(containerID, generation);
 };
 const heard = (containerID: string): KeyFloor => floors[containerID] ?? pending[containerID] ?? {};
 const hold = (containerID: string, floor: KeyFloor) => {
   if (floors[containerID]) merge(containerID, floor);
   else pending[containerID] = mergeFloor(pending[containerID], floor);
+};
+/** Retires the key this tab knows now if an open claim is higher, and uses that claim up. */
+const useClaim = (containerID: string) => {
+  const { generation = 0 } = heard(containerID);
+  if (!generation || !(claims[containerID] > generation)) return;
+  delete claims[containerID];
+  hold(containerID, { retired: generation });
 };
 /**
  * The server reports generation for a container: one above what this tab holds or was told retires that
@@ -71,13 +88,14 @@ export function raiseFloorIn(containerID: string, floor: KeyFloor): KeyFloor {
   merge(containerID, floor);
   const { shared = 0, generation = 0, retired = 0 } = floors[containerID];
   channel?.postMessage({ containerID, shared, generation, retired });
-  older?.postMessage({ containerID, shared, generation: Math.max(generation, retired && retired + 1) });
+  older?.postMessage({ containerID, shared, generation: Math.max(generation, retired && retired + 1), relayed: true });
   return floors[containerID];
 }
 export function clearFloors(): void {
   floors = {};
   pending = {};
   claims = {};
+  counted = {};
   changed();
 }
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };

@@ -77,16 +77,35 @@ describe("floors across tabs", () => {
     expect(b.floorOf(cnt)?.retired).toBe(2);
   });
 
-  it("a tab of an older build is told of a retirement as a generation it may not write below, and is not heard", async () => {
+  it("a tab of the version before is told of a retirement as a generation it may not write below; its own number only retires", async () => {
     vi.stubGlobal("BroadcastChannel", FakeChannel);
     const a = await tab(), older = new FakeChannel("kynotes-floors"), heard: unknown[] = [];
     older.onmessage = (event) => { heard.push(event.data); };
     a.raiseFloorIn(cnt, { shared: 1, generation: 2 });
     a.raiseFloorIn(cnt, { shared: 1, generation: 2, retired: 2 });
     a.raiseFloorIn(cnt, { shared: 1, generation: 5 });
-    expect(heard).toEqual([2, 3, 5].map((generation) => ({ containerID: cnt, shared: 1, generation })));
-    older.postMessage({ containerID: cnt, shared: 9, generation: 9 });
+    expect(heard).toEqual([2, 3, 5].map((generation) => ({ containerID: cnt, shared: 1, generation, relayed: true })));
+    for (const data of [
+      { containerID: cnt, shared: 9, generation: 5 }, // what this tab knows already
+      { containerID: cnt, shared: 9, generation: 9, relayed: true }, // another new tab's: said better on the other channel
+      { containerID: cnt, shared: "9", generation: 9 },
+      { containerID: cnt, shared: 9, generation: 9.5 },
+      { containerID: cnt, shared: 9, generation: "9" },
+      { containerID: "cnt_../../x", shared: 9, generation: 9 },
+      { shared: 9, generation: 9 }, null, "cnt",
+    ]) older.postMessage(data);
+    expect(a.raiseFloorIn("cnt_../../x", { shared: 1, generation: 1 })).toEqual({ shared: 1, generation: 1 });
     expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 5, retired: 2 });
+    older.postMessage({ containerID: cnt, shared: 9, generation: 9 });
+    expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 5, retired: 5 });
+    // The same number again is no news about the key after it. After a sign-out it is.
+    a.raiseFloorIn(cnt, { shared: 1, generation: 6 });
+    older.postMessage({ containerID: cnt, shared: 9, generation: 9 });
+    expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 6, retired: 5 });
+    a.clearFloors();
+    a.raiseFloorIn(cnt, { shared: 1, generation: 6 });
+    older.postMessage({ containerID: cnt, shared: 9, generation: 9 });
+    expect(a.floorOf(cnt)).toEqual({ shared: 1, generation: 6, retired: 6 });
   });
 
   it("the floor store reads and forwards only the generations", () => {

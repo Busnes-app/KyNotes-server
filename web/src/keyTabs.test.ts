@@ -64,6 +64,13 @@ async function olderWrite(state: { mark: number; generation: number }, id = cnt)
   });
   db.close();
 }
+/** A tab of the version before: it says and stores one number, the higher of what it accepted and what a server reported to it. */
+function olderTab() {
+  const channel = new FakeChannel("kynotes-floors");
+  let floor = 0;
+  channel.onmessage = ({ data }) => { floor = Math.max(floor, data.generation); };
+  return { says: (generation: number) => { floor = Math.max(floor, generation); channel.postMessage({ containerID: cnt, shared: 1, generation: floor }); } };
+}
 async function olderSave(one: Tab, state: { mark: number; generation: number }) {
   await olderWrite(state);
   return one.load(cnt);
@@ -227,6 +234,82 @@ describe("key memory across tabs and the vault", () => {
     await olderWrite({ mark: 2, generation: 100 }, other);
     await b.storage.storeKeyState("me", me, other, { mark: 3, digests: {} });
     expect(await b.load(other)).toEqual({ mark: 3, digests: {}, retired: 2 });
+  });
+
+  // A tab of the version before took key 3 and couldn't store it: only its message says so. The server goes back to 2.
+  const olderOrders: Array<[string, Array<"loads" | "hears it" | "hears C">]> = [
+    ["B loads, then hears it", ["loads", "hears it"]],
+    ["B hears it, then loads", ["hears it", "loads"]],
+    ["B hears it, then C's 2, then loads", ["hears it", "hears C", "loads"]],
+    ["B hears C's 2, then it, then loads", ["hears C", "hears it", "loads"]],
+    ["B loads, hears C's 2, then it", ["loads", "hears C", "hears it"]],
+  ];
+  for (const saved of [true, false]) it.each(olderOrders)(`a key only an older tab took retires the one below it (${saved ? "" : "B can't store it; "}%s)`, async (_name, steps) => {
+    const older = olderTab(), c = await tab();
+    await c.accept(2);
+    const b = await tab();
+    for (const step of steps) {
+      if (step === "loads") await b.listed(2, saved ? {} : { save: true });
+      if (step === "hears it") older.says(3);
+      if (step === "hears C") c.floors.raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    }
+    expect(await b.writes(2)).toBe(false);
+    expect(b.floors.floorOf(cnt)).toEqual({ shared: 1, generation: 2, retired: 2 }); // never a floor
+    await b.listed(2);
+    const later = await tab();
+    await later.listed(2);
+    expect(await later.writes(2)).toBe(false);
+    await b.accept(3); // the real 3, or the next key made here
+    older.says(3);
+    await b.listed(3);
+    expect(await b.writes(3)).toBe(true);
+  });
+
+  it.each([["the old message first", true], ["the new one first", false]])("an older and a new tab that took the same key agree (%s)", async (_name, first) => {
+    const older = olderTab(), a = await tab(), b = await tab();
+    await a.accept(2);
+    await b.listed(2);
+    if (first) older.says(3);
+    await a.accept(3);
+    if (!first) older.says(3);
+    await b.listed(3);
+    expect(await b.writes(2)).toBe(false);
+    expect(await b.writes(3)).toBe(true);
+  });
+
+  it("an older tab that repeats a number far too high costs one key, not a series", async () => {
+    const older = olderTab(), b = await tab();
+    await b.accept(2);
+    await b.listed(2);
+    older.says(100);
+    expect(await b.writes(2)).toBe(false);
+    for (const next of [3, 4, 5]) {
+      await b.accept(next);
+      older.says(100);
+      await b.listed(next);
+      older.says(100);
+      expect(await b.writes(next)).toBe(true);
+    }
+  });
+
+  it("the first key this device takes counts against an older tab's higher number, said or stored", async () => {
+    const older = olderTab(), b = await tab();
+    await b.listed(2); // no key yet
+    older.says(3);
+    await b.accept(2, false);
+    expect(await b.writes(2)).toBe(false);
+    await b.accept(4);
+    expect(await b.writes(4)).toBe(true);
+    // The same from the vault alone, also when something else was saved in between.
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const c = await tab();
+    await olderWrite({ mark: 0, generation: 3 }, other);
+    expect(await c.load(other)).toEqual({ mark: 0, digests: {} });
+    await c.storage.storeKeyState("me", me, other, { mark: 0, digests: {}, objects: 2 });
+    await c.storage.storeKeyState("me", me, other, { mark: 2, digests: {} });
+    expect(await c.load(other)).toEqual({ mark: 2, digests: {}, objects: 2, retired: 2 });
+    await c.storage.storeKeyState("me", me, other, { mark: 3, digests: {} });
+    expect((await c.load(other)).retired).toBe(2);
   });
 
   it("one report far too high costs one key per tab, not every key made after it", async () => {

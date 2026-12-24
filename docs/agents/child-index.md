@@ -1183,9 +1183,9 @@
   content, no invitation and no first key is sealed with it or an older one, and `planSweep` mints the next
   key; older generations are still wrapped for current members, for reading. A retired generation counts at
   mark 0 too. The highest report above what a tab knew also retires the first lower key another tab names after
-  it, once. `storage.ts` keeps retirements beside the key states (`retirements`), where a tab of the version
+  it, or the first key this tab knows at all, once. `storage.ts` keeps retirements beside the key states (`retirements`), where a tab of the version
   before leaves them alone, writes `generation` (retired + 1) in the state for it, and takes the mark of a
-  state whose `generation` is higher as retired once per number (`used`); `keyTabs.test.ts` runs the orders
+  state whose `generation` is higher as retired once per number (`used`; without a mark the number waits for the first); `keyTabs.test.ts` runs the orders
   of two tabs, the vault and older saves; `writeKey`/`readKeys` require that floor and
   `guardContainer` applies it, `main.tsx` passes it only through `floorFor`, a thin lookup for every
   container (no loaded floor, no key; `ensureFloor` before first use; every server container read
@@ -1195,7 +1195,8 @@
   (`web/src/floors.ts`, add-only, cleared on sign-out) that every component and key decision reads at
   decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors-2`
   BroadcastChannel (`{containerID, shared, generation, retired}`, numbers only) and other tabs merge it add-only
-  (and one-way on `kynotes-floors`, as a generation, for tabs of the version before)
+  (and on `kynotes-floors`, as a generation marked `relayed`, for tabs of the version before; what such a tab
+  says there itself counts as a server's report, once per number, never as a floor)
   into a floor they already hold after validating the ID pattern and non-negative safe integers, and `syncContainerKeys` passes it through `onFloor` before any
   envelope fetch and again once a minted key is opened; the post-mint ring opens from the accepted
   rows, never a re-fetch, so a pass that later throws still pauses writes), and a lower report is plan
