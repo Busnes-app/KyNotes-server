@@ -46,6 +46,13 @@ func TestUserAddFlagsOperatorKnownPassword(t *testing.T) {
 	}
 }
 
+func TestUserAddRefusesAReservedUsername(t *testing.T) {
+	cfgPath, _, _ := setupCLIFixture(t)
+	if err := userCommand([]string{"add", "--username", "Removed:usr_1", "--password", "a-long-password", "--config", cfgPath}); err == nil || !strings.Contains(err.Error(), "removed:") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // A derived secret on stdin must name at least auth.LoginIterations; fewer is refused before any write.
 func TestUserAddRefusesFewIterations(t *testing.T) {
 	cfgPath, _, dataDir := setupCLIFixture(t)

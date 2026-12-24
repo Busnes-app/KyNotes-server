@@ -418,8 +418,8 @@ func EraseMembers(ctx context.Context, db *sql.DB) error {
 	if err != nil || !tenancy.Multi() {
 		return err
 	}
-	// A scrubbed account (its username is its ID) is done; the rest resume.
-	rows, err := db.QueryContext(ctx, `SELECT id,org_id FROM users WHERE status='erased' AND username<>id`)
+	// A scrubbed account (it has no secret any more) is done; the rest resume.
+	rows, err := db.QueryContext(ctx, `SELECT id,org_id FROM users WHERE status='erased' AND auth_secret_hash<>''`)
 	if err != nil {
 		return err
 	}
@@ -452,6 +452,17 @@ func EraseMembers(ctx context.Context, db *sql.DB) error {
 	return rows.Err()
 }
 
+// RemovedPrefix begins the username of a deleted person's account, before its ID: the directory gives
+// the old name to the next person. The bare ID would not do: others can see it, so somebody could be
+// given it as a username, and then the deletion could never be applied.
+const RemovedPrefix = "removed:"
+
+// ReservedUsername says that no person may have name. Everything that writes a username somebody
+// chose must ask it.
+func ReservedUsername(name string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), RemovedPrefix)
+}
+
 // eraseMember tombstones the member's comments in notebooks others keep, in batches (ciphertext
 // cleared, as a comment deletion does), each at a fresh change sequence of its notebook so every
 // device syncs the deletion. Then it scrubs the user row down to its random ID: no name, secret,
@@ -469,7 +480,7 @@ func eraseMember(ctx context.Context, db *sql.DB, user string) error {
 			break
 		}
 	}
-	_, err := db.ExecContext(ctx, `UPDATE users SET username=id,auth_secret_hash='',login_salt='',recovery_hash='',recovery_used_at='',sso_subject='',sso_issuer='',password_admin_known=0,role='user',updated_at=? WHERE id=? AND status='erased'`, now, user)
+	_, err := db.ExecContext(ctx, `UPDATE users SET username='removed:'||id,auth_secret_hash='',login_salt='',recovery_hash='',recovery_used_at='',sso_subject='',sso_issuer='',password_admin_known=0,role='user',updated_at=? WHERE id=? AND status='erased'`, now, user)
 	return err
 }
 

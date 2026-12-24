@@ -503,7 +503,7 @@ func TestDirectoryRemovalOfAStrangerWithATakenUsername(t *testing.T) {
 }
 
 // A known person's update names a username that somebody else has here. Their removal is applied all
-// the same: access ends, they keep their old name and the other account is untouched. A new name for an
+// the same: access ends, a disabling keeps their old name (a deletion frees it) and the other account is untouched. A new name for an
 // active person is refused with its reason, and changes nothing.
 func TestDirectoryUpdateOfAKnownPersonWithATakenUsername(t *testing.T) {
 	f := newLogoutFixture(t)
@@ -541,12 +541,12 @@ func TestDirectoryUpdateOfAKnownPersonWithATakenUsername(t *testing.T) {
 		name := "taken" + strconv.Itoa(holder.code) + holder.kind
 		exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,sso_subject,sso_issuer,created_at,updated_at,org_id) VALUES(?,?,'h','s',1,?,?,'active',?,?,'t','t',?)`, "usr_"+name, name, holder.kind, holder.kind, holder.subject, holder.issuer, holder.org)
 		before := row(name)
-		for _, event := range []struct{ kind, name, want string }{
-			{"user.updated", name, "disabled"},
-			{"user.deleted", name, "disabled"},
-			{"user.erased", name, "erased"},
-			{"user.updated", "a name\u200b", "disabled"},
-			{"user.updated", strings.Repeat("n", 257), "disabled"},
+		for _, event := range []struct{ kind, name string }{
+			{"user.updated", name},
+			{"user.deleted", name},
+			{"user.erased", name},
+			{"user.updated", "a name\u200b"},
+			{"user.updated", strings.Repeat("n", 257)},
 		} {
 			t.Run(holder.who+"/"+event.kind+"/"+event.name[:5], func(t *testing.T) {
 				n++
@@ -557,7 +557,7 @@ func TestDirectoryUpdateOfAKnownPersonWithATakenUsername(t *testing.T) {
 				exec(`INSERT INTO devices(id,user_id,public_key,fingerprint,secret_hash,created_at) SELECT ?,id,'k','f','h','t' FROM users WHERE sso_subject=?`, "dev_"+subject, subject)
 				state := func() (s string) {
 					t.Helper()
-					if err := f.db.QueryRow(`SELECT u.status||' '||(SELECT count(*) FROM sessions s WHERE s.user_id=u.id AND s.revoked_at='')||' '||(SELECT count(*) FROM devices d WHERE d.user_id=u.id AND d.revoked_at='')||' '||(SELECT count(*) FROM erased_subjects e WHERE e.subject=u.sso_subject) FROM users u WHERE u.sso_subject=? AND u.username=?`, subject, subject).Scan(&s); err != nil {
+					if err := f.db.QueryRow(`SELECT u.status||' '||(SELECT count(*) FROM sessions s WHERE s.user_id=u.id AND s.revoked_at='')||' '||(SELECT count(*) FROM devices d WHERE d.user_id=u.id AND d.revoked_at='')||' '||(SELECT count(*) FROM erased_subjects e WHERE e.subject=u.sso_subject) ||CASE WHEN u.username='removed:'||u.id THEN ' free' WHEN u.username=u.sso_subject THEN '' ELSE ' '||u.username END FROM users u WHERE u.sso_subject=?`, subject).Scan(&s); err != nil {
 						t.Fatal(err)
 					}
 					return s
@@ -580,10 +580,7 @@ func TestDirectoryUpdateOfAKnownPersonWithATakenUsername(t *testing.T) {
 				if res := send(event.kind, event.name, 2, false); res.Code != 200 || !strings.Contains(res.Body.String(), `"applied"`) {
 					t.Fatalf("removal: %d %s", res.Code, res.Body)
 				}
-				want := event.want + " 0 0 0"
-				if event.want == "erased" {
-					want = "erased 0 0 1"
-				}
+				want := map[string]string{"user.updated": "disabled 0 0 0", "user.deleted": "disabled 0 0 0 free", "user.erased": "erased 0 0 1 free"}[event.kind]
 				if got := state(); got != want {
 					t.Fatalf("after the removal: %s, want %s", got, want)
 				}

@@ -7,6 +7,14 @@ import (
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
+// shownNameSQL is the name people see for the account u. A deleted person's row has
+// storage.RemovedPrefix and its ID as its username, so that their name is free (syncSingleUser,
+// eraseMemberTx); one erased by an earlier version has the bare ID.
+const shownNameSQL = `CASE WHEN u.username IN ('removed:'||u.id,u.id) THEN 'Former member' ELSE u.username END`
+
+// shownOrderSQL sorts a list by that name.
+const shownOrderSQL = `lower(` + shownNameSQL + `),u.id`
+
 // eraseMemberTx is steps 1 to 3 of a member's Delete everything (tenancy spec, Lifecycle, "A
 // member erases"), in the user.erased event's transaction, after deactivation ended its access:
 // the account is marked erased, its pending invitations (sent or received) go, every notebook it
@@ -15,7 +23,7 @@ import (
 // The notebooks it still owns alone, its comments and the account itself are deleted later, in
 // batches (storage.EraseMembers).
 func eraseMemberTx(tx *sql.Tx, user string) error {
-	if _, err := tx.Exec(`UPDATE users SET status='erased' WHERE id=?`, user); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET status='erased',username='removed:'||id WHERE id=?`, user); err != nil {
 		return err
 	}
 	if err := storage.EndPushTx(tx, user, ""); err != nil {

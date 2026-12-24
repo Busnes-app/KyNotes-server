@@ -279,10 +279,21 @@ An active update whose username is taken here is not applied, code `username_con
 and for a new name of a known one: 503 with `Retry-After` while the name belongs to another person of
 the same issuer, whose new name may be on its way; 422 when it belongs to a local administrator, to an
 account of another issuer or, for a known person's new name, to any local account, because no event can
-change that: give one of the two another username, then send the event again. A removed person keeps
-their username here, so somebody new needs another one.
+change that: give one of the two another username, then send the event again.
+`user.deleted` and `user.erased` free the person's username in the same transaction: their account keeps
+only `removed:` and its own ID as its username, notebooks and administration pages show it as “Former member”, and
+somebody new may sign in under the old name, also the same person with a new account. A disabling keeps
+the username. Somebody who signs in under it before the deletion has arrived gets 403
+`account_link_required`; it works afterwards. An account deleted before this version keeps its username.
+Somebody disabled before their first sign-in has no account here: a sign-in gets 403 `account_disabled`,
+and works once the directory has sent them as active again.
+An erasure is final: a later event for an erased person is answered `applied` and changes nothing in their
+account, and somebody erased before their first sign-in gets 403 `account_erased`. The worker looks every
+minute for an erasure that an earlier version left unfinished, and finishes it (audit event
+`directory.erase_resume`).
+No username may begin with `removed:`: an active update with one gets 422 `username_conflict`, a sign-in 403.
 A removal needs only the subject and a newer version. It succeeds whoever has the username it names, also
-when it names one KyNotes can't store: the person removed then keeps the name they had here, and the
+when it names one KyNotes can't store: somebody disabled then keeps the name they had here, and the
 other account stays as it is. Exact replay means identical body bytes, including ignored profile
 fields and formatting; a changed resource needs a higher version.
 

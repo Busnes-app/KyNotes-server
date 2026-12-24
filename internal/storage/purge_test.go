@@ -403,7 +403,7 @@ func TestEraseMembersKilledBetweenBatchesFinishesNextRun(t *testing.T) {
 	}
 	// The account row stays, scrubbed to its random ID (owner decision 12).
 	var username, subject string
-	if err := s.db.QueryRow(`SELECT username,sso_subject FROM users WHERE id='usr_bbb'`).Scan(&username, &subject); err != nil || username != "usr_bbb" || subject != "" {
+	if err := s.db.QueryRow(`SELECT username,sso_subject FROM users WHERE id='usr_bbb'`).Scan(&username, &subject); err != nil || username != RemovedPrefix+"usr_bbb" || subject != "" {
 		t.Fatalf("the erased account: %q %q (%v)", username, subject, err)
 	}
 	for v := range before {

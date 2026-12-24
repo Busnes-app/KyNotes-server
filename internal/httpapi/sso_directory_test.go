@@ -65,10 +65,10 @@ func TestDirectoryVersionsReadbackAndRestart(t *testing.T) {
 		t.Fatalf("mutations=%d %v", n, err)
 	}
 	// Neither a local status edit nor OIDC auto-provisioning can override a tombstone.
-	if _, err := db.Exec(`UPDATE users SET status='active' WHERE username='alice'`); err == nil {
+	if _, err := db.Exec(`UPDATE users SET status='active' WHERE sso_subject='subject'`); err == nil {
 		t.Fatal("local edit bypassed directory denial")
 	}
-	if _, err := db.Exec(`DELETE FROM users WHERE username='alice'`); err != nil {
+	if _, err := db.Exec(`DELETE FROM users WHERE sso_subject='subject'`); err != nil {
 		t.Fatal(err)
 	}
 	path := cfg.DataDir + "/kynotes_test.db"

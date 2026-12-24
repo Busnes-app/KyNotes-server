@@ -98,7 +98,7 @@ func serveStaffUsers(w http.ResponseWriter, r *http.Request, db *sql.DB) bool {
 		return true
 	}
 	staffRead(w, r, db, org, "users", func(tx *sql.Tx) (any, error) {
-		rows, err := tx.QueryContext(r.Context(), `SELECT id,username,role,account_kind,status,quota_bytes,created_at FROM users WHERE org_id=? ORDER BY username`, org)
+		rows, err := tx.QueryContext(r.Context(), `SELECT id,`+shownNameSQL+`,role,account_kind,status,quota_bytes,created_at FROM users u WHERE org_id=? ORDER BY `+shownOrderSQL, org)
 		if err != nil {
 			return nil, err
 		}

@@ -32,7 +32,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		// keyResetAt (stewards only): the member's last self-service key reset, which retires this
 		// notebook's key until a steward mints the next one; the cause of a waiting notebook.
-		rows, err := db.Query(`SELECT m.user_id,u.username,m.role,COALESCE((SELECT MAX(a.created_at) FROM audit_events a WHERE a.user_id=m.user_id AND a.event='identity.create' AND a.outcome='success' AND a.reason_code LIKE '%,reset%'),''),m.approved,m.pending_role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.container_id=? AND m.revoked_at='' ORDER BY u.username`, cid)
+		rows, err := db.Query(`SELECT m.user_id,`+shownNameSQL+`,m.role,COALESCE((SELECT MAX(a.created_at) FROM audit_events a WHERE a.user_id=m.user_id AND a.event='identity.create' AND a.outcome='success' AND a.reason_code LIKE '%,reset%'),''),m.approved,m.pending_role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.container_id=? AND m.revoked_at='' ORDER BY `+shownOrderSQL, cid)
 		if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
@@ -418,7 +418,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 	mux.Handle("GET /api/v1/objects/{id}/comments", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.CallerFromContext(r)
 		oid := r.PathValue("id")
-		rows, err := db.Query(`SELECT c.id,c.author_user_id,u.username,c.body_ciphertext,c.key_generation,c.created_at FROM comments c JOIN users u ON u.id=c.author_user_id JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? AND m.revoked_at='' WHERE c.object_id=? AND c.deleted_at='' ORDER BY c.created_at`, s.UserID, oid)
+		rows, err := db.Query(`SELECT c.id,c.author_user_id,`+shownNameSQL+`,c.body_ciphertext,c.key_generation,c.created_at FROM comments c JOIN users u ON u.id=c.author_user_id JOIN memberships m ON m.container_id=c.container_id AND m.user_id=? AND m.revoked_at='' WHERE c.object_id=? AND c.deleted_at='' ORDER BY c.created_at`, s.UserID, oid)
 		if err != nil {
 			WriteError(w, r, 404, "not_found", "not found")
 			return

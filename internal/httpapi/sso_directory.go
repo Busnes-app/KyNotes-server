@@ -178,7 +178,7 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		if kind == "user.erased" && tenancy.Multi() {
 			kind = "user.deleted" // its body is the bare inactive user; single mode still refuses it
 		}
-		if u.Active != nil && !*u.Active && !directoryIdentifier(u.UserName) {
+		if u.Active != nil && !*u.Active && (!directoryIdentifier(u.UserName) || storage.ReservedUsername(u.UserName)) {
 			u.UserName = "" // a removal needs the subject only: a name this server refuses must not stop it
 		}
 		revision, err = u.revision(kind)
@@ -273,8 +273,8 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	var role, note string
 	// Multi mode (tenancy spec, Directory webhook): a body whose org is missing or not the
 	// account's applies removals only, and an unknown subject is never created here (sign-in
-	// provisions accounts). user.erased for the account's own org also records the subject, so it
-	// can never sign in or be created again; PR 4 deletes its data.
+	// provisions accounts). user.erased for the account's own org, or for somebody without an account,
+	// also records the subject, so it can never sign in or be created again; PR 4 deletes its data.
 	var accountOrg string
 	if err == nil && tenancy.Multi() && revision > prior {
 		if e := tx.QueryRow(`SELECT org_id FROM users WHERE sso_issuer=? AND sso_subject=?`, settings.IssuerURL, u.ID).Scan(&accountOrg); e != nil && !errors.Is(e, sql.ErrNoRows) {
@@ -299,6 +299,12 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		status = "ignored"
 		if mismatch {
 			err = storage.RecordAuditOutcomeTx(tx, "", "sso.webhook_org_mismatch", "", u.ID, "denied", "event="+event.ID, RequestID(r))
+		} else if prior > 0 {
+			// Ended before their first sign-in and enabled again: nothing else would let them in.
+			status = "applied"
+			if _, err = tx.Exec(`UPDATE sso_directory_state SET revision=?,digest=?,active=1,event_id=? WHERE issuer=? AND subject=?`, revision, incoming, event.ID, settings.IssuerURL, u.ID); err == nil {
+				err = storage.RecordAuditOutcomeTx(tx, "", "directory.apply", "", u.ID, "success", fmt.Sprintf("revision=%d,active=true,no_account,event=%s", revision, event.ID), RequestID(r))
+			}
 		}
 	} else if err == nil && revision > prior {
 		status = "applied"
@@ -317,7 +323,7 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			role, note = "kept", ",paused"
 			_, err = tx.Exec(`UPDATE users SET status=?,updated_at=? WHERE sso_issuer=? AND sso_subject=? AND status='active'`, storage.AccountPaused, time.Now().UTC().Format(time.RFC3339), settings.IssuerURL, u.ID)
 		} else if err == nil {
-			role, note, err = syncSingleUser(tx, cfg, settings.IssuerURL, &u)
+			role, note, err = syncSingleUser(tx, cfg, settings.IssuerURL, &u, event.Type == "user.deleted" || event.Type == "user.erased")
 		}
 		if err == nil && !*u.Active && !paused {
 			now := time.Now().UTC().Format(time.RFC3339)
@@ -332,8 +338,8 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 				_, err = tx.Exec(`DELETE FROM web_push_subscriptions WHERE `+theirs, settings.IssuerURL, u.ID)
 			}
 		}
-		if err == nil && tenancy.Multi() && event.Type == "user.erased" && !mismatch && accountOrg != "" { // single mode refuses user.erased above
-			err = eraseSubjectTx(r.Context(), tx, settings.IssuerURL, u.ID, accountOrg, revision)
+		if err == nil && tenancy.Multi() && event.Type == "user.erased" && !mismatch { // single mode refuses user.erased above; the org is the account's, if there is one
+			err = eraseSubjectTx(r.Context(), tx, settings.IssuerURL, u.ID, u.OrgID, revision)
 		}
 		if err == nil {
 			err = storage.RecordAuditOutcomeTx(tx, "", "directory.apply", "", u.ID, "success", fmt.Sprintf("revision=%d,active=%t,role=%s,event=%s", revision, *u.Active, role, event.ID)+note, RequestID(r))
@@ -361,13 +367,19 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 // account or of another issuer's, so that is refused for good (422). One of this issuer's may be
 // about to change its name: the sender repeats (503).
 var (
-	errUsernameRefused = errors.New("the username belongs to a local account here, or to an account of another identity provider")
+	errUsernameRefused = errors.New("the username is reserved or belongs to a local account here, or to an account of another identity provider")
 	errUsernameInUse   = errors.New("the username belongs to another person here")
 )
 
 // syncSingleUser applies u and returns the role it stored, with an audit note when that differs
-// from the directory's.
-func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUser) (role, note string, err error) {
+// from the directory's. gone: the person was deleted, not only disabled. A deletion is final and the
+// directory gives their username to the next one at once, so the row's own becomes storage.RemovedPrefix and its ID
+// (shownNameSQL), also through later removals. A disabling keeps the name. An erased account stays as it
+// is whatever comes later: storage.EraseMembers finds it by its status.
+func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUser, gone bool) (role, note string, err error) {
+	if *u.Active && storage.ReservedUsername(u.UserName) {
+		return "", "", errUsernameRefused
+	}
 	var existingID, existingUsername, existingRole, existingKind, existingStatus, existingSubject, existingIssuer string
 	err = db.QueryRow(`SELECT id, username, role, account_kind, status, coalesce(sso_subject,''),sso_issuer FROM users WHERE sso_subject=? AND sso_issuer=?`, u.ID, issuer).Scan(&existingID, &existingUsername, &existingRole, &existingKind, &existingStatus, &existingSubject, &existingIssuer)
 	if errors.Is(err, sql.ErrNoRows) && u.UserName != "" {
@@ -375,6 +387,9 @@ func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUs
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", "", err
+	}
+	if err == nil && existingStatus == "erased" {
+		return "kept", ",erased", nil
 	}
 	if err == nil && existingSubject != "" && (existingSubject != u.ID || existingIssuer != issuer) {
 		if !*u.Active {
@@ -395,11 +410,14 @@ func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUs
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	username := strings.ToLower(u.UserName)
-	if username == "" {
+	username, former := strings.ToLower(u.UserName), storage.RemovedPrefix+existingID
+	switch {
+	case existingID != "" && (gone || !*u.Active && existingUsername == former):
+		username = former
+	case username == "":
 		username = existingUsername
 	}
-	if err == nil && username != existingUsername {
+	if err == nil && username != existingUsername && username != former {
 		// Looked up, not learned from the UPDATE: on PostgreSQL its failure ends the transaction. Two
 		// changes at once can still both find the name free; the later one fails and its repeat sees it taken.
 		var holder string

@@ -46,6 +46,9 @@ func EnsureBootstrapAdmin(db *sql.DB, c config.Config) error {
 	if (everyday == "") != (everydayPassword == "") {
 		return errors.New("BOOTSTRAP_EVERYDAY_USER and BOOTSTRAP_EVERYDAY_PASS go together")
 	}
+	if storage.ReservedUsername(admin) || storage.ReservedUsername(everyday) {
+		return errors.New("BOOTSTRAP_ADMIN_USER and BOOTSTRAP_EVERYDAY_USER must not begin with " + storage.RemovedPrefix)
+	}
 	if everyday == admin {
 		return errors.New("BOOTSTRAP_EVERYDAY_USER must differ from BOOTSTRAP_ADMIN_USER: the administrator account cannot open notes")
 	}

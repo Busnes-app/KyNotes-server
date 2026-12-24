@@ -659,6 +659,9 @@ func provisionStaffAdmin(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg
 			return err
 		}
 		switch {
+		case storage.ReservedUsername(username):
+			refused = "admin_username_taken"
+			return nil
 		case erased != 0:
 			refused = "account_erased"
 			return nil
@@ -727,7 +730,7 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			WriteError(w, r, 500, "internal", "account lookup failed")
 			return
 		}
-		if occupied != 0 {
+		if occupied != 0 || storage.ReservedUsername(claims.Username) {
 			WriteError(w, r, 403, "account_link_required", "account must be linked by the trusted directory")
 			return
 		}
@@ -760,9 +763,26 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		if tenancy.Multi() {
 			org = claims.OrgID
 		}
-		res, insertErr := db.ExecContext(storage.OrgWrite(context.Background(), org), `INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) SELECT ?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ? WHERE COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR NOT EXISTS(SELECT 1 FROM erased_subjects WHERE subject=?)`,
-			userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org, claims.Subject)
-		err = insertErr
+		refused := ""
+		// The org's write lock orders this with an erasure and a disabling.
+		err = dbTxContext(storage.OrgWrite(context.Background(), org), db, func(tx *sql.Tx) error {
+			var erased, ended int
+			if err := tx.QueryRow(`SELECT (SELECT count(*) FROM erased_subjects WHERE subject=?),(SELECT count(*) FROM sso_directory_state WHERE issuer=? AND subject=? AND active=0)`,
+				claims.Subject, settings.IssuerURL, claims.Subject).Scan(&erased, &ended); err != nil {
+				return err
+			}
+			if tenancy.Multi() && erased != 0 {
+				refused = "account_erased"
+				return nil
+			}
+			if ended != 0 { // the database refuses the account too
+				refused = "account_disabled"
+				return nil
+			}
+			_, err := tx.Exec(`INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) VALUES(?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ?)`,
+				userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org)
+			return err
+		})
 		if storage.WriteBusy(err) {
 			writeSignInRestart(w, r, cfg, "user.auto_provision", err)
 			return
@@ -770,14 +790,13 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			writeInternal(w, r, "user.auto_provision", err)
 			return
 		}
-		inserted, err := res.RowsAffected()
-		if err != nil {
-			writeInternal(w, r, "user.auto_provision", err)
-			return
-		}
-		if inserted != 1 {
-			recordAuditOutcome(db, "", "auth.sso_refused", "", claims.Subject, "denied", "reason=account_erased", RequestID(r))
-			WriteError(w, r, 403, "account_erased", tenancyMessages["account_erased"])
+		if refused != "" {
+			message := "Account is disabled"
+			if refused == "account_erased" {
+				message = tenancyMessages[refused]
+			}
+			recordAuditOutcome(db, "", "auth.sso_refused", "", claims.Subject, "denied", "reason="+refused, RequestID(r))
+			WriteError(w, r, http.StatusForbidden, refused, message)
 			return
 		}
 		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), org), db, userID, "user.auto_provision", "", "", "success", "", RequestID(r))

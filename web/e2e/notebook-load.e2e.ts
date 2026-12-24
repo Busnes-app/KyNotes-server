@@ -18,6 +18,8 @@ test("a notebook created while the notebook list loads stays open", async ({ bro
     await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
     const earlier = /#\/(cnt_[0-9a-z]+)/.exec(page.url())![1];
 
+    // Left before the hold: a last background request of the old page would take it.
+    await page.goto("about:blank");
     // After a fresh load, this tab's first list is read from the server at once but delivered late,
     // so the creation lands mid-load and the list predates it.
     let arrived!: () => void, release!: () => void;
@@ -32,7 +34,6 @@ test("a notebook created while the notebook list loads stays open", async ({ bro
       await held;
       await route.fulfill({ response });
     });
-    await page.goto("about:blank");
     await page.goto("/");
     await fetching;
     await openNotebooks(page);
@@ -61,8 +62,10 @@ async function create(owner: Person, name: string) {
   await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
 }
 
-// Holds the answer to the load's request for part until release.
+// Leaves the open page (its last background request would take the hold), then holds the answer to the
+// next load's request for part until release.
 async function hold(page: Page, part: string) {
+  await page.goto("about:blank");
   let arrived!: () => void, release!: () => void;
   const fetching = new Promise<void>((resolve) => { arrived = resolve; });
   const held = new Promise<void>((resolve) => { release = resolve; });
@@ -96,7 +99,6 @@ test("an address opened while its notebook loads opens its page", async ({ brows
 
     for (const part of [`/api/v1/containers/${container}/changes`, `/api/v1/objects/${object}`]) {
       const load = await hold(page, part);
-      await page.goto("about:blank");
       await page.goto(`/#/${container}`);
       await load.fetching;
       await page.evaluate((hash) => { location.hash = hash; }, address);
@@ -107,7 +109,6 @@ test("an address opened while its notebook loads opens its page", async ({ brows
     }
 
     const load = await hold(page, `/api/v1/containers/${container}/changes`);
-    await page.goto("about:blank");
     await page.goto(`/#/${container}`);
     await load.fetching;
     await page.evaluate((hash) => { location.hash = hash; }, address);
@@ -143,7 +144,6 @@ test("an address opened just as its notebook finishes loading opens its page", a
 
     for (const report of ["late", "early"]) {
       const load = await hold(page, `/api/v1/containers/${container}/changes`);
-      await page.goto("about:blank");
       await page.goto(`/${root}`);
       await load.fetching;
       await page.evaluate(([hash, when]) => {
@@ -201,7 +201,6 @@ test("Back, Forward and unknown addresses during a load behave as they do after 
     // Opens start in a new document and runs during while its pages are still being read.
     const loading = async (start: string, during: () => Promise<unknown>) => {
       const load = await hold(page, `/api/v1/containers/${container}/changes`);
-      await page.goto("about:blank");
       await page.goto(`/${start}`);
       await load.fetching;
       await during();

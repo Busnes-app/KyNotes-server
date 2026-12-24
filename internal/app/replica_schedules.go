@@ -63,6 +63,7 @@ func (s *replicaSchedules) tick(owned context.Context, now time.Time) {
 		run("erased_poll", func() error { return httpapi.PollErased(owned, s.db, s.directory) })
 		run("restore_replay", func() error { return httpapi.FinishRestoreReplay(owned, s.db, s.directory) })
 		run("org_purge", func() error { return storage.PurgeDeletedOrgs(owned, s.db, s.purge) })
+		run("erase_resume", func() error { return httpapi.ResumeErasures(owned, s.db) })
 		run("member_erase", func() error { return storage.EraseMembers(owned, s.db) })
 		run("shared_state", func() error { return storage.SweepSharedState(owned, s.db) })
 		run("reminders", func() error { return s.push.Fire(owned, s.db, now) })

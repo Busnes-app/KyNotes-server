@@ -60,6 +60,9 @@ func TestAdminUserRoutesKeepKindsApart(t *testing.T) {
 		body := `{"username":` + quote(name) + `,"authSecret":"` + strings.Repeat("c", 64) + `","loginSalt":"MDEyMzQ1Njc4OWFiY2RlZg==","iterations":600000,"accountKind":` + quote(kind) + `}`
 		return status(t, admin.do(t, http.MethodPost, "/api/v1/admin/users", []byte(body), true, false))
 	}
+	if code, out := create(" Removed:usr_1", "user"); code != http.StatusBadRequest { // a deleted person's name
+		t.Fatalf("reserved name=%d %s", code, out)
+	}
 	if code, out := create("x", "root"); code != http.StatusBadRequest {
 		t.Fatalf("unknown kind=%d %s", code, out)
 	}

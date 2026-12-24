@@ -77,8 +77,8 @@ func TestErasedFeedTransfersSharedContentAndIsReplaySafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	push("an erasure", false)
-	if erasedCount(t, tm.owner.db, `SELECT count(*) FROM users WHERE id=? AND status='erased'`, pairUser) != 1 {
-		t.Fatal("account retained access")
+	if erasedCount(t, tm.owner.db, `SELECT count(*) FROM users WHERE id=? AND status='erased' AND username='removed:'||id`, pairUser) != 1 {
+		t.Fatal("account retained access or its username")
 	}
 	if erasedCount(t, tm.owner.db, `SELECT count(*) FROM sessions WHERE user_id=? AND revoked_at=''`, pairUser) != 0 {
 		t.Fatal("session survived")

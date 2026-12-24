@@ -281,10 +281,13 @@
   mode; single mode refuses `user.erased`. Verify `TestMultiModeDirectoryKeepsAccountsInTheirOrg`.
 - Tenancy PR 4d-2, member erasure: `eraseMemberTx` (`internal/httpapi/erase.go`, in the `user.erased`
   transaction: status `erased`, pending invitations, ownership transfer, `removeMemberTx`) then
-  `storage.EraseMembers` (`eraseSteps`, batched by member ID; a table holding a user ID with no
+  `storage.EraseMembers` (finished once `auth_secret_hash` is empty, never by the username; `eraseSteps`, batched by member ID; a table holding a user ID with no
   foreign key, as `pairing_nonces`, needs its own step; comments in kept notebooks are tombstoned and
   the user row is scrubbed and kept, owner decision 12). Verify `TestEraseKeepsSharedNotebookAndDeletesSoleOnes`,
   `TestEraseSuccessorIsAnyApprovedMember`, `TestEraseMembersKilledBetweenBatchesFinishesNextRun`.
+  Nothing may take an account out of status `erased` (`syncSingleUser` leaves it alone), or the job no longer finds it;
+  `ResumeErasures` puts back what earlier versions let out. Verify `TestADeletedPersonsUsernameIsFree`,
+  `TestAnInterruptedErasureIsResumed`, `TestSomebodyErasedBeforeTheirFirstSignIn`.
 - Object I/O preparation (`internal/blobstore.Objects`) uses the exported shared S3 client,
   binds one resolved org, verifies bounded private ciphertext streams, reuses immutable keys,
   and stores numbered upload parts with explicit tail/post-commit cleanup. Independent single-
@@ -785,7 +788,10 @@
   an active update whose username is taken gets `username_conflict`, 503 while another event may free the name
   and 422 when none can. A removal depends on nothing in the event but the subject and the version: it is
   applied whoever has the name it brings, and when that name can't be stored; keep it so for every new field
-  (`TestDirectoryRemovalOfAStrangerWithATakenUsername`, `TestDirectoryUpdateOfAKnownPersonWithATakenUsername`,
+  (a deletion or an erasure also sets the row's username to `storage.RemovedPrefix` and its ID, since the directory gives the name to the
+  next person at once; whatever writes a username somebody chose asks `storage.ReservedUsername` first
+  (`TestTheNameOfADeletedAccountIsReserved`); show it only through `shownNameSQL`, "Former member"; `TestADeletedPersonsUsernameIsFree`,
+  `TestDirectoryRemovalOfAStrangerWithATakenUsername`, `TestDirectoryUpdateOfAKnownPersonWithATakenUsername`,
   `TestDirectoryUpdateWhoseUsernameIsTakenMeanwhile`, `TestDirectoryNeverAdoptsTheLocalAdministratorByUsername`);
   only a successful probe proving changed settings returns 422. `user.mfa_reset` moves only the
   stored version and is never refused for its version, event ID or organisation (`ignored`), as

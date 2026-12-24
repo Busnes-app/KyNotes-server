@@ -80,7 +80,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 	}))))
 	mux.Handle("GET /api/v1/admin/teams", singleModeOnly(db, auth.RequireAdmin(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Administrator pages hold no team keys, so they get no name ciphertext either.
-		rows, err := db.Query(`SELECT c.id,c.owner_user_id,u.username,(SELECT COUNT(*) FROM memberships m WHERE m.container_id=c.id AND m.revoked_at=''),c.shared_generation>0,c.meta_version>0
+		rows, err := db.Query(`SELECT c.id,c.owner_user_id,` + shownNameSQL + `,(SELECT COUNT(*) FROM memberships m WHERE m.container_id=c.id AND m.revoked_at=''),c.shared_generation>0,c.meta_version>0
  FROM containers c JOIN users u ON u.id=c.owner_user_id WHERE c.kind='team' AND c.deleted_at='' ORDER BY c.id`)
 		if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
@@ -179,7 +179,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 			Iterations                      int
 			AccountKind                     string `json:"accountKind"`
 		}
-		if json.NewDecoder(r.Body).Decode(&in) != nil || in.Username == "" || len(in.AuthSecret) != 64 || in.LoginSalt == "" || in.Iterations < auth.LoginIterations || in.Iterations > 1000000 || (in.AccountKind != auth.KindEveryday && in.AccountKind != auth.KindAdmin) {
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in.Username == "" || storage.ReservedUsername(in.Username) || len(in.AuthSecret) != 64 || in.LoginSalt == "" || in.Iterations < auth.LoginIterations || in.Iterations > 1000000 || (in.AccountKind != auth.KindEveryday && in.AccountKind != auth.KindAdmin) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
@@ -228,7 +228,7 @@ func AdminRoutes(mux RouteMux, db *sql.DB, ssoStore *sso.Store, cfg config.Confi
 		if serveStaffUsers(w, r, db) {
 			return
 		}
-		rows, err := db.Query(`SELECT id,username,role,account_kind,status,quota_bytes,created_at FROM users ORDER BY username`)
+		rows, err := db.Query(`SELECT id,` + shownNameSQL + `,role,account_kind,status,quota_bytes,created_at FROM users u ORDER BY ` + shownOrderSQL)
 		if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return

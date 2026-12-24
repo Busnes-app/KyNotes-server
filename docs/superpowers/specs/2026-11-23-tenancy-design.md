@@ -769,7 +769,7 @@ between batches finishes on the next run.
    (`0029_share_link_owner.sql:3`), so this step is needed.
 6. **Scrub the user row and keep it** (owner decision 12): its comments reference it and
    `comments.author_user_id` cascades, so deleting it would delete the tombstones. The row keeps
-   only its random ID: username set to the ID, every secret, salt, recovery and SSO field
+   only its random ID: username set to `removed:` and the ID, every secret, salt, recovery and SSO field
    cleared, status `erased`. Its devices, identity, sessions, memberships and link requests are
    deleted. A pending invitation from an erased member cannot be accepted any more, which is
    intended: the new owner re-invites.
@@ -1256,6 +1256,7 @@ the tests record the multi-mode rows (`tenancy_mode`, `staff_org_id`, `region`) 
   user body, as KyIdentity sends it (`internal/sync/sync.go`, `OrgID`). A body naming another org
   or none applies a removal (with its revocations) and ignores anything else, audited
   `sso.webhook_org_mismatch`; an unknown subject is never created (answer `ignored`).
+  An `active: true` for somebody ended before their first sign-in is recorded, so that they can sign in.
   `user.erased`, the bare inactive user, is accepted for the account's own org: access ends as on
   deactivation and the subject goes into `erased_subjects`, so sign-in refuses it. Deleting its
   data is PR 4d. Single mode still refuses `user.erased` as unsupported.
@@ -1375,7 +1376,8 @@ Branch `feat/tenancy-build-4d-erase`, stacked on PR 4d. "A member erases", built
 4's default (a).
 
 - **Steps 1 to 3** (`eraseMemberTx`, `internal/httpapi/erase.go`), in the `user.erased` event's
-  transaction after deactivation: status `erased`; pending invitations sent or received deleted;
+  transaction after deactivation: status `erased` and the username set to `removed:` and the ID, so that the name
+  is free (a `user.deleted` does the same); pending invitations sent or received deleted;
   each owned notebook with another approved member passes to the successor (approved admin, else
   editor, else any approved member, longest-standing first), the erased owner becoming a viewer
   so it can leave; then `removeMemberTx` for every notebook it does not own (top-level ones; it
@@ -1389,7 +1391,7 @@ Branch `feat/tenancy-build-4d-erase`, stacked on PR 4d. "A member erases", built
   notebook change sequence through the cleanup backend so paginated sync delivers it); and its **user row is
   scrubbed and kept**, holding only its random ID, because `comments.author_user_id` cascades
   and deleting it would delete the tombstones. `erased_subjects` still refuses the subject. A
-  scrubbed account (username equal to its ID) is done; anything else resumes after a crash.
+  scrubbed account (`auth_secret_hash` empty) is done; anything else resumes after a crash.
   Audit rows keep its random ID, which names nobody. Multi mode only; it runs on the elected
   worker (PR 5a).
 - Tests: `TestEraseKeepsSharedNotebookAndDeletesSoleOnes` (the team passes to the admin; the admin

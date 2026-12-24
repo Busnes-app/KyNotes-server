@@ -605,6 +605,9 @@ func userCommand(args []string) error {
 	if strings.TrimSpace(username) == "" {
 		return fmt.Errorf("username required")
 	}
+	if storage.ReservedUsername(username) {
+		return fmt.Errorf("a username must not begin with %s", storage.RemovedPrefix)
+	}
 	c, e := config.Load(commandConfig(args))
 	if e != nil {
 		return e
