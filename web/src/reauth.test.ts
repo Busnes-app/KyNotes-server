@@ -13,7 +13,7 @@ describe("action-bound SSO retry", () => {
     vi.stubGlobal("fetch", fetcher);
     const init = { method: "POST", body: '{"target":1}', headers: { "X-CSRF-Token": "csrf" }, credentials: "include" } satisfies RequestInit;
     const response = await actionFetch("/action", init);
-    expect(confirmSSOAction).toHaveBeenCalledWith("rea_test", "csrf");
+    expect(confirmSSOAction).toHaveBeenCalledWith("rea_test", "csrf", expect.any(Function));
     expect(fetcher).toHaveBeenCalledTimes(2);
     const retry = fetcher.mock.calls[1]?.[1];
     expect(retry.body).toBe(init.body);
@@ -33,6 +33,20 @@ describe("action-bound SSO retry", () => {
     expect((await actionFetch("/action")).status).toBe(403);
     expect(confirmSSOAction).not.toHaveBeenCalled();
   });
+});
+
+it("gives an unfinished confirmation back, but not once the page began to sign out", async () => {
+  const { confirmSSOAction: confirm } = await vi.importActual<typeof import("./reauth")>("./reauth");
+  for (const gone of [false, true]) {
+    const buttons: Array<{ onclick: (() => void) | null }> = [];
+    vi.stubGlobal("document", { body: { append() {} }, createElement: (name: string) => { const element = { setAttribute() {}, append() {}, addEventListener() {}, showModal() {}, close() {}, remove() {}, onclick: null }; if (name === "button") buttons.push(element); return element; } });
+    const sent = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", sent);
+    const pending = confirm("rea_left", "csrf", () => gone);
+    buttons[1].onclick?.();
+    await expect(pending).rejects.toThrow("cancelled");
+    expect((sent.mock.calls as unknown as [string, RequestInit][]).map(([path, init]) => [init.method, path])).toEqual(gone ? [] : [["DELETE", "/api/v1/auth/oidc/step-up/rea_left"]]);
+  }
 });
 
 it("detaches the popup opener before navigating to the issuer", async () => {

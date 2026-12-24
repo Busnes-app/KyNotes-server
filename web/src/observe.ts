@@ -1,6 +1,7 @@
 import { containers, createContainer } from "./api";
 import { floorState, raiseFloorIn, reportedTo } from "./floors";
 import { provenFloor, type KeyState } from "./keyring";
+import { PageGoneError } from "./whileThere";
 
 /** This device's key memory; its floor goes to the tab-wide store (floors.ts). */
 export type FloorSink = {
@@ -14,10 +15,10 @@ export type FloorSink = {
  * claim and raise nothing; but one higher than this device's own retires that (reportedTo), here and in
  * storage, which also gets whatever this tab holds and storage doesn't: a key accepted or retired here or in
  * another tab that could not be stored then. Storage that can't be read leaves the floor this tab holds;
- * unknown stays unknown.
+ * unknown stays unknown. A page that is gone raises nothing: its floors were cleared with the sign-out.
  */
 export async function observeContainer<C extends { id: string; keyGeneration: number }>(sink: FloorSink, container: C): Promise<C> {
-  const stored = await sink.load(container.id).catch(() => undefined);
+  const stored = await sink.load(container.id).catch((error) => { if (error instanceof PageGoneError) throw error; return undefined; });
   if (stored) raiseFloorIn(container.id, provenFloor(stored));
   const floor = reportedTo(container.id, container.keyGeneration);
   if ((floor.generation ?? 0) > (stored?.mark ?? 0) || (floor.retired ?? 0) > (stored?.retired ?? 0)) await sink.save(container.id, floorState(floor)).catch(() => false);

@@ -1,6 +1,6 @@
 import { names } from "./brand";
-/** Keep the pending request in memory while the user proves this one action to KySignOn. */
-export async function confirmSSOAction(challenge: string, csrf: string): Promise<void> {
+/** Keep the pending request in memory while the user proves this one action to KySignOn. gone: the page began to sign out, which ends the confirmation too. */
+export async function confirmSSOAction(challenge: string, csrf: string, gone: () => boolean = () => false): Promise<void> {
   const endpoint = `/api/v1/auth/oidc/step-up/${encodeURIComponent(challenge)}`;
   const opened: { popup: Window | null } = { popup: null };
   let verified = false;
@@ -65,6 +65,6 @@ export async function confirmSSOAction(challenge: string, csrf: string): Promise
   } finally {
     opened.popup?.close();
     dialog.close(); dialog.remove();
-    if (!verified) await fetch(endpoint, { method: "DELETE", credentials: "include", headers: { "X-CSRF-Token": csrf } }).catch(() => undefined);
+    if (!verified && !gone()) await fetch(endpoint, { method: "DELETE", credentials: "include", headers: { "X-CSRF-Token": csrf } }).catch(() => undefined);
   }
 }

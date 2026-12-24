@@ -12,7 +12,8 @@ test.beforeAll(nodePQ);
 const TEMPORARY = "temporary horse battery staple";
 const OWN = OWNER.password;
 const TEAM = "Team Keys E2E";
-const WAITING = "This notebook is read-only until its keys reach this browser.";
+/** Read-only for want of keys, whoever it is that can help (src/keyNotices.ts). */
+const WAITING = /^(Waiting for .+ to open KyNotes\.|This notebook is read-only until )/;
 const shoot = (page: Page, phase: string, state: string, focus: Locator) => shootAs("team-keys", page, phase, state, focus);
 
 /** On Settings. An administrator-set password blocks the identity; the user's own change creates it. */

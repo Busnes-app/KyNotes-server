@@ -227,6 +227,18 @@ export function readKeys(container: Pick<KeyedContainer, "sharedGeneration">, ri
   return key ? [key] : [];
 }
 
+/**
+ * No key here for a row of a generation the notebook has had since it was shared: it can be read once
+ * somebody shares that key. Any other generation is no missing key but a damaged row.
+ */
+export const keyMissing = (container: Pick<KeyedContainer, "sharedGeneration" | "keyGeneration">, ring: Keyring, generation: number | undefined, floor: KeyFloor): boolean =>
+  generation !== undefined && Number.isInteger(generation) && generation <= container.keyGeneration
+  && generation >= Math.max(container.sharedGeneration, floor.shared ?? 0, 1) && !ring.has(generation);
+
+/** This browser's own envelopes in one string: a key pass finds nothing new while it is the same. */
+export const ownEnvelopes = (rows: Envelope[], deviceId: string): string =>
+  rows.filter((row) => row.deviceId === deviceId).map((row) => `${row.keyGeneration}:${row.envelope}`).sort().join("\n");
+
 /** Keys for a copy this browser stored itself (cache, queue, upload): the waiting key for a waiting entry, otherwise readKeys. */
 export const ownCopyKeys = (container: Pick<KeyedContainer, "sharedGeneration">, ring: Keyring, generation: number | undefined, floor: KeyFloor, waiting?: KeyRef): KeyRef[] =>
   generation === WAITING_GENERATION ? (waiting ? [waiting] : []) : readKeys(container, ring, generation, floor);
