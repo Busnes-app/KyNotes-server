@@ -2,16 +2,18 @@ package pgdialect
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 func sessionURL(t *testing.T, params ...string) *url.URL {
@@ -82,17 +84,82 @@ func TestSessionsHoldTheirSettings(t *testing.T) {
 	}
 }
 
-// A session that takes the settings and doesn't have them afterwards, as behind a pooler that shares
-// sessions between transactions, isn't used. A schema before pg_catalog plays the other session.
-func TestSessionThatForgetsIsNotUsed(t *testing.T) {
-	schema := fmt.Sprintf("forgets_%d", time.Now().UnixNano())
-	admin := openSession(t, sessionURL(t), false)
-	if _, err := admin.ExecContext(t.Context(), `CREATE SCHEMA `+schema+`; CREATE FUNCTION `+schema+`.current_setting(text) RETURNS text LANGUAGE sql AS 'SELECT ''0'''`); err != nil {
+// pooler is a PgBouncer of its own: a client's transactions go to the given sessions in turn.
+func pooler(t *testing.T, u *url.URL, sessions int) string {
+	t.Helper()
+	servers := make([]net.Conn, sessions)
+	for i := range servers {
+		c, err := pgconn.Connect(t.Context(), u.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := c.Hijack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.Conn.Close() })
+		servers[i] = h.Conn
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = admin.ExecContext(context.Background(), `DROP SCHEMA `+schema+` CASCADE`) })
-	if err := openSession(t, sessionURL(t, "search_path", schema+",pg_catalog"), false).PingContext(t.Context()); !errors.Is(err, ErrSession) {
-		t.Fatalf("used: %v", err)
+	t.Cleanup(func() { _ = ln.Close() })
+	// pass hands one message on and says of which type it was.
+	pass := func(from io.Reader, to io.Writer) (byte, error) {
+		head := make([]byte, 5)
+		if _, err := io.ReadFull(from, head); err != nil {
+			return 0, err
+		}
+		if _, err := to.Write(head); err != nil {
+			return 0, err
+		}
+		_, err := io.CopyN(to, from, int64(binary.BigEndian.Uint32(head[1:]))-4)
+		return head[0], err
+	}
+	go func() {
+		client, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		b := pgproto3.NewBackend(client, client)
+		if _, err := b.ReceiveStartupMessage(); err != nil {
+			return
+		}
+		b.Send(&pgproto3.AuthenticationOk{})
+		b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		if b.Flush() != nil {
+			return
+		}
+		for turn := 0; ; turn++ {
+			server := servers[turn%len(servers)]
+			for kind := byte(0); kind != 'Q' && kind != 'S'; {
+				if kind, err = pass(client, server); err != nil || kind == 'X' {
+					return
+				}
+			}
+			for kind := byte(0); kind != 'Z'; {
+				if kind, err = pass(server, client); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// Behind a pooler that shares sessions between transactions the settings reach one session and the next
+// statement another: such a connection isn't used. With a session of its own it is.
+func TestATransactionPoolerIsNotUsed(t *testing.T) {
+	for sessions, want := range map[int]error{1: nil, 2: ErrSession} {
+		u := sessionURL(t, "sslmode", "disable", "default_query_exec_mode", "exec")
+		direct := *sessionURL(t)
+		u.Host = pooler(t, &direct, sessions)
+		err := openSession(t, u, false).PingContext(t.Context())
+		if pg := (*pgconn.PgError)(nil); !errors.Is(err, want) || errors.As(err, &pg) {
+			t.Fatalf("%d sessions: %v, want %v", sessions, err, want)
+		}
 	}
 }
 

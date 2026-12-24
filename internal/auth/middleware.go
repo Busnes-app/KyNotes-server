@@ -434,7 +434,6 @@ const (
 // lookupDevice answers the live device, or a code. With a code the device is set only when nothing but
 // its org's state or its person's pause stands in the way, for RequireDeviceSignOut.
 func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Device, string) {
-	lockout := deviceLockout.For(db, "device")
 	id := r.Header.Get("X-Kynotes-Device-Id")
 	secret := r.Header.Get("X-Kynotes-Device-Secret")
 	if len(id) == 0 || len(id) > 128 || len(secret) > 512 {
@@ -469,7 +468,7 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	// Whatever its state, a device that exists is judged only after the lockout and its secret: nobody else
 	// learns that state, from the answer or from its time. An unknown ID takes no lockout entry, or
 	// anybody could fill that table.
-	key := id + "\x00" + ClientIP(r)
+	lockout, key := deviceLockout.ForDevice(db, d.OrgID, id, ClientIP(r))
 	right := subtle.ConstantTimeCompare([]byte(hash), []byte(stored)) == 1
 	if mutate {
 		right = lockout.Attempt(key, right, now)

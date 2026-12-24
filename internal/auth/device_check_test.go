@@ -59,13 +59,13 @@ func TestEveryDevicesSecretIsCheckedFirst(t *testing.T) {
 		if code := try(id, "right"); code != want {
 			t.Errorf("%s: %q, want %q", id, code, want)
 		}
-		key := id + "\x00198.51.100.43"
 		for range 10 {
 			if code := try(id, "wrong"); code != codeUnauthenticated {
 				t.Errorf("%s with a wrong secret: %q", id, code)
 			}
 		}
-		if locked := deviceLockout.For(db, "device").Locked(key, now); locked != (id != "dev_missing") {
+		lockout, key := deviceLockout.ForDevice(db, "org_cust", id, "198.51.100.43")
+		if locked := lockout.Locked(key, now); locked != (id != "dev_missing") {
 			t.Errorf("%s: locked %v after ten wrong secrets", id, locked)
 		}
 		if code := try(id, "right"); code != codeUnauthenticated {

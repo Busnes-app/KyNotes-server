@@ -68,7 +68,31 @@ func TestSimultaneousFirstSignIns(t *testing.T) {
 	if err := db.QueryRow(`SELECT (SELECT count(*) FROM users WHERE sso_subject='subject-ada'),(SELECT count(*) FROM audit_events WHERE event='user.auto_provision')`).Scan(&users, &made); err != nil || users != 1 || made != 1 {
 		t.Fatalf("%d accounts, %d records: %v", users, made, err)
 	}
+	// The other tab's account may also appear between the look for the account and the look at the name.
+	var other answer
+	hook := func() {
+		onNoAccountFound.Store(nil)
+		other = signIn("subject-eve", "Eve", 1, "")[0]
+	}
+	onNoAccountFound.Store(&hook)
+	defer onNoAccountFound.Store(nil)
+	if got := signIn("subject-eve", "Eve", 1, "")[0]; !got.ok || !other.ok || got.id != other.id {
+		t.Fatalf("%+v, and %+v", got, other)
+	}
 	if got := signIn("subject-bob", "Bob", 1, "bob")[0]; got.ok || got.code != 403 || !strings.Contains(got.body, "account_link_required") {
+		t.Fatalf("%+v", got)
+	}
+	// Every try meets an account that is gone again when it looks: it ends, and asks for a new sign-in.
+	inTheWay := []string{`CREATE TRIGGER in_the_way BEFORE INSERT ON users BEGIN SELECT RAISE(IGNORE); END`}
+	if storage.OnPostgresTest() {
+		inTheWay = []string{`CREATE FUNCTION in_the_way() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'`, `CREATE TRIGGER in_the_way BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION in_the_way()`}
+	}
+	for _, q := range inTheWay {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := signIn("subject-cleo", "Cleo", 1, "")[0]; got.ok || got.id != "" || got.code != 400 || strings.Count(got.body, `"invalid_state"`) != 1 {
 		t.Fatalf("%+v", got)
 	}
 }

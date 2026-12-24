@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"os"
 	"testing"
@@ -38,6 +39,27 @@ func TestStartWaitsForAnotherMigration(t *testing.T) {
 	var limits string
 	if err := started.DB().QueryRow(`SELECT current_setting('lock_timeout')||' '||current_setting('statement_timeout')`).Scan(&limits); err != nil || limits != "900ms 950ms" {
 		t.Fatalf("%q %v", limits, err)
+	}
+	// Its own migration doesn't wait like that for a table somebody uses: everybody would wait behind it.
+	holder, err := st.DB().BeginTx(pgdialect.KeyWrite(t.Context(), "holder"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback()
+	if _, err := holder.Exec(`LOCK TABLE web_push_subscriptions IN ROW EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version>=47`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	late, err := openPostgresContext(ctx, dsn, schema, true)
+	if err == nil {
+		late.Close()
+	}
+	if !pgdialect.Busy(err) || ctx.Err() != nil {
+		t.Fatalf("a migration waits for a table in use: %v", err)
 	}
 }
 

@@ -105,20 +105,36 @@ func ReserveLockout(ctx context.Context, db *sql.DB, namespace, key string, limi
 	return generation, true, tx.Commit()
 }
 
+// DeviceCount is where the wrong secrets of one device from one address are counted. An org's devices share
+// PerOrg places and one device has PerDevice of them, so neither an org nor a single device can use up
+// the places by which another's guesses are counted.
+type DeviceCount struct {
+	Org, Device, Address string
+	PerOrg, PerDevice    int
+}
+
+func (c DeviceCount) namespace() string { return "device/" + c.Org }
+
+// device is what the keys of all the device's rows begin with.
+func (c DeviceCount) device() string { return StateHash(c.Device)[:16] }
+func (c DeviceCount) key() string {
+	return c.device() + StateHash(c.Device + "\x00" + c.Address)[:48]
+}
+
 // CountAttempt judges an attempt whose secret the caller has already compared, and says whether it is
 // accepted: right, and fewer than limit wrong ones came before it. The attempts of one key take their turn
 // at its lock on every replica, right and wrong alike and before the count is read, so a burst gets no
 // more guesses than the same attempts one by one. A right one writes nothing unless failures are
 // recorded; none waits for another key or for anybody's save.
-func CountAttempt(ctx context.Context, db *sql.DB, namespace, key string, limit, cap int, cooldown time.Duration, right bool) (bool, error) {
-	key = StateHash(key)
+func CountAttempt(ctx context.Context, db *sql.DB, of DeviceCount, limit int, cooldown time.Duration, right bool) (bool, error) {
+	namespace, key := of.namespace(), of.key()
 	tx, err := db.BeginTx(KeyWrite(ctx, "lockout/"+namespace+"/"+key), nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 	var now, failures, until int64
-	var known, full bool
+	var known, full, deviceFull bool
 	if err := tx.QueryRowContext(ctx, `SELECT t.n,l.key_hash IS NOT NULL,COALESCE(l.failures,0),COALESCE(l.locked_until,0) FROM (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS n) t LEFT JOIN replica_lockouts l ON l.namespace=? AND l.key_hash=?`, namespace, key).Scan(&now, &known, &failures, &until); err != nil {
 		return false, err
 	}
@@ -136,13 +152,14 @@ func CountAttempt(ctx context.Context, db *sql.DB, namespace, key string, limit,
 		failures = 0
 	}
 	if !known {
-		// The cap is soft: keys that race for the last places may overshoot it by their number.
-		if err := tx.QueryRowContext(ctx, `SELECT count(*)>=? FROM replica_lockouts WHERE namespace=?`, cap, namespace).Scan(&full); err != nil {
+		// Both limits are soft: keys that race for the last places may overshoot them by their number.
+		if err := tx.QueryRowContext(ctx, `SELECT count(*)>=?,count(*) FILTER (WHERE left(key_hash,16)=?)>=? FROM replica_lockouts WHERE namespace=?`, of.PerOrg, of.device(), of.PerDevice, namespace).Scan(&full, &deviceFull); err != nil {
 			return false, err
 		}
-		if full {
-			// Ended locks go first, never a live one. SKIP LOCKED: this transaction waits for no other key.
-			res, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE (namespace,key_hash) IN (SELECT namespace,key_hash FROM replica_lockouts WHERE namespace=? AND locked_until<=? FOR UPDATE SKIP LOCKED)`, namespace, now)
+		if full || deviceFull {
+			// Ended locks go first, never a live one, and only the device's own when just its places are
+			// taken. SKIP LOCKED: this transaction waits for no other key.
+			res, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE (namespace,key_hash) IN (SELECT namespace,key_hash FROM replica_lockouts WHERE namespace=? AND locked_until<=? AND (?=0 OR left(key_hash,16)=?) FOR UPDATE SKIP LOCKED)`, namespace, now, deviceFull, of.device())
 			if err != nil {
 				return false, err
 			}
@@ -161,12 +178,12 @@ func CountAttempt(ctx context.Context, db *sql.DB, namespace, key string, limit,
 	return false, tx.Commit()
 }
 
-// LockoutActive reports whether a key is currently locked out without reserving a failure.
-func LockoutActive(ctx context.Context, db *sql.DB, namespace, key string) (bool, error) {
+// DeviceLocked reports whether attempts are locked out now, without counting one.
+func DeviceLocked(ctx context.Context, db *sql.DB, of DeviceCount) (bool, error) {
 	var locked bool
 	err := db.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM replica_lockouts WHERE namespace=? AND key_hash=? AND locked_until > floor(extract(epoch FROM clock_timestamp()))::bigint)`,
-		namespace, StateHash(key),
+		of.namespace(), of.key(),
 	).Scan(&locked)
 	return locked, err
 }

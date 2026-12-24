@@ -129,8 +129,11 @@
   returns any other error at once. Never send a setting as a startup parameter (`cfg.RuntimeParams`):
   PgBouncer drops it. `setSession` sets the limits after connecting, reads them back and refuses the
   connection otherwise (`ErrSession`); `openPostgresBound` adds `statement_timeout` for a serving replica
-  only, and `migratePostgres` lifts the limits for its own connection, which it then drops. Verify
-  `go test ./internal/storage/pgdialect`, `TestStartWaitsForAnotherMigration` and
+  only, and `migratePostgres` lifts the limits for its own connection, which it then drops. `BackupPostgres`
+  lifts the statement limit for its transaction: a table's `COPY` is one statement. Every other scheduled job
+  works in batches or under a limit of its own (`gcSliceLimit`); a new one must too. Verify
+  `go test ./internal/storage/pgdialect`, `TestStartWaitsForAnotherMigration`,
+  `TestBackupOutlastsTheStatementLimit` and
   `TestReplicaOpenVerifiesImmutableTenancy`. With `KYNOTES_TEST_DATABASE_URL` set (a UTF8, C-locale PostgreSQL),
   every `storage.Open(path)` in a test opens a schema named after the path; ci.yml `postgres` runs
   the store-using suites that way, without `internal/backup` and `cmd/kynotes-server` (capsules and
@@ -442,7 +445,8 @@
   with generation-bound success/refunds so a slow request cannot clear a newer window. A device's secret is
   compared first and judged by `Lockout.Attempt` (`storage.CountAttempt`): attempts of one device and address take
   their turn at a lock of their own (`storage.KeyWrite`), right and wrong alike, so a burst gets no more guesses than the
-  limit; a right one writes nothing and nobody waits for another key or for the writer gate
+  limit; a right one writes nothing and nobody waits for another key or for the writer gate. An org has 2,000
+  places for such counts and one device 50 (`storage.DeviceCount`): nobody's guesses switch off another org's count
   (`TestCountAttempt*`, `TestLockoutAttempt`).
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
   Reminders claim for two minutes before sending and delete only their own token; rescheduling
@@ -500,7 +504,10 @@
   `PutVerified(..., assumeNew=true)`, or check the stored object when there is a `blobs` row or the key exists,
   without pinning a PostgreSQL connection across S3 I/O. An upload's turn is a row there too, under
   `upload/<id>` (`storage.TakeUploadTurn`, `TestReplicaUploadTurn`); both upload sweeps leave an upload alone while
-  a request has its turn. Orphan/GC deletion checks
+  a request has its turn. A part is written once (`Objects.PutPart`, `PutIfAbsent`) and deleted only when its upload is
+  over, so a storage call that arrives after its turn ran out changes nothing (`TestALateChunkChangesNothing`).
+  An upload that lost a part ends with 410 (`endLostUpload`), and `PutVerified` replaces a stored file whose bytes
+  are not what its key says. Orphan/GC deletion checks
   `replica_blob_publishes` under the digest session lock and skips leased keys, and `claimBlob`
   atomically consumes the lease (with `BlobPublishSafetyMargin` = 15m left) in the same per-org
   transaction that inserts `blobs` (`TestReplicaSameKeyPublishFencedAgainstConcurrentOrphanDeletion`,

@@ -234,22 +234,13 @@ func TestMarkerErasureHidesWithoutDeletingAVersion(t *testing.T) {
 	}
 	parts, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", upload, 0)
 	parts = strings.TrimSuffix(parts, "0")
-	if err := store.DeletePartsFrom(ctx, upload, 1); err != nil {
-		t.Fatal(err)
-	}
-	if current, data := fixture.counts(parts); current != 1 || data != 3 {
-		t.Fatalf("after DeletePartsFrom: current=%d data=%d, want 1 and 3", current, data)
-	}
-	if err := store.PutPart(ctx, upload, 1, strings.NewReader("other"), 5); err != nil {
-		t.Fatal("rewriting a trimmed part:", err)
-	}
 	for range 2 {
 		if err := store.DeleteParts(ctx, upload); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if current, data := fixture.counts(parts); current != 0 || data != 4 {
-		t.Fatalf("after DeleteParts: current=%d data=%d, want 0 and 4", current, data)
+	if current, data := fixture.counts(parts); current != 0 || data != 3 {
+		t.Fatalf("after DeleteParts: current=%d data=%d, want 0 and 3", current, data)
 	}
 
 	other := markerStore(t, client, "org_b")

@@ -14,6 +14,7 @@ type lockEntry struct {
 }
 type Lockout struct {
 	db         *sql.DB
+	device     storage.DeviceCount // of ForDevice
 	namespace  string
 	generation string
 	err        error
@@ -62,6 +63,16 @@ func (l *Lockout) Try(key string, now time.Time) bool {
 	return l.room(key, now)
 }
 
+// One org's devices have deviceLocksPerOrg places in the shared table, one device deviceLocksPerDevice.
+const deviceLocksPerOrg, deviceLocksPerDevice = 2000, 50
+
+// ForDevice is For the secret of one device sent from one address, with the key Attempt and Locked take.
+func (l *Lockout) ForDevice(db *sql.DB, org, device, address string) (bound *Lockout, key string) {
+	bound = l.For(db, "")
+	bound.device = storage.DeviceCount{Org: org, Device: device, Address: address, PerOrg: deviceLocksPerOrg, PerDevice: deviceLocksPerDevice}
+	return bound, device + "\x00" + address
+}
+
 // Attempt judges, in one step, an attempt whose secret the caller has already compared: true when it is
 // right and key isn't locked. A wrong one is counted, a right one clears the count. Attempts at the same
 // moment take their turn, so together they get no more guesses than the limit (storage.CountAttempt).
@@ -72,7 +83,7 @@ func (l *Lockout) Attempt(key string, right bool, now time.Time) bool {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			var ok bool
-			ok, err = storage.CountAttempt(ctx, l.db, l.namespace, key, l.limit, l.max, l.cooldown, right)
+			ok, err = storage.CountAttempt(ctx, l.db, l.device, l.limit, l.cooldown, right)
 			l.err = err
 			return err == nil && ok
 		}
@@ -259,7 +270,7 @@ func (l *Lockout) Locked(key string, now time.Time) bool {
 		if shared {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			locked, err := storage.LockoutActive(ctx, l.db, l.namespace, key)
+			locked, err := storage.DeviceLocked(ctx, l.db, l.device)
 			return err != nil || locked
 		}
 		return l.fallback.Locked(key, now)

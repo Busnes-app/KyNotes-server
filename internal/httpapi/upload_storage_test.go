@@ -3,11 +3,14 @@ package httpapi
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,7 +72,7 @@ func (u *uploadClient) parts(t *testing.T, stores storage.ObjectStores, id strin
 }
 
 // During every call to storage that an upload or a save makes, the replica's only database connection and
-// its only request slot serve somebody else.
+// both its request slots serve others.
 func TestNoStorageCallHoldsASlotOrAConnection(t *testing.T) {
 	var u *uploadClient
 	var calls atomic.Int32
@@ -79,19 +82,42 @@ func TestNoStorageCallHoldsASlotOrAConnection(t *testing.T) {
 			return false
 		}
 		calls.Add(1)
+		defer func() {
+			if t.Failed() { // one is enough
+				watching.Store(false)
+			}
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
 		defer cancel()
-		var one int
-		if err := u.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one); err != nil {
+		conn, err := u.db.Conn(ctx)
+		if err != nil {
 			t.Errorf("%s %s: the connection is taken: %v", r.Method, r.URL.Path, err)
+			return false
 		}
-		if res := <-u.request(t, "GET", "/api/v1/containers", ""); res[0] != "200" {
-			t.Errorf("%s %s: the slot is taken: %s", r.Method, r.URL.Path, res)
+		// Two requests at once, each with a slot of its own: both come to wait for the connection, none for a slot.
+		var queued atomic.Int32
+		wait := func() { queued.Add(1) }
+		onAdmissionWait.Store(&wait)
+		before := u.db.Stats().WaitCount
+		others := []<-chan [2]string{u.request(t, "GET", "/api/v1/containers", ""), u.request(t, "GET", "/api/v1/containers", "")}
+		for u.db.Stats().WaitCount < before+2 && queued.Load() == 0 && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		if queued.Load() != 0 || ctx.Err() != nil {
+			t.Errorf("%s %s: a slot is taken", r.Method, r.URL.Path)
+		}
+		onAdmissionWait.Store(nil)
+		_ = conn.Close()
+		for _, other := range others {
+			if res := <-other; res[0] != "200" {
+				t.Errorf("%s %s: another request: %s", r.Method, r.URL.Path, res)
+			}
 		}
 		return false
 	})
 	watching.Store(true)
 	defer watching.Store(false)
+	defer onAdmissionWait.Store(nil)
 	step := func(name string, want int, res *http.Response) string {
 		t.Helper()
 		before := calls.Swap(0)
@@ -136,39 +162,66 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 	var stores storage.ObjectStores
 	type fault struct {
 		method, path string // "LIST" is a GET of the bucket
-		answer       string // "500", "404", "cut" (the answer breaks off), "other" (other bytes) or "turn" (another replica took the upload over)
+		answer       string // "500", "404", "gone" (the whole bucket), "cut" (the answer breaks off), "turn" (another replica took the upload over) or "busy" (somebody saves in the org meanwhile)
 	}
 	var active atomic.Pointer[fault]
 	var hits atomic.Int32
+	var other *sql.DB
+	var saving *sql.Tx
 	u, stores = storedUploads(t, func(w http.ResponseWriter, r *http.Request) bool {
 		f := active.Load()
 		method := r.Method
 		if r.URL.Query().Has("list-type") {
 			method = "LIST"
 		}
+		if f != nil && f.answer == "gone" && method == "LIST" {
+			w.WriteHeader(404)
+			return true
+		}
 		if f == nil || method != f.method || !strings.Contains(r.URL.Path+"?"+r.URL.Query().Get("prefix"), f.path) {
 			return false
 		}
 		hits.Add(1)
 		switch f.answer {
-		case "500", "404":
+		case "500", "404", "gone":
 			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(map[string]int{"500": 500, "404": 404}[f.answer])
+			w.WriteHeader(map[string]int{"500": 500, "404": 404, "gone": 404}[f.answer])
 		case "cut":
 			w.Header().Set("Content-Length", "4")
 			_, _ = w.Write([]byte("ab"))
 			panic(http.ErrAbortHandler)
-		case "other":
-			w.Header().Set("Content-Length", "4")
-			_, _ = w.Write([]byte("zzzz"))
 		case "turn":
 			if _, err := u.db.Exec(`UPDATE replica_blob_publishes SET lease_id='another' WHERE digest LIKE 'upload/%'`); err != nil {
+				t.Error(err)
+			}
+			return false
+		case "busy":
+			var err error
+			if saving, err = other.BeginTx(storage.OrgWrite(context.Background(), storage.DefaultOrgID), nil); err != nil {
 				t.Error(err)
 			}
 			return false
 		}
 		return true
 	})
+	var schema string
+	if err := u.db.QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	dsn, err := url.Parse(os.Getenv("KYNOTES_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := dsn.Query()
+	q.Set("search_path", schema)
+	dsn.RawQuery = q.Encode()
+	if other, err = sql.Open("kynotespg", dsn.String()); err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := u.db.ExecContext(storage.AtomicWrite(t.Context()), `SET lock_timeout='300ms'`); err != nil { // its only connection
+		t.Fatal(err)
+	}
 	const parts, blobs = "/uploads/", "/blobs/"
 	finish := func(id string) *http.Response {
 		return u.do(t, "POST", "/api/v1/uploads/"+id+"/finalize", fmt.Appendf(nil, `{"metadataCiphertext":"","keyGeneration":%d}`, u.generation), true)
@@ -188,6 +241,11 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 		id := u.begin(t, "attachment", body)
 		return id, func() *http.Response { return u.chunk(t, id, 0, body) }
 	}
+	uncounted := func(t *testing.T) (string, func() *http.Response) {
+		id, send := chunk(t)
+		put(t, stores, id, fmt.Sprintf("%04d", content))
+		return id, send
+	}
 	repeat := func(t *testing.T) (string, func() *http.Response) {
 		body := fresh()
 		id := stored(t, body)
@@ -195,6 +253,14 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 	}
 	finalize := func(t *testing.T) (string, func() *http.Response) {
 		id := stored(t, fresh())
+		return id, func() *http.Response { return finish(id) }
+	}
+	preview := func(t *testing.T) (string, func() *http.Response) {
+		body := fresh()
+		id := u.begin(t, "preview", body)
+		if code, out := status(t, u.chunk(t, id, 0, body)); code != 200 {
+			t.Fatalf("chunk: %d %s", code, out)
+		}
 		return id, func() *http.Response { return finish(id) }
 	}
 	duplicate := func(t *testing.T) (string, func() *http.Response) {
@@ -210,19 +276,23 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 		setup func(*testing.T) (string, func() *http.Response)
 		fault fault
 	}{
-		{"chunk", chunk, fault{"LIST", parts, "500"}},
-		{"chunk", chunk, fault{"HEAD", parts, "500"}},
 		{"chunk", chunk, fault{"PUT", parts, "500"}},
+		{"chunk", chunk, fault{"PUT", parts, "busy"}},
+		{"chunk that was stored but not counted", uncounted, fault{"GET", parts, "500"}},
+		{"chunk that was stored but not counted", uncounted, fault{"GET", parts, "cut"}},
 		{"repeated chunk", repeat, fault{"GET", parts, "500"}},
 		{"repeated chunk", repeat, fault{"GET", parts, "cut"}},
 		{"finalize", finalize, fault{"GET", parts, "500"}},
 		{"finalize", finalize, fault{"GET", parts, "404"}},
+		{"finalize", finalize, fault{"GET", parts, "gone"}},
+		{"repeated chunk", repeat, fault{"GET", parts, "gone"}},
+		{"finalize", finalize, fault{"PUT", blobs, "busy"}},
+		{"preview", preview, fault{"PUT", blobs, "busy"}},
 		{"finalize", finalize, fault{"GET", parts, "cut"}},
 		{"finalize", finalize, fault{"PUT", blobs, "500"}},
 		{"finalize of a known file", duplicate, fault{"HEAD", blobs, "500"}},
 		{"finalize of a known file", duplicate, fault{"GET", blobs, "500"}},
 		{"finalize of a known file", duplicate, fault{"GET", blobs, "cut"}},
-		{"finalize of a known file", duplicate, fault{"GET", blobs, "other"}},
 		{"chunk", chunk, fault{"PUT", parts, "turn"}},
 		{"finalize", finalize, fault{"PUT", blobs, "turn"}},
 		{"finalize of a known file", duplicate, fault{"HEAD", blobs, "turn"}},
@@ -230,7 +300,7 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 		t.Run(fmt.Sprintf("%s, %s %s", c.name, c.fault.method, c.fault.answer), func(t *testing.T) {
 			id, send := c.setup(t)
 			before := u.parts(t, stores, id)
-			if c.fault == (fault{"PUT", parts, "turn"}) {
+			if c.fault.method == "PUT" && c.fault.path == parts && c.fault.answer != "500" {
 				before = 1 // stored, but not counted: sent again, it is the same
 			}
 			_, received := u.session(t, id)
@@ -240,6 +310,10 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 			retry := res.Header.Get("Retry-After")
 			code, out := status(t, res)
 			active.Store(nil)
+			if saving != nil {
+				_ = saving.Rollback()
+				saving = nil
+			}
 			if hits.Load() == 0 {
 				t.Fatal("the fault wasn't met")
 			}
@@ -256,16 +330,8 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 	}
 	t.Run("a part of another size", func(t *testing.T) {
 		id := stored(t, fresh())
-		o, err := stores(t.Context(), storage.DefaultOrgID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := o.DeleteParts(t.Context(), id); err != nil {
-			t.Fatal(err)
-		}
-		if err := o.PutPart(t.Context(), id, 0, strings.NewReader("ab"), 2); err != nil {
-			t.Fatal(err)
-		}
+		lose(t, stores, id)
+		put(t, stores, id, "ab")
 		if code, out := status(t, finish(id)); code != 422 {
 			t.Fatalf("%d %s", code, out)
 		}
@@ -273,6 +339,158 @@ func TestAStorageFaultLeavesTheUploadPending(t *testing.T) {
 			t.Fatalf("upload %s with %d parts", state, u.parts(t, stores, id))
 		}
 	})
+}
+
+func lose(t *testing.T, stores storage.ObjectStores, id string) {
+	t.Helper()
+	o, err := stores(t.Context(), storage.DefaultOrgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.DeleteParts(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// put stores the first part of upload id, which nobody counts.
+func put(t *testing.T, stores storage.ObjectStores, id, body string) {
+	t.Helper()
+	o, err := stores(t.Context(), storage.DefaultOrgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.PutPart(t.Context(), id, 0, strings.NewReader(body), int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An upload whose stored parts can't become the file ends at once: its space is free, and the client gets
+// the answer after which it begins a new upload.
+func TestAnUploadThatLostAPartEnds(t *testing.T) {
+	u, stores := storedUploads(t, func(http.ResponseWriter, *http.Request) bool { return false })
+	for name, send := range map[string]func(t *testing.T, id string) *http.Response{
+		"the chunk again": func(t *testing.T, id string) *http.Response { return u.chunk(t, id, 0, "abcd") },
+		"finalize": func(t *testing.T, id string) *http.Response {
+			return u.do(t, "POST", "/api/v1/uploads/"+id+"/finalize", fmt.Appendf(nil, `{"metadataCiphertext":"","keyGeneration":%d}`, u.generation), true)
+		},
+		"other bytes where an uncounted chunk is": func(t *testing.T, id string) *http.Response {
+			put(t, stores, id, "zzzz")
+			if _, err := u.db.Exec(`UPDATE upload_sessions SET received_bytes=0,next_chunk=0 WHERE id=?`, id); err != nil {
+				t.Fatal(err)
+			}
+			return u.chunk(t, id, 0, "abcd")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := u.begin(t, "attachment", "abcd")
+			if code, out := status(t, u.chunk(t, id, 0, "abcd")); code != 200 {
+				t.Fatalf("chunk: %d %s", code, out)
+			}
+			lose(t, stores, id)
+			code, out := status(t, send(t, id))
+			if state, _ := u.session(t, id); code != 410 || !strings.Contains(out, `"gone"`) || state != "failed" || u.parts(t, stores, id) != 0 {
+				t.Fatalf("%d %s; upload %s with %d parts", code, out, state, u.parts(t, stores, id))
+			}
+		})
+	}
+}
+
+// A stored file that was damaged is stored anew by the next upload of the same bytes.
+func TestAnUploadRepairsADamagedFile(t *testing.T) {
+	var damaged atomic.Bool
+	u, _ := storedUploads(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.Contains(r.URL.Path, "/blobs/") {
+			return false
+		}
+		switch {
+		case r.Method == "PUT" && r.Header.Get("If-None-Match") == "":
+			damaged.Store(false)
+		case r.Method == "GET" && damaged.Load():
+			w.Header().Set("Content-Length", "4")
+			_, _ = w.Write([]byte("zzzz"))
+			return true
+		}
+		return false
+	})
+	for _, state := range []string{"new", "damaged"} {
+		id := u.begin(t, "attachment", "file")
+		if code, out := status(t, u.chunk(t, id, 0, "file")); code != 200 {
+			t.Fatalf("%s: chunk: %d %s", state, code, out)
+		}
+		res := u.do(t, "POST", "/api/v1/uploads/"+id+"/finalize", fmt.Appendf(nil, `{"metadataCiphertext":"","keyGeneration":%d}`, u.generation), true)
+		var att struct{ AttachmentID string }
+		if err := json.NewDecoder(res.Body).Decode(&att); err != nil || res.StatusCode != 200 {
+			t.Fatalf("%s: finalize: %d %v", state, res.StatusCode, err)
+		}
+		res.Body.Close()
+		if res := <-u.request(t, "GET", "/api/v1/attachments/"+att.AttachmentID, ""); res != [2]string{"200", "file"} {
+			t.Fatalf("%s: %s", state, res)
+		}
+		damaged.Store(true)
+	}
+}
+
+// A chunk that reaches the storage long after its request's turn ran out changes nothing the next request
+// stored, and nothing deletes a part of an upload under way.
+func TestALateChunkChangesNothing(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	first.Store(true)
+	var deleted atomic.Int32
+	u, stores := storedUploads(t, func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "DELETE" {
+			deleted.Add(1)
+		}
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/uploads/") && first.Swap(false) {
+			close(entered)
+			<-release
+		}
+		return false
+	})
+	free := sync.OnceFunc(func() { close(release) })
+	defer free()
+	id := u.begin(t, "attachment", "abcdefgh")
+	late := u.request(t, "PATCH", "/api/v1/uploads/"+id, "late")
+	<-entered
+	if _, err := u.db.Exec(`UPDATE replica_blob_publishes SET expires_at=1 WHERE digest LIKE 'upload/%'`); err != nil {
+		t.Fatal(err)
+	}
+	for i, chunk := range []string{"abcd", "efgh"} {
+		if code, out := status(t, u.chunk(t, id, i, chunk)); code != 200 {
+			t.Fatalf("chunk %d: %d %s", i, code, out)
+		}
+	}
+	free()
+	if res := <-late; res[0] != "503" {
+		t.Fatalf("the late chunk: %s", res)
+	}
+	if state, received := u.session(t, id); state != "pending" || received != 8 || u.parts(t, stores, id) != 2 || deleted.Load() != 0 {
+		t.Fatalf("upload %s with %d bytes and %d parts, %d deletions", state, received, u.parts(t, stores, id), deleted.Load())
+	}
+	if code, out := status(t, u.do(t, "POST", "/api/v1/uploads/"+id+"/finalize", fmt.Appendf(nil, `{"metadataCiphertext":"","keyGeneration":%d}`, u.generation), true)); code != 200 {
+		t.Fatalf("finalize: %d %s", code, out)
+	}
+}
+
+// The time of an upload's turn runs from before it is asked for.
+func TestAnUploadTurnCountsTheTimeItTookToGet(t *testing.T) {
+	u, _ := storedUploads(t, func(http.ResponseWriter, *http.Request) bool { return false })
+	u.db.SetMaxOpenConns(2)
+	id := u.begin(t, "attachment", "abcd")
+	held, err := u.db.BeginTx(storage.KeyWrite(t.Context(), storage.UploadLockName("", id)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(700*time.Millisecond, func() { _ = held.Rollback() })
+	asked := time.Now()
+	turn, err := takeUploadTurn(httptest.NewRequest("PATCH", "/", nil), u.db, nil, id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer turn.release()
+	if ends, ok := turn.ctx.Deadline(); !ok || time.Since(asked) < 500*time.Millisecond || ends.After(asked.Add(storage.UploadTurnWork+300*time.Millisecond)) {
+		t.Fatalf("got it after %s, and it ends %s after the asking", time.Since(asked), ends.Sub(asked))
+	}
 }
 
 // Slow uploads take neither the slots nor the places of downloads; one person has four at a time. Giving

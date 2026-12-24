@@ -25,6 +25,7 @@ import (
 	"github.com/Busnes-app/kynotes-server/internal/orgsync"
 	"github.com/Busnes-app/kynotes-server/internal/sso"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
+	"github.com/Busnes-app/kynotes-server/internal/storage/pgdialect"
 	"github.com/Busnes-app/kynotes-server/internal/webpush"
 )
 
@@ -57,6 +58,9 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	store, err := storage.OpenPostgresReplica(ctx, in.DSN, in.Tenancy, in.Cells)
 	if errors.Is(err, storage.ErrPostgresPoolConfig) {
 		return err
+	}
+	if errors.Is(err, pgdialect.ErrSession) { // what the operator must change; the driver's own words stay out of the log
+		return fmt.Errorf("replicas: %w", pgdialect.ErrSession)
 	}
 	if err != nil {
 		return errors.New("replicas: PostgreSQL open or immutable tenancy binding failed")
