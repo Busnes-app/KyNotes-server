@@ -7,6 +7,7 @@ Verify the environment-gated application startup and release refusal through exp
 ## Ownership
 
 - `serve_runtime_test.go` drives `app.Serve` with the suite test build, native PostgreSQL and a verified TLS S3 wire fixture.
+- `hosted_browser_test.go` starts that instance with a KyIdentity of its own (sign-in with key handoff, step-up, organizations) and runs `web/e2e/*.hosted.ts` in Chromium against it. Its authorization answers on a loopback port, to which the browser's requests for the issuer are routed.
 - `serve_release_test.go` proves direct `Serve` callers cannot bypass the release build gate.
 
 ## Local Contracts
@@ -22,6 +23,7 @@ Verify the environment-gated application startup and release refusal through exp
 
 - `go test -race ./e2e`
 - `bash e2e/check-runtime.sh` with a PostgreSQL test URL (also used by CI). The budget test tags the serving pool's sessions so `pg_stat_activity` excludes the observer, and holds the login-rate row to occupy request slots. Login-rate writes bypass the advisory gate.
+- `bash e2e/check-browsers.sh [playwright arguments]` with a PostgreSQL test URL, `web/node_modules`, Playwright's Chromium and a current `internal/web/dist` (also used by CI). Without it `TestSharedNotebookInBrowsers` skips.
 
 ## Child DOX Index
 

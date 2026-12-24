@@ -15,6 +15,7 @@
 !.env.example
 /web/test-results/
 /web/test-results-krotri/
+/web/test-results-members/
 /web/playwright-report/
 .playwright-mcp/
 

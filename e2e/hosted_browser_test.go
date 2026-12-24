@@ -1,0 +1,194 @@
+//go:build kye2e
+
+package e2e
+
+import (
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
+	"github.com/Busnes-app/ky-primitives/xwing"
+)
+
+const (
+	browserIssuer  = "https://id.runtime.test"
+	keyringVersion = "0b0ad7a4-3c41-4f0e-9a39-0d2a9d4d6f01"
+)
+
+// browserOrgs are the customer organizations of the people the browsers sign in as. A subject is
+// "<name>.<org>".
+var browserOrgs = []string{"org_a", "org_b"}
+
+// browserIdentity is KyIdentity as KyNotes and a browser see it: sign-in with the key handoff, the
+// confirmation of one action, the organizations and their storage. It asks nobody for a password.
+type browserIdentity struct {
+	t      *testing.T
+	key    *rsa.PrivateKey
+	mu     sync.Mutex
+	claims map[string]map[string]any // by code, each spent once
+}
+
+func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	answer := func(v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	switch r.URL.Path {
+	case "/.well-known/openid-configuration":
+		answer(map[string]any{"issuer": browserIssuer, "authorization_endpoint": browserIssuer + "/authorize", "token_endpoint": browserIssuer + "/token", "jwks_uri": browserIssuer + "/keys", "backchannel_logout_session_supported": true})
+	case "/keys":
+		answer(map[string]any{"keys": []any{map[string]any{"kty": "RSA", "kid": "one", "alg": "RS256", "use": "sig", "n": encode(b.key.N.Bytes()), "e": encode(big.NewInt(int64(b.key.E)).Bytes())}}})
+	case "/token":
+		b.mu.Lock()
+		claims := b.claims[r.PostFormValue("code")]
+		delete(b.claims, r.PostFormValue("code"))
+		b.mu.Unlock()
+		if claims == nil {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			return
+		}
+		head, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": "one", "typ": "JWT"})
+		body, _ := json.Marshal(claims)
+		signed := encode(head) + "." + encode(body)
+		sum := sha256.Sum256([]byte(signed))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, b.key, crypto.SHA256, sum[:])
+		if err != nil {
+			b.t.Error(err)
+		}
+		answer(map[string]string{"id_token": signed + "." + encode(sig)})
+	case "/api/suite/orgs":
+		since, _ := strconv.Atoi(r.URL.Query().Get("since"))
+		orgs := []any{}
+		for i, id := range append([]string{"org_staff"}, browserOrgs...) {
+			if i+1 > since {
+				orgs = append(orgs, map[string]any{"id": id, "status": "active", "revision": i + 1, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}})
+			}
+		}
+		answer(map[string]any{"orgs": orgs, "next": ""})
+	case "/api/suite/storage":
+		var in struct {
+			Reports []struct {
+				OrgID     string `json:"org_id"`
+				UsedBytes int64  `json:"used_bytes"`
+				Seq       int64  `json:"seq"`
+				WantBytes int64  `json:"want_bytes"`
+			} `json:"reports"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			b.t.Error(err)
+		}
+		results := []any{}
+		for _, v := range in.Reports {
+			results = append(results, map[string]any{"org_id": v.OrgID, "result": "ok", "seq": v.Seq, "ceiling_bytes": v.UsedBytes + v.WantBytes, "ttl_seconds": 900, "pool_bytes": 1 << 40, "org_used_bytes": v.UsedBytes})
+		}
+		answer(map[string]any{"results": results})
+	case "/api/suite/apps":
+		answer(map[string]any{"apps": []any{}})
+	default:
+		if strings.Contains(r.URL.Path, "erased") {
+			answer(map[string]any{"subjects": []any{}, "next": ""})
+			return
+		}
+		http.NotFound(w, r)
+	}
+}
+
+// authorize signs the person in the "as" parameter in and answers where KyIdentity sends the browser: back
+// to KyNotes, with the subkey sealed for the browser that asked for it. The browser itself never gets here;
+// Playwright answers its request to the issuer with this (shared-notebook.hosted.ts).
+func (b *browserIdentity) authorize(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	subject := q.Get("as")
+	name, org, _ := strings.Cut(subject, ".")
+	back, err := url.Parse(q.Get("redirect_uri"))
+	if err != nil || !slices.Contains(browserOrgs, org) {
+		http.Error(w, "unknown person or address", http.StatusBadRequest)
+		return
+	}
+	fragment := ""
+	code, now := rand.Text(), time.Now().Unix()
+	claims := map[string]any{"iss": browserIssuer, "aud": q.Get("client_id"), "sub": subject, "sid": "sid-" + subject, "preferred_username": name, "org_id": org,
+		"iat": now, "exp": now + 3600, "nonce": q.Get("nonce"), "auth_time": now, "acr": "urn:kysignon:acr:password", "amr": []string{"pwd"}}
+	if pk := q.Get("keyring_pk"); pk != "" {
+		claims["keyring_handoff"] = map[string]any{"org_id": org, "keyring_version": keyringVersion, "key_version": 1, "delivered": true}
+		sealed, err := sealSubkey(keyringhandoff.Binding{Issuer: browserIssuer, OrgID: org, UserID: subject, ClientID: q.Get("client_id"), RedirectURI: q.Get("redirect_uri"), Code: code, Nonce: q.Get("nonce"), KeyringPK: pk})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		fragment = "#" + url.Values{"kh": {sealed}, "kh_pk": {"xwing:1"}, "kh_kv": {"1"}, "kh_rv": {keyringVersion}}.Encode()
+	}
+	b.mu.Lock()
+	b.claims[code] = claims
+	b.mu.Unlock()
+	back.RawQuery = url.Values{"code": {code}, "state": {q.Get("state")}}.Encode()
+	_, _ = w.Write([]byte(back.String() + fragment))
+}
+
+// sealSubkey is the person's KyNotes subkey, always the same one, for the browser that holds binding's key.
+func sealSubkey(binding keyringhandoff.Binding) (string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(binding.KeyringPK)
+	if err != nil {
+		return "", err
+	}
+	pub, err := xwing.ParsePublicKey(raw)
+	if err != nil {
+		return "", err
+	}
+	info, aad, err := keyringhandoff.HandoffTranscript(binding, 1, keyringVersion)
+	if err != nil {
+		return "", err
+	}
+	subkey := sha256.Sum256([]byte("e2e subkey of " + binding.UserID))
+	sealed, err := xwing.Seal(pub, info, aad, subkey[:])
+	return base64.RawURLEncoding.EncodeToString(sealed), err
+}
+
+// TestSharedNotebookInBrowsers runs web/e2e/shared-notebook.hosted.ts against a multi-tenant KyNotes, with
+// members of two organizations who sign in through KyIdentity. It needs Chromium and web/node_modules.
+func TestSharedNotebookInBrowsers(t *testing.T) {
+	if os.Getenv("KYNOTES_BROWSER_E2E") == "" {
+		t.Skip("set KYNOTES_BROWSER_E2E (e2e/check-browsers.sh)")
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := runtimeSetup(t)
+	identity := &browserIdentity{t: t, key: key, claims: map[string]map[string]any{}}
+	f.identity = identity
+	f.start(t)
+	authorize := httptest.NewServer(http.HandlerFunc(identity.authorize))
+	t.Cleanup(authorize.Close)
+
+	cmd := exec.CommandContext(t.Context(), "npx", append([]string{"playwright", "test"}, strings.Fields(os.Getenv("KYNOTES_BROWSER_E2E_ARGS"))...)...)
+	cmd.Dir = "../web"
+	cmd.Env = append(os.Environ(), "KYNOTES_E2E_URL=http://"+f.c.Server.Bind, "KYNOTES_E2E_AUTHORIZE="+authorize.URL, "PLAYWRIGHT_HTML_OPEN=never")
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 10 * time.Second
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if exit := (*exec.ExitError)(nil); err != nil && !errors.As(err, &exit) {
+		t.Fatal(err)
+	} else if err != nil {
+		t.Fatal("the browser checks failed")
+	}
+}

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { queuedNotice, resetNotice, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
+import { queuedNotice, resetNotice, STEWARD_DEFERRED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 
 const me = "usr_me";
-const base = { held: true, recoverable: true, shared: false };
+const base = { held: true, recoverable: true, shared: false, deferred: false };
 
 describe("key waiting copy", () => {
   it("decides by this user's role in the member list, never by kind", () => {
@@ -26,6 +26,8 @@ describe("key waiting copy", () => {
     expect(waitingNotice({ ...base, steward: true, recoverable: false })).toEqual({ text: UNRECOVERABLE, action: "settings" });
     expect(waitingNotice({ ...base, steward: true })).toEqual({ text: STEWARD_UNKEYED });
     expect(waitingNotice({ ...base, steward: true, shared: true })).toEqual({ text: STEWARD_SHARED, action: "ask" });
+    // The button beside it sets the key up: an owner who is alone is not sent to another owner.
+    expect(waitingNotice({ ...base, steward: true, shared: true, deferred: true })).toEqual({ text: STEWARD_DEFERRED });
   });
 });
 

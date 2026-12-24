@@ -317,6 +317,19 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:18.7-trixie@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -352,6 +365,11 @@ jobs:
           fi
       - name: Team keys in three real browsers (shard ${{ matrix.shard }}/2)
         run: npm run e2e --prefix web -- --shard=${{ matrix.shard }}/2
+      - name: Shared notebooks of a multi-tenant server's members
+        if: matrix.shard == 2
+        env:
+          KYNOTES_TEST_DATABASE_URL: postgres://postgres@localhost:5432/postgres?sslmode=disable
+        run: bash e2e/check-browsers.sh --output=test-results-members
       - name: Legal footer in the embedded Krotri build
         if: matrix.shard == 1
         run: |
@@ -376,6 +394,7 @@ jobs:
           name: e2e-test-results-${{ matrix.shard }}
           path: |
             web/test-results
+            web/test-results-members
             web/test-results-krotri
           if-no-files-found: ignore
           retention-days: 7

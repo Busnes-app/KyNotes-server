@@ -333,6 +333,9 @@ const passwordReset = (username: string) => ({
 });
 const KEY_STATUS: Record<MemberKeyStatus, string> = { "has-key": "has key", waiting: "waiting for key", "no-identity": "no encryption key yet", unapproved: "awaiting approval" };
 const UNNAMED_TEAM = "An administrator created this team notebook for you. Name it so its members can find it.";
+const UNNAMED_OWN_TEAM = "This team notebook has no name yet. Name it so its members can find it.";
+const NOBODY_ADDED = "Nobody added yet. People you invite are listed here once they have joined.";
+const unknownPerson = (hosted: boolean) => `Nobody ${hosted ? "in your organization" : "here"} has this user ID. Ask the person for the one their Settings shows.`;
 const approvalText = (name: string) => `${name} was added by an administrator. They get this notebook's keys only after you approve them.`;
 const VERIFY_KEYS = "This server does not prove whose encryption key it shows you. Before this browser exchanges notebook keys with these people, compare each fingerprint with them in person or on a call (their Settings → Account shows it):";
 
@@ -2046,7 +2049,9 @@ function Workspace({
       if ((await pinStore.loadKeyState(keyed.id)).objects === 2) migrated.current.add(keyed.id);
       const objects = await readContainerObjects(keyed);
       if (superseded()) return [];
-      if (objects.unreadable) setError(unreadableNotice(objects.unreadable));
+      // Somebody who just joined holds none of the notebook's keys: the read-only notice says so, and reloading doesn't help.
+      const keyless = keyed.sharedGeneration > 0 && !ringsRef.current[keyed.id]?.size;
+      if (objects.unreadable && !keyless) setError(unreadableNotice(objects.unreadable));
       const loaded = carryAll(objects.notes, loadCarried.current);
       const loadedSections = carryVersions(objects.sections, loadCarried.current);
       patchSections(() => loadedSections);
@@ -2223,6 +2228,23 @@ function Workspace({
     } finally {
       setBusy(false);
     }
+  }
+  /** Hosted: a member's own team notebook, then straight on to its first person. Elsewhere an administrator creates it. */
+  async function newTeam() {
+    const name = prompt("Notebook name", "Team notebook")?.trim();
+    if (!name) return;
+    let team: Container;
+    setBusy(true);
+    try {
+      team = await createNamed(() => newContainer(floorSink, "team"), name);
+      await chooseNotebook(team);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Unable to create team notebook");
+      return;
+    } finally {
+      setBusy(false);
+    }
+    if (selectedRef.current?.id === team.id) await invite(team);
   }
   async function newTeamWorkspace(teamContainer: Container) {
     const name = prompt("Notebook name", "New notebook")?.trim();
@@ -3362,9 +3384,7 @@ function Workspace({
       setBusy(false);
     }
   }
-  async function invite() {
-    const team = selected;
-    if (!team) return;
+  async function invite(team: Container) {
     const userID = prompt("User ID to invite (Settings shows each person's user ID)")?.trim();
     if (!userID) return;
     try {
@@ -3378,7 +3398,9 @@ function Workspace({
         : INVITE_WITHOUT_KEYS[keys];
       prompt(`${carried} Send this link to the person you invited. It works once, only for their account, until ${new Date(made.expiresAt).toLocaleString()}.`, inviteLink(location.origin, made));
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Unable to invite member");
+      // The server says only "not found": it doesn't tell whether the ID is somebody of another organization.
+      const unknown = error instanceof APIRequestError && (error.code === "not_found" || error.code === "invalid_request");
+      setError(unknown ? unknownPerson(auth.hosted === true) : error instanceof Error ? error.message : "Unable to invite member");
     }
   }
   function dropInvitation() {
@@ -3523,7 +3545,7 @@ function Workspace({
             <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void exportWorkspace(); }}>Export notebook</button>
             <button className="quiet" disabled={busy || keyWait || viewOnly} onClick={() => { closeMenu("notebook-menu"); void newStructure("section"); }}>New section</button>
             <button className="quiet" disabled={busy || keyWait || viewOnly || groupPath(groupID, parents).length >= MAX_GROUP_DEPTH} onClick={() => { closeMenu("notebook-menu"); void newStructure("group"); }}>New section group</button>
-            {selected.kind === "team" && teamSteward && <button className="quiet" onClick={() => { closeMenu("notebook-menu"); void invite(); }}>Add person</button>}
+            {selected.kind === "team" && teamSteward && <button className="quiet" onClick={() => { closeMenu("notebook-menu"); void invite(selected); }}>Add person</button>}
             {selected.kind === "team" && teamSteward && <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void newTeamWorkspace(selected); }}>Create team notebook</button>}
             {openRole === "owner" && <button className="quiet danger" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void deleteWorkspace(); }}>Delete notebook</button>}
           </div>
@@ -3608,6 +3630,9 @@ function Workspace({
           <button className="new-workspace personal-create" aria-label="＋ New notebook" disabled={busy} onClick={() => void newWorkspace()}>
             <NavIcon name="plus" /> New notebook
           </button>
+          {auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy} onClick={() => void newTeam()}>
+            <NavIcon name="plus" /> New team notebook
+          </button>}
           {selected?.kind === "team" && membersForTeam.length > 0 && (
             <div className="member-list">
               <div className="section-label">People in {nameOf(selected)}</div>
@@ -3787,7 +3812,7 @@ function Workspace({
           <section className="editor">
             <div className="workspace-notices">
               {!queueMode && keyWait && selected && <p className="workspace-kind" role="status">{rollback ? ROLLBACK : (() => {
-                const notice = waitingNotice({ steward: stewardHere(selected), held: identityState === "held", recoverable: recoverable(live), shared: Math.max(selected.sharedGeneration, floorFor(selected)?.shared ?? 0) > 0 });
+                const notice = waitingNotice({ steward: stewardHere(selected), held: identityState === "held", recoverable: recoverable(live), shared: Math.max(selected.sharedGeneration, floorFor(selected)?.shared ?? 0) > 0, deferred: keyDeferred });
                 const reset = keyMembers?.containerID === selected.id ? resetNotice(keyMembers.members) : undefined;
                 return <>{notice.text}{reset && <> {reset}</>}{notice.action === "ask" && <> <button className="quiet" onClick={() => void askForKeys()}>Ask an owner</button></>}{notice.action === "settings" && <> <button className="quiet" onClick={() => openSettings(identityState === "held" ? "account" : "devices")}>Open Settings</button></>}</>;
               })()}</p>}
@@ -3799,7 +3824,10 @@ function Workspace({
               {auth.sso && identityState === "orphaned" && <div className="conflict-banner" role="status">The server no longer lists the encryption key this browser holds (a reset from another browser replaced it). <button className="secondary" onClick={() => void setUpSSOIdentity(true)}>Replace encryption key</button></div>}
               {(!selectedNote || (phone && phoneList)) && recoveryNudge}
               {selected && teamSteward && selected.metaVersion === 0 && writeKeyFor(selected) && (
-                <div className="conflict-banner" role="status">{UNNAMED_TEAM} <button className="secondary" onClick={() => void renameWorkspace()}>Name notebook</button></div>
+                <div className="conflict-banner" role="status">{auth.hosted ? UNNAMED_OWN_TEAM : UNNAMED_TEAM} <button className="secondary" onClick={() => void renameWorkspace()}>Name notebook</button></div>
+              )}
+              {auth.hosted && selected?.kind === "team" && teamSteward && membersForTeam.length === 1 && selected.metaVersion > 0 && (
+                <div className="conflict-banner" role="status">{NOBODY_ADDED} <button className="secondary" disabled={busy} onClick={() => void invite(selected)}>Add person</button></div>
               )}
               {teamSteward && membersForTeam.filter((member) => member.approved === false).map((member) => (
                 <div className="conflict-banner" role="status" key={member.userId}>
@@ -3938,6 +3966,9 @@ function Workspace({
                 </p>
                 {!selected && !queueMode && (
                   <button disabled={busy} onClick={() => void newWorkspace()}>New notebook</button>
+                )}
+                {!selected && !queueMode && auth.hosted && (
+                  <button className="secondary" disabled={busy} onClick={() => void newTeam()}>New team notebook</button>
                 )}
                 {selected && (
                   <button disabled={keyWait || viewOnly} onClick={() => void newNote()}>Create a note</button>
