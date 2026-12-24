@@ -502,7 +502,7 @@ audited `auth.sso_org_mismatch`, as C does.
 ### Local accounts
 
 Multi mode has none: nobody signs in, confirms an action or recovers an account with a password.
-Those routes answer `404` before they read the body (N5, `singleModeOnly`), and a password session
+Those routes answer `404` before anything else is checked (N5, `singleModeOnly`), and a password session
 from before ends with the update (`auth.resolveSession`). Accounts and their rows stay.
 
 ## Notes specifics
@@ -642,7 +642,7 @@ notes, which matches T.
 | `POST /admin/users`, `PATCH /admin/users/{id}`, `POST /admin/users/{id}/password` (`:171`, `:247`, `:323`) | `404` for customer accounts. Customer lifecycle is KyIdentity's. A staff account is created by its first sign-in (`provisionStaffAdmin`); KyIdentity disables it. |
 | `/admin/teams…` (`:37-149`) | `404` |
 | `/admin/sso`, `/admin/sso/pair` (`:396-492`) | `GET` is read-only. The writes answer `404` (N5). |
-| `/admin/settings` (`:200-208`), office networks (`exempt_networks.go:93-101`) | Platform settings, unchanged, staff only |
+| `/admin/settings` (`:200-208`), office networks (`exempt_networks.go:93-101`) | Platform settings, staff only; every change needs a fresh confirmation |
 | `/admin/backup/…` (`backup_routes.go:15-96`) | `404`: no capsules, pairing, deposits or drills. The server is backed up with its database. The commands (`capsuleCommands`) are refused too. |
 | `GET /admin/audit` (`:366`) | Platform rows by default. `?org=<id>` reads one org's rows and writes `staff.read`. |
 | New `GET /admin/orgs` | Read-only: the mirror (status, revision, enabled, region, quotas, usage, last poll) |

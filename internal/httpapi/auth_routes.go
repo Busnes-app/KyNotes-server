@@ -50,17 +50,40 @@ func dummyVerifier() (string, error) {
 // up or configures a single-tenant install (first-run setup, the admin SSO writes, apply-setup) or that
 // takes a password or a recovery code. A hosted install takes its identity provider from the
 // environment, and everybody, staff administrators included, signs in and confirms with KyIdentity.
-func singleModeOnly(db *sql.DB, next http.Handler) http.Handler {
+// refuseSingleModeRoutes answers first for a process in multi mode; this also covers the recorded mode.
+func singleModeOnly(db *sql.DB, next http.Handler) http.Handler { return singleModeRoute{db, next} }
+
+type singleModeRoute struct {
+	db   *sql.DB
+	next http.Handler
+}
+
+func (s singleModeRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	tenancy, err := storage.TenancyOf(s.db)
+	switch {
+	case err != nil:
+		WriteError(w, r, 500, "internal", "internal server error")
+	case hostedClient(tenancy):
+		WriteError(w, r, 404, "not_found", "not found")
+	default:
+		s.next.ServeHTTP(w, r)
+	}
+}
+
+// refuseSingleModeRoutes gives everybody the 404 of mux's singleModeOnly routes in multi mode ahead of
+// next: before a size check, admission, a rate limit, a sign-in or the database.
+func refuseSingleModeRoutes(mux *http.ServeMux, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tenancy, err := storage.TenancyOf(db)
-		switch {
-		case err != nil:
-			WriteError(w, r, 500, "internal", "internal server error")
-		case hostedClient(tenancy):
-			WriteError(w, r, 404, "not_found", "not found")
-		default:
-			next.ServeHTTP(w, r)
+		if hostedClient(storage.Tenancy{}) {
+			if h, pattern := mux.Handler(r); pattern != "" {
+				if _, single := h.(singleModeRoute); single {
+					r.Pattern = pattern // for the access log
+					WriteError(w, r, 404, "not_found", "not found")
+					return
+				}
+			}
 		}
+		next.ServeHTTP(w, r)
 	})
 }
 

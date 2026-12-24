@@ -79,6 +79,17 @@ func TestAStaffAdministratorStartsOnAnEmptyServer(t *testing.T) {
 	if res := reauthRequest(f, cookies, id, http.MethodPut, path, body); res.Code != 403 {
 		t.Fatalf("a confirmation used twice: %d %s", res.Code, res.Body)
 	}
+	const settings, theme = "/api/v1/admin/settings", `{"defaultTheme":"Forest"}`
+	id, callback = reauthStartWith(f, cookies, "adm_boss", http.MethodPatch, settings, theme, nil, staffClaims(nil))
+	if res := reauthRequest(f, cookies, id, http.MethodPatch, settings, theme); res.Code != 403 {
+		t.Fatalf("settings unconfirmed: %d %s", res.Code, res.Body)
+	}
+	if res := f.send(callback); res.Code != 200 {
+		t.Fatalf("confirmation: %d %s", res.Code, res.Body)
+	}
+	if res := reauthRequest(f, cookies, id, http.MethodPatch, settings, theme); res.Code != 204 {
+		t.Fatalf("settings confirmed: %d %s", res.Code, res.Body)
+	}
 	// The role is taken away in KyIdentity: the next action isn't confirmed, in the session still open.
 	id, callback = reauthStartWith(f, cookies, "adm_boss", http.MethodPut, path, body, nil, map[string]any{"org_id": "org_staff"})
 	if res := f.send(callback); res.Code != 403 {

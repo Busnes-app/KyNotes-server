@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -96,6 +97,51 @@ func TestMultiModeServesNoBackupRoutes(t *testing.T) {
 		if code, body := status(t, staff.do(t, method, path, []byte(`{}`), true, false)); code != http.StatusNotFound {
 			t.Errorf("%s: %d %s, want 404", route, code, body)
 		}
+	}
+}
+
+// The whole server refuses these routes first in multi mode: everybody hears the same 404, whatever the
+// size of the request, how often it comes, or whether a sign-in, a database slot or the database is there.
+func TestMultiModeRefusesSingleModeRoutesFirst(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "kynotes.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	routes := []string{"POST /api/v1/setup", "POST /api/v1/admin/sso/pair"}
+	for _, route := range servedRoutes(t) {
+		if passwordRoutes[route] || strings.Contains(route, "/admin/backup/") {
+			routes = append(routes, route)
+		}
+	}
+	if len(routes) != 2+len(passwordRoutes)+9 {
+		t.Fatalf("routes: %v", routes)
+	}
+	cfg := config.Defaults()
+	cfg.RateLimit.LoginPerMinute = 1
+	h := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, st.DB(), cfg, DatabaseRequestSlots(1))
+	ask := func(route string) *httptest.ResponseRecorder {
+		method, path, _ := strings.Cut(route, " ")
+		req := httptest.NewRequest(method, path, unreadBody{t})
+		req.ContentLength = cfg.Server.MaxRequestBytes + 1
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		return res
+	}
+	if res := ask("POST /api/v1/auth/login"); res.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("single mode: %d %s, want 413", res.Code, res.Body)
+	}
+	t.Setenv("KYNOTES_TENANCY", "multi")
+	st.Close()
+	for _, route := range routes {
+		for range 3 {
+			if res := ask(route); res.Code != http.StatusNotFound || errorCode(t, res.Body.String()) != "not_found" || res.Header().Get("X-Request-ID") == "" {
+				t.Fatalf("%s: %d %s, want 404", route, res.Code, res.Body)
+			}
+		}
+	}
+	if res := ask("PATCH /api/v1/admin/settings"); res.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("a route multi mode serves: %d %s, want 413", res.Code, res.Body)
 	}
 }
 

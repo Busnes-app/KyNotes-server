@@ -175,15 +175,16 @@
   `TestMultiModeSignInNeedsAServingOrgInThisRegion`, `TestAdministratorsAreStaffOnlyInMultiMode`,
   `TestMultiModeDirectoryKeepsAccountsInTheirOrg`, `TestMultiModeLogoutWithAnotherOrgStillEndsSessions`.
 - Tenancy PR 3c, multi-mode refusals (N5). A route that sets up or configures a single-tenant install,
-  or takes a password or a recovery code, is wrapped in `singleModeOnly` (404 in multi mode, before the
-  body is read): `/setup`, `POST /admin/sso`, `/admin/sso/pair` (v1 and legacy `/api/...` aliases),
+  or takes a password or a recovery code, is wrapped in `singleModeOnly` (404 in multi mode;
+  `refuseSingleModeRoutes` in `NewRouter` answers it ahead of the size check, admission, rate limit, sign-in
+  and database): `/setup`, `POST /admin/sso`, `/admin/sso/pair` (v1 and legacy `/api/...` aliases),
   apply-setup, login parameters, login, login-upgrade, password change, password step-up, recovery.
-  A new password path or setup route needs the same. `auth.resolveSession` ends a password session in multi mode.
+  A new password path or setup route needs the same; wrap the handler outermost, so the router finds it. `auth.resolveSession` ends a password session in multi mode.
   `/api/v1/admin/backup/` is 404 there, and `config.MultiOnlyCommand` refuses the capsule commands.
   A staff administrator's account is created only by `provisionStaffAdmin` (`sso_routes.go`), at the
   first browser sign-in, from the verified token's org (the staff org) and role, never from a name or
   address; the token decides, not the user name's form. `refuseSignIn` hands the sign-in page a
-  reason code for `ssoKindMessages` only (`web/src/signIn.ts` explains each). Verify `TestMultiModeRefusesEveryPassword`,
+  reason code for `ssoKindMessages` only (`web/src/signIn.ts` explains each). Verify `TestMultiModeRefusesEveryPassword`, `TestMultiModeRefusesSingleModeRoutesFirst`,
   `TestMultiModeRefusesSetupAndSSOConfiguration`, `internal/httpapi/staff_signin_test.go`, `web/src/signIn.test.ts`.
 - Tenancy PR 4a, the org mirror: `internal/orgsync` (`Poller.Poll` applies `suitedir.Client.Orgs` from the
   `server_settings` cursor `org_poll_revision` in one transaction, `WHERE excluded.revision>=orgs.revision`;

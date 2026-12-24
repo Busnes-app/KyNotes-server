@@ -60,7 +60,8 @@ func NewRouter(log *logging.Logger, max int64, ready func() bool, extras ...any)
 	if slots > 0 {
 		next = limitDatabaseRequests(log, slots, max, cfg.Server, db, next)
 	}
-	return SecurityHeaders(MiddlewareWithProxies(log, max, proxies)(AccessLog(log, next)))
+	next = refuseSingleModeRoutes(mux.ServeMux, limitBody(max, next))
+	return SecurityHeaders(MiddlewareWithProxies(log, 0, proxies)(AccessLog(log, next)))
 }
 
 // buildRoutes registers every network route; the returned mux lists each pattern registered.
@@ -115,7 +116,7 @@ func buildRoutes(ready func() bool, extras ...any) (*recordingMux, config.Config
 		if backups != nil {
 			BackupRoutes(mux, db, backups)
 		} else { // multi mode: the server is backed up with its database, and has no capsules
-			mux.HandleFunc("/api/v1/admin/backup/", func(w http.ResponseWriter, r *http.Request) { WriteError(w, r, 404, "not_found", "not found") })
+			mux.Handle("/api/v1/admin/backup/", singleModeOnly(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { WriteError(w, r, 404, "not_found", "not found") })))
 		}
 		ContainerRoutes(mux, db)
 		SyncRoutes(mux, db)
