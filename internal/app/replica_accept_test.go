@@ -6,10 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
@@ -96,81 +94,36 @@ func TestReplicaMaintenanceUsesFullFingerprintAndRetainedKey(t *testing.T) {
 	}
 }
 
-func TestStaffBootstrapIsAuditedStaffOnlyAndConcurrentSafe(t *testing.T) {
+// A multi-tenant server makes no account from its environment, and an administrator of another
+// organisation doesn't stand in for a missing staff administrator.
+func TestMultiModeRefusesPasswordBootstrap(t *testing.T) {
 	st, _ := replicaMaintenanceTarget(t)
-	t.Setenv("BOOTSTRAP_ADMIN_USER", " Operator ")
-	t.Setenv("BOOTSTRAP_ADMIN_PASS", "staff bootstrap actual password")
-	t.Setenv("BOOTSTRAP_EVERYDAY_USER", "")
-	t.Setenv("BOOTSTRAP_EVERYDAY_PASS", "")
 	c := config.Defaults()
-	c.Secrets.ServerSaltKey = strings.Repeat("s", 32)
-	other, err := storage.OpenPostgresCurrent(t.Context(), os.Getenv("KYNOTES_DB_DSN"))
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"BOOTSTRAP_ADMIN_PASS", "BOOTSTRAP_EVERYDAY_USER", "BOOTSTRAP_EVERYDAY_PASS"} {
+		t.Setenv(name, "")
 	}
-	defer other.Close()
-	var wg sync.WaitGroup
-	outcomes := make(chan error, 2)
-	for _, db := range []*storage.Store{st, other} {
-		wg.Go(func() { outcomes <- EnsureBootstrapAdmin(db.DB(), c) })
+	t.Setenv("BOOTSTRAP_ADMIN_USER", "admin") // docker-compose.yml always sets it
+	if err := EnsureBootstrapAdmin(st.DB(), c); err != nil {
+		t.Fatalf("empty settings: %v", err)
 	}
-	wg.Wait()
-	close(outcomes)
-	for err := range outcomes {
-		if err != nil {
-			t.Fatal(err)
+	log := logging.New(&bytes.Buffer{}, "info", "json")
+	for _, name := range []string{"BOOTSTRAP_ADMIN_PASS", "BOOTSTRAP_EVERYDAY_USER", "BOOTSTRAP_EVERYDAY_PASS"} {
+		t.Setenv(name, "fixture-value")
+		for what, err := range map[string]error{"bootstrap": EnsureBootstrapAdmin(st.DB(), c), "start": serveReplica(t.Context(), c, log)} {
+			if err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "fixture-value") {
+				t.Errorf("%s with %s: %v", what, name, err)
+			}
 		}
+		t.Setenv(name, "")
 	}
-	var org, kind, hash, salt string
-	var n, iterations, known int
-	if err := st.DB().QueryRow(`SELECT org_id,account_kind,auth_secret_hash,login_salt,login_iterations,password_admin_known FROM users WHERE username='operator'`).Scan(&org, &kind, &hash, &salt, &iterations, &known); err != nil {
-		t.Fatal(err)
+	var n int
+	if err := st.DB().QueryRow(`SELECT count(*) FROM users`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("accounts made: %d %v", n, err)
 	}
-	if org != "org_staff" || kind != "admin" || known != 1 {
-		t.Fatal("bootstrap granted an everyday/customer account")
-	}
-	proof, err := auth.DeriveAuthSecret("staff bootstrap actual password", salt, iterations)
-	if err != nil || auth.VerifyAuthSecret(proof, hash) != nil {
-		t.Fatal("real password verification failed", err)
-	}
-	if err := auth.VerifyAuthSecret(strings.Repeat("b", 64), hash); err == nil {
-		t.Fatal("wrong proof matched")
-	}
-	if err := st.DB().QueryRow(`SELECT count(*) FROM users`).Scan(&n); err != nil || n != 1 {
-		t.Fatal("multiple replicas seeded twice", n, err)
-	}
-	if err := st.DB().QueryRow(`SELECT count(*) FROM audit_events WHERE event='admin.user.create' AND org_id IS NULL AND reason_code='kind=admin,source=bootstrap'`).Scan(&n); err != nil || n != 1 {
-		t.Fatal("bootstrap audit", n, err)
-	}
-	t.Setenv("BOOTSTRAP_EVERYDAY_USER", "customer")
-	if err := EnsureBootstrapAdmin(st.DB(), c); err == nil {
-		t.Fatal("multi everyday bootstrap accepted")
-	}
-}
-
-func TestStaffBootstrapAuditFailureAndCustomerAdminDoNotGrantStaff(t *testing.T) {
-	st, _ := replicaMaintenanceTarget(t)
-	t.Setenv("BOOTSTRAP_ADMIN_PASS", "staff bootstrap actual password")
-	t.Setenv("BOOTSTRAP_ADMIN_USER", "operator")
-	t.Setenv("BOOTSTRAP_EVERYDAY_USER", "")
-	t.Setenv("BOOTSTRAP_EVERYDAY_PASS", "")
 	if _, err := st.DB().Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,created_at,updated_at) VALUES('usr_customer_admin','customer-admin','','',600000,'admin','admin','active','t','t')`); err != nil {
 		t.Fatal(err)
 	}
-	var output bytes.Buffer
-	if !WarnWithoutAdmin(st.DB(), logging.New(&output, "info", "json")) {
+	if !WarnWithoutAdmin(st.DB(), log) {
 		t.Fatal("customer administrator masked missing staff")
-	}
-	if _, err := st.DB().Exec(`CREATE FUNCTION refuse_bootstrap() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event='admin.user.create' THEN RAISE EXCEPTION 'test audit unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER refuse_bootstrap BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION refuse_bootstrap()`); err != nil {
-		t.Fatal(err)
-	}
-	c := config.Defaults()
-	c.Secrets.ServerSaltKey = strings.Repeat("s", 32)
-	if err := EnsureBootstrapAdmin(st.DB(), c); err == nil {
-		t.Fatal("unaudited bootstrap succeeded")
-	}
-	var n int
-	if err := st.DB().QueryRow(`SELECT count(*) FROM users WHERE org_id='org_staff'`).Scan(&n); err != nil || n != 0 {
-		t.Fatal("failed audit left administrator", n, err)
 	}
 }

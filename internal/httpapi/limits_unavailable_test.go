@@ -185,51 +185,11 @@ func TestALimitThatCantBeCountedIsNotReached(t *testing.T) {
 		t.Errorf("app exchange after its code was spent: %d %v %s", res.Code, res.Header(), res.Body)
 	}
 
-	minted := httptest.NewRecorder()
-	s, err := auth.MintSession(f.db, minted, phone.UserID, true, time.Now().UTC())
-	if err != nil {
-		t.Fatal(err)
-	}
 	back = away("replica_lockouts")
 	for range 11 { // more than the lockout's ten
 		wantUnavailable(t, "device request", f.asDevice(phone, http.MethodGet, "/device-protected", ""))
 	}
-	login := func() *httptest.ResponseRecorder {
-		return f.send(httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"x","authSecret":"`+strings.Repeat("b", 64)+`"}`)))
-	}
-	wantUnavailable(t, "password sign-in", login())
-	recovery := `{"username":"x","recoveryCode":"x","newAuthSecret":"` + strings.Repeat("b", 64) + `","newLoginSalt":"MDEyMzQ1Njc4OWFiY2RlZg==","iterations":600000}`
-	wantUnavailable(t, "recovery", f.send(httptest.NewRequest(http.MethodPost, "/api/v1/auth/recover", strings.NewReader(recovery))))
-	change := `{"currentAuthSecret":"` + strings.Repeat("b", 64) + `","newAuthSecret":"` + strings.Repeat("c", 64) + `","newLoginSalt":"MDEyMzQ1Njc4OWFiY2RlZg==","iterations":600000}`
-	bodies := map[string]string{"step-up": `{"authSecret":"` + strings.Repeat("b", 64) + `"}`, "password": change, "login-upgrade": change}
-	check := func(path string, before func()) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/"+path, &lateBody{strings.NewReader(bodies[path]), before})
-		req.Header.Set("X-CSRF-Token", s.CSRF)
-		for _, c := range minted.Result().Cookies() {
-			req.AddCookie(c)
-		}
-		return f.send(req)
-	}
-	for path := range bodies {
-		wantUnavailable(t, path, check(path, nil))
-	}
 	back()
-	// The attempt is counted, but the account can't be read: it is handed back.
-	rename := func(from, to string) {
-		t.Helper()
-		if _, err := f.db.Exec(`ALTER TABLE users RENAME COLUMN ` + from + ` TO ` + to); err != nil {
-			t.Error(err)
-		}
-	}
-	for path := range bodies {
-		for range 4 { // more than the lockout's three
-			wantUnavailable(t, path, check(path, func() { rename("auth_secret_hash", "away") }))
-			rename("away", "auth_secret_hash")
-		}
-		if n := count(t, f.db, `SELECT COALESCE(sum(failures),0) FROM replica_lockouts WHERE namespace='login'`); n != 0 {
-			t.Errorf("%s: %d attempts spent by an outage", path, n)
-		}
-	}
 	if res := f.asDevice(phone, http.MethodGet, "/device-protected", ""); res.Code != 204 {
 		t.Errorf("device after the outage: %d %s", res.Code, res.Body)
 	}

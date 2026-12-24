@@ -54,6 +54,12 @@ func TestReleaseBuildRefusesMultiOnlyCommands(t *testing.T) {
 			t.Errorf("%v: got %v, want %q", args, err, want)
 		}
 	}
+	for _, cmd := range capsuleCommands {
+		want := cmd + ": not available in multi mode, where the database is backed up instead"
+		if err := MultiOnlyCommand([]string{cmd}); err == nil || err.Error() != want {
+			t.Errorf("%s: got %v, want %q", cmd, err, want)
+		}
+	}
 	// docs/RESTORE.md restores single-tenant installs with these.
 	for _, args := range [][]string{nil, {"pg-backup", "--out", "x"}, {"pg-restore", "--in", "x"}, {"serve"}} {
 		if err := MultiOnlyCommand(args); err != nil {
@@ -63,5 +69,10 @@ func TestReleaseBuildRefusesMultiOnlyCommands(t *testing.T) {
 	t.Setenv("KYNOTES_TENANCY", "")
 	if err := MultiOnlyCommand([]string{"user", "add", "--username", "a"}); err != nil {
 		t.Errorf("single-tenant user add: %v", err)
+	}
+	for _, cmd := range capsuleCommands {
+		if err := MultiOnlyCommand([]string{cmd}); err != nil {
+			t.Errorf("single-tenant %s: %v", cmd, err)
+		}
 	}
 }

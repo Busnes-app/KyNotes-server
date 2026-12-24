@@ -572,11 +572,8 @@ var errUserAddUsage = errors.New("usage: user add --username <name> [--password 
 
 func userCommand(args []string) error {
 	if os.Getenv("KYNOTES_TENANCY") == "multi" {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		return staffUserCommand(ctx, args, os.Stdin, os.Stdout)
+		return errors.New("user: not available in multi mode, where nobody signs in with a password; a staff administrator's account is created at their first sign-in with KyIdentity")
 	}
-
 	if len(args) < 1 || args[0] != "add" {
 		return errUserAddUsage
 	}

@@ -174,13 +174,17 @@
   `erased_subjects`. Logout: `auditLogoutOrg` reads the verified token's `org_id`. Verify
   `TestMultiModeSignInNeedsAServingOrgInThisRegion`, `TestAdministratorsAreStaffOnlyInMultiMode`,
   `TestMultiModeDirectoryKeepsAccountsInTheirOrg`, `TestMultiModeLogoutWithAnotherOrgStillEndsSessions`.
-- Tenancy PR 3c, multi-mode refusals (N5). A password path's account lookup carries
-  `passwordAccount` (`auth_routes.go`): in multi mode it finds only the staff org's administrator
-  accounts, so any other account takes the unknown name's path (synthetic salt, dummy verification,
-  "invalid credentials"). A route that sets up or configures a single-tenant install is wrapped in
-  `singleModeOnly` (404 in multi mode): `/setup`, `POST /admin/sso`, `/admin/sso/pair` (v1 and legacy `/api/...` aliases), apply-setup.
-  A new password path or setup route needs the same. Verify `TestMultiModePasswordSignInIsStaffOnly`,
-  `TestMultiModeRefusesSetupAndSSOConfiguration`.
+- Tenancy PR 3c, multi-mode refusals (N5). A route that sets up or configures a single-tenant install,
+  or takes a password or a recovery code, is wrapped in `singleModeOnly` (404 in multi mode, before the
+  body is read): `/setup`, `POST /admin/sso`, `/admin/sso/pair` (v1 and legacy `/api/...` aliases),
+  apply-setup, login parameters, login, login-upgrade, password change, password step-up, recovery.
+  A new password path or setup route needs the same. `auth.resolveSession` ends a password session in multi mode.
+  `/api/v1/admin/backup/` is 404 there, and `config.MultiOnlyCommand` refuses the capsule commands.
+  A staff administrator's account is created only by `provisionStaffAdmin` (`sso_routes.go`), at the
+  first browser sign-in, from the verified token's org (the staff org) and role, never from a name or
+  address; the token decides, not the user name's form. `refuseSignIn` hands the sign-in page a
+  reason code for `ssoKindMessages` only (`web/src/signIn.ts` explains each). Verify `TestMultiModeRefusesEveryPassword`,
+  `TestMultiModeRefusesSetupAndSSOConfiguration`, `internal/httpapi/staff_signin_test.go`, `web/src/signIn.test.ts`.
 - Tenancy PR 4a, the org mirror: `internal/orgsync` (`Poller.Poll` applies `suitedir.Client.Orgs` from the
   `server_settings` cursor `org_poll_revision` in one transaction, `WHERE excluded.revision>=orgs.revision`;
   `Poller.Await` is sign-in's single-flight wait, gated per org ID; the poll slot is a one-slot channel taken in a `select` on the caller's context, so no wait outlives its deadline). The router takes a `*orgsync.Poller`
@@ -298,12 +302,9 @@
   mode. Verify `TestFixed*`, signed two-pool callback/one-use/wrong-org/settings-mismatch cases,
   existing SSO/strong-key tests and golden. Runtime construction/startup remain gated.
 - Host-only tenancy maintenance uses the exact existing PG schema without migrations.
-  `user add --admin --username` in multi mode accepts bounded derived credentials on stdin,
-  validates the recorded staff org/region from environment and commits the account/audit together.
-  No customer/everyday account or password/DSN argv path exists there. Startup bootstrap
-  preparation seeds only staff accounts, rechecks under N3, refuses everyday variables and
-  audits; the single bootstrap/CLI paths retain their original behavior.
-  A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user add`
+  `user` is refused in multi mode, and a start with `BOOTSTRAP_ADMIN_PASS` or an everyday bootstrap
+  variable set too (`refusePasswordBootstrap`); the single-mode paths retain their behavior.
+  A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user`
   before they run (`config.MultiOnlyCommand`, owner 28 Nov); `pg-backup`/`pg-restore` stay for
   single-tenant restores (`docs/RESTORE.md`). Verify `TestReleaseBuildRefusesMultiOnlyCommands`,
   `TestE2EBuildRunsMultiOnlyCommands` and `scripts/check-release-image.sh`.
@@ -314,7 +315,7 @@
   separate read-only maintenance loader, requires the retained salt key and fixed mode/staff/
   region, and atomically audits changed names only. Stop every replica first. Release startup remains refused; the gated test runtime is described below. Maintenance
   never mints local keys or recovers bytes.
-  Verify `TestStaffUserCommand*`, `TestStaffBootstrap*`, `TestReplicaMaintenance*`,
+  Verify `TestUserCommandMakesNoAccountInMultiMode`, `TestReplicaMaintenance*`,
   `TestReplicaAccept*`, existing bootstrap/user/golden tests and both backend race profiles.
 
 - Staff surface preparation in recorded multi mode: `GET /admin/users` requires one `org`

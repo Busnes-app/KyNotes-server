@@ -349,13 +349,15 @@ wrong-shaped role data grant nothing. The old singular `role` claim is ignored.
 Directory events use the same role interpretation; deactivation ignores roles entirely.
 
 An identity carrying `kynotes.admin` is an administrator identity, and administrator
-accounts cannot open notes. Automatic provisioning creates everyday accounts only. A
-token carrying `kynotes.admin` signs in only to an administrator account (`403
+accounts cannot open notes. Automatic provisioning creates everyday accounts only, except on a
+multi-tenant server, where the first browser sign-in of an identity of the staff organization with
+that role creates its administrator account (`403 admin_username_taken` if an account already has
+the user name). A token carrying `kynotes.admin` signs in only to an administrator account (`403
 admin_account_not_provisioned` when no account is bound to the subject, `403
 admin_role_on_everyday_account` when an everyday account is). An administrator account
 signs in only with it (`403 admin_role_required`). Each refusal mints no session and is
-audited `auth.sso_admin_refused`. KyIdentity therefore holds two identities for a person
-who both administers and writes: only the administrator identity carries the role.
+audited `auth.sso_admin_refused`; a browser goes back to the sign-in page, which
+says why. KyIdentity therefore holds two identities for a person who both administers and writes: only the administrator identity carries the role.
 
 SSO administration requires **both** an administrator account with the grant and
 `kynotes.admin` in that session's verified ID token. Directory provisioning creates an

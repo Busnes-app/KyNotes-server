@@ -102,7 +102,7 @@ Three facts drive most of the design. They are why KyNotes cannot simply copy C.
 | Storage limit | per-user and per-team caps, as today | the org's pool from KyIdentity, with today's caps kept as safety limits (N10) |
 | Sign-in | local passwords, plus any OIDC provider an admin pairs | KyIdentity only, fixed by environment (N5) |
 | Org of a row | the default org | the account's `org_id`, from KyIdentity |
-| Administrators | local administrator accounts | staff only: administrator accounts in the staff org (N6) |
+| Administrators | local administrator accounts | staff only: administrator accounts in the staff org, signed in with KyIdentity (N6) |
 | Teams | admin-created and member-created | member-created, inside one org only (N7) |
 | Sharing outside the org | n/a | share links only (by token, ciphertext only) |
 | Background jobs | per process, as today | one elected worker, plus claims for reminders (N12) |
@@ -116,8 +116,8 @@ Three facts drive most of the design. They are why KyNotes cannot simply copy C.
 | N2 | **Multi mode requires PostgreSQL and runs as several replicas.** SQLite stays single-tenant only, unchanged. Startup in multi mode refuses unless every replica requirement in "Replica work" holds, and the refusal names each missing piece (as D D13). Single-tenant installs keep SQLite. This spec adds no SQLite→PostgreSQL migration for them (open question 7). | Owner decisions 5 and 7. Today the store opens only SQLite (`internal/storage/store.go:16`, `:72`), and the path is hard-coded (`internal/app/serve.go:38`). |
 | N3 | **PostgreSQL orders writes on the affected org; cross-org invariants take the exclusive install gate.** See the [per-org lock protocol and inventory](2026-11-30-kynotes-per-org-locks.md). Reads and proven atomic statements take no writer lock. Object I/O remains outside the transaction; its upload/digest session lock and the later write transaction use the same pinned connection. | Same-org quotas, sequencing, revocation and purge still serialize across replicas. The shared/exclusive gate also fences platform transitions and mixed-version replicas. SQLite keeps its immediate transactions. |
 | N4 | Isolation is enforced in the application: every org-owned row carries `org_id`, an org-bound store handle binds it, and triggers check existence, immutability and agreement with the parent row. | T D3 and C D3. The store has one SQL text for both backends, and single-tenant SQLite runs the same handlers. |
-| N5 | In multi mode the sign-in provider is fixed by environment: `KYNOTES_SSO_ISSUER`, `KYNOTES_SSO_CLIENT_ID`, `KYNOTES_SSO_CLIENT_SECRET`, `KYNOTES_SSO_HMAC_SECRET`. The admin SSO save and pairing routes answer `404`. Auto-provisioning is always on. Customer password sign-in, `/setup`, `user add` for everyday accounts and `apply-setup` are refused. | Today SSO settings live in `server_settings` and are cached per process (`internal/sso/sso.go:27-98`), so a save on one replica leaves the others stale. One issuer (owner decision 2) means the binding never changes. Customers then always get device-only identities with a recovery code, which already works (`AGENTS.md:830-873`). |
-| N6 | In multi mode an account is an administrator only when it is an administrator account (`account_kind='admin'`) **and** its `org_id` is the staff org. Staff accounts are created only by `kynotes-server user add --admin` and the bootstrap variables, into the staff org. | Owner decision 3. Administrator accounts already open no notes (`AGENTS.md:179-196`), so staff never hold content keys. This is defence in depth against a staff mistake that sends `kynotes.admin` for a customer. |
+| N5 | In multi mode the sign-in provider is fixed by environment: `KYNOTES_SSO_ISSUER`, `KYNOTES_SSO_CLIENT_ID`, `KYNOTES_SSO_CLIENT_SECRET`, `KYNOTES_SSO_HMAC_SECRET`. The admin SSO save and pairing routes answer `404`. Auto-provisioning is always on. Every password path (sign-in, change, step-up, recovery by code), for staff administrators too (owner decision, 2026-12-24), `/setup`, `user add` and `apply-setup` are refused. | Today SSO settings live in `server_settings` and are cached per process (`internal/sso/sso.go:27-98`), so a save on one replica leaves the others stale. One issuer (owner decision 2) means the binding never changes. Customers then always get device-only identities with a recovery code, which already works (`AGENTS.md:830-873`). |
+| N6 | In multi mode an account is an administrator only when it is an administrator account (`account_kind='admin'`) **and** its `org_id` is the staff org. A staff account is created at its first browser sign-in, from a verified token of the staff org that carries `kynotes.admin`, and in no other way. | Owner decision 3. Administrator accounts already open no notes (`AGENTS.md:179-196`), so staff never hold content keys. This is defence in depth against a staff mistake that sends `kynotes.admin` for a customer. |
 | N7 | **A container, its members and its invitations are in one org.** Triggers refuse a membership, an invitation acceptance, or a key or invitation envelope (`key_envelopes`, `invitation_envelopes`) whose user is in another org than the container. **No trigger runs on invitation insert:** an invitation to another org's user ID is created like one to an unknown ID, so creation answers the same for both, and it can never be accepted. Handlers check the org explicitly before each insert and answer as for a missing row: accept answers not-found, and `insertInvitationEnvelopeTx` adds the org to its identity-device check (`teamkeys_routes.go:473-477`), so another org's device gets `errEnvelopeInvalid`, as an unknown device does today. The triggers are a backstop whose error no handler maps to its own answer. | Teams are how Couple, Family and Business share notebooks, so they stay on in multi mode. Today `invitee_id` is any well-formed user ID with no existence check (`internal/httpapi/collab_routes.go:165-197`), so creation reveals nothing. Accept checks the invitee inside its transaction (`collab_routes.go:235`). |
 | N8 | **Blobs become org-owned.** `blobs` gains `org_id`, and on PostgreSQL its key is `(org_id, digest)`. The key in multi mode is `orgs/<org_id>/blobs/aa/bb/<digest>` on both backends (today's fan-out under an org prefix). Single-tenant keeps `<data>/blobs/aa/bb/<digest>` and the digest key. | Fact 3. A shared digest across orgs would let one org's upload, purge or quota interact with another's file. Per-org keys make a purge a prefix delete and quota exact. KyDrive refused content addressing for the same reason (D "Blob storage"). |
 | N9 | KyNotes keeps a local mirror of `/api/suite/orgs` (`orgs` table), polled about every 60 s by the elected worker (`suitedir.Client.Orgs`, `suitedir/client.go:241`). Every authenticated read joins the account's org row in the same query as the account. | T D6 and downstream contract 5. C D6. A suspension then takes effect at the next request on every replica. |
@@ -501,9 +501,9 @@ audited `auth.sso_org_mismatch`, as C does.
 
 ### Local accounts
 
-In multi mode only staff break-glass administrator accounts sign in with a password (N5, N6).
-`POST /auth/login` refuses any other account with the same answer as a wrong password, so it
-reveals nothing.
+Multi mode has none: nobody signs in, confirms an action or recovers an account with a password.
+Those routes answer `404` before they read the body (N5, `singleModeOnly`), and a password session
+from before ends with the update (`auth.resolveSession`). Accounts and their rows stay.
 
 ## Notes specifics
 
@@ -639,10 +639,11 @@ notes, which matches T.
 | Route (`internal/httpapi/…`) | Multi mode |
 |---|---|
 | `GET /admin/users` (`admin_routes.go:226`) | Needs `?org=<id>`, else `400 org_required`. It lists that org's accounts with status and usage, and writes a platform `staff.read` audit row naming the org. |
-| `POST /admin/users`, `PATCH /admin/users/{id}`, `POST /admin/users/{id}/password` (`:171`, `:247`, `:323`) | `404` for customer accounts. Customer lifecycle is KyIdentity's. Staff accounts are managed on the host (`user add --admin`). |
+| `POST /admin/users`, `PATCH /admin/users/{id}`, `POST /admin/users/{id}/password` (`:171`, `:247`, `:323`) | `404` for customer accounts. Customer lifecycle is KyIdentity's. A staff account is created by its first sign-in (`provisionStaffAdmin`); KyIdentity disables it. |
 | `/admin/teams…` (`:37-149`) | `404` |
 | `/admin/sso`, `/admin/sso/pair` (`:396-492`) | `GET` is read-only. The writes answer `404` (N5). |
-| `/admin/settings` (`:200-208`), backups (`backup_routes.go:15-96`), office networks (`exempt_networks.go:93-101`) | Platform settings, unchanged, staff only |
+| `/admin/settings` (`:200-208`), office networks (`exempt_networks.go:93-101`) | Platform settings, unchanged, staff only |
+| `/admin/backup/…` (`backup_routes.go:15-96`) | `404`: no capsules, pairing, deposits or drills. The server is backed up with its database. The commands (`capsuleCommands`) are refused too. |
 | `GET /admin/audit` (`:366`) | Platform rows by default. `?org=<id>` reads one org's rows and writes `staff.read`. |
 | New `GET /admin/orgs` | Read-only: the mirror (status, revision, enabled, region, quotas, usage, last poll) |
 
@@ -1264,13 +1265,9 @@ the tests record the multi-mode rows (`tenancy_mode`, `staff_org_id`, `region`) 
 
 Branch `feat/tenancy-build-3c`, stacked on PR 3b.
 
-- **Password paths** (N5, "Local accounts"): the login-parameter, login and recovery lookups carry
-  `passwordAccount`, a predicate on the recorded mode. In multi mode it finds only administrator
-  accounts in the staff org, so any other account takes the unknown name's path: the synthetic
-  salt, the dummy verification, the lockout reservation and `401 invalid credentials`
-  (`TestMultiModePasswordSignInIsStaffOnly`: the right secret on a customer account answers as an
-  unknown name, and its stored salt is never returned).
-- **404 in multi mode** (`singleModeOnly`): `GET`/`POST /setup` on both paths, `POST /admin/sso`,
+- **Password paths** (N5, "Local accounts"): at first only the staff org's administrator accounts
+  passed; since 2026-12-24 nobody does (`TestMultiModeRefusesEveryPassword`).
+- **404 in multi mode** (`singleModeOnly`): every password path, `GET`/`POST /setup` on both paths, `POST /admin/sso`,
   `POST /admin/sso/pair`, and `POST /v1/apply-setup` on the admin socket.
 - **Variables:** the four `KYNOTES_SSO_*` variables join the multi-only ones refused by
   `tenancyEnv`.
@@ -1808,19 +1805,16 @@ chosen hosted provider must pass this command before multi startup is enabled.
 
 ### Phase 6 host maintenance as built (startup still refused)
 
-Multi-mode `user add --admin` uses bounded stdin derived credentials and an exact existing PG
-schema, refusing customer/everyday creation and password/DSN argv. Recorded staff-org/region
-checks and an in-transaction binding recheck precede atomic account/platform-audit creation;
-the recovery code is emitted only after commit. Staff bootstrap preparation is staff-only,
-audited and serialized across independent pools, with password work outside N3. Everyday
-bootstrap variables refuse; single-mode paths remain unchanged.
+`user` is refused in multi mode, and so is a start with a non-empty `BOOTSTRAP_ADMIN_PASS` or any
+everyday bootstrap variable (`refusePasswordBootstrap`): a staff administrator's account is created
+at the first sign-in (`provisionStaffAdmin`). Single-mode paths remain unchanged.
 
 `accept-replica-config --confirm-stopped` reads deployment configuration without local-key
 fallback/minting and uses the full existing app field map. The retained salt/encryption key
 and fixed mode/staff/region cannot change. Fingerprint and changed-name audit commit together;
 a failed audit leaves the old fingerprint. Ordinary startup/config loaders still refuse multi.
 Tests cover both backends where applicable, actual PG target/schema/audit/input boundaries,
-real password checks, concurrent bootstrap and unchanged single-account workflows. Maintenance
+concurrent first sign-ins and unchanged single-account workflows. Maintenance
 preparation does not choose PG backup transport or enable object/runtime/hosted startup.
 
 
@@ -1860,7 +1854,7 @@ this section supersedes that statement for the test build only.
   targets and different staff/region values. The original single-mode opener is unchanged.
 - Startup verifies the full keyed `replicaFields` map, then binds the real S3 client's bounded
   GET and exclusive PUT to the store-ID/probe protocol. No S3 operation holds N3; a fingerprint
-  mismatch reaches no bucket operation. Staff bootstrap precedes HTTP; everyday bootstrap,
+  mismatch reaches no bucket operation. Password and everyday bootstrap,
   setup tokens, SQLite directory locks and admin sockets are not part of this branch.
 - The router receives PG, immutable environment SSO, VAPID push and per-org Objects resolvers.
   The route adapter binds orgs from authenticated credentials or the already-validated share

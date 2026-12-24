@@ -27,7 +27,7 @@ func EnsureBootstrapAdmin(db *sql.DB, c config.Config) error {
 		return err
 	}
 	if tenancy.Multi() {
-		return ensureStaffBootstrap(db, c, tenancy)
+		return refusePasswordBootstrap()
 	}
 	var count int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count); err != nil {

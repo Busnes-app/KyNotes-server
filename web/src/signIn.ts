@@ -1,3 +1,4 @@
+import { names } from "./brand";
 import { sessionStore } from "./invitations";
 
 const RETURN_PATH = "kynotes-sso-return";
@@ -7,7 +8,21 @@ export function currentSignInPath(): string {
 }
 
 export function signInFailed(): boolean {
-  return new URLSearchParams(location.search).get("sso_failed") === "1";
+  return new URLSearchParams(location.search).has("sso_failed");
+}
+
+const SEPARATE = `Sign out of ${names.account}, then sign in with a separate ${names.account} account for administration.`;
+/** What a person can do about a refusal the server names (ssoKindMessages in internal/httpapi/sso_routes.go). */
+const REFUSALS = new Map([
+  ["admin_role_on_everyday_account", `This ${names.account} account carries the ${names.notes} administrator role, but it already has an everyday account here. ${SEPARATE}`],
+  ["admin_username_taken", `Another account here already uses this user name. ${SEPARATE}`],
+  ["admin_role_required", `This is an administrator account, and your sign-in came without the ${names.notes} administrator role. Ask whoever manages your ${names.account} accounts.`],
+  ["admin_account_not_provisioned", `This ${names.account} account carries the ${names.notes} administrator role, but it has no administrator account here. Ask an administrator of this server.`],
+]);
+
+/** Why the last sign-in failed. Only a known code gets its own text: anyone can write one into the address. */
+export function signInFailure(fallback: string): string {
+  return REFUSALS.get(new URLSearchParams(location.search).get("sso_failed") ?? "") ?? fallback;
 }
 
 export function lastSignInPath(): string {

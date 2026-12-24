@@ -43,7 +43,7 @@ type SectionID = (typeof SECTIONS)[number][0] | "account" | "appearance";
 /** Everything an administrator account reaches: no key, vault, notebook or content crypto (adminSeparation.test.ts). */
 type AdminConsoleProps = { username: string; sso: boolean; onLogout: () => void; password: ReactNode; deployment?: "single" | "multi" };
 export function AdminConsole(props: AdminConsoleProps) {
-  return props.deployment === "multi" ? <StaffConsole {...props} /> : <SingleAdminConsole {...props} />;
+  return props.deployment === "multi" ? <StaffConsole username={props.username} onLogout={props.onLogout} /> : <SingleAdminConsole {...props} />;
 }
 function SingleAdminConsole({ username, sso, onLogout, password }: AdminConsoleProps) {
   // SSO administrators change no password here, so their Settings is Appearance alone.

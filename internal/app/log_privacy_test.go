@@ -147,28 +147,3 @@ func TestBootstrapStdoutOmitsUsernames(t *testing.T) {
 		}
 	}
 }
-
-func TestStaffBootstrapStdoutOmitsUsername(t *testing.T) {
-	st, _ := replicaMaintenanceTarget(t)
-	const staffUser = "canary-staff-admin-99"
-	t.Setenv("BOOTSTRAP_ADMIN_USER", staffUser)
-	t.Setenv("BOOTSTRAP_ADMIN_PASS", "staff bootstrap actual password")
-	t.Setenv("BOOTSTRAP_EVERYDAY_USER", "")
-	t.Setenv("BOOTSTRAP_EVERYDAY_PASS", "")
-
-	c := config.Defaults()
-	c.Secrets.ServerSaltKey = strings.Repeat("s", 32)
-
-	out := captureStdout(t, func() {
-		if err := EnsureBootstrapAdmin(st.DB(), c); err != nil {
-			t.Fatalf("staff bootstrap failed: %v", err)
-		}
-	})
-
-	if !strings.Contains(out, "Initial staff administrator account created") {
-		t.Fatalf("expected staff bootstrap confirmation, got: %q", out)
-	}
-	if strings.Contains(out, staffUser) {
-		t.Fatalf("staff bootstrap stdout leaked username %q: %q", staffUser, out)
-	}
-}

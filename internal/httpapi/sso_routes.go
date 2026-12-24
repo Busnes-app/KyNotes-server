@@ -29,7 +29,8 @@ import (
 const ssoCookieName = "kynotes_sso_state"
 
 // ssoKindRefusal: an identity carrying kynotes.admin is an administrator identity. It signs in only to an
-// admin account, and an admin account only with it. Automatic provisioning never makes one. "" admits.
+// admin account, and an admin account only with it. Automatic provisioning never makes one in single
+// mode; in multi mode the first browser sign-in does (provisionStaffAdmin). "" admits.
 func ssoKindRefusal(kind string, appAdmin bool) string {
 	switch {
 	case kind == "" && appAdmin:
@@ -44,8 +45,9 @@ func ssoKindRefusal(kind string, appAdmin bool) string {
 
 var ssoKindMessages = map[string]string{
 	"admin_account_not_provisioned":  "administrator identities sign in only to an administrator account set up by apply-setup, directory sync or an administrator",
-	"admin_role_on_everyday_account": "this identity carries the KyNotes administrator role, but its account is an everyday account; ask your identity administrator to move the role to a separate administrator identity",
+	"admin_role_on_everyday_account": "this identity carries the KyNotes administrator role, but its account is an everyday account; use a separate KyIdentity account for administration",
 	"admin_role_required":            "this administrator account needs the KyNotes administrator role at sign-in",
+	"admin_username_taken":           "another account here already uses this user name; use a KyIdentity account with a different one for administration",
 }
 
 var tenancyMessages = map[string]string{
@@ -549,6 +551,9 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			return
 		}
 
+		if tenancy.Multi() && claims.AppAdmin && !provisionStaffAdmin(w, r, db, cfg, settings, tenancy, claims) {
+			return
+		}
 		userID, kind, ok := provisionSSOUser(w, r, db, cfg, settings, tenancy, claims)
 		if !ok {
 			return
@@ -607,6 +612,90 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 	registerDirectorySync(mux, db, cfg, ssoStore)
 }
 
+// provisionStaffAdmin creates the administrator account of a verified identity that has none yet, at its
+// first browser sign-in in multi mode: the token's organisation is the configured staff organisation and
+// carries kynotes.admin (the caller reduced claims.AppAdmin to that), and the account is bound to issuer
+// and subject. A user name in use is refused, never taken over, and a subject that was erased or that the
+// directory last reported ended gets none. Everything else is provisionSSOUser's, which runs next: an
+// account that exists is left to it.
+func provisionStaffAdmin(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg config.Config, settings sso.SSOSettings, tenancy storage.Tenancy, claims *sso.Claims) bool {
+	fail := func(err error) bool {
+		if storage.WriteBusy(err) {
+			writeSignInRestart(w, r, cfg, "user.staff_provision", err)
+		} else {
+			writeInternal(w, r, "user.staff_provision", err)
+		}
+		return false
+	}
+	username := strings.ToLower(claims.Username)
+	const known = `SELECT count(*) FROM users WHERE sso_issuer=? AND sso_subject=?`
+	var n int
+	if err := db.QueryRowContext(r.Context(), known, settings.IssuerURL, claims.Subject).Scan(&n); err != nil {
+		return fail(err)
+	} else if n != 0 {
+		return true
+	}
+	id, err := ids.Mint("usr")
+	if err != nil {
+		return fail(err)
+	}
+	// No password opens this account: password sign-in is off here, and the columns need a value.
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	hash, err := auth.HashAuthSecret(hex.EncodeToString(secret))
+	if err != nil {
+		authBusy(w, r, "authentication temporarily unavailable")
+		return false
+	}
+	refused := ""
+	// The staff org's write lock orders this with erasure, disabling and a second first sign-in.
+	err = dbTxContext(storage.OrgWrite(r.Context(), tenancy.StaffOrg), db, func(tx *sql.Tx) error {
+		if err := tx.QueryRow(known, settings.IssuerURL, claims.Subject).Scan(&n); err != nil || n != 0 {
+			return err
+		}
+		var erased, ended int
+		if err := tx.QueryRow(`SELECT (SELECT count(*) FROM erased_subjects WHERE subject=?),(SELECT count(*) FROM sso_directory_state WHERE issuer=? AND subject=? AND active=0)`,
+			claims.Subject, settings.IssuerURL, claims.Subject).Scan(&erased, &ended); err != nil {
+			return err
+		}
+		switch {
+		case erased != 0:
+			refused = "account_erased"
+			return nil
+		case ended != 0:
+			refused = "account_disabled"
+			return nil
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		res, err := tx.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,sso_subject,sso_issuer,created_at,updated_at,org_id) VALUES(?,?,?,?,?,'admin','admin','active',?,?,?,?,?) ON CONFLICT(username) DO NOTHING`,
+			id, username, hash, auth.SyntheticLoginSalt(cfg.Secrets.ServerSaltKey, username), auth.LoginIterations, claims.Subject, settings.IssuerURL, now, now, tenancy.StaffOrg)
+		if err != nil {
+			return err
+		}
+		if inserted, err := res.RowsAffected(); err != nil || inserted == 0 {
+			refused = "admin_username_taken"
+			return err
+		}
+		return storage.RecordAuditOutcomeTx(tx, "", "admin.user.create", "", id, "success", "kind=admin,source=sso", RequestID(r))
+	})
+	if err != nil {
+		return fail(err)
+	}
+	if refused != "" {
+		recordAuditOutcome(db, "", "auth.sso_admin_refused", "", claims.Subject, "denied", refused, RequestID(r))
+		message := ssoKindMessages[refused]
+		switch refused {
+		case "account_erased":
+			message = tenancyMessages[refused]
+		case "account_disabled":
+			message = "Account is disabled"
+		}
+		refuseSignIn(w, r, refused, message)
+		return false
+	}
+	return true
+}
+
 // provisionSSOUser finds the account for a verified SSO identity, auto-provisioning it when the
 // settings allow, and refuses (writing the response) a mismatched org, an administrator-kind mismatch,
 // a taken username or a disabled account. Shared by the browser callback and the native exchange.
@@ -627,7 +716,7 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	}
 	if refused := ssoKindRefusal(kind, claims.AppAdmin); refused != "" {
 		recordAuditOutcome(db, userID, "auth.sso_admin_refused", "", claims.Subject, "denied", refused, RequestID(r))
-		WriteError(w, r, http.StatusForbidden, refused, ssoKindMessages[refused])
+		refuseSignIn(w, r, refused, ssoKindMessages[refused])
 		return
 	}
 

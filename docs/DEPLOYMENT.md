@@ -420,25 +420,19 @@ Standalone commands and startup retain their existing behavior.
 
 ### Create a dedicated staff administrator
 
-Set `KYNOTES_TENANCY=multi`, `KYNOTES_DB_DSN`, `KYNOTES_STAFF_ORG_ID` and `KY_CELLS`
-(or a one-cell `KYNOTES_REGION`) in the host environment; the cells must include the staff
-org's recorded cell. Run `kynotes-server user add --admin
---username <name>` and supply one JSON object on stdin with `authSecret` (64 lowercase hex
-characters), `loginSalt` (16–64 bytes in standard base64), and `iterations` (600000–1000000,
-or omitted for 600000). Use the same password derivation as the existing single-mode stdin
-workflow. Do not put the proof, DSN or password in argv or shell history. Multi mode refuses
-`--password`, `--everyday` and customer creation. Save the recovery code printed after the
-account and platform audit commit. On an output failure the account already exists; retain
-the input credentials rather than blindly repeating creation. A dedicated administrator
-cannot open notes and must change the operator-known password at first sign-in.
+Nobody signs in to a multi-tenant server with a password, so there is no command for it. In
+KyIdentity, create a separate account in the staff organization (`KYNOTES_STAFF_ORG_ID`), give it the
+`kynotes.admin` role and sign in to KyNotes with it: the first sign-in in a browser creates the
+administrator account, bound to that KyIdentity account. A user name that an account here already
+has is refused; use another one. The account can't open notes. To take the access away, remove the
+role or disable the account in KyIdentity.
 
-Bootstrap preparation likewise places only an administrator in the recorded staff org; two
-replicas seed at most one account. Multi bootstrap refuses both everyday-account variables.
-This routine remains behind the unavailable hosted startup path.
+Remove `BOOTSTRAP_ADMIN_PASS` from the environment: a multi-tenant server refuses to start with it.
+`BOOTSTRAP_EVERYDAY_USER` and `BOOTSTRAP_EVERYDAY_PASS` are refused as before.
 
 ### Accept deliberate shared-setting changes
 
-A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user add` before they run (`config.MultiOnlyCommand`, owner 28 Nov); only the suite's `kye2e` test build runs them. `pg-backup` and `pg-restore` stay in release builds for single-tenant restores ([RESTORE.md](RESTORE.md)).
+A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user` before they run (`config.MultiOnlyCommand`, owner 28 Nov); only the suite's `kye2e` test build runs them. `pg-backup` and `pg-restore` stay in release builds for single-tenant restores ([RESTORE.md](RESTORE.md)).
 
 1. Stop every replica and keep PostgreSQL running. This acknowledgement is the operator's
    responsibility; the command cannot prove that no replica is serving.

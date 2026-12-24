@@ -1566,6 +1566,7 @@ func TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit(t *testing.T) 
 	if _, err := auth.MintSession(u.db, otherRec, "usr_att_other2", true, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
+	ssoSessions(t, u.db)
 	var otherCookies []string
 	for _, c := range otherRec.Result().Cookies() {
 		otherCookies = append(otherCookies, c.Name+"="+c.Value)

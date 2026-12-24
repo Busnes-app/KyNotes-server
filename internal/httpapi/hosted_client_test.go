@@ -10,6 +10,7 @@ import (
 // recorded mode, so a database writer cannot switch them off by changing tenancy_mode.
 func TestSessionReportsHostedFromTheProcessNotOnlyTheDatabase(t *testing.T) {
 	everyday, _, _, _ := kindsServer(t)
+	ssoSessions(t, everyday.db)
 	session := func() string {
 		code, body := status(t, everyday.do(t, http.MethodGet, "/api/v1/auth/session", nil, false, false))
 		if code != http.StatusOK {

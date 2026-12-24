@@ -114,6 +114,8 @@ func buildRoutes(ready func() bool, extras ...any) (*recordingMux, config.Config
 		ExemptNetworkRoutes(mux, db, exempt)
 		if backups != nil {
 			BackupRoutes(mux, db, backups)
+		} else { // multi mode: the server is backed up with its database, and has no capsules
+			mux.HandleFunc("/api/v1/admin/backup/", func(w http.ResponseWriter, r *http.Request) { WriteError(w, r, 404, "not_found", "not found") })
 		}
 		ContainerRoutes(mux, db)
 		SyncRoutes(mux, db)
