@@ -251,8 +251,13 @@ func TestSubscriptionsRefuseAnythingButPushServices(t *testing.T) {
 		}
 	}
 	mine := keys
-	for _, given := range []string{keys, `{}`} { // its own account's visit fills them, and one without keeps them
+	for _, given := range []string{keys, `{}`} { // its own account's visit fills them, and a new sign-in's without any keeps them
 		keys = given
+		if given != mine {
+			if _, err := p.db.Exec(`UPDATE web_push_subscriptions SET session_id='ses_earlier' WHERE endpoint=?`, endpoint); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if code, body := sub(http.MethodPut, endpoint); code != http.StatusNoContent {
 			t.Fatalf("own visit=%d %s", code, body)
 		}
