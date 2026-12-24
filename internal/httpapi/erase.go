@@ -3,6 +3,7 @@ package httpapi
 import (
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
@@ -17,7 +18,7 @@ const shownOrderSQL = `lower(` + shownNameSQL + `),u.id`
 
 // eraseMemberTx is steps 1 to 3 of a member's Delete everything (tenancy spec, Lifecycle, "A
 // member erases"), in the user.erased event's transaction, after deactivation ended its access:
-// the account is marked erased, its pending invitations (sent or received) go, every notebook it
+// the account is marked erased, its share links expire, its pending invitations (sent or received) go, every notebook it
 // owns that still has another approved member passes to the successor of open question 4 (a),
 // and it leaves every other notebook through removeMemberTx, so the keys it held open nothing new.
 // The notebooks it still owns alone, its comments and the account itself are deleted later, in
@@ -27,6 +28,9 @@ func eraseMemberTx(tx *sql.Tx, user string) error {
 		return err
 	}
 	if err := storage.EndPushTx(tx, user, ""); err != nil {
+		return err
+	}
+	if err := endShareLinksTx(tx, user); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM invitations WHERE (inviter_id=? OR invitee_id=?) AND status='pending'`, user, user); err != nil {
@@ -66,6 +70,14 @@ func eraseMemberTx(tx *sql.Tx, user string) error {
 		}
 	}
 	return nil
+}
+
+// endShareLinksTx expires the share links of a person who is deleted or erased: nobody is left who could take
+// them back. An hour ago is past on every replica's clock.
+func endShareLinksTx(tx *sql.Tx, user string) error {
+	at := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	_, err := tx.Exec(`UPDATE sealed_share_links SET expires_at=? WHERE owner_user_id=? AND expires_at>?`, at, user, at)
+	return err
 }
 
 func idsOf(tx *sql.Tx, q string, args ...any) ([]string, error) {
