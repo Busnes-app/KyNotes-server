@@ -61,7 +61,7 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 	}
 	await(func() bool { return f.polls.Load() > 0 })
 
-	// Login debits an atomic row, so hold the loopback client's bucket, not just the writer gate.
+	// A password route debits an atomic row before a multi-tenant server refuses it, so hold the loopback client's bucket, not just the writer gate.
 	tx, err := f.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -149,13 +149,16 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
+	served := func(got result) bool {
+		return got.err == nil && got.status == http.StatusNotFound && strings.Contains(got.body, `"code":"not_found"`)
+	}
 	for range cap(admitted) {
-		if got := <-admitted; got.err != nil || got.status != http.StatusBadRequest || !strings.Contains(got.body, `"code":"invalid_request"`) {
+		if got := <-admitted; !served(got) {
 			t.Fatalf("admitted request did not finish after lock release: %+v", got)
 		}
 	}
 	login(loginPath, strings.NewReader(`{"username":"fixture"}`), admitted)
-	if got := <-admitted; got.err != nil || got.status != http.StatusOK {
+	if got := <-admitted; !served(got) {
 		t.Fatalf("admission did not recover: %+v", got)
 	}
 }
