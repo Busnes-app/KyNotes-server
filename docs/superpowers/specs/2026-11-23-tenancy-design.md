@@ -769,7 +769,7 @@ between batches finishes on the next run.
    (`0029_share_link_owner.sql:3`), so this step is needed.
 6. **Scrub the user row and keep it** (owner decision 12): its comments reference it and
    `comments.author_user_id` cascades, so deleting it would delete the tombstones. The row keeps
-   only its random ID: username set to the ID, every secret, salt, recovery and SSO field
+   only its random ID: username set to `removed:` and the ID, every secret, salt, recovery and SSO field
    cleared, status `erased`. Its devices, identity, sessions, memberships and link requests are
    deleted. A pending invitation from an erased member cannot be accepted any more, which is
    intended: the new owner re-invites.
@@ -1391,7 +1391,7 @@ Branch `feat/tenancy-build-4d-erase`, stacked on PR 4d. "A member erases", built
   notebook change sequence through the cleanup backend so paginated sync delivers it); and its **user row is
   scrubbed and kept**, holding only its random ID, because `comments.author_user_id` cascades
   and deleting it would delete the tombstones. `erased_subjects` still refuses the subject. A
-  scrubbed account (username equal to its ID) is done; anything else resumes after a crash.
+  scrubbed account (`auth_secret_hash` empty) is done; anything else resumes after a crash.
   Audit rows keep its random ID, which names nobody. Multi mode only; it runs on the elected
   worker (PR 5a).
 - Tests: `TestEraseKeepsSharedNotebookAndDeletesSoleOnes` (the team passes to the admin; the admin

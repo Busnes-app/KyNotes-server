@@ -285,6 +285,9 @@
   foreign key, as `pairing_nonces`, needs its own step; comments in kept notebooks are tombstoned and
   the user row is scrubbed and kept, owner decision 12). Verify `TestEraseKeepsSharedNotebookAndDeletesSoleOnes`,
   `TestEraseSuccessorIsAnyApprovedMember`, `TestEraseMembersKilledBetweenBatchesFinishesNextRun`.
+  Nothing may take an account out of status `erased` (`syncSingleUser` leaves it alone), or the job no longer finds it;
+  `ResumeErasures` puts back what earlier versions let out. Verify `TestADeletedPersonsUsernameIsFree`,
+  `TestAnInterruptedErasureIsResumed`, `TestSomebodyErasedBeforeTheirFirstSignIn`.
 - Object I/O preparation (`internal/blobstore.Objects`) uses the exported shared S3 client,
   binds one resolved org, verifies bounded private ciphertext streams, reuses immutable keys,
   and stores numbered upload parts with explicit tail/post-commit cleanup. Independent single-

@@ -12,6 +12,9 @@ import (
 // eraseMemberTx); one erased by an earlier version has the bare ID.
 const shownNameSQL = `CASE WHEN u.username IN ('removed:'||u.id,u.id) THEN 'Former member' ELSE u.username END`
 
+// shownOrderSQL sorts a list by that name.
+const shownOrderSQL = `lower(` + shownNameSQL + `),u.id`
+
 // eraseMemberTx is steps 1 to 3 of a member's Delete everything (tenancy spec, Lifecycle, "A
 // member erases"), in the user.erased event's transaction, after deactivation ended its access:
 // the account is marked erased, its pending invitations (sent or received) go, every notebook it
