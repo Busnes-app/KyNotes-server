@@ -3,6 +3,7 @@ package orgsync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -326,8 +327,10 @@ func TestReportRenewsExhaustedGrantsEachMinute(t *testing.T) {
 			if _, ceiling, _ := storedGrant(t, r, "org_a"); ceiling != charged {
 				t.Fatalf("grant not exhausted: ceiling=%d charged=%d", ceiling, charged)
 			}
-			if refused, err := storage.PoolRefuses(r.DB, r.DB, "org_a", "", 1); err != nil || !refused {
-				t.Fatalf("exhausted grant admitted growth: %v %v", refused, err)
+			// The answer to the stopped org says nothing about the resumed one: wait for its own.
+			refused, err := storage.PoolRefuses(r.DB, r.DB, "org_a", "", 1)
+			if !refused || errors.As(err, new(storage.PoolWait)) != (mode == "resume") || (err != nil && mode != "resume") {
+				t.Fatalf("exhausted grant: refused %v, %v", refused, err)
 			}
 			before := attempts()
 			free.Store(512) // another app frees space in the shared KyIdentity pool
@@ -367,7 +370,7 @@ func reserve(t *testing.T, r *Reporter, id string, n int64) {
 // A renewal does not refuse growth within the old grant (Run 6a: 413 quota_exceeded while a report
 // was in flight). The invariant the old reset protected still holds: growth admitted in flight
 // stays within the reported used_bytes, which KyIdentity's new ceiling always covers, even when it
-// grants no new headroom. A lost answer keeps that cap until the old grant expires, then refuses.
+// grants no new headroom. A lost answer keeps that cap while it may still come (then TestAnOutageLeavesTheLastCeiling).
 func TestReportKeepsServingWithinTheReportedFigure(t *testing.T) {
 	r := poolStore(t)
 	start := time.Now()
@@ -390,7 +393,7 @@ func TestReportKeepsServingWithinTheReportedFigure(t *testing.T) {
 	refuses := func(n int64) bool {
 		t.Helper()
 		refused, err := storage.PoolRefuses(r.DB, r.DB, "org_a", "", n)
-		if err != nil {
+		if err != nil && !errors.As(err, new(storage.PoolWait)) {
 			t.Fatal(err)
 		}
 		return refused
@@ -431,7 +434,7 @@ func TestReportKeepsServingWithinTheReportedFigure(t *testing.T) {
 		t.Fatalf("reported_bytes=%d %v, want the true charge 1000", stored, err)
 	}
 
-	// A lost answer keeps the capped grant until the old expiry, never past it.
+	// A lost answer keeps the capped grant while it may still come.
 	headroom.Store(1 << 30)
 	pool.answer = grantHeadroom
 	if err := r.Report(context.Background()); err != nil { // fresh grant: 1 GiB over the charge
@@ -451,17 +454,8 @@ func TestReportKeepsServingWithinTheReportedFigure(t *testing.T) {
 	if refuses(4096) || !refuses(flightBytes+1) {
 		t.Fatal("after a lost answer the cap is not the reported figure")
 	}
-	if _, err := r.DB.Exec(`UPDATE org_pool SET expires_at=? WHERE org_id='org_a'`, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)); err != nil {
-		t.Fatal(err)
-	}
-	if !refuses(1) {
-		t.Fatal("an expired grant whose renewal failed admitted growth")
-	}
 
 	// KyIdentity no longer knows the org: no grant at all.
-	if _, err := r.DB.Exec(`UPDATE org_pool SET expires_at=? WHERE org_id='org_a'`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
-		t.Fatal(err)
-	}
 	now = now.Add(time.Hour) // the renewal is due
 	r.Dir.Issuer = issuer
 	pool.answer = func(rep map[string]any) map[string]any {
@@ -470,7 +464,207 @@ func TestReportKeepsServingWithinTheReportedFigure(t *testing.T) {
 	if err := r.Report(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !refuses(1) {
-		t.Fatal("unknown_org left a usable grant")
+	if refused, err := storage.PoolRefuses(r.DB, r.DB, "org_a", "", 1); err != nil || !refused {
+		t.Fatalf("unknown_org left a usable grant, or only a wait: %v %v", refused, err)
+	}
+}
+
+// poolVerdict is what a write of n bytes to org_a hears: "fits", "full" (413), or "wait" with
+// Retry-After (503).
+func poolVerdict(t *testing.T, r *Reporter, n int64) string {
+	t.Helper()
+	refused, err := storage.PoolRefuses(r.DB, r.DB, "org_a", "", n)
+	var wait storage.PoolWait
+	switch {
+	case errors.As(err, &wait) && refused:
+		return "wait " + wait.RetryAfter.String()
+	case err != nil:
+		t.Fatal(err)
+	case refused:
+		return "full"
+	}
+	return "fits"
+}
+
+// While KyIdentity answers nothing, the ceiling it answered last counts for 24 hours after that
+// report was sent, however many reports go unanswered; then writes wait, and its next answer
+// counts at once. Only what is past the last ceiling is full. Both backends.
+func TestAnOutageLeavesTheLastCeiling(t *testing.T) {
+	r := poolStore(t)
+	ctx := context.Background()
+	start := time.Now()
+	now := start
+	r.now = func() time.Time { return now }
+	const ceiling = 1 << 30
+	pool := &fakePool{answer: func(rep map[string]any) map[string]any {
+		a := okAnswer(rep)
+		a["ceiling_bytes"] = ceiling
+		return a
+	}}
+	issuer := pool.serve(t).URL
+	r.Dir = suitedir.Client{Issuer: issuer, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := r.DB.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(when string, verdicts map[int64]string) {
+		t.Helper()
+		for n, v := range verdicts {
+			if got := poolVerdict(t, r, n); got != v {
+				t.Errorf("%s: %d more bytes: %s, want %s", when, n, got, v)
+			}
+		}
+	}
+	want("before the first report", map[int64]string{0: "fits", 1: "wait 5s"})
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want("answered", map[int64]string{ceiling: "fits", ceiling + 1: "full"})
+
+	var asked atomic.Int64
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	r.Dir.Issuer = down.URL
+	now = start.Add(451 * time.Second)
+	var used int64
+	for i := range 10 { // long past the grant's 900 seconds
+		used += 1000
+		reserve(t, r, "ups_"+string(rune('a'+i)), 1000) // the figure changes each time
+		for range 3 {
+			_ = r.Report(ctx) // each second
+			now = now.Add(time.Second)
+		}
+		if got := asked.Load(); got != int64(i+1) {
+			t.Fatalf("minute %d: %d reports, want one a minute", i, got)
+		}
+		if i == 0 {
+			want("while an answer may come", map[int64]string{flightBytes: "fits", flightBytes + 1: "wait 5s", ceiling - used + 1: "full"})
+		}
+		exec(`UPDATE org_pool SET sent_at=sent_at-30 WHERE org_id='org_a'`)
+		want("unanswered", map[int64]string{ceiling - used: "fits", ceiling - used + 1: "full"})
+		now = now.Add(time.Minute)
+	}
+	exec(`UPDATE org_pool SET granted_at=granted_at-86390 WHERE org_id='org_a'`)
+	want("after almost 24 hours", map[int64]string{ceiling - used: "fits", ceiling - used + 1: "full"})
+	exec(`UPDATE org_pool SET granted_at=granted_at-10 WHERE org_id='org_a'`)
+	want("after 24 hours", map[int64]string{0: "fits", 1: "wait 5m0s", ceiling + 1: "wait 5m0s"})
+	exec(`UPDATE org_pool SET granted_at=unixepoch()+3600 WHERE org_id='org_a'`)
+	want("dated ahead", map[int64]string{1: "wait 5m0s"})
+
+	r.Dir.Issuer = issuer
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if last := pool.requests[len(pool.requests)-1][0]; last["used_bytes"] != float64(used) {
+		t.Errorf("a report without a usable answer reserved room: %v", last)
+	}
+	want("answered again", map[int64]string{ceiling - used: "fits", ceiling - used + 1: "full"})
+	var at, dbNow int64
+	if err := r.DB.QueryRow(`SELECT granted_at,unixepoch() FROM org_pool WHERE org_id='org_a'`).Scan(&at, &dbNow); err != nil || at > dbNow || at < dbNow-60 {
+		t.Errorf("granted_at=%d at %d: %v", at, dbNow, err)
+	}
+}
+
+// The 24 hours run from the report, not from its answer, however long that was on its way.
+func TestTheLastCeilingDatesFromItsReport(t *testing.T) {
+	r := poolStore(t)
+	var late atomic.Int64 // seconds the answer has taken
+	start := time.Now()
+	r.now = func() time.Time { return start.Add(time.Duration(late.Load()) * time.Second) }
+	pool := &fakePool{answer: func(rep map[string]any) map[string]any {
+		late.Store(20)
+		return okAnswer(rep)
+	}}
+	r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var ago int64
+	if err := r.DB.QueryRow(`SELECT unixepoch()-granted_at FROM org_pool WHERE org_id='org_a'`).Scan(&ago); err != nil || ago < 20 || ago > 60 {
+		t.Fatalf("dated %d seconds ago (%v), want 20", ago, err)
+	}
+}
+
+// What an answer other than a grant leaves: a resync and an answer to a stopped org say nothing about
+// the org's room, so writes wait for the next one. An answer a server from before migration 0046
+// installed counts as it did there.
+func TestAnswersThatLeaveNoLastCeiling(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		answer  func(rep map[string]any) map[string]any
+		stopped bool
+		after   string
+		want    map[int64]string
+	}{
+		{"a resync", func(rep map[string]any) map[string]any {
+			a := okAnswer(rep)
+			a["result"], a["seq"] = "stale", rep["seq"].(float64)+7
+			return a
+		}, false, "", map[int64]string{1: "wait 5s"}},
+		{"stopped, then active again", okAnswer, true, "", map[int64]string{1: "wait 5s"}},
+		{"unknown to KyIdentity", func(rep map[string]any) map[string]any {
+			return map[string]any{"org_id": rep["org_id"], "result": "unknown_org"}
+		}, false, "", map[int64]string{1: "full"}},
+		{"an older server's lower answer", okAnswer, false,
+			`UPDATE org_pool SET seq=seq+1,answered_seq=seq+1,ceiling_bytes=100,expires_at='2099-01-01T00:00:00Z' WHERE org_id='org_a'`,
+			map[int64]string{100: "fits", 101: "full"}},
+		{"an older server's answer, expired", okAnswer, false,
+			`UPDATE org_pool SET seq=seq+1,answered_seq=seq+1,ceiling_bytes=100,expires_at='2020-01-01T00:00:00Z' WHERE org_id='org_a'`,
+			map[int64]string{1: "wait 5s"}},
+		{"an older server's report, not answered yet", okAnswer, false,
+			`UPDATE org_pool SET seq=seq+2,answered_seq=seq+1,ceiling_bytes=100,expires_at='2099-01-01T00:00:00Z' WHERE org_id='org_a'`,
+			map[int64]string{100: "fits", 101: "wait 5s"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := poolStore(t)
+			now := time.Now()
+			r.now = func() time.Time { return now }
+			pool := &fakePool{answer: okAnswer}
+			r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+			report := func() {
+				t.Helper()
+				if err := r.Report(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(451 * time.Second)
+			}
+			set := func(q string) {
+				t.Helper()
+				if _, err := r.DB.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			report()
+			if got := poolVerdict(t, r, 5000); got != "fits" {
+				t.Fatalf("granted: %s", got)
+			}
+			if c.stopped {
+				set(`UPDATE orgs SET status='suspended' WHERE id='org_a'`)
+			}
+			pool.answer = c.answer
+			report()
+			if c.stopped {
+				set(`UPDATE orgs SET status='active' WHERE id='org_a'`)
+			}
+			if c.after != "" {
+				set(c.after)
+			}
+			for n, want := range c.want {
+				if got := poolVerdict(t, r, n); got != want {
+					t.Errorf("%d more bytes: %s, want %s", n, got, want)
+				}
+			}
+			pool.answer = okAnswer
+			set(`UPDATE org_pool SET attempted_at='',reported_bytes=-1 WHERE org_id='org_a'`) // due
+			report()
+			if got := poolVerdict(t, r, 5000); got != "fits" {
+				t.Errorf("after the next answer: %s", got)
+			}
+		})
 	}
 }

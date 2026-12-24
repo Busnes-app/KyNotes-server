@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -409,6 +410,11 @@ func TestAReducedGrantStopsGrowthBeforeTheNextRound(t *testing.T) {
 			a["ceiling_bytes"] = 1000
 			return a
 		}, 1000},
+		{"no room at all", func(rep map[string]any) map[string]any {
+			a := okAnswer(rep)
+			a["ceiling_bytes"] = 0
+			return a
+		}, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r, logs, pool, now := busyStore(t, "org_b")
@@ -421,7 +427,14 @@ func TestAReducedGrantStopsGrowthBeforeTheNextRound(t *testing.T) {
 			check := func(when string) {
 				t.Helper()
 				for n, want := range map[int64]bool{c.left: false, c.left + 1: true} {
-					if got, err := storage.PoolRefuses(r.DB, r.DB, "org_b", "", n); err != nil || got != want {
+					got, err := storage.PoolRefuses(r.DB, r.DB, "org_b", "", n)
+					if c.name == "resync" && want { // refused until the next report, not for good
+						if !errors.As(err, new(storage.PoolWait)) {
+							t.Errorf("%s: refused for good (%v), want a wait", when, err)
+						}
+						err = nil
+					}
+					if err != nil || got != want {
 						t.Errorf("%s: %d more bytes refused %v (%v), want %v", when, n, got, err, want)
 					}
 				}
@@ -549,6 +562,60 @@ func TestACapThatFailsToLowerIsTriedAgainNextRound(t *testing.T) {
 	*now = now.Add(time.Minute)
 	round("a later grant", false, 0, map[string]int64{"org_b": 5000, "org_c": 5000})
 	refuses(false)
+}
+
+// An answer that covers what the report reserved, but is lower than the last ceiling, takes headroom
+// away too: that ceiling would count again soon (storage.PoolGrant). It ends at once, key held or not.
+func TestALowerAnswerEndsTheLastCeilingAtOnce(t *testing.T) {
+	r, logs, pool, now := busyStore(t, "org_b")
+	ctx := context.Background()
+	*now = time.Now()
+	ceiling := int64(1 << 30)
+	pool.answer = func(rep map[string]any) map[string]any {
+		a := okAnswer(rep)
+		a["ceiling_bytes"] = ceiling
+		return a
+	}
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(451 * time.Second)
+	grant := pool.answer
+	var release func()
+	pool.answer = func(rep map[string]any) map[string]any {
+		if release == nil {
+			ceiling = 2 * flightBytes
+			release = holdOrgs(t, r.DB, "org_b")
+		}
+		return grant(rep)
+	}
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := skipped(t, logs); got["org_b"] != "revocation_busy" {
+		t.Fatalf("skipped %v", got)
+	}
+	check := func(when string) {
+		t.Helper()
+		for n, want := range map[int64]bool{2 * flightBytes: false, 2*flightBytes + 1: true} {
+			if got, err := storage.PoolRefuses(r.DB, r.DB, "org_b", "", n); err != nil || got != want {
+				t.Errorf("%s: %d more bytes refused %v (%v), want %v", when, n, got, err, want)
+			}
+		}
+	}
+	if refused, err := storage.PoolRefuses(r.DB, r.DB, "org_b", "", 2*flightBytes+1); err != nil || !refused {
+		t.Errorf("while the key is held the old ceiling still counts: %v %v", refused, err)
+	}
+	if _, err := r.DB.ExecContext(storage.AtomicWrite(ctx), `UPDATE org_pool SET sent_at=sent_at-30 WHERE org_id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	check("once no answer is awaited")
+	release()
+	*now = now.Add(time.Second)
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("installed")
 }
 
 // A lower cap belongs to one report: once a later one is prepared, or when the cap is lower already,

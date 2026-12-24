@@ -193,7 +193,7 @@ Tables this spec adds:
 | `orgs` (`id`, `status`, `revision`, `enabled`, `home_region`, `pool_allowance_bytes`, `pool_checked_at`, `pool_low`, `seen_at`, `purged_at`) | P | The mirror of `/api/suite/orgs` (N9) and of the org's pool allowance (N10), and the target of every `org_id`. It holds the default org in single mode and the staff org in multi mode. A deleted org stays as a tombstone (N14). |
 | `org_usage` (`org_id`, `bytes`) | O | PostgreSQL only, created in PR 4e. The durable part of the org's charged bytes, kept by triggers, and the last figure reported to KyIdentity ("The org storage pool") |
 | `ended_devices` (`secret_hash`, `ended_on`) | P | A native device removed with its erased account: the hash of its secret and the day, for 100 days. Names no device, person or org. |
-| `org_pool` (`org_id`, `seq`, `reported_bytes`, `ceiling_bytes`, `expires_at`, `attempted_at`, `pool_bytes`, `org_used_bytes`, `over_since`, `answered_seq`) | P | Grant and report state from KyIdentity, written only in multi mode. |
+| `org_pool` (`org_id`, `seq`, `reported_bytes`, `ceiling_bytes`, `expires_at`, `attempted_at`, `pool_bytes`, `org_used_bytes`, `over_since`, `answered_seq`, `granted_bytes`, `granted_at`, `granted_seq`, `sent_at`) | P | Grant and report state from KyIdentity, written only in multi mode. |
 | `erased_subjects` (`subject`, `org_id`, `revision`) | P | The local copy of `/api/suite/erased`, so a restore can re-erase (Lifecycle) |
 | `worker_claims` | P | Only if the elected-worker port needs one. The replica pattern uses a session advisory lock and no table. |
 
@@ -867,9 +867,11 @@ what the customer stored plus encryption overhead, and it is the figure staff an
 - **Grant:** an `ok` answer stores `ceiling_bytes` and its expiry, `ttl_seconds` after the
   request was **sent**, per org. `unknown_org` and every refusal store a ceiling of 0.
 - **Check:** a write that adds `n` bytes passes only while the org's committed charged bytes plus
-  `n` are at most the stored ceiling and the grant has not expired, checked inside the write's
-  transaction under N3's lock. No grant, or an expired one, refuses growth, as below. Writes that
-  add nothing always pass. The answer stays `413 quota_exceeded`.
+  `n` are at most the ceiling KyIdentity last answered, checked inside the write's transaction
+  under N3's lock. While KyIdentity answers nothing newer, that ceiling counts for 24 hours after the
+  report it answered (owner decision, 2026-12-22, for every suite app). Writes that add nothing
+  always pass. Over the ceiling, or `unknown_org`, is `413 quota_exceeded`; no answer yet, one on its
+  way, or none for a day is `503 unavailable` with `Retry-After`.
 - `pool_bytes`, `org_used_bytes` and `over_since` are read for `GET /admin/orgs` only.
 
 The paragraphs below are the design before the contract existed; where they differ, the bullets
@@ -903,7 +905,7 @@ KyIdentity (`suitedir`).
 - **No allowance yet** (a new org before its first report): writes that add bytes are refused
   until the worker fetches one. The sign-in wait for an unmirrored org (Identity binding,
   step 2) fetches it too, so a new member is not refused on their first save.
-- The answer is `413 quota_exceeded`, the code today's caps return, so the browser needs no change.
+- Over the ceiling the answer is `413 quota_exceeded`, the code today's caps return. Where the ceiling can't be told now it is `503 unavailable`, which the browser's queue already waits out. Neither needs a browser change.
   The browser cannot tell the pool from a safety cap, which is intended.
 
 ### What over-quota refuses
@@ -1416,19 +1418,26 @@ contract (#290, `docs/SUITE-DIRECTORY.md`, Storage pool; owner decision 14).
   display figures. PostgreSQL uses `org_storage_report_seq`; stale responses advance its next
   allocation above KyIdentity's stored value. SQLite's synthetic multi-mode tests use a row
   counter; production multi mode remains PostgreSQL-only.
-- `storage.PoolRefuses` checks net growth against an unexpired grant inside the writer
-  transaction, returning the existing `413 quota_exceeded`. No grant refuses growth. Finalizing
+- `storage.PoolRefuses` checks net growth against the last answered ceiling inside the writer
+  transaction (`storage.PoolGrant`), returning the existing `413 quota_exceeded`, or a
+  `storage.PoolWait` (503) where none counts now. Finalizing
   an already reserved upload adds no bytes and needs no fresh headroom. Upload reservation and
   both finalization paths recheck inside the transaction. Single mode bypasses pool admission.
 - `orgsync.Reporter` reports ordinary changes once per minute, sooner for lower usage or a
   half-spent grant, and renews unchanged grants before expiry. Stopped orgs release grants with
   `want_bytes: 0`. Requests contain at most 250 reports and stay within 64 KiB. Invariant:
   charged bytes never pass the ceiling KyIdentity holds for KyNotes, which it replaces on
-  receipt with `used_bytes` plus new headroom (possibly none). A short transaction snapshots
-  usage, reports it plus a flight reservation (at most 64 MiB, within the old grant), and caps
-  the old grant at that figure, keeping its expiry. Growth during the round trip, or after a lost
-  answer, stays within both the old and any new ceiling; once the old grant expires without a
-  valid answer, growth is refused. `reported_bytes` stores the true charge. (Run 6a: wiping the
+  receipt with `used_bytes` plus new headroom (possibly none), as long as KyIdentity answers. A
+  short transaction snapshots usage, reports it plus a flight reservation (at most 64 MiB, within
+  the last ceiling), and caps growth at that figure for 30 s at most. Growth during the round trip
+  stays within both the old and any new ceiling. A report without an answer leaves `granted_bytes`
+  alone, so the last ceiling counts again, for 24 hours after `granted_at` (the database's clock,
+  as for the answer's age; an answer dated more than 5 minutes ahead doesn't count). An answer lost
+  on its way may have given the rest to another app already; the owner accepts that overrun. An
+  answer to a stopped org and a resync leave no last ceiling. `granted_seq` differs from
+  `answered_seq` when a server from before migration 0046 installed the answer: `ceiling_bytes` and
+  `expires_at` count then, as before. A restore empties `org_pool`. `reported_bytes` stores the true
+  charge. (Run 6a: wiping the
   grant before sending refused about 0.6% of saves with 413 while renewals were in flight.)
 - The response is bounded and validated as a whole; redirects are refused, credentials never
   enter an error, and expiry counts from the send. A stale answer only resynchronizes the
