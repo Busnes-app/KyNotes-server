@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Multi-tenant: in an organization that is due for deletion, people can now read and export their notes in any browser. The sign-in KyIdentity allows for this opens the encryption key the account already has; it can never make or change one, and the page is read-only and says why. A browser that was signed in before offers **Sign in again**. `GET /api/v1/auth/session` has `exportOnly: true` for such a sign-in.
+
+- A section or group that another device changed first now shows that version and says so, and the change can be made again. Deleting a page, section or group also deletes its unsent edits in this browser.
+
+- Keys for many members (8 MiB) and share links (16 MiB) now have their own request limits, also where `server.max_request_bytes` (1 MiB) is lower; four larger requests at a time, one per account, are held in memory. A reverse proxy in front of KyNotes needs the same room: nginx, for example, stops at 1 MiB unless `client_max_body_size` says otherwise.
+
+- Removing an attachment from the last page that shows it frees its storage at once, and its file is deleted after the usual retention.
+
+- The number of mentions covers the notebooks somebody is a member of now.
+
+- Multi-tenant: the clean-up of the object storage also runs for an organization that has KyNotes switched off, and deletes only what nothing refers to any more. Everything saved stays for the day it is switched on again.
+
 - Multi-tenant: one person's slow request no longer holds up others. A paired phone's requests wait for nobody else's save, and its limit of 10 wrong secrets now counts attempts at the same moment on every replica in turn. While KyNotes waits for KyIdentity (the app list, a logout, the organization of a new sign-in) or for the object storage (uploads, saves), the request holds neither a request slot nor a database connection. The app list asks KyIdentity once per person at a time, gives up after 3 seconds and tries again 10 seconds after a failure. A passing storage error no longer ends an upload as "too large" or "digest mismatch": it is answered 503, and the same request can be sent again. If a server stops in the middle of an upload, that upload can go on after at most 6 minutes. No configuration or schema change.
 
 - PostgreSQL's time limits now hold behind PgBouncer too: KyNotes sets them on each connection right after opening it, no longer in the connection's start, which PgBouncer drops. They are 5 seconds for a lock and 30 for an idle transaction, as before, and new for a serving replica 60 seconds for one statement; `lock_timeout`, `idle_in_transaction_session_timeout` and `statement_timeout` in `KYNOTES_DB_DSN` still win. A connection that doesn't keep them is closed, so a start fails with a message that names session pooling instead of running without limits. Migrations, restores and commands have no statement limit, and a start waits for another replica's migration as long as it takes. Single-tenant installs change nothing.

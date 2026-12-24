@@ -96,8 +96,15 @@ async function getRow(key: string[]): Promise<CachedNote | undefined> {
 
 export const getNote = (owner: string, id: string) => getRow([owner, id]);
 
+/** Everything this browser keeps of an object that was deleted: its copy and its queued edit, together. */
 export async function deleteNote(owner: string, id: string): Promise<void> {
-  await write(storeName, (store) => store.delete([owner, id]));
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction([storeName, "pending"], "readwrite");
+    const done = committed(tx, () => undefined);
+    for (const name of [storeName, "pending"]) tx.objectStore(name).delete([owner, id]);
+    await done;
+  } finally { db.close(); }
 }
 
 export async function queueSave(note: PendingSave): Promise<void> {

@@ -166,15 +166,18 @@ func TenancyOf(q interface {
 // serves (tenancy N9, N13, Cells), and, but for the staff org, only while the org feed is current
 // (orgFeedCurrent). Credential checks and the workers carry it, so a stopped org is refused on
 // the next request and its reminders and blobs wait.
-func OrgServes(col string) string { return orgServes(col, orgFeedCurrent()) }
+func OrgServes(col string) string { return orgServes(col, "1", orgFeedCurrent()) }
 
-// OrgDeletes is SQL true when object GC may delete content of the org col names for good: OrgServes
-// on a feed read within OrgDeleteFeedMaxAge. KyIdentity may have stopped a customer org since an
-// older read, and a stopped org keeps its objects. The list and the delete itself both check it.
-func OrgDeletes(col string) string { return orgServes(col, orgFeedReadWithin(OrgDeleteFeedMaxAge)) }
+// OrgDeletes is SQL true when object GC may delete what no row of the org col names refers to any more:
+// OrgServes on a feed read within OrgDeleteFeedMaxAge, and also with this app switched off for the org,
+// which can last for ever while an erasure there has to finish. KyIdentity may have stopped a customer org
+// since an older read, and a stopped org keeps its objects. The list and the delete itself both check it.
+func OrgDeletes(col string) string {
+	return orgServes(col, "0,1", orgFeedReadWithin(OrgDeleteFeedMaxAge))
+}
 
-func orgServes(col, feed string) string {
-	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR EXISTS(SELECT 1 FROM orgs so WHERE so.id=` + col + ` AND so.status='active' AND so.enabled=1 AND ` + InServedCell("so") + ` AND (so.id=(SELECT value FROM server_settings WHERE key='staff_org_id') OR ` + feed + `)))`
+func orgServes(col, enabled, feed string) string {
+	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR EXISTS(SELECT 1 FROM orgs so WHERE so.id=` + col + ` AND so.status='active' AND so.enabled IN (` + enabled + `) AND ` + InServedCell("so") + ` AND (so.id=(SELECT value FROM server_settings WHERE key='staff_org_id') OR ` + feed + `)))`
 }
 
 // OrgExports is SQL true while the org col names is deletion_scheduled, enabled and in a served

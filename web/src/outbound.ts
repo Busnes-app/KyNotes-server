@@ -79,9 +79,14 @@ export const sendUploadChunk = (sealed: Sealed, uploadID: string, index: number,
   uploadChunk(() => sendCiphertext(sealed), uploadID, index, bytes);
 export const sendUploadFinal = (sealed: Sealed, uploadID: string, metadataCiphertext: string) =>
   finalizeUpload(() => sendCiphertext(sealed), uploadID, metadataCiphertext, sealed.generation);
+/** An envelope is about 6.3 KB and the server takes 8 MiB at once. ponytail: a next key goes to everybody in one request, so a notebook has at most about 1,300 members. */
+const ENVELOPE_BATCH = 1000;
 /** Keys members are missing, older ones included: what was written with them stays readable. */
-export const sendEnvelopes = (container: KeyedContainer, envelopes: Envelope[], superseded: () => boolean = () => false) =>
-  putEnvelopes(() => sendKeys(container, container.keyGeneration, superseded), container.id, envelopes);
+export async function sendEnvelopes(container: KeyedContainer, envelopes: Envelope[], superseded: () => boolean = () => false): Promise<void> {
+  // Each stands by itself, so what one request cannot hold goes in the next; a pass that stops between two goes on at the next one.
+  for (let from = 0; from < envelopes.length; from += ENVELOPE_BATCH)
+    await putEnvelopes(() => sendKeys(container, container.keyGeneration, superseded), container.id, envelopes.slice(from, from + ENVELOPE_BATCH));
+}
 /** The container's first key, or the next one. */
 export const sendNextKey = (container: KeyedContainer, envelopes: Envelope[], superseded: () => boolean = () => false) =>
   rotateKeys(() => sendKeys(container, container.keyGeneration + 1, superseded), container.id, container.keyGeneration, envelopes);

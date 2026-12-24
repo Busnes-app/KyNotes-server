@@ -557,6 +557,8 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 	apiWait, bodySlots, userWait := admissionQueueSizes(n)
 	api, probe := newDatabaseAdmissionWithWait(n, apiWait), newDatabaseAdmission(1)
 	verifiedBodies := newDatabaseAdmissionWithWait(bodySlots, apiWait)
+	// A body over the usual limit stays in memory until its request ends: four at once, one per account.
+	largeBodies, largeUser := newDatabaseAdmissionWithWait(4, apiWait), newUserAdmissionPool(1, userWait)
 	publicBodies := newDatabaseAdmission(n)
 	perUser := perUserAdmissionCap(n)
 	userBodies := newUserAdmissionPool(perUser, userWait)
@@ -630,6 +632,22 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 						return
 					}
 				} else {
+					limit := controlBodyLimit(r, maxControlBytes)
+					if limit > maxControlBytes && (r.ContentLength < 0 || r.ContentLength > maxControlBytes) {
+						releaseLarge, ok, waitedUser := largeUser.admitWithWait(r.Context(), userID)
+						if !ok {
+							writeAdmissionBusy(w, r)
+							return
+						}
+						defer releaseLarge()
+						ok, waited := largeBodies.admitWithWait(r.Context())
+						if !ok {
+							writeAdmissionBusy(w, r)
+							return
+						}
+						defer largeBodies.release()
+						waitedAfterCheck = waitedUser || waited
+					}
 					ok := func() bool {
 						releaseUser, ok, waitedUserBody := userBodies.admitWithWait(r.Context(), userID)
 						if !ok {
@@ -647,7 +665,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 							waitedAfterCheck = true
 						}
 						guard := startBodyDeadline(w, readTimeout, verifiedBodyIdleTimeout, verifiedBodyProgressBytes)
-						return bufferControlBody(w, r, maxControlBytes, guard)
+						return bufferControlBody(w, r, limit, guard)
 					}()
 					if !ok {
 						return

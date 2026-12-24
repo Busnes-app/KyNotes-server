@@ -332,18 +332,35 @@ func TestKeyringWrapRefusedInSingleMode(t *testing.T) {
 	}
 }
 
-// An export-only session reaches no keyring routes at all.
-func TestKeyringExportOnlySessionClaimsNothing(t *testing.T) {
+// An export-only session opens the key its account has, in any browser, and never makes or changes one,
+// whatever KyIdentity says of the delivery.
+func TestKeyringExportOnlySessionOnlyOpensItsKey(t *testing.T) {
 	f := keyringFixture(t)
 	res, cookies := f.keyringLogin(t, "gina", delivered(true), map[string]any{"export_only": true})
 	if res.Code != 302 {
 		t.Fatalf("export-only sign-in: %d %s", res.Code, res.Body)
 	}
-	if c := f.claim(cookies); c.Code != 403 {
-		t.Fatalf("export-only claim: %d", c.Code)
+	claim := f.claim(cookies)
+	var binding struct {
+		HandoffExpected bool `json:"handoff_expected"`
 	}
-	if put := f.putIdentity(cookies, keyringIdentityBody(keyringEnvelope(), "")); put.Code == 200 {
-		t.Fatal("export-only session wrote a key")
+	if claim.Code != 200 || json.Unmarshal(claim.Body.Bytes(), &binding) != nil || !binding.HandoffExpected {
+		t.Fatalf("export-only claim: %d %s", claim.Code, claim.Body)
+	}
+	var allowed int
+	if err := f.db.QueryRow(`SELECT count(*) FROM sso_key_setup`).Scan(&allowed); err != nil || allowed != 0 {
+		t.Fatalf("an export-only session was allowed a first key: %d %v", allowed, err)
+	}
+	if put := f.putIdentity(cookies, keyringIdentityBody(keyringEnvelope(), "")); put.Code != 403 || errorCode(t, put.Body.String()) != "export_only" {
+		t.Fatalf("export-only session writing a key: %d %s", put.Code, put.Body)
+	}
+	got := f.send(withCookies(httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil), cookies))
+	var session struct {
+		ExportOnly   bool
+		KeyringScope []string
+	}
+	if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &session) != nil || !session.ExportOnly || len(session.KeyringScope) != 4 {
+		t.Fatalf("export-only session: %d %s", got.Code, got.Body)
 	}
 }
 

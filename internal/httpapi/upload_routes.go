@@ -775,7 +775,16 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			if _, e := checkPage(tx, r.PathValue("id"), s.UserID, canEdit); e != nil {
 				return e
 			}
-			_, e := tx.Exec(`DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), r.PathValue("attachmentId"))
+			att := r.PathValue("attachmentId")
+			result, e := tx.Exec(`DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), att)
+			if e != nil {
+				return e
+			}
+			if n, _ := result.RowsAffected(); n == 0 { // never on this page: perhaps an upload about to be linked
+				return nil
+			}
+			// Gone from its last page, it goes as with a deleted page: out of the quota now, its file with GC.
+			_, e = tx.Exec(`UPDATE attachments SET deleted_at=? WHERE id=? AND deleted_at='' AND NOT EXISTS(SELECT 1 FROM attachment_refs r WHERE r.attachment_id=attachments.id)`, time.Now().UTC().Format(time.RFC3339), att)
 			return e
 		})) {
 			return

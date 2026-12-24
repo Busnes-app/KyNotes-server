@@ -109,7 +109,7 @@ describe("recovery code wiring (P5 Task 8)", () => {
 
   it("never asks a single sign-on session for a password; a refused password lets no one in (I1)", () => {
     expect(main).toContain("if (res.user.accountKind === \"admin\" || res.passwordChangeRequired) {");
-    expect(main).toContain("if (res.sso) {\n          await openVault(res.user.username).catch(() => undefined); // no IndexedDB: the identity cannot be kept\n          setAuth({ username: res.user.username, authSecret: \"\", user: res.user, sso: true });\n          return;\n        }\n        setSessionUser(res.user);");
+    expect(main).toContain("if (res.sso) {\n          await openVault(res.user.username).catch(() => undefined); // no IndexedDB: the identity cannot be kept\n          setAuth({ username: res.user.username, authSecret: \"\", user: res.user, sso: true, exportOnly: res.exportOnly });\n          return;\n        }\n        setSessionUser(res.user);");
     expect(main.indexOf("res.passwordChangeRequired) {")).toBeLessThan(main.indexOf("if (res.sso) {"));
     expect(main).not.toMatch(/master password|Master Password|note-encryption keys|storeDeviceKey|getDeviceKey/);
     const submit = block("  async function submit(");
@@ -134,15 +134,15 @@ describe("recovery code wiring (P5 Task 8)", () => {
   });
 
   it("shows member management and team notebooks only to stewards, from the server's member list (M1)", () => {
-    expect(main).toContain("const teamSteward = stewardOf(membersForTeam, auth.user.id) === true;");
+    expect(main).toContain("const teamSteward = !auth.exportOnly && stewardOf(membersForTeam, auth.user.id) === true;");
     expect(main).toContain('{selected.kind === "team" && teamSteward && <button className="quiet" onClick={() => { closeMenu("notebook-menu"); void invite(selected); }}>Add person</button>}');
     expect(main).toContain('{selected.kind === "team" && teamSteward && <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void newTeamWorkspace(selected); }}>Create team notebook</button>}');
     expect(main).toContain("{teamSteward && member.userId !== auth.user.id && (");
   });
 
   it("offers a new team notebook on hosted only, and says when it has one member", () => {
-    expect(main).toContain('{auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy} onClick={() => void newTeam()}>');
-    expect(main).toContain('{!selected && !queueMode && auth.hosted && (\n                  <button className="secondary" disabled={busy} onClick={() => void newTeam()}>New team notebook</button>');
+    expect(main).toContain('{auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>');
+    expect(main).toContain('{!selected && !queueMode && auth.hosted && (\n                  <button className="secondary" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>New team notebook</button>');
     expect(main).toContain('{auth.hosted && selected?.kind === "team" && teamSteward && membersForTeam.length === 1 && selected.metaVersion > 0 && (');
   });
 
@@ -292,12 +292,18 @@ describe("hostile-review pass 2 wiring", () => {
     expect(create.indexOf("(loadingContainerID.current ?? selectedRef.current?.id) !== selected.id")).toBeLessThan(create.indexOf("patchNotes("));
   });
 
+  it("queues nothing and sends nothing in an export-only session", () => {
+    expect(main).toContain("const writer = (role: string) => !auth.exportOnly && (");
+    expect(block("  function drainQueue(")).toContain("if (draining.current || auth.exportOnly) return;");
+    expect(block("  async function resumeUploads(")).toContain("if (drainingUploads.current || auth.exportOnly) return;");
+  });
+
   it("never retries forever an edit this user may no longer make", () => {
     expect(main).toContain('(error.code === "not_found" || error.code === "forbidden")');
   });
 
   it("never reports a drain with a gone edit as saved", () => {
-    expect(main).toContain("if (queuedItem.gone || queuedItem.conflicted || sameDraft(heldConflicts.current.get(queuedItem.id), queuedItem)) { attention = true; continue; }");
+    expect(main).toContain("if (queuedItem.gone || queuedItem.conflicted || sameDraft(heldConflicts.current.get(queuedItem.id), queuedItem)) {\n          if (queuedItem.gone || !(await takeServerStructure(queuedItem))) attention = true;\n          continue;");
   });
 
   it("refuses page and section writes for a role that cannot make them", () => {

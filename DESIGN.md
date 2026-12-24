@@ -921,7 +921,8 @@ every replica and read on the database clock, so a replica's clock step changes 
 it once, so an upgrade does not lock anyone out before the first poll, but with a time just past the
 hour below: orgs serve for the other 23 hours, and nothing is deleted before KyIdentity has answered. The jobs
 that clean up or purge content for good, object GC and the purge of a deleted organisation, need a read within
-the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects, and a later
+the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects (one that only switched this app off does not keep what
+nothing refers to any more: an erasure finishes there too), and a later
 listing can take a deletion back. The purge checks both in every transaction and before each stored file, and a
 stopped one goes on after the next complete read. GC checks in the transaction that removes a file's record;
 the file itself then goes without another check, since nothing can reach it any more and keeping it would only
@@ -946,7 +947,7 @@ staff org and single mode never age.
 Migration 0034 adds `sessions.export_only`. In multi mode a sign-in whose ID token carries
 `export_only` is admitted while its org is `deletion_scheduled`, and its session is marked. A
 marked session reaches only the routes the browser export needs (`auth.ExportRoutes`: its own
-session and sign-out, its identity and recovery-code fetch, browser linking, and the notebook,
+session and sign-out, its identity, KyIdentity's key handoff and the recovery-code fetch, browser linking, and the notebook,
 page and attachment reads); every other route answers `403 export_only`. When an org moves to
 `deletion_scheduled` its export-only sessions go on; the others answer 403 `org_not_active`. The server
 produces no plaintext: the export runs in the browser, as before.

@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect as shortly, test, type Browser, type Page } from "@playwright/test";
 import { backToNotes, openNotebooks, openSettings, person, saved, type Dialog, type Person } from "./people";
 
@@ -91,6 +92,16 @@ async function write(page: Page, text: string) {
   await page.keyboard.type(text);
   await saved(page);
 }
+
+/** How many edits this browser still holds for the server. */
+const unsent = (page: Page) => page.evaluate(() => new Promise<number>((resolve, reject) => {
+  const open = indexedDB.open("kynotes-web");
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const read = open.result.transaction("pending").objectStore("pending").count();
+    read.onsuccess = () => { open.result.close(); resolve(read.result); };
+  };
+}));
 
 test.use({ actionTimeout: 12_000 });
 test("members of one organization share a notebook that one of them started", async ({ browser }) => {
@@ -399,4 +410,114 @@ test("a phone and the keyboard start one, and an interrupted start goes on later
   expect(await count()).toBe(before);
   await page.screenshot({ path: "test-results/phone.png" });
   expect(anna.unexpected).toEqual([]);
+});
+
+test("people of an organization that is due for deletion read and export their notes in a new browser", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const ivy = await member(browser, "ivy.org_c");
+  await answering(ivy, [NAME], () => ivy.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await ivy.page.getByRole("button", { name: "New page" }).click();
+  await ivy.page.getByRole("button", { name: "Add text" }).click();
+  await write(ivy.page, "Keep this sentence");
+  const answer = await fetch(`${authorize}/leave?org=org_c`);
+  if (!answer.ok) throw new Error(await answer.text());
+  // KyNotes reads the list of organizations by itself; from then on the old sign-in is over.
+  await expect.poll(async () => (await ivy.page.request.get("/api/v1/containers")).status(), { timeout: 100_000 }).toBe(403);
+
+  const again = await member(browser, "ivy.org_c");
+  await expect(again.page.getByText("Your organization is due for deletion.", { exact: false })).toBeVisible();
+  const written: string[] = [];
+  again.page.on("request", (request) => { if (request.method() !== "GET") written.push(`${request.method()} ${new URL(request.url()).pathname}`); });
+  await again.page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(again.page)).toContainText("Keep this sentence");
+  await expect(editor(again.page)).toHaveAttribute("contenteditable", "false");
+  for (const name of ["New page", "＋ New notebook", "＋ New team notebook"]) await expect(again.page.getByRole("button", { name, exact: true })).toBeDisabled();
+  again.expected.push({ type: "confirm", text: /^The export is not encrypted/ });
+  const download = again.page.waitForEvent("download");
+  await again.page.getByRole("button", { name: "Notebook options" }).click();
+  await again.page.getByRole("button", { name: "Export notebook" }).click();
+  expect((await readFile(await (await download).path())).toString("latin1")).toContain("Keep this sentence");
+  expect(written).toEqual([]);
+
+  // The browser that was signed in before gets there with a new sign-in.
+  await ivy.page.reload();
+  await ivy.page.getByRole("button", { name: "Sign in again" }).click();
+  await expect(ivy.page.getByText("Your organization is due for deletion.", { exact: false })).toBeVisible();
+  await ivy.page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(ivy.page)).toContainText("Keep this sentence");
+});
+
+test("a section another browser changed first shows that version, and nothing stays unsent", async ({ browser }) => {
+  const first = await member(browser, "june.org_b"), second = await member(browser, "june.org_b");
+  /** Shorter than the 15 seconds until the unsent edits are looked through again. */
+  const AT_ONCE = 8_000;
+  const options = (page: Page, title: string) => page.getByRole("button", { name: `Section options for ${title}` });
+  const rename = async (who: Person, from: string, to: string) => {
+    await options(who.page, from).click();
+    await answering(who, [{ type: "prompt", text: "Section name", answer: to }], () => who.page.getByRole("button", { name: "Rename", exact: true }).click());
+  };
+  await answering(first, [NAME], () => first.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await first.page.getByRole("button", { name: "Notebook options" }).click();
+  /** The first browser's changes are on the server before the second one goes on. */
+  const kept = async (change: () => Promise<unknown>) => {
+    const answer = first.page.waitForResponse((response) => response.request().method() === "PUT" && response.url().includes("/api/v1/objects/"));
+    await change();
+    expect((await answer).status()).toBe(200);
+  };
+  await kept(() => first.page.getByRole("button", { name: "New section", exact: true }).click());
+  await expect(options(first.page, "New section")).toBeVisible();
+  await second.page.reload();
+  await expect(options(second.page, "New section")).toBeVisible();
+  await kept(() => rename(first, "New section", "Budget"));
+  await expect(options(first.page, "Budget")).toBeVisible();
+
+  await rename(second, "New section", "Travel");
+  await expect(second.page.getByText('Another device changed the section "Travel" first', { exact: false })).toBeVisible({ timeout: AT_ONCE });
+  await expect(options(second.page, "Budget")).toBeVisible();
+  expect(await unsent(second.page)).toBe(0);
+  await rename(second, "Budget", "Travel");
+  await expect(options(second.page, "Travel")).toBeVisible();
+  await expect.poll(() => unsent(second.page)).toBe(0);
+  await first.page.reload();
+  await expect(options(first.page, "Travel")).toBeVisible();
+
+  // The same for a change made offline, and for one an earlier version already kept as refused.
+  for (const [theirs, refused] of [["Costs", false], ["Income", true]] as const) {
+    const before = theirs === "Costs" ? "Travel" : "Costs";
+    await second.page.context().setOffline(true);
+    await rename(second, before, "Offline");
+    await expect.poll(() => unsent(second.page)).toBe(1);
+    if (refused) await second.page.evaluate(() => new Promise<void>((resolve, reject) => {
+      const open = indexedDB.open("kynotes-web");
+      open.onsuccess = () => {
+        const tx = open.result.transaction("pending", "readwrite"), rows = tx.objectStore("pending").getAll();
+        rows.onsuccess = () => tx.objectStore("pending").put({ ...rows.result[0], conflicted: true });
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+    }));
+    await kept(() => rename(first, before, theirs));
+    await second.page.context().setOffline(false);
+    await expect(options(second.page, theirs)).toBeVisible({ timeout: AT_ONCE });
+    await expect.poll(() => unsent(second.page)).toBe(0);
+  }
+});
+
+test("a page deleted with a conflict leaves nothing unsent behind", async ({ browser }) => {
+  const first = await member(browser, "kim.org_b"), second = await member(browser, "kim.org_b");
+  await answering(first, [NAME], () => first.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await first.page.getByRole("button", { name: "New page" }).click();
+  await first.page.getByRole("button", { name: "Add text" }).click();
+  await write(first.page, "One");
+  await second.page.reload();
+  await second.page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(second.page)).toContainText("One");
+  await write(first.page, " and two");
+  await editor(second.page).click();
+  await second.page.keyboard.type("Three and ");
+  await expect(second.page.getByText("Another device saved this page first", { exact: false })).toBeVisible({ timeout: 30_000 });
+  await second.page.getByRole("button", { name: "Page options" }).click();
+  await answering(second, [{ type: "confirm", text: "Delete this page?" }], () => second.page.getByRole("button", { name: "Delete page" }).click());
+  await expect(second.page.getByRole("button", { name: /Untitled page/ })).toBeHidden();
+  await expect.poll(() => unsent(second.page)).toBe(0);
 });

@@ -85,12 +85,14 @@ func RequireEveryday(db *sql.DB, next http.Handler) http.Handler {
 }
 
 // ExportRoutes are the routes an export_only session reaches (tenancy N11): its own session and
-// sign-out, its identity and recovery-code fetch and the browser-linking steps (so a fresh browser
-// can open its key), the KySignOn confirmation those steps ask an SSO session for, and the reads
-// the browser export makes. Everything else answers 403.
+// sign-out, its identity, KyIdentity's key handoff, the recovery-code fetch and the browser-linking
+// steps (so a fresh browser can open its key; it can never make or change one), the KySignOn
+// confirmation those steps ask an SSO session for, and the reads the browser export makes.
+// Everything else answers 403.
 var ExportRoutes = map[string]bool{
 	"GET /api/v1/auth/session": true, "GET /api/auth/session": true, "POST /api/v1/auth/logout": true, "POST /api/auth/logout": true,
 	"POST /api/v1/auth/oidc/step-up": true, "GET /api/v1/auth/oidc/step-up/{id}": true, "DELETE /api/v1/auth/oidc/step-up/{id}": true,
+	"POST /api/v1/auth/sso/keyring-binding": true, "POST /api/auth/sso/keyring-binding": true,
 	"GET /api/v1/me/identity": true, "POST /api/v1/me/identity/recovery/fetch": true,
 	"POST /api/v1/me/link-requests": true, "GET /api/v1/me/link-requests": true, "DELETE /api/v1/me/link-requests/{id}": true,
 	"POST /api/v1/me/link-requests/{id}/claim": true, "POST /api/v1/me/link-requests/{id}/reveal": true,

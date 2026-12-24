@@ -106,6 +106,52 @@ func TestDeletingANoteTombstonesOnlyItsOwnAttachments(t *testing.T) {
 	}
 }
 
+// An attachment taken off its last page is gone, also from the storage in use; one that another page still
+// shows, or that was never on a page, stays.
+func TestAnAttachmentGoesWithItsLastPage(t *testing.T) {
+	tm := newTeam(t)
+	tm.rotate(t, tm.id, 1)
+	first, _ := tm.owner.save(t, tm.id, "", 2)
+	second, _ := tm.owner.save(t, tm.id, "", 2)
+	att, fresh := mint(t, "att"), mint(t, "att")
+	for id, cid := range map[string]string{att: tm.id, fresh: tm.child} { // one row for a file in a notebook
+		if _, err := tm.owner.db.Exec(`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at) SELECT ?,?,blob_digest,1000,x'00',2,1,'now' FROM object_versions WHERE object_id=?`, id, cid, first); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := func(id string) (n int) {
+		t.Helper()
+		if err := tm.owner.db.QueryRow(`SELECT count(*) FROM attachments WHERE id=? AND deleted_at=''`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	remove := func(page, id string) {
+		t.Helper()
+		if code, out := status(t, tm.owner.do(t, http.MethodDelete, "/api/v1/objects/"+page+"/attachments/"+id, nil, true, false)); code != http.StatusNoContent {
+			t.Fatalf("remove=%d %s", code, out)
+		}
+	}
+	for _, page := range []string{first, second} {
+		if code, out := status(t, tm.owner.do(t, http.MethodPost, "/api/v1/objects/"+page+"/attachments", []byte(`{"attachmentId":`+quote(att)+`,"objectVersion":1}`), true, false)); code != http.StatusNoContent {
+			t.Fatalf("link=%d %s", code, out)
+		}
+	}
+	remove(first, att)
+	remove(first, att)
+	remove(first, fresh)
+	if live(att) != 1 || live(fresh) != 1 {
+		t.Fatal("an attachment another page shows, or one about to be linked, went")
+	}
+	remove(second, att)
+	if live(att) != 0 {
+		t.Fatal("an attachment on no page any more stayed")
+	}
+	if code, _ := status(t, tm.owner.do(t, http.MethodGet, "/api/v1/attachments/"+att, nil, true, false)); code != http.StatusNotFound {
+		t.Fatalf("download of a removed attachment: %d", code)
+	}
+}
+
 func TestReuploadRevivesADeletedAttachment(t *testing.T) {
 	u := newUploadClient(t)
 	upload := func() string {

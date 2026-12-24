@@ -291,6 +291,15 @@ describe("queued saves", () => {
     await clearQueuedSave(userID, item.id, item.updatedAt);
     expect(await pendingSaves()).toEqual([theirs]);
   });
+
+  it("goes with its object when that is deleted here, whatever its state, and another account's stays", async () => {
+    const theirs = { ...item, owner: other };
+    await queueSave(theirs);
+    await putDraft({ ...item, conflicted: true });
+    await deleteNote(userID, item.id);
+    expect(await pendingSaves()).toEqual([theirs]);
+    expect(await getNote(userID, item.id)).toBeUndefined();
+  });
 });
 
 describe("note cache", () => {

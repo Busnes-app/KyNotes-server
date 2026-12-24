@@ -52,7 +52,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			Ciphertext string `json:"ciphertext"`
 			ExpiresAt  string `json:"expiresAt"`
 		}
-		if json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&in) != nil {
+		if json.NewDecoder(io.LimitReader(r.Body, maxShareLinkBody)).Decode(&in) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
