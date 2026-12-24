@@ -1433,10 +1433,14 @@ contract (#290, `docs/SUITE-DIRECTORY.md`, Storage pool; owner decision 14).
   stays within both the old and any new ceiling. A report without an answer leaves `granted_bytes`
   alone, so the last ceiling counts again, for 24 hours after `granted_at` (the database's clock,
   as for the answer's age; an answer dated more than 5 minutes ahead doesn't count). An answer lost
-  on its way may have given the rest to another app already; the owner accepts that overrun. An
+  on its way, or with its server, may have given the rest to another app already; the owner accepts that
+  overrun, which ends with the next report (a new server sends it in its first round). An
   answer to a stopped org and a resync leave no last ceiling. `granted_seq` differs from
   `answered_seq` when a server from before migration 0046 installed the answer: `ceiling_bytes` and
-  `expires_at` count then, as before. A restore empties `org_pool`. `reported_bytes` stores the true
+  `expires_at` count then, as before. When the feed says a serving org has changed, `askAgain` drops an
+  answer still on its way and has the org report at once; a last answer at most a flight reservation above
+  the charge may have been to the org while it was stopped, so it gets the same rule (`granted_seq` 0) and a
+  write past it waits instead of hearing "full". A restore empties `org_pool`. `reported_bytes` stores the true
   charge. (Run 6a: wiping the
   grant before sending refused about 0.6% of saves with 413 while renewals were in flight.)
 - The response is bounded and validated as a whole; redirects are refused, credentials never

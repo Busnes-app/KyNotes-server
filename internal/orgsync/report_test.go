@@ -668,3 +668,135 @@ func TestAnswersThatLeaveNoLastCeiling(t *testing.T) {
 		})
 	}
 }
+
+// A report can reach KyIdentity while it has the org stopped: the answer covers what was reported and
+// nothing more. Once the feed says the org has changed and is active, that is not "full": a write that
+// needs more waits for the next report, which goes out at once. Both backends.
+func TestAChangedOrgWaitsForItsOwnAnswer(t *testing.T) {
+	const ceiling = 1 << 30
+	grants := func(rep map[string]any) map[string]any {
+		a := okAnswer(rep)
+		a["ceiling_bytes"] = ceiling
+		return a
+	}
+	stopped := func(rep map[string]any) map[string]any {
+		a := okAnswer(rep)
+		a["ceiling_bytes"] = rep["used_bytes"]
+		return a
+	}
+	for _, c := range []struct {
+		name     string
+		hadRoom  bool // granted before, so the report reserves flightBytes
+		answer   func(rep map[string]any) map[string]any
+		statuses []string // what the feed says next, in order; "same" is a revision it has said before
+		late     bool     // the feed is read while the answer is on its way
+		before   string   // a write past the answer, before the feed is read
+		after    string   // and after it
+		next     func(rep map[string]any) map[string]any
+		then     string // after one more round
+	}{
+		{"stopped and resumed", false, stopped, []string{"suspended", "active"}, false, "full", "wait 5s", grants, "fits"},
+		{"stopped and resumed, with room before", true, stopped, []string{"suspended", "active"}, false, "full", "wait 5s", grants, "fits"},
+		{"seen as one change", true, stopped, []string{"active"}, false, "full", "wait 5s", grants, "fits"},
+		{"the answer comes after the resume", false, stopped, []string{"suspended", "active"}, true, "", "wait 5s", grants, "fits"},
+		{"the answer comes after the resume, with room before", true, stopped, []string{"active"}, true, "", "wait 5s", grants, "fits"},
+		{"really full", false, stopped, []string{"active"}, false, "full", "wait 5s", stopped, "full"},
+		{"nothing new", false, stopped, []string{"same"}, false, "full", "full", nil, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := poolStore(t)
+			ctx := context.Background()
+			now := time.Now()
+			r.now = func() time.Time { return now }
+			pool := &fakePool{answer: grants}
+			r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+			if _, err := r.DB.Exec(`UPDATE orgs SET revision=5 WHERE id='org_a'`); err != nil {
+				t.Fatal(err)
+			}
+			feed := &fakeDirectory{}
+			poll := New(r.DB, feed.list)
+			read := func() {
+				for i, status := range c.statuses {
+					rev := int64(6 + i)
+					if status == "same" {
+						status, rev = "active", 5
+					}
+					feed.orgs = []suitedir.Org{{ID: "org_a", Status: status, Enabled: true, HomeRegion: "eu", Revision: rev}}
+					if err := poll.Poll(ctx); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			round := func() {
+				t.Helper()
+				sent := len(pool.requests)
+				if err := r.Report(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if len(pool.requests) != sent+1 {
+					t.Fatalf("%d reports, want one", len(pool.requests)-sent)
+				}
+			}
+			covered := int64(0)
+			if c.hadRoom {
+				covered = flightBytes
+				round()
+				now = now.Add(451 * time.Second)
+			}
+			reserve(t, r, "ups_a", 1000)
+			pool.answer = c.answer
+			if c.late {
+				pool.answer = func(rep map[string]any) map[string]any { read(); return c.answer(rep) }
+			}
+			round()
+			if !c.late {
+				if got := poolVerdict(t, r, covered+1); got != c.before {
+					t.Fatalf("before the feed is read: %s, want %s", got, c.before)
+				}
+				read()
+			}
+			if got := poolVerdict(t, r, covered+1); got != c.after {
+				t.Errorf("after the change: %s, want %s", got, c.after)
+			}
+			if got := poolVerdict(t, r, covered); got != "fits" {
+				t.Errorf("what the answer covered: %s", got)
+			}
+			if c.next == nil {
+				return
+			}
+			pool.answer = c.next
+			round() // no wait
+			if got := poolVerdict(t, r, covered+1); got != c.then {
+				t.Errorf("after the next answer: %s, want %s", got, c.then)
+			}
+		})
+	}
+}
+
+// A change of an org that has room leaves its last ceiling, for the 24 hours too.
+func TestAChangedOrgKeepsItsRoom(t *testing.T) {
+	r := poolStore(t)
+	ctx := context.Background()
+	const ceiling = 1 << 30
+	pool := &fakePool{answer: func(rep map[string]any) map[string]any {
+		a := okAnswer(rep)
+		a["ceiling_bytes"] = ceiling
+		return a
+	}}
+	r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	if err := r.Report(ctx); err != nil {
+		t.Fatal(err)
+	}
+	feed := &fakeDirectory{orgs: []suitedir.Org{{ID: "org_a", Status: "active", Enabled: true, HomeRegion: "eu", Revision: 6}}}
+	if err := New(r.DB, feed.list).Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.DB.Exec(`UPDATE org_pool SET granted_at=granted_at-86000,sent_at=sent_at-86000,expires_at='2020-01-01T00:00:00Z' WHERE org_id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	for n, want := range map[int64]string{ceiling: "fits", ceiling + 1: "full"} {
+		if got := poolVerdict(t, r, n); got != want {
+			t.Errorf("%d more bytes: %s, want %s", n, got, want)
+		}
+	}
+}

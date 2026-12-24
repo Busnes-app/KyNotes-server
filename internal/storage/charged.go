@@ -192,7 +192,7 @@ type PoolGrant struct {
 
 // Last is the ceiling KyIdentity last answered, or a PoolWait where none counts now.
 func (g PoolGrant) Last(now time.Time) (int64, error) {
-	if g.GrantedSeq == 0 || g.GrantedSeq != g.AnsweredSeq { // answered to a server from before migration 0046, or never
+	if g.GrantedSeq == 0 || g.GrantedSeq != g.AnsweredSeq { // never, to a server from before migration 0046, or before the org changed (orgsync.askAgain)
 		if until, err := time.Parse(time.RFC3339Nano, g.Expires); err != nil || !now.Before(until) {
 			return 0, poolSoon
 		}

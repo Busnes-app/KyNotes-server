@@ -162,6 +162,11 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 		if err = tx.QueryRowContext(ctx, serves, o.ID).Scan(&after); err != nil {
 			return false, err
 		}
+		if after == 1 && (before == 0 || o.Revision > revision) {
+			if err = askAgain(ctx, tx, o.ID); err != nil {
+				return false, err
+			}
+		}
 		// An org that stops serving is refused everywhere and keeps its sessions, devices,
 		// identities and envelopes, so a resume needs no new sign-in or re-linking (spec, Lifecycle).
 		if before == 1 && after == 0 {

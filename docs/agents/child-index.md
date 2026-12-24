@@ -368,12 +368,13 @@
   live reservation. While KyIdentity answers no report, the ceiling it last answered
   (`org_pool.granted_bytes`, migration 0046) counts for `storage.PoolGrantOutage` (24 hours) after the
   report it answered, on the database's clock (`storage.PoolGrant`): preparing a report, or getting no
-  answer, never touches it, a lower answer counts at once. A write that can't be judged now (no answer
+  answer, never touches it, a lower answer counts at once. A change of a serving org in KyIdentity's feed makes it
+  report at once and drops the answer on its way (`askAgain`, `TestAChangedOrgWaitsForItsOwnAnswer`). A write that can't be judged now (no answer
   yet, one on its way, none for a day) is a `storage.PoolWait`, which `writeQuota` answers 503 `unavailable` with
   Retry-After; only a write over the ceiling, or an `unknown_org`, is 413. Every route that checks quota
   answers through `writeQuota`. Verify `TestPoolGrant*`, `TestPoolWaitsAnswer503`,
   `TestAnOutageLeavesTheLastCeiling`, `TestAnswersThatLeaveNoLastCeiling`,
-  `TestALowerAnswerEndsTheLastCeilingAtOnce`, `web/e2e/storage-wait.e2e.ts`. The reporter caps the old grant at the reported figure (charge plus a flight
+  `TestALowerAnswerEndsTheLastCeilingAtOnce`, `TestALowerAnswerLostWithItsServerCountsAfterOneRound`, `web/e2e/storage-wait.e2e.ts`. The reporter caps the old grant at the reported figure (charge plus a flight
   reservation, `TestReportKeepsServingWithinTheReportedFigure`, `TestSaveDuringGrantRenewal`)
   instead of wiping it, rejects redirects and
   malformed replies, and treats stale responses as sequence resync only. Unchanged usage skips

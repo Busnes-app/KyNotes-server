@@ -677,10 +677,20 @@ func (r *Reporter) lowerCap(ctx context.Context, report storageReport, result st
 	ctx, cancel := context.WithTimeout(storage.AtomicWrite(ctx), busyWait)
 	defer cancel()
 	_, err := r.DB.ExecContext(ctx, `UPDATE org_pool SET ceiling_bytes=CASE WHEN ceiling_bytes>?1 THEN ?1 ELSE ceiling_bytes END,granted_bytes=CASE WHEN granted_bytes>?1 THEN ?1 ELSE granted_bytes END,
- granted_at=CASE WHEN ?4=1 THEN 0 ELSE granted_at END WHERE org_id=?2 AND seq=?3 AND (ceiling_bytes>?1 OR granted_bytes>?1)`, ceiling, report.OrgID, report.Seq, resync)
+ granted_at=CASE WHEN ?4=1 THEN 0 ELSE granted_at END WHERE org_id=?2 AND seq=?3 AND (ceiling_bytes>?1 OR granted_bytes>?1 OR (?4=1 AND granted_at<>0))`, ceiling, report.OrgID, report.Seq, resync)
 	if storage.WriteBusy(err) {
 		return nil
 	}
+	return err
+}
+
+// askAgain makes an org that KyIdentity's feed says has changed, and that serves, report at once. The
+// answers from before may be to the org as it was: to a stopped one KyIdentity names what the report
+// reserved (at most flightBytes over the charge) and no more, which would read as full. An answer like
+// that is no longer the last one (granted_seq): what it covers still fits, more than that waits. An
+// answer still on its way is dropped by the new seq, which is never sent.
+func askAgain(ctx context.Context, tx *sql.Tx, org string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE org_pool SET seq=seq+1,attempted_at='',granted_seq=CASE WHEN granted_bytes<=reported_bytes+? THEN 0 ELSE granted_seq END WHERE org_id=?`, flightBytes, org)
 	return err
 }
 

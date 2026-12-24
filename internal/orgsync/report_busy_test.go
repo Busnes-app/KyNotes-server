@@ -669,6 +669,16 @@ func TestLowerCapOnlyLowersTheAnsweredReport(t *testing.T) {
 		t.Errorf("the next round left %d with %d answers owed, want 50 and 1", got, len(r.owed))
 	}
 	release()
+	// A resync ends the last answer also where no ceiling is left to lower.
+	if _, err := r.DB.Exec(`UPDATE org_pool SET answered_seq=5,granted_seq=5,ceiling_bytes=0,granted_bytes=0,granted_at=unixepoch() WHERE org_id='org_b'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.lowerCap(ctx, storageReport{OrgID: "org_b", Seq: 5}, storageResult{OrgID: "org_b", Result: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	if refused, err := storage.PoolRefuses(r.DB, r.DB, "org_b", "", 1); !refused || !errors.As(err, new(storage.PoolWait)) {
+		t.Errorf("after a resync: refused %v, %v, want a wait", refused, err)
+	}
 }
 
 // gateHolders counts the backends other than skip holding this schema's writer gate (pg_locks).
