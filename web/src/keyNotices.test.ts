@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { names } from "./brand";
-import { alsoWaiting, compareLabel, compareNotice, otherStewards, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, waitingNotice } from "./keyNotices";
+import { alsoWaiting, awaitsKeys, compareLabel, compareNotice, NOTEBOOK_GONE, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, waitingNotice } from "./keyNotices";
 
 const me = "usr_me";
 const base = { held: true, recoverable: true, shared: false, deferred: false, stewards: ["anna"], locked: false };
@@ -52,6 +52,31 @@ describe("key waiting copy", () => {
     // Comparing shares nothing unless the button says so.
     expect([compareLabel(true, false), compareLabel(false, false)]).toEqual(["Compare fingerprints", "Compare fingerprints"]);
     expect(compareLabel(true, true)).toBe(`Compare fingerprints and share keys (confirm with ${names.account})`);
+  });
+});
+
+describe("a wait for keys", () => {
+  const open = { identity: true, shared: 1, steward: false as boolean | undefined, writable: false, rolledBack: false, gone: false };
+  it("also starts before the first key, for everybody but the steward who has yet to set it up", () => {
+    expect(awaitsKeys(open)).toBe(true);
+    expect(awaitsKeys({ ...open, shared: 0 })).toBe(true);
+    expect([true, undefined].map((steward) => awaitsKeys({ ...open, shared: 0, steward }))).toEqual([false, false]);
+    expect(awaitsKeys({ ...open, steward: true })).toBe(true);
+  });
+  it("ends with the key and with the notebook, and never starts where none can arrive", () => {
+    for (const end of [{ writable: true }, { gone: true }, { rolledBack: true }, { identity: false }]) expect(awaitsKeys({ ...open, ...end })).toBe(false);
+    for (const steward of [true, false, undefined]) expect(waitingNotice({ ...base, steward, gone: true })).toEqual({ text: NOTEBOOK_GONE });
+  });
+});
+
+describe("passNotices", () => {
+  const ben = { userId: "usr_b", username: "ben", role: "editor" as const }, cleo = { ...ben, userId: "usr_c", username: "cleo" };
+  const pass = { plan: { kind: "idle" as const }, waiting: [ben], deferred: true, minted: false, conflicts: [] };
+  it("says that nothing was shared only after a click to share that shared nothing", () => {
+    expect(passNotices(pass, [], true, true)).toEqual([PEOPLE_CHANGED]);
+    expect(passNotices(pass, [], true, false)).toEqual([]);
+    expect(passNotices({ ...pass, minted: true }, [], true, true)).toEqual([]);
+    expect(passNotices({ ...pass, waiting: [ben, cleo] }, [ben], true, true)).toEqual([compareNotice([ben]), alsoWaiting([cleo])]);
   });
 });
 

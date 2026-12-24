@@ -1,4 +1,5 @@
 import { confirmSSOAction } from "./reauth";
+import { PageGoneError } from "./whileThere";
 import type { IdentityAPI, IdentityRecord, IdentityUpload, PublicIdentity } from "./identity";
 import type { Envelope, InvitationEnvelope, Member } from "./keyring";
 import type { RecoveryAPI, RecoveryCopy } from "./recovery";
@@ -82,8 +83,10 @@ export function csrfToken(): string {
 export type Gate = () => Promise<void>;
 
 // Both JSON operations and capsule downloads use this one bounded retry path. The gate is asked right before
-// each send: a confirmation can stay open for minutes.
+// each send, and before the confirmation is asked for: it can stay open for minutes.
 export async function actionFetch(path: string, init: RequestInit = {}, gate?: Gate): Promise<Response> {
+ const page = pageSession;
+ const gone = () => page !== pageSession || page.leaving;
  await gate?.();
  const response = await fetch(path, init);
  if (response.status !== 403) return response;
@@ -92,13 +95,21 @@ export async function actionFetch(path: string, init: RequestInit = {}, gate?: G
  if (typeof detail !== "object" || detail === null || !("error" in detail) || typeof detail.error !== "object" || detail.error === null) return response;
  const error = detail.error;
  if (!("code" in error) || error.code !== "sso_step_up_required" || !("challenge" in error) || typeof error.challenge !== "string") return response;
- await confirmSSOAction(error.challenge, csrfToken());
- const headers = new Headers(init.headers); headers.set("X-Kynotes-Step-Up", error.challenge);
- try { await gate?.(); } catch (refused) {
-  // Confirmed and no longer wanted: given back, so it doesn't stay valid or stand in the way of the next one.
-  if (!pageSession.leaving) await cancelSSOStepUp(error.challenge).catch(() => undefined);
-  throw refused;
- }
+ const challenge = error.challenge;
+ const wanted = async () => {
+  try {
+   await gate?.();
+   if (gone()) throw new PageGoneError();
+  } catch (refused) {
+   // No longer wanted: given back, so it doesn't stay valid or stand in the way of the next one. A sign-out ends it with the session.
+   if (!gone()) await cancelSSOStepUp(challenge).catch(() => undefined);
+   throw refused;
+  }
+ };
+ await wanted();
+ await confirmSSOAction(challenge, csrfToken(), gone);
+ await wanted();
+ const headers = new Headers(init.headers); headers.set("X-Kynotes-Step-Up", challenge);
  return fetch(path, { ...init, headers });
 }
 

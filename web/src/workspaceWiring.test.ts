@@ -220,6 +220,12 @@ describe("sharing keys after somebody joined", () => {
     const pass = block("  async function syncKeys(");
     expect(pass).toContain("wrap: (at, rows) => sendEnvelopes(at, rows, left), rotate: (at, rows) => sendNextKey(at, rows, left)");
     expect(pass).toContain("verify, only }");
+    // Nothing is awaited between the last look at which notebook is open and what is said beside it.
+    const said = pass.slice(pass.indexOf("if (!superseded() && (loadingContainerID.current ?? selectedRef.current?.id) === container.id) {"), pass.indexOf("setKeyNotice(notice);"));
+    expect(said).toContain("setKeyMembers(");
+    expect(said).not.toContain("await");
+    expect(pass).toContain("await keyNoticeFor(result, fresh, !background, share)");
+    expect(click).toContain("if (!(superseded() || err instanceof SupersededError || err instanceof PageGoneError)) setIdentityRefusal(");
     // Asked again right before each of the two dialogs, after the fingerprints were computed; both name the notebook.
     const ask = block("  function confirmChangedKeys(");
     expect(ask.match(/if \(left\(\)\) return false;\n\s*const \w+ = confirm\(`[^`]*\$\{notebook\}/g)).toHaveLength(2);
@@ -233,6 +239,14 @@ describe("sharing keys after somebody joined", () => {
     expect(opened).not.toContain("loadContainers(");
     expect(opened).toContain("await selectContainer(listed, { container: listed.id, section: sectionID, page: selectedNoteRef.current?.id }, false, true);");
     expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded)");
+  });
+
+  it("a notebook that is gone ends its wait: the line, the look and the reset notice", () => {
+    expect(block("  function dropWaiting(")).toContain("setGoneNotebook(containerID);");
+    expect(main.match(/gone: goneNotebook === \w+\.id/g)).toHaveLength(2);
+    expect(main).toContain("goneNotebook !== selected.id && keyMembers?.containerID === selected.id ? resetNotice(");
+    // A pass that works again, after an answer that was wrong, takes it back.
+    expect(block("  async function syncKeys(")).toContain('setGoneNotebook((value) => (value === container.id ? "" : value));');
   });
 
   it("a closed workspace, or one whose sign-out began, asks, keeps and raises nothing", () => {

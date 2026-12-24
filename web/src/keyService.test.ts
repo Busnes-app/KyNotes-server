@@ -7,6 +7,8 @@ import type { PublicIdentity } from "./identity";
 import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, provenFloor, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
 import { clearFloors, floorOf, raiseFloorIn, reportedTo } from "./floors";
+import { passNotices } from "./keyNotices";
+import { PageGoneError } from "./whileThere";
 import { sendEnvelopes, sendInvitation, sendNextKey, setWriteKeySource } from "./outbound";
 import { observeContainer } from "./observe";
 import { confirmFingerprintChange, displayName, isPinConfirmation, type PinChange, type PinConfirmation, type Pins } from "./pins";
@@ -75,6 +77,7 @@ const memoryStore = (initial: Pins = {}, known: KeyState = { mark: 0, digests: {
   } satisfies PinStore & Record<string, unknown>;
 };
 const shown = (u: User) => displayName(u.member.username, u.member.userId);
+const untrusted = (...users: User[]) => ({ kind: "untrusted", members: users.map(shown), userIds: users.map((u) => u.member.userId) });
 const as = (u: User, canWrap = true, recoverable = true) => ({ userId: u.member.userId, identity: u.held, canWrap, recoverable });
 const never = () => false;
 
@@ -156,6 +159,35 @@ describe("syncContainerKeys", () => {
     expect(theirs.ring.get(2)).toEqual(pass.ring.get(2));
   });
 
+  it("still offers the older keys after a mint whose second write was cancelled, failed or left out", async () => {
+    const reset = async (breaks: (api: KeyAPI, unverify: () => void) => void) => {
+      const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
+      const { state, api } = server([owner, editor]);
+      const store = memoryStore();
+      await syncContainerKeys(api, cnt, as(owner), store, never);
+      const id = generateIdentity(), deviceId = `dev_${"e".repeat(26)}`;
+      state.members = [owner, { ...editor, held: { ...id, deviceId }, public: { deviceId, publicKey: base64(id.publicKey), fingerprint: "" } }];
+      state.envelopes = state.envelopes.filter((row) => row.deviceId !== editor.held!.deviceId);
+      state.generation += 1;
+      let vouched = true;
+      breaks(api, () => { vouched = false; });
+      return { pass: await syncContainerKeys(api, cnt, { ...as(owner), verify: async () => vouched }, store, () => true), state };
+    };
+    const left = [
+      (api: KeyAPI) => { vi.mocked(api.stepUp).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Action confirmation cancelled")); },
+      (api: KeyAPI) => { vi.mocked(api.wrap).mockRejectedValueOnce(new Error("offline")); },
+    ];
+    for (const breaks of left) {
+      const { pass, state } = await reset(breaks);
+      expect(pass.minted).toBe(true);
+      expect(state.envelopes.filter((row) => row.keyGeneration === 2)).toHaveLength(1);
+      expect([pass.deferred, pass.waiting.map((member) => member.userId)]).toEqual([true, [`usr_${"c".repeat(26)}`]]);
+    }
+    expect((await reset(() => {})).pass.deferred).toBe(false);
+    // The page is gone: that ends the pass, and is no failed write.
+    await expect(reset((api) => { vi.mocked(api.wrap).mockRejectedValueOnce(new PageGoneError()); })).rejects.toThrow(PageGoneError);
+  });
+
   it("a steward makes the next key for one this tab holds retired, also where that could not be stored", async () => {
     const owner = user("owner", "b", "owner");
     const { api } = server([owner]);
@@ -188,7 +220,7 @@ describe("syncContainerKeys", () => {
     const { api } = server([owner, editor]);
     const store = memoryStore({ [editor.member.userId]: base64(new Uint8Array(32).fill(9)) });
     const refused = await syncContainerKeys(api, cnt, as(owner), store, never);
-    expect(refused.plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect(refused.plan).toEqual(untrusted(editor));
     expect(api.rotate).not.toHaveBeenCalled();
     const confirm = vi.fn(() => true);
     const accepted = await syncContainerKeys(api, cnt, as(owner), store, confirm);
@@ -246,7 +278,7 @@ describe("syncContainerKeys", () => {
     const confirm = vi.fn(() => false);
     const result = await syncContainerKeys(api, cnt, as(owner), store, confirm);
     expect(confirm).toHaveBeenCalledWith([expect.objectContaining({ pinned: stale[editor.member.userId] })]);
-    expect(result.plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect(result.plan).toEqual(untrusted(editor));
     expect(store.get()).toEqual(stale);
     expect(store.addFresh).not.toHaveBeenCalled();
     expect(store.confirm).not.toHaveBeenCalled();
@@ -294,7 +326,7 @@ describe("syncContainerKeys", () => {
     const stale = { [owner.member.userId]: base64(new Uint8Array(32).fill(9)) };
     const store = memoryStore(stale);
     const declined = await syncContainerKeys(api, cnt, as(editor), store, never);
-    expect(declined.plan).toEqual({ kind: "untrusted", members: [shown(owner)] });
+    expect(declined.plan).toEqual(untrusted(owner));
     expect(declined.changed.map((change) => change.member.username)).toEqual(["owner"]);
     expect(declined.ring.size).toBe(0);
     expect(store.get()).toEqual(stale);
@@ -324,7 +356,7 @@ describe("syncContainerKeys", () => {
     const { api } = server([owner, editor]);
     const store = memoryStore({ [editor.member.userId]: base64(new Uint8Array(32).fill(9)) });
     const result = await syncContainerKeys(api, cnt, as(owner), store, (() => "yes") as unknown as () => boolean);
-    expect(result.plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect(result.plan).toEqual(untrusted(editor));
     expect(store.confirm).not.toHaveBeenCalled();
   });
 
@@ -447,7 +479,7 @@ describe("conflicting first pins", () => {
     const losers = results.filter((result) => !result.minted);
     expect(results.filter((result) => result.minted)).toHaveLength(1);
     expect(losers).toHaveLength(1);
-    expect(losers[0].plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect(losers[0].plan).toEqual(untrusted(editor));
     expect(api.rotate).toHaveBeenCalledOnce();
     expect(api.wrap).not.toHaveBeenCalled();
     // What was uploaded is sealed for the pin that won.
@@ -467,13 +499,13 @@ describe("conflicting first pins", () => {
       load: async () => { const pins = await getPins("me", owner.member.userId); await storePins("me", owner.member.userId, { [editor.member.userId]: other }); return pins; },
     };
     const result = await syncContainerKeys(api, cnt, as(owner), store, never);
-    expect(result.plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect(result.plan).toEqual(untrusted(editor));
     expect(api.stepUp).not.toHaveBeenCalled();
     expect(api.rotate).not.toHaveBeenCalled();
     expect((await getPins("me", owner.member.userId))[editor.member.userId]).toBe(other);
     // The next pass re-reads the pins and goes through the changed-key confirmation.
     const confirm = vi.fn(() => false);
-    expect((await syncContainerKeys(api, cnt, as(owner), vault(owner), confirm)).plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect((await syncContainerKeys(api, cnt, as(owner), vault(owner), confirm)).plan).toEqual(untrusted(editor));
     expect(confirm).toHaveBeenCalledOnce();
   });
 });
@@ -515,7 +547,7 @@ describe("keys from a refused first-contact sender", () => {
     expect(stored.digests[2]).toBe(bytesToHex(sha256(keys[winner])));
     // After a reload, a fresh pass that sees the losing key again still refuses it.
     const again = await syncContainerKeys(views[loser], cnt, as(editor), vault(editor), never);
-    expect(again.plan).toEqual({ kind: "untrusted", members: [shown(owner)] });
+    expect(again.plan).toEqual(untrusted(owner));
     expect(again.ring.get(2)).toBeUndefined();
     expect((await getKeyState("me", editor.member.userId, cnt)).digests[2]).toBe(bytesToHex(sha256(keys[winner])));
   });
@@ -816,7 +848,7 @@ describe("a steward who shares only on request (single sign-on)", () => {
     expect(confirm).not.toHaveBeenCalled();
     const asked = await syncContainerKeys(api, cnt, as(owner, true), store, confirm);
     expect(confirm).toHaveBeenCalledOnce();
-    expect(asked.plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect(asked.plan).toEqual(untrusted(editor));
     expect(api.rotate).not.toHaveBeenCalled();
     expect(api.stepUp).not.toHaveBeenCalled();
   });
@@ -870,6 +902,28 @@ describe("a steward who shares only on request (single sign-on)", () => {
     expect(refused.waiting.map((member) => member.userId)).toEqual([editor.member.userId, ben.member.userId]);
   });
 
+  it("names everybody the button gives keys to, also whoever was confirmed before somebody else was declined", async () => {
+    const owner = user("owner", "b", "owner"), coowner = user("coowner", "c", "owner"), ben = user("ben", "d", "editor"), cleo = user("cleo", "e", "editor");
+    const { state, api } = server([owner, cleo]);
+    const old = base64(new Uint8Array(32).fill(9));
+    const known = memoryStore();
+    await syncContainerKeys(api, cnt, as(owner), known, never);
+    // The co-owner makes the next key while Cleo is away, so Cleo waits for that one, which opens here only once the co-owner is confirmed.
+    state.members = [owner, coowner];
+    state.generation += 1;
+    await syncContainerKeys(api, cnt, as(coowner), memoryStore(), never);
+    state.members = [owner, coowner, ben, cleo];
+    const asked: string[][] = [];
+    const store = memoryStore({ [coowner.member.userId]: old, [ben.member.userId]: old, [cleo.member.userId]: old }, known.known());
+    const result = await syncContainerKeys(api, cnt, as(owner), store, (changes) => { asked.push(changes.map((change) => change.member.username!)); return asked.length === 1; });
+    expect(asked).toEqual([["coowner", "ben"], ["cleo"]]);
+    expect(result.plan).toEqual(untrusted(cleo));
+    const notice = passNotices(result, [], true, true).join(" ");
+    expect(notice).toContain(`No keys were exchanged with ${shown(cleo)}:`);
+    expect(notice).toContain(`${shown(ben)}`);
+    expect(notice).toContain("can't read this notebook until then either.");
+  });
+
   it("offers nothing to share against a rolled-back server", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), late = user("late", "d", "editor");
     const { state, api } = server([owner, editor]);
@@ -914,7 +968,7 @@ describe("hosted verification", () => {
     const { api, state } = server([owner, editor]);
     const store = memoryStore();
     const refused = await syncContainerKeys(api, cnt, hosted(owner, store), store, never);
-    expect(refused.plan).toEqual({ kind: "untrusted", members: [shown(editor)] });
+    expect(refused.plan).toEqual(untrusted(editor));
     expect(api.rotate).not.toHaveBeenCalled();
     expect(state.envelopes).toEqual([]);
     const confirm = vi.fn((changes: PinChange[]) => changes.every((change) => change.pinned === undefined));
@@ -950,7 +1004,7 @@ describe("hosted verification", () => {
     const minted = state.generation;
     const refused = await syncContainerKeys(api, cnt, hosted(editor, store, false), store, never);
     expect(refused.ring.has(minted)).toBe(false);
-    expect(refused.plan).toEqual({ kind: "untrusted", members: [shown(mallory)] });
+    expect(refused.plan).toEqual(untrusted(mallory));
     expect(store.get()[mallory.member.userId]).toBeUndefined();
     // Single-tenant first-contact rule, unchanged: the same rows are trusted on sight.
     expect((await syncContainerKeys(api, cnt, as(editor, false), memoryStore(store.get(), store.known()), never)).ring.has(minted)).toBe(true);

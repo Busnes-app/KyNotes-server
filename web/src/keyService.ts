@@ -3,6 +3,7 @@ import { base64, sha256, type KeyRef } from "./crypto";
 import type { HeldIdentity, PublicIdentity } from "./identity";
 import type { Invitation } from "./api";
 import { KeysWaitingError } from "./outbound";
+import { PageGoneError } from "./whileThere";
 import { guardContainer, keysAllowed, mergeFloor, newContainerKey, openKeyring, planSweep, provenFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
 import { comparePins, confirmFingerprintChange, displayName, publicKeyBytes, sameKey, type PinChange, type PinConfirmation, type Pins } from "./pins";
 import type { PinsStored } from "./storage";
@@ -69,7 +70,7 @@ export class UnvouchedRecipientError extends Error {
 }
 /**
  * plan: "untrusted" the user declined a changed colleague key, or another pass pinned a
- * different key first; "pins-unsaved" this device could not keep a pin; "rollback" the server
+ * different key first (members and userIds: only those, while changed also has whoever was confirmed before them); "pins-unsaved" this device could not keep a pin; "rollback" the server
  * reported an older sharing state than this device holds a key for. None of them shared anything. fresh: pinned by this call; changed: the
  * changed keys asked about; conflicts: generations whose envelope disagreed with an
  * accepted key (reported, never used or wrapped); known: the key memory written, and
@@ -78,10 +79,10 @@ export class UnvouchedRecipientError extends Error {
  */
 export type KeySync = {
   container: KeyedContainer; ring: Keyring; minted: boolean; known: KeyState; keyStateSaved: boolean;
-  plan: SweepPlan | { kind: "untrusted"; members: string[] } | { kind: "pins-unsaved" } | { kind: "rollback" };
+  plan: SweepPlan | { kind: "untrusted"; members: string[]; userIds: string[] } | { kind: "pins-unsaved" } | { kind: "rollback" };
   fresh: MemberKey[]; changed: PinChange[]; conflicts: number[];
   members: MemberKey[]; envelopes: Envelope[];
-  /** A caller that may not wrap (canWrap false, or only) would mint or wrap now: the UI offers to share on request. False when the pass stopped. */
+  /** A caller that may not wrap (canWrap false, or only) would mint or wrap now, or older keys were not written after a mint: the UI offers to share on request. False when the pass stopped. */
   deferred: boolean;
   /** The colleagues the mint or wrap this pass did not write would give keys to, also when it stopped. */
   waiting: MemberKey[];
@@ -92,6 +93,7 @@ type Pass = Omit<KeySync, "keyStateSaved">;
 type Latest = { saved?: { containerID: string; known: KeyState } };
 
 const code = (error: unknown) => (error as { code?: string }).code;
+const untrusted = (members: MemberKey[]): KeySync["plan"] => ({ kind: "untrusted", members: members.map((member) => displayName(member.username, member.userId)), userIds: members.map((member) => member.userId) });
 const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item, i) => items.findIndex((other) => id(other) === id(item)) === i);
 
 /**
@@ -150,7 +152,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     const pinFailure = (stored: PinsStored): KeySync["plan"] | undefined => {
       if (stored.ok) return undefined;
       if (!stored.conflicts.length) return { kind: "pins-unsaved" };
-      return { kind: "untrusted", members: members.filter((member) => stored.conflicts.includes(member.userId)).map((member) => displayName(member.username, member.userId)) };
+      return untrusted(members.filter((member) => stored.conflicts.includes(member.userId)));
     };
     let deferred = false;
     let waiting: MemberKey[] = [];
@@ -193,7 +195,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       const pending = uniqueBy([...opened.changed, ...(await asking(targets(sweep)))], (change) => change.member.userId);
       if (!pending.length) break;
       changed.push(...pending);
-      if ((await confirmChanged(pending)) !== true) return stopped({ kind: "untrusted", members: pending.map((change) => displayName(change.member.username, change.member.userId)) }, []);
+      if ((await confirmChanged(pending)) !== true) return stopped(untrusted(pending.map((change) => change.member)), []);
       for (const change of pending) {
         const confirmation = confirmFingerprintChange(pins, change.member);
         if (!(await store.confirm(confirmation, change.pinned))) return stopped({ kind: "pins-unsaved" }, []);
@@ -259,8 +261,9 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // One more plan in the same pass, never more: a steward who mints also wraps the older
     // generations members are missing (a reset member's team history). Its recipients were all
     // sealed for by the mint, so it asks nothing new; a changed or unstored pin, or a failed
-    // write, leaves the wrap to the next pass. The mint stands either way.
+    // write, leaves the wrap to the next pass, and is offered as deferred until then. The mint stands either way.
     const history = plan(after, seen);
+    if (history.kind === "wrap") deferred = true;
     if (history.kind === "wrap" && !comparePins(pins, targets(history)).changed.length && !(await unvouched(checked, targets(history))).length) {
       const before = fresh.length;
       const wrapped = await sealAll(history.grants.map((grant) => ({ member: grant.member, generation: grant.generation, key: after.ring.get(grant.generation)! })));
@@ -271,7 +274,9 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
           await api.wrap(container, wrapped);
           seen = [...seen, ...wrapped];
           waiting = [];
-        } catch {
+          deferred = false;
+        } catch (error) {
+          if (error instanceof PageGoneError) throw error;
           // The next pass re-reads the server and wraps what is still missing.
         }
       }

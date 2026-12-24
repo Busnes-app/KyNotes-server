@@ -313,6 +313,64 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   expect([hana.unexpected, ivo.unexpected]).toEqual([[], []]);
 });
 
+test("a notebook opened before its first key opens by itself, and a name that comes later leaves the page alone", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const [kai, lea, mona] = await Promise.all([member(browser, "kai.org_a"), member(browser, "lea.org_a"), member(browser, "mona.org_a")]);
+  const [leas, monas] = await Promise.all([own(lea.page), own(mona.page)]);
+  // Started by a browser that never got to make its key.
+  const cid = await kai.page.evaluate(async () => {
+    const token = document.cookie.split("; ").find((entry) => entry.startsWith("csrf_token="))!.slice(11);
+    const { sessionMark } = await (await fetch("/api/v1/auth/session")).json() as { sessionMark: string };
+    const made = await fetch("/api/v1/containers", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": token, "X-Kynotes-Key-Scheme": "shared-v2", "X-Kynotes-Session": sessionMark }, body: JSON.stringify({ kind: "team" }) });
+    return (await made.json() as { id: string }).id;
+  });
+  await open(kai.page, cid, /^Notebook /);
+  await expect(setUp(kai.page)).toBeVisible();
+  let link = "";
+  const option = async (name: string) => { await kai.page.getByRole("button", { name: "Notebook options" }).click(); await kai.page.locator("#notebook-menu").getByRole("button", { name }).click(); };
+  const invite = async (id: string) => answering(kai, [idPrompt(id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], () => option("Add person"));
+  await invite(leas.id);
+  const leasLink = link;
+  await invite(monas.id);
+  await join(lea, leasLink);
+  await expect(lea.page.getByText("You joined the team.")).toBeVisible();
+  await open(lea.page, cid, /^Notebook /);
+  await expect(lea.page.getByText(waitingFor("kai"))).toBeVisible();
+
+  await open(kai.page, cid, /^Notebook /);
+  await answering(kai, [compare(leas.fingerprint)], () => setUp(kai.page).click());
+  await expect(setUp(kai.page)).toHaveCount(0);
+  await expect(lea.page.getByText(waitingFor("kai"))).toHaveCount(0, ITSELF);
+  await answering(kai, [NAME], () => option("Rename notebook"));
+  await expect(kai.page.locator(".workspace-title")).toHaveText(NAME.answer!);
+  await kai.page.getByRole("button", { name: "New page" }).click();
+  await kai.page.getByRole("button", { name: "Add text" }).click();
+  await write(kai.page, "Written by Kai.");
+
+  // Somebody leaves, which retires the key: Lea still reads the page, but the name waits for the next one.
+  await join(mona, link);
+  await expect(mona.page.getByText("You joined the team.")).toBeVisible();
+  await open(kai.page, cid, NAME.answer!);
+  await answering(kai, [{ type: "confirm", text: "Remove this person from the team?" }], () => kai.page.locator(".member-row", { hasText: "mona" }).getByRole("button", { name: "Remove" }).click());
+  await open(lea.page, cid, /^Notebook /);
+  await lea.page.locator(".note-row").first().click();
+  await expect(editor(lea.page)).toContainText("Written by Kai.");
+  await expect(lea.page.getByText("You can read this notebook; you can write again once they share its new key.", { exact: false })).toBeVisible();
+  const reads: string[] = [];
+  lea.page.on("request", (request) => { if (request.url().includes("/changes")) reads.push(request.url()); });
+  await open(kai.page, cid, /^Notebook /);
+  await answering(kai, [], () => setUp(kai.page).click());
+  await expect(setUp(kai.page)).toHaveCount(0);
+  await expect(lea.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
+  await expect(editor(lea.page)).toContainText("Written by Kai.");
+  await write(lea.page, " And by Lea.");
+  expect(reads, "the pages under the reader were not loaded again").toEqual([]);
+  // Mona isn't told to wait for a notebook that is no longer theirs.
+  await expect(mona.page.getByText("This notebook was deleted, or is no longer shared with you.")).toBeVisible();
+  await expect(mona.page.getByText(/^Waiting for/)).toHaveCount(0);
+  expect([kai.unexpected, lea.unexpected, mona.unexpected]).toEqual([[], [], []]);
+});
+
 test("a phone and the keyboard start one, and an interrupted start goes on later", async ({ browser }) => {
   const anna = await member(browser, "dora.org_a", { width: 390, height: 844 });
   const { page } = anna;

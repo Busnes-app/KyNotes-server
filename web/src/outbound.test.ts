@@ -5,9 +5,10 @@ import { clearFloors, floorOf, raiseFloorIn } from "./floors";
 import { keysAllowed, newContainerKey, WAITING_GENERATION, waitingKey, writeKey, type KeyState, type ReportedContainer } from "./keyring";
 import { generateIdentity } from "./teamKeys";
 import { confirmCheckCode, confirmTypedCheckCode, discardLinkKey, LINK_BUNDLE_BYTES, newLinkKey } from "./linking";
-import { openSession } from "./api";
+import { leavePageSession, openSession } from "./api";
 import { collectLinkBundle, KeysWaitingError, SupersededError, sendCiphertext, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendLinkBundle, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource } from "./outbound";
 import type { PendingUpload } from "./storage";
+import { PageGoneError } from "./whileThere";
 
 const confirmed = vi.hoisted(() => ({ during: () => {} }));
 vi.mock("./reauth", async (original) => ({ ...(await original<object>()), confirmSSOAction: async () => confirmed.during() }));
@@ -170,6 +171,49 @@ describe("outbound ciphertext gate", () => {
     expect((fetches.mock.calls as unknown as [string, RequestInit][]).slice(1).map(([path, init]) => [init.method, path])).toEqual([["DELETE", "/api/v1/auth/oidc/step-up/c"]]);
     confirmed.during = () => {};
   });
+  const newSession = async () => { fetches.mockImplementationOnce(async () => new Response(JSON.stringify({ sessionMark: "m" }), { status: 200 })); await openSession(); fetches.mockClear(); };
+  it("asks for no confirmation of what is no longer wanted, and gives nothing back once the page signs out", async () => {
+    const asked = vi.fn();
+    confirmed.during = asked;
+    const required = (meanwhile: () => void) => fetches.mockImplementationOnce(async () => { meanwhile(); return new Response(JSON.stringify({ error: { code: "sso_step_up_required", challenge: "c" } }), { status: 403 }); });
+    const givenBack = () => (fetches.mock.calls as unknown as [string, RequestInit][]).slice(1).map(([path, init]) => [init.method, path]);
+    ring.set(2, newContainerKey());
+    raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    let left = false;
+    await newSession();
+    required(() => { left = true; });
+    await expect(sendEnvelopes(shared, [row], () => left)).rejects.toThrow(SupersededError);
+    expect(givenBack()).toEqual([["DELETE", "/api/v1/auth/oidc/step-up/c"]]);
+    // Without keys to ask the gate about, and with something sealed.
+    for (const send of [() => sendInvitation(shared, "usr_x", "editor", []), () => sendObject(sealed, "obj", new Uint8Array([1]), 1)]) {
+      await newSession();
+      required(leavePageSession);
+      await expect(send()).rejects.toThrow(PageGoneError);
+      expect(givenBack()).toEqual([]);
+    }
+    expect(asked).not.toHaveBeenCalled();
+    // Signing out while the confirmation is open ends it just the same.
+    await newSession();
+    required(() => {});
+    confirmed.during = leavePageSession;
+    await expect(sendInvitation(shared, "usr_x", "editor", [])).rejects.toThrow(PageGoneError);
+    expect(givenBack()).toEqual([]);
+    confirmed.during = () => {};
+    await newSession();
+  });
+
+  it("raises no floor and sends nothing sealed once the page signs out, also while it reads what is stored", async () => {
+    await newSession();
+    ring.set(2, newContainerKey());
+    raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    stored = async () => { leavePageSession(); return { mark: 2, digests: {}, retired: 1 }; };
+    await expect(sendCiphertext(sealed)).rejects.toThrow(PageGoneError);
+    await expect(sendObject(sealed, "obj", new Uint8Array([1]), 1)).rejects.toThrow(PageGoneError);
+    expect(floorOf(cnt)?.retired).toBeUndefined();
+    expect(fetches).not.toHaveBeenCalled();
+    await newSession();
+  });
+
   it("an invitation without keys needs none", async () => {
     raiseFloorIn(cnt, retired);
     await sendInvitation(shared, "usr_x", "editor", []);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadGate, passDue, passLane } from "./loadGate";
+import { loadGate, passDue, passForJoined, passLane, type Expected } from "./loadGate";
 
 describe("background key passes", () => {
   it("run one at a time: a look is dropped meanwhile, the newest refresh waits, and a failure blocks nothing", async () => {
@@ -25,6 +25,21 @@ describe("background key passes", () => {
   it("follow a return to the tab soon while somebody waits, and otherwise only after a longer pause", () => {
     expect([passDue(16_000, true), passDue(14_000, true)]).toEqual([true, false]);
     expect([passDue(16_000, false), passDue(90_000, false), passDue(6 * 60_000, false)]).toEqual([false, false, true]);
+  });
+});
+
+describe("invited people", () => {
+  it("are looked for until a key pass has worked for them, also in an invitation sent meanwhile", async () => {
+    const expecting: Expected = new Map([["n", { until: 1, people: new Set(["ben", "cleo"]) }]]);
+    const passes: string[] = [];
+    await passForJoined(expecting, "n", ["anna"], async () => { passes.push("nobody"); });
+    await passForJoined(expecting, "n", ["ben"], async () => { passes.push("fails"); throw new Error("offline"); });
+    expect([...expecting.get("n")!.people]).toEqual(["ben", "cleo"]);
+    await passForJoined(expecting, "n", ["ben"], async () => { passes.push("works"); expecting.set("n", { until: 2, people: new Set([...expecting.get("n")!.people, "dora"]) }); });
+    expect([...expecting.get("n")!.people]).toEqual(["cleo", "dora"]);
+    await passForJoined(expecting, "n", ["ben", "cleo", "dora"], async () => { passes.push("works"); });
+    expect(expecting.size).toBe(0);
+    expect(passes).toEqual(["fails", "works", "works"]);
   });
 });
 

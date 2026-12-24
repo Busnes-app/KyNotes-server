@@ -1,10 +1,11 @@
-import { approveLinkRequest, collectLinkRequest, createComment, createUpload, finalizeUpload, inviteMember, putEnvelopes, rotateKeys, saveObject, updateContainer, uploadChunk, type LinkState } from "./api";
+import { approveLinkRequest, collectLinkRequest, createComment, createUpload, finalizeUpload, inviteMember, pageSessionLeaving, putEnvelopes, rotateKeys, saveObject, updateContainer, uploadChunk, type LinkState } from "./api";
 import { base64, digestSha256Hex } from "./crypto";
 import { queuedSaveStep } from "./drain";
 import { floorOf, raiseFloorIn } from "./floors";
 import { guardContainer, mergeFloor, provenFloor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type ReportedContainer, type WriteKey } from "./keyring";
 import { isLiveLinkKey, isTypedCheckCodeConfirmation, type CheckCodeConfirmation } from "./linking";
 import type { Identity } from "./teamKeys";
+import { PageGoneError } from "./whileThere";
 
 /** Ciphertext about to leave: the container it was sealed for and the generation it was sealed at. */
 export type Sealed = { container: ReportedContainer; generation: number };
@@ -32,11 +33,11 @@ export function setWriteKeySource(source: WriteKeySource): () => void {
   return () => { if (current === source) current = undefined; };
 }
 
-/** The floor as it is now: this tab's, raised to what another tab stored, also before its message arrives. Where storage can't be read, what this tab holds decides. */
+/** The floor as it is now: this tab's, raised to what another tab stored, also before its message arrives. Where storage can't be read, what this tab holds decides. Nothing is raised once the page signs out: the wipe has been. */
 async function floorNow(containerID: string): Promise<KeyFloor | undefined> {
   const stored = await current?.stored(containerID).catch(() => undefined);
   const held = floorOf(containerID);
-  if (!stored) return held;
+  if (!stored || pageSessionLeaving()) return held;
   const proven = provenFloor(stored), { shared, generation, retired } = mergeFloor(held, proven);
   if (shared === (held?.shared ?? 0) && generation === (held?.generation ?? 0) && retired === held?.retired) return held;
   return raiseFloorIn(containerID, proven);
@@ -47,10 +48,12 @@ async function floorNow(containerID: string): Promise<KeyFloor | undefined> {
  * (api.ts Gate). It throws KeysWaitingError and nothing is sent unless
  * - something sealed with the key (content, names, comments, uploads), and the key itself in an invitation,
  *   is at this tab's current write generation under the floor (queuedSaveStep "send");
+ *   and the page isn't signing out (PageGoneError; an edit then stays sealed in this browser);
  * - envelopes for members (sendKeys) go to a server that isn't behind the floor, for a generation not retired.
  */
 export async function sendCiphertext(sealed: Sealed): Promise<void> {
   const floor = await floorNow(sealed.container.id);
+  if (pageSessionLeaving()) throw new PageGoneError();
   if (queuedSaveStep(floor, sealed.generation, current?.writeKey(sealed.container)) !== "send") throw new KeysWaitingError();
 }
 /**

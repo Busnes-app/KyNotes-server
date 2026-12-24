@@ -23,6 +23,20 @@ export function passLane() {
 /** Coming back to a tab starts a key pass only when it can matter: soon while somebody waits for keys, otherwise after a longer pause. */
 export const passDue = (sinceLast: number, waits: boolean): boolean => sinceLast > (waits ? 15_000 : 5 * 60_000);
 
+/** Who was invited in this tab to which notebook, and until when they are looked for sooner. */
+export type Expected = Map<string, { until: number; people: Set<string> }>;
+/**
+ * A key pass for the invited people who are there by now. They are looked for until one has worked; what is
+ * expected may have been replaced meanwhile, by another invitation.
+ */
+export async function passForJoined(expecting: Expected, id: string, there: readonly string[], pass: () => Promise<unknown>): Promise<void> {
+  const joined = there.filter((who) => expecting.get(id)?.people.has(who));
+  if (!joined.length || !(await pass().then(() => true, () => false))) return;
+  const live = expecting.get(id);
+  for (const who of joined) live?.people.delete(who);
+  if (live && !live.people.size) expecting.delete(id);
+}
+
 /**
  * Notebook loads where only the newest may finish. Each begin() supersedes every earlier ticket,
  * a second load of the same notebook included (an automatic load plus a click).

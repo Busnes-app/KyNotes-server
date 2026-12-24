@@ -1419,13 +1419,15 @@
   the open notebook names who waits (`KeySync.waiting`, the people the step gives keys to), `sharesDue` names the first one waiting in another notebook, and
   `refreshKeysSoon` looks every 15 seconds while this browser waits for keys, or for an hour after it invited
   somebody who isn't there yet (else 90 seconds, and on return to the tab, `passDue`). A look is one request; the key pass follows only when this
-  browser's own envelopes changed (`ownEnvelopes`) or an invited person is there, and never without an identity here or on a rollback. One background pass runs at a time (`passLane`).
+  browser's own envelopes changed (`ownEnvelopes`) or an invited person is there (looked for until a pass has worked, `passForJoined`), and never without an identity here, on a rollback or
+  once the server says the notebook is gone (`awaitsKeys`, `goneNotebook`). Before a notebook's first key everybody waits but its steward. One background pass runs at a time (`passLane`).
   The click shares with the people named beside the button only (`Caller.only`; somebody new defers it and is named first), and ends when another
-  notebook is opened: asked again before each dialog, and by the `outbound.ts` gate after the account confirmation (`SupersededError`; `actionFetch` then gives the confirmation back).
+  notebook is opened: asked again before each dialog, and by the `outbound.ts` gate before and after the account confirmation (`SupersededError`; `actionFetch` then gives the confirmation back, but asks and gives back nothing once a sign-out began).
+  What a pass says is one function (`passNotices`): everybody the button beside it gives keys to is named. Older keys that a mint could not hand on stay on offer (`KeySync.deferred`).
   The dialogs name the notebook. "Compare fingerprints" shares nothing unless its label says so (`compareLabel`); a declined key stays
   behind that button, in every notebook, until the person compares it again.
-  The first keys of a notebook open it in place (`openUnlocked`): this one only, from Settings too.
-  From the start of a sign-out, or once the workspace is closed, a key pass asks, stores, raises and sends nothing (`over`, `whileThere.ts`).
+  The first keys of a notebook open it in place (`openUnlocked`): this one only, from Settings too. Where only its name was missing, only that is read again (`openName`).
+  From the start of a sign-out, or once the workspace is closed, a key pass asks, stores, raises and sends nothing, also with an answer that arrives later (`over`, `whileThere.ts`); an edit refused then stays sealed in this browser.
   Envelopes sealed by an owner who is gone open only below this browser's mark, so the next owner reads the
   older pages after their own "Set up keys". Verify `bash e2e/check-browsers.sh`.
   A replaced code stays valid in database backups; only a reset cuts it off. Awaiting Yoshi: D-P5-1

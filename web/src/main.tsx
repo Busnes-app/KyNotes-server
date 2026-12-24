@@ -89,7 +89,7 @@ import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./
 import { names, profile } from "./brand";
 import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
-import { alsoWaiting, compareLabel, compareNotice, otherStewards, PEOPLE_CHANGED, queuedNotice, resetNotice, resetWhen, shareElsewhere, shareNotice, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
+import { awaitsKeys, compareLabel, keysToCome, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
   decryptComment,
   decryptAttachment,
@@ -121,7 +121,7 @@ import { migrateNotebook, type LoadedObject } from "./migrate";
 import { PAGE_DRAG, SectionTabs } from "./components/SectionTabs";
 import { AppMark, NavIcon } from "./NavIcon";
 import { carryAll, carrySaved, carryVersions, editEntry, editOpenEntry, flushUntilStable, newestCopy, notePayload, samePayload, saveRefusal, unreadableNotice } from "./notes";
-import { loadGate, passDue, passLane } from "./loadGate";
+import { loadGate, passDue, passForJoined, passLane, type Expected } from "./loadGate";
 import { PageGoneError, whileThere } from "./whileThere";
 import { relativeDate } from "./relativeDate";
 import { MAX_GROUP_DEPTH, ancestors, blockRange, displayLevels, dropBefore, groupMoveAllowed, groupOfSection, groupParents, groupPath, groupTargets, parseCollapsed, placeBlock, sectionGroup, sectionTargets, shiftLevel, siblingMove, visibleRows } from "./outline";
@@ -316,7 +316,6 @@ type PlainComment = {
 /** page: the page it was listed for and is bound to. */
 type PlainAttachment = { id: string; name: string; type: string; size: number; keyGeneration?: number; page: string };
 type QueueEntry = { note: Note; container: Container };
-const ROLLBACK = "The server reported an older key state for this notebook than this device has a key for; writes are paused.";
 const OLDER_META = "The server sent an older copy of a notebook's encrypted name than this device has seen (from before its encryption upgrade); it is not shown. Rename the notebook to replace it.";
 const NOT_KEYED = "The notebook was created, but its key is not set up yet. Open it again to finish.";
 const NO_KEY_HERE = "This browser does not hold your encryption key, so it cannot create a notebook. Link it, or restore your key with your recovery code, in Settings.";
@@ -1247,7 +1246,7 @@ function Workspace({
   // How much of the open notebook its last load could not read for want of a key.
   const [unread, setUnread] = useState(0);
   /** Read-only for want of keys, and not readable either: none are here, or not the ones its pages were sealed with. */
-  const locked = (container: Container) => container.sharedGeneration > 0 && !writeKeyFor(container) && (unread > 0 || !ringsRef.current[container.id]?.size);
+  const locked = (container: Container) => keysToCome(container.sharedGeneration, stewardHere(container)) && !writeKeyFor(container) && (unread > 0 || !ringsRef.current[container.id]?.size);
   const stewardHere = (container: Container) => stewardOf(keyMembers?.containerID === container.id ? keyMembers.members : undefined, auth.user.id);
   const rollback = Boolean(selected && rolledBack(selected));
   /** keyWait at run time, for handlers: true (and says why) when nothing may change in the open notebook. */
@@ -1275,11 +1274,14 @@ function Workspace({
   const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declinedKeys.current.has(declineID(change))).map((change) => change.member) : [];
   const shareDue = (id: string, result: KeySync) =>
     result.deferred && result.waiting.length && !declinedBy(result).length ? [{ containerID: id, people: result.waiting }] : [];
-  /** The notebook is gone, or no longer this person's: nobody waits for keys there. */
+  // The open notebook, once the server said it is gone or no longer this person's; a key pass that works says otherwise.
+  const [goneNotebook, setGoneNotebook] = useState("");
+  /** The notebook is gone, or no longer this person's: nobody waits for keys there, nor for it. */
   function dropWaiting(containerID: string) {
     setSharesDue((value) => value.filter((due) => due.containerID !== containerID));
     expecting.current.delete(containerID);
     if (selectedRef.current?.id !== containerID) return;
+    setGoneNotebook(containerID);
     setKeyDeferred(false);
     setKeyUnverified(false);
     setKeyNotice("");
@@ -1450,21 +1452,8 @@ function Workspace({
       return accepted;
     };
   }
-  async function keyNoticeFor(result: KeySync, fresh: MemberKey[], asked: boolean, clicked: boolean) {
-    const notices: string[] = [];
-    const declined = declinedBy(result);
-    if (declined.length) notices.push(compareNotice(declined));
-    else if (clicked && result.deferred) notices.push(PEOPLE_CHANGED);
-    const plan = result.plan;
-    if (plan.kind === "pq-upgrade") notices.push(`Key sharing waits for ${plan.members.join(", ")} to upgrade encryption in Settings → Account. Existing notebooks remain readable.`);
-    else if (plan.kind === "unrecoverable") notices.push(UNRECOVERABLE);
-    else if (plan.kind === "untrusted") notices.push(asked ? `No keys were exchanged with ${plan.members.join(", ")}: you did not confirm their new encryption key.` : `The encryption key of ${plan.members.join(", ")} changed or is not verified. Compare fingerprints before this notebook's keys are exchanged with them.`);
-    else if (plan.kind === "rollback") notices.push(ROLLBACK);
-    else if (plan.kind === "pins-unsaved") notices.push("No keys were exchanged: this browser could not save the colleague keys it checked. Allow site storage and reopen the notebook.");
-    // The compare button gives them their keys too, so they are named beside it.
-    const others = plan.kind === "untrusted" ? result.waiting.filter((member) => !result.changed.some((change) => change.member.userId === member.userId)) : declined.length ? result.waiting.filter((member) => !declined.includes(member)) : [];
-    if (others.length) notices.push(alsoWaiting(others));
-    if (result.conflicts.length) notices.push("A different key was offered for this notebook than the one this device already accepted; it was refused.");
+  async function keyNoticeFor(result: KeySync, fresh: MemberKey[], asked: boolean, shared: boolean) {
+    const notices = passNotices(result, declinedBy(result), asked, shared);
     if (fresh.length) notices.push(`Now sharing with: ${(await Promise.all(fresh.map(async (member) => `${displayName(member.username, member.userId)} (fingerprint ${await fingerprintOf(member.identity!.publicKey)})`))).join(", ")}.`);
     if (!result.keyStateSaved) notices.push("This browser could not save its key memory; after a reload it cannot tell if this notebook's keys were swapped.");
     return notices.join(" ");
@@ -1495,6 +1484,7 @@ function Workspace({
       const identity = await heldIdentity();
       const result = await syncContainerKeys(api, container.id, { userId: auth.user.id, identity, canWrap: share || (!only && !auth.sso && (!background || auth.authSecret !== "")), recoverable: recoverable(liveRef.current), verify, only }, pinStore, confirmChanged, ringsRef.current[container.id], raiseHere).catch(notebookGone(container.id));
       if (over()) throw new PageGoneError();
+      setGoneNotebook((value) => (value === container.id ? "" : value));
       if (identity) ownSeen.current.set(container.id, ownEnvelopes(result.envelopes, identity.deviceId));
       putRing(container.id, result.ring);
       for (const member of result.members) colleagueNames.current[member.userId] = member.username;
@@ -1507,6 +1497,8 @@ function Workspace({
       const fresh = [...(unannounced.current[container.id] ?? []), ...(result.plan.kind === "pins-unsaved" ? [] : result.fresh)];
       // Left before the dialog, nobody said no: whoever waited still does.
       if (auth.sso && !(result.plan.kind === "untrusted" && left())) setSharesDue((value) => [...value.filter((due) => due.containerID !== container.id), ...shareDue(container.id, result)]);
+      // Computed first: another notebook may be opened meanwhile, and gets none of this one's notices.
+      const notice = [await keyNoticeFor(result, fresh, !background, share), renamed].filter(Boolean).join(" ");
       if (!superseded() && (loadingContainerID.current ?? selectedRef.current?.id) === container.id) {
         delete unannounced.current[container.id];
         // A rolled-back server's generations would mislabel every member; the rollback notice explains the pause.
@@ -1514,28 +1506,35 @@ function Workspace({
         const declined = declinedBy(result).length > 0;
         setKeyDeferred(result.deferred && !declined);
         setKeyUnverified(result.plan.kind === "untrusted" || declined);
-        setKeyNotice([await keyNoticeFor(result, fresh, !background, only !== undefined), renamed].filter(Boolean).join(" "));
+        setKeyNotice(notice);
       } else {
         unannounced.current[container.id] = fresh;
       }
       return next;
     });
   }
-  /** What waited for keys goes on: a notebook that was locked opens, and edits queued without its key go out. */
+  /** What waited for keys goes on: a notebook that was locked opens, one whose name alone is missing gets that, and edits queued without its key go out. */
   async function afterKeys(next: Container, waited: boolean) {
     adoptGenerations(next);
     if (!writeKeyFor(next)) return;
     if (waited) await openUnlocked(next);
+    else if (!namesRef.current[next.id]) await openName(next);
     if (!over()) void drainQueue();
+  }
+  /** The notebook as the server lists it now, with its name; the pages of the open one stay as they are. */
+  async function openName(container: Container): Promise<{ listed: Container; name: string | null | undefined }> {
+    const listed = await currentContainer(container.id).catch(() => container);
+    const name = listed.metaCiphertext ? await listedName(listed).catch(() => undefined) : undefined;
+    if (!over()) {
+      setItems((value) => value.map((entry) => (entry.id === listed.id ? listed : entry)));
+      if (name) setNotebookNames((value) => ({ ...value, [listed.id]: name }));
+    }
+    return { listed, name };
   }
   /** The keys a locked notebook waited for are here: its name and pages open where the person is, without a reload; no other notebook is touched. */
   async function openUnlocked(container: Container) {
-    const listed = await currentContainer(container.id).catch(() => container);
-    const name = listed.metaCiphertext ? await listedName(listed).catch(() => undefined) : undefined;
-    if (over()) return;
-    setItems((value) => value.map((entry) => (entry.id === listed.id ? listed : entry)));
-    if (name) setNotebookNames((value) => ({ ...value, [listed.id]: name }));
-    if (loadingContainerID.current || selectedRef.current?.id !== listed.id) return;
+    const { listed, name } = await openName(container);
+    if (over() || loadingContainerID.current || selectedRef.current?.id !== listed.id) return;
     await selectContainer(listed, { container: listed.id, section: sectionID, page: selectedNoteRef.current?.id }, false, true);
     if (name === null) setError(OLDER_META);
   }
@@ -1552,7 +1551,7 @@ function Workspace({
     const waited = locked(open);
     try {
       await afterKeys(await syncKeys(open, false, superseded, share, named), waited);
-    } catch (err) { if (!(err instanceof SupersededError || err instanceof PageGoneError)) setIdentityRefusal(linkRefusal(err, "share keys")); }
+    } catch (err) { if (!(superseded() || err instanceof SupersededError || err instanceof PageGoneError)) setIdentityRefusal(linkRefusal(err, "share keys")); }
     // The step ended half-way: read once who still waits there, for the notice beside the notebook that is open now.
     if (superseded() && !over()) await syncKeys(open, true).catch(() => undefined);
   }
@@ -1889,16 +1888,15 @@ function Workspace({
   }, [selected?.id, selectedNote?.id]);
   // The open shared notebook's keys follow the 90-second foreground refresh, so a waiting banner clears.
   const refreshKeys = useRef<() => void>(() => undefined);
-  // Who was invited in this tab to which notebook, and until when they are looked for sooner.
-  const expecting = useRef(new Map<string, { until: number; people: Set<string> }>());
+  const expecting = useRef<Expected>(new Map());
   // This browser's envelopes as the last pass of each notebook saw them.
   const ownSeen = useRef(new Map<string, string>());
   const refreshedKeys = useRef(0);
   const lane = useRef(passLane());
-  /** Another browser can still give this one the key it lacks: nothing to look for without an identity here, or against a rolled-back server. */
-  const awaitsKeys = (open: Container | null) => Boolean(open && identityRef.current && open.sharedGeneration > 0 && !writeKeyFor(open) && !rolledBack(open));
+  /** The open notebook waits for a key from another browser (awaitsKeys). */
+  const looksForKeys = (open: Container | null): open is Container => Boolean(open && awaitsKeys({ identity: Boolean(identityRef.current), shared: open.sharedGeneration, steward: stewardHere(open), writable: Boolean(writeKeyFor(open)), rolledBack: rolledBack(open), gone: goneNotebook === open.id }));
   const somebodyWaits = useRef<() => boolean>(() => false);
-  somebodyWaits.current = () => expecting.current.size > 0 || keyDeferred || awaitsKeys(selectedRef.current);
+  somebodyWaits.current = () => expecting.current.size > 0 || keyDeferred || looksForKeys(selectedRef.current);
   async function refreshOpen(open: Container) {
     refreshedKeys.current = Date.now();
     const waited = locked(open);
@@ -1912,11 +1910,11 @@ function Workspace({
   /** Sooner while this person waits for keys, or for somebody they invited; and when they come back to the tab. */
   const refreshKeysSoon = useRef<() => void>(() => undefined);
   // One request each time; the key pass, which costs one per member, runs only when this browser got another
-  // envelope or an invited person is there. One that fails is tried again by the 90-second refresh, not by every look.
+  // envelope or an invited person is there. After a failure the first is left to the 90-second refresh; an invited person is looked for again.
   refreshKeysSoon.current = () => lane.current.look(async () => {
     if (document.visibilityState !== "visible" || loadingContainerID.current) return;
     const open = selectedRef.current;
-    if (open && awaitsKeys(open)) {
+    if (looksForKeys(open)) {
       const rows = await keyAPI.envelopes(open.id).catch(notebookGone(open.id)).catch(() => undefined);
       const own = rows && identityRef.current && ownEnvelopes(rows, identityRef.current.deviceId);
       if (own !== undefined && own !== ownSeen.current.get(open.id) && selectedRef.current?.id === open.id) {
@@ -1928,10 +1926,7 @@ function Workspace({
       const item = items.find((entry) => entry.id === id);
       if (!item || Date.now() > expected.until) { expecting.current.delete(id); continue; }
       const now = await keyAPI.members(id).catch(notebookGone(id)).catch(() => []);
-      const joined = now.filter((member) => expected.people.delete(member.userId));
-      if (!expected.people.size) expecting.current.delete(id);
-      if (!joined.length) continue;
-      await (selectedRef.current?.id === id ? refreshOpen(selectedRef.current) : syncKeys(item, true)).catch(() => undefined);
+      await passForJoined(expecting.current, id, now.map((member) => member.userId), () => selectedRef.current?.id === id ? refreshOpen(selectedRef.current) : syncKeys(item, true));
     }
   });
   useEffect(() => {
@@ -3972,8 +3967,8 @@ function Workspace({
           <section className="editor">
             <div className="workspace-notices">
               {!queueMode && keyWait && (rollback || !keyUnverified) && selected && <div className={keyDeferred ? "conflict-banner" : "workspace-kind"} role="status">{rollback ? ROLLBACK : (() => {
-                const notice = waitingNotice({ steward: stewardHere(selected), held: identityState === "held", recoverable: recoverable(live), shared: Math.max(selected.sharedGeneration, floorFor(selected)?.shared ?? 0) > 0, deferred: keyDeferred, stewards: otherStewards(keyMembers?.containerID === selected.id ? keyMembers.members : undefined, auth.user.id), locked: locked(selected), people: keyMembers?.containerID === selected.id ? keyMembers.waiting : [] });
-                const reset = keyMembers?.containerID === selected.id ? resetNotice(keyMembers.members) : undefined;
+                const notice = waitingNotice({ steward: stewardHere(selected), held: identityState === "held", recoverable: recoverable(live), shared: Math.max(selected.sharedGeneration, floorFor(selected)?.shared ?? 0) > 0, deferred: keyDeferred, stewards: otherStewards(keyMembers?.containerID === selected.id ? keyMembers.members : undefined, auth.user.id), locked: locked(selected), gone: goneNotebook === selected.id, people: keyMembers?.containerID === selected.id ? keyMembers.waiting : [] });
+                const reset = goneNotebook !== selected.id && keyMembers?.containerID === selected.id ? resetNotice(keyMembers.members) : undefined;
                 return <>{notice.text}{reset && <> {reset}</>}{notice.action === "ask" && <> <button className="quiet" onClick={() => void askForKeys()}>Ask an owner</button></>}{notice.action === "setup" && <> <button className="secondary" onClick={() => void shareKeysNow()}>{keySetupLabel(Boolean(auth.sso))}</button></>}{notice.action === "settings" && <> <button className="quiet" onClick={() => openSettings(identityState === "held" ? "account" : "devices")}>Open Settings</button></>}</>;
               })()}</div>}
               {!queueMode && keyNotice && <div className={keyUnverified ? "conflict-banner" : "workspace-kind"} role="status">{keyNotice}{keyUnverified && <> <button className="secondary" onClick={() => void shareKeysNow(compareShares)}>{compareLabel(Boolean(auth.sso), compareShares)}</button></>}</div>}

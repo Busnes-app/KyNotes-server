@@ -16,6 +16,18 @@ describe("a page that is gone", () => {
     expect(save).toHaveBeenCalledOnce();
   });
 
+  it("hands nothing on that arrives, or fails, after the page is gone", async () => {
+    let gone = false, answer!: () => void;
+    const late = (ends: () => unknown) => whileThere({ load: () => new Promise<unknown>((resolve) => { answer = () => resolve(undefined); }).then(ends) }, () => gone).load();
+    for (const ends of [() => "keys", () => { throw new Error("offline"); }]) {
+      gone = false;
+      const asked = late(ends);
+      gone = true;
+      answer();
+      await expect(asked).rejects.toThrow(PageGoneError);
+    }
+  });
+
   it("raises no floor for a notebook list that arrives after the sign-out", async () => {
     let gone = false;
     const id = `cnt_${"a".repeat(26)}`;
