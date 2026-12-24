@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
+	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/ids"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
 	"github.com/Busnes-app/kynotes-server/internal/sso"
@@ -153,5 +154,104 @@ func TestSuiteAppsCachedPerUser(t *testing.T) {
 	}
 	if got := f.calls(); len(got) != 2 || got[0] != "alice" || got[1] != "bob" {
 		t.Fatalf("KyIdentity asked %v, want alice once then bob", got)
+	}
+}
+
+// Somebody looks for a person to invite: whom KyIdentity names for them, each with the account an
+// invitation needs, or none while they have never opened KyNotes.
+func TestSuitePeople(t *testing.T) {
+	var logged bytes.Buffer
+	original := errorLog
+	errorLog = logging.New(&logged, "info", "json")
+	t.Cleanup(func() { errorLog = original })
+	f := newSuiteFixture(t)
+	status := 200
+	f.logoutFixture.suite = func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if id, secret, _ := r.BasicAuth(); r.URL.Path != "/api/suite/people" || id != "kynotes" || secret != suiteSecret || q.Get("sub") != "alice" || q.Get("q") != "Be" {
+			t.Errorf("KyIdentity was asked %s as %s", r.URL, id)
+		}
+		if status != 200 {
+			http.Error(w, "down", status)
+			return
+		}
+		people := []map[string]string{}
+		for _, sub := range []string{"ben", "beata", "bella", "berta", "bert", "beth"} {
+			people = append(people, map[string]string{"sub": sub, "name": "Be " + sub, "email": sub + "@example.com"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"people": people})
+	}
+	alice := f.ssoCookies("alice")
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region) VALUES('org_other','active','local')`); err != nil {
+		t.Fatal(err)
+	}
+	account := func(sub, issuer, status, kind, org string) string {
+		id, _ := ids.Mint("usr")
+		if _, err := f.db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,role,account_kind,status,created_at,updated_at,sso_subject,sso_issuer,org_id) VALUES(?,?,'','',600000,?,?,?,?,?,?,?,?)`, id, sub+"-"+kind+org, kind, kind, status, now, now, sub, issuer, org); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	var home string
+	if err := f.db.QueryRow(`SELECT org_id FROM users WHERE sso_subject='alice'`).Scan(&home); err != nil {
+		t.Fatal(err)
+	}
+	ben := account("ben", f.issuer.URL, "active", "user", home)
+	account("beata", "https://other.example", "active", "user", home) // another provider's person
+	account("bella", f.issuer.URL, "disabled", "user", home)
+	account("berta", f.issuer.URL, "active", "admin", home)
+	account("bert", f.issuer.URL, "active", "user", "org_other")
+
+	ask := func(cookies []*http.Cookie, q string) *httptest.ResponseRecorder {
+		return f.send(withCookies(httptest.NewRequest("GET", "/api/v1/suite/people?q="+q, nil), cookies))
+	}
+	res := ask(alice, "+Be+")
+	want := `{"people":[{"name":"Be ben","email":"ben@example.com","userId":"` + ben + `","username":"ben-user` + home + `"},` +
+		`{"name":"Be beata","email":"beata@example.com","userId":"","username":""},{"name":"Be bella","email":"bella@example.com","userId":"","username":""},` +
+		`{"name":"Be beth","email":"beth@example.com","userId":"","username":""}]}`
+	if res.Code != 200 || strings.TrimSpace(res.Body.String()) != want || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("%d %s\nwant %s", res.Code, res.Body, want)
+	}
+	for _, q := range []string{"", "B", "+B+", strings.Repeat("b", 65), "%ff%fe"} {
+		if res := ask(alice, q); res.Code != 400 {
+			t.Fatalf("q=%q: %d", q, res.Code)
+		}
+	}
+	status = 500
+	if res := ask(alice, "Be"); res.Code != 503 || strings.Contains(logged.String(), "Be") || strings.Contains(logged.String(), "alice") || !strings.Contains(logged.String(), "suite.people") {
+		t.Fatalf("%d, log %s", res.Code, logged.String())
+	}
+
+	// Nobody to ask for somebody who signed in with a password.
+	id := account("", "", "active", "user", home)
+	rec := httptest.NewRecorder()
+	if _, err := auth.MintSession(f.db, rec, id, true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if res := ask(liveCookies(rec), "Be"); res.Code != 404 {
+		t.Fatalf("password session: %d", res.Code)
+	}
+	if res := ask(nil, "Be"); res.Code != 401 {
+		t.Fatalf("signed out: %d", res.Code)
+	}
+	// One account's searches in a minute, whatever they ask; somebody else's go on.
+	limited := rateLimitMiddleware(config.Defaults(), f.db, f.router)
+	ask = func(cookies []*http.Cookie, path string) *httptest.ResponseRecorder {
+		res := httptest.NewRecorder()
+		limited.ServeHTTP(res, withCookies(httptest.NewRequest("GET", path+"?q=B", nil), cookies))
+		return res
+	}
+	for n := range 61 {
+		want := 400
+		if n == 60 {
+			want = 429
+		}
+		if res := ask(alice, []string{"/api/v1/suite/people", "/api/suite/people"}[n%2]); res.Code != want && !(want == 400 && res.Code == 404) {
+			t.Fatalf("search %d: %d", n+1, res.Code)
+		}
+	}
+	if res := ask(liveCookies(rec), "/api/v1/suite/people"); res.Code != 400 {
+		t.Fatalf("somebody else: %d", res.Code)
 	}
 }

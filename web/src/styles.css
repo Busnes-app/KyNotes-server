@@ -101,6 +101,11 @@ form button { padding: 10px 16px; margin-top: 20px; font-size: var(--ky-type-nav
 .ky-dialog input, .ky-dialog select { width: 100%; min-height: var(--ky-control-size); padding: 8px 12px; border: 1px solid var(--ky-field-border); background: var(--panel); color: var(--ink-strong); font-weight: 400; }
 .ky-dialog p { margin: 0; color: var(--ink); font-size: var(--ky-type-meta); }
 .ky-dialog p:empty { display: none; }
+.people-found { display: grid; gap: var(--ky-space-1); max-height: min(18rem, 40dvh); margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.people-found:empty { display: none; }
+.people-found button { display: grid; width: 100%; min-height: var(--ky-control-size); margin: 0; padding: 6px 12px; text-align: left; overflow-wrap: anywhere; }
+.people-found small { color: var(--ink); font-size: var(--ky-type-meta); }
+.people-found p { padding: 6px 12px; overflow-wrap: anywhere; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: var(--ky-space-2); margin-top: var(--ky-space-2); }
 .dialog-actions button { margin: 0; min-height: var(--ky-control-size); }
 .ky-about .ky-about-close { background: var(--panel); }

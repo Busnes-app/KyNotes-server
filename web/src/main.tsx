@@ -50,6 +50,7 @@ import {
   removeMember,
   session,
   setupInit,
+  suitePeople,
   retryHostedSignIn,
   ssoConfig,
   signInRoute,
@@ -77,6 +78,7 @@ import { confirmedPins, inviteWithKeys, syncContainerKeys, type InviteKeys, type
 import { attachmentStep, liveUploadRows, noteConflictMessage, notSaved, readyToSend, sealAttachment, uploadOver, uploadRefusal, type AttachmentFile } from "./drain";
 import { mentionedUserIDs } from "./mentions";
 import { KeysWaitingError, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
+import { choosePerson } from "./choosePerson";
 import { dropInvite, finalRefusal, inviteLink, keyRequestText, pendingInvite, sessionStore, takeInviteLink } from "./invitations";
 import { PinnedKeys } from "./components/PinnedKeys";
 import { UnsentEdits } from "./components/UnsentEdits";
@@ -3452,12 +3454,16 @@ function Workspace({
     }
   }
   async function invite(team: Container) {
-    const userID = prompt("User ID to invite (Settings shows each person's user ID)")?.trim();
-    if (!userID) return;
+    const members = new Set([auth.user.id, ...(selectedRef.current?.id === team.id ? membersForTeam.map((member) => member.userId) : [])]);
+    const typed = () => prompt("User ID to invite (Settings shows each person's user ID)")?.trim();
+    // Elsewhere a password session has no KyIdentity to look names up at.
+    const chosen = auth.hosted ? await choosePerson({ search: suitePeople, members }) : { userId: typed(), username: "" };
+    if (!chosen?.userId) return;
+    const userID = chosen.userId;
     try {
       // Only the notebook the user chose: kind and teamId never pick which keys leave this browser.
       const target = { container: team, ring: ringsRef.current[team.id] ?? noKeys, floor: floorFor(team) };
-      const invitee = { userId: userID, username: colleagueNames.current[userID] ?? "", role: "editor" };
+      const invitee = { userId: userID, username: colleagueNames.current[userID] ?? chosen.username, role: "editor" };
       const caller = { userId: auth.user.id, identity: await heldIdentity(), canWrap: !auth.sso, recoverable: recoverable(liveRef.current), verify };
       const { invitation: made, keys, recipient } = await inviteWithKeys({ userIdentity, stepUp: keyAPI.stepUp, invite: sendInvitation }, target, invitee, caller, pinStore, confirmChangedKeys(team.id));
       expecting.current.set(team.id, { until: Date.now() + 60 * 60_000, members: 0 });
