@@ -18,6 +18,8 @@ test("a notebook created while the notebook list loads stays open", async ({ bro
     await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
     const earlier = /#\/(cnt_[0-9a-z]+)/.exec(page.url())![1];
 
+    // Left before the hold: a last background request of the old page would take it.
+    await page.goto("about:blank");
     // After a fresh load, this tab's first list is read from the server at once but delivered late,
     // so the creation lands mid-load and the list predates it.
     let arrived!: () => void, release!: () => void;
@@ -32,7 +34,6 @@ test("a notebook created while the notebook list loads stays open", async ({ bro
       await held;
       await route.fulfill({ response });
     });
-    await page.goto("about:blank");
     await page.goto("/");
     await fetching;
     await openNotebooks(page);

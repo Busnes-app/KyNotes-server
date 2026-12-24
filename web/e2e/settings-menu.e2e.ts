@@ -90,6 +90,8 @@ test("a Settings tab chosen as the first notebook finishes loading stays open", 
     await openNotebooks(page);
     await withDialog(owner, { type: "prompt", text: "Notebook name", answer: "Settings race" }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
     await expect(page.locator(".workspace-title")).toHaveText("Settings race");
+    // Left before the hold: a last background request of the old page would take it.
+    await page.goto("about:blank");
     // Hold the first notebook's object list after a fresh load.
     let arrived!: () => void, release!: () => void;
     const fetching = new Promise<void>((resolve) => { arrived = resolve; });
@@ -102,7 +104,6 @@ test("a Settings tab chosen as the first notebook finishes loading stays open", 
       await held;
       await route.continue();
     });
-    await page.goto("about:blank");
     await page.goto("/");
     await fetching;
     // A menu click sets the hash; its hashchange is still queued when the load finishes.
