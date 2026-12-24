@@ -400,6 +400,12 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			WriteError(w, r, http.StatusForbidden, "admin_account", "administrator identities do not use the app")
 			return
 		}
+		// Read before anything is minted: the app shows it as the account's name.
+		var username string
+		if err := db.QueryRow(`SELECT username FROM users WHERE id=?`, userID).Scan(&username); err != nil && !errors.Is(err, sql.ErrNoRows) { // gone meanwhile: the mint refuses it
+			writeInternal(w, r, "auth.sso_native_login", err)
+			return
+		}
 		deadline := time.Unix(flow.ExpiresAt, 0)
 		if claims.ValidUntil.Before(deadline) {
 			deadline = claims.ValidUntil
@@ -423,7 +429,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 			writeInternal(w, r, "auth.sso_native_login", err)
 			return
 		}
-		writeJSON(w, map[string]any{"device_id": deviceID, "device_secret": secret, "user_id": userID, "org_id": claims.OrgID, "handoff_expected": expected})
+		writeJSON(w, map[string]any{"device_id": deviceID, "device_secret": secret, "user_id": userID, "username": username, "org_id": claims.OrgID, "handoff_expected": expected})
 	})
 
 	// The fail-closed page when Android did not take the App Link. It never reads the code, mints

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Attachments now carry the SHA-256 of their sealed content inside their encrypted details, and the page refuses a download that doesn't match it. Attachments uploaded before have none and open as before. For the Android app, the answer about a colleague's encryption key (`GET /api/v1/users/{id}/identity`) also names the organization (`orgId`), and the app's sign-in (`POST /api/v1/auth/native/oidc/exchange`) the account's `username`. No configuration or schema change.
+
 - The share links of a person KyIdentity deletes stop working with that message, since nobody could revoke them any more. Whoever only had the link gets "not found"; the page itself stays in its notebook. The links of somebody who is disabled still work until they expire (7 days when made in KyNotes, 30 at most). No configuration or schema change.
 
 - Multi-tenant: when KyIdentity erases a person for good, a message about them that arrives later no longer changes their account here, so the erasure always runs to its end. An erasure that an earlier version left unfinished is finished within minutes of the update; nothing has to be done. Somebody erased before they first opened KyNotes is refused at once, no longer only after the next read of KyIdentity's list. No configuration or schema change.
