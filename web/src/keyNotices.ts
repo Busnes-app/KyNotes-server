@@ -1,5 +1,6 @@
+import { names } from "./brand";
 import { isSteward, type Member } from "./keyring";
-import { displayName } from "./pins";
+import { displayName, shortName } from "./pins";
 
 /**
  * Whether this user is an owner or admin of the open notebook, from its member list (never from kind:
@@ -15,21 +16,42 @@ export const WAITING = "This notebook is read-only until its keys reach this bro
 export const UNRECOVERABLE = "This notebook gets its own key once your encryption key can be recovered. Save a recovery code in Settings first.";
 export const STEWARD_NO_KEY = "This notebook is read-only here: this browser does not hold your encryption key. Link it, or restore your key with your recovery code, in Settings.";
 export const STEWARD_SHARED = "This notebook is read-only until another owner's browser shares its current key with you.";
-export const STEWARD_DEFERRED = "This notebook is read-only until you set up its new key.";
+export const STEWARD_DEFERRED = "This notebook is read-only until you set up its key.";
+export const STEWARD_DEFERRED_LOCKED = "You can read and write in this notebook once you set up its key.";
 export const STEWARD_UNKEYED = "This notebook is read-only until its key is set up. Reopen it to try again.";
 
-export type WaitingNotice = { text: string; action?: "ask" | "settings" };
+type Named = Pick<Member, "userId" | "username" | "role">;
+const listOf = (people: readonly string[], word: "and" | "or") => people.length < 3 ? people.join(` ${word} `) : `${people.slice(0, -1).join(", ")} ${word} ${people[people.length - 1]}`;
+/** The owners and admins other than me: whoever can share the notebook's keys with me. */
+export const otherStewards = (members: ReadonlyArray<Named> | undefined, me: string): string[] =>
+  (members ?? []).filter((member) => member.userId !== me && isSteward(member.role)).map((member) => shortName(member.username, member.userId));
+/** For the owner or admin whose browser can share: who can't read the notebook until it does. */
+export const shareNotice = (people: readonly string[]): string => people.length
+  ? `${listOf(people, "and")} can't read this notebook yet. Share its keys with them.`
+  : "This notebook's keys are not set up or shared yet.";
+/** The same for a notebook that isn't open. */
+export const shareElsewhere = (notebook: string, people: readonly string[]): string =>
+  `${listOf(people, "and")} can't read “${notebook}” until you share its keys.`;
+
+export type WaitingNotice = { text: string; action?: "ask" | "settings" | "setup" };
 /**
  * Why the open notebook is read-only for keys, and what helps. Only a member who cannot set keys up is
  * told to ask an owner; an owner (every personal notebook's user) is pointed at what this browser lacks.
+ * stewards: the others who can share the key; locked: pages here are sealed with keys this browser lacks, so they can't be read either.
  * deferred: this browser would set the key up now and offers its button (single sign-on asks first), so nobody else is needed.
  */
-export function waitingNotice(input: { steward: boolean | undefined; held: boolean; recoverable: boolean; shared: boolean; deferred: boolean }): WaitingNotice {
+export function waitingNotice(input: { steward: boolean | undefined; held: boolean; recoverable: boolean; shared: boolean; deferred: boolean; stewards: readonly string[]; locked: boolean }): WaitingNotice {
+  const who = input.stewards.length ? listOf(input.stewards, "or") : "a team owner";
   if (input.steward === undefined) return { text: WAITING };
-  if (!input.steward) return { text: WAITING, action: "ask" };
+  if (!input.steward) return {
+    text: input.locked
+      ? `Waiting for ${who} to open ${names.notes}. Once they share this notebook's keys with you, it opens here by itself.`
+      : `Waiting for ${who} to open ${names.notes}. You can read this notebook; you can write again once they share its new key.`,
+    action: "ask",
+  };
   if (!input.held) return { text: STEWARD_NO_KEY, action: "settings" };
-  if (input.deferred) return { text: STEWARD_DEFERRED };
-  if (input.shared) return { text: STEWARD_SHARED, action: "ask" };
+  if (input.deferred) return { text: input.locked ? STEWARD_DEFERRED_LOCKED : STEWARD_DEFERRED, action: "setup" };
+  if (input.shared && input.stewards.length) return { text: STEWARD_SHARED, action: "ask" };
   return input.recoverable ? { text: STEWARD_UNKEYED } : { text: UNRECOVERABLE, action: "settings" };
 }
 

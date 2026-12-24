@@ -86,6 +86,8 @@ const clean = (text: string) => {
 export function displayName(username: string, userId: string): string {
   return `${clean(userId)} · ${clean(username) || "(no name)"}`;
 }
+/** The name alone, for a notice that asks for no trust (who is waiting for whom). */
+export const shortName = (username: string, userId: string): string => clean(username) || clean(userId);
 
 /** Computed locally from the key, never taken from the server: SHA-256, hex in groups of four. */
 export async function fingerprint(publicKey: string): Promise<string> {

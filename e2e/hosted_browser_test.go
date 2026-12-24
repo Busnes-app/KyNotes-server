@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -10,6 +11,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky-primitives/xwing"
 )
 
@@ -43,6 +47,32 @@ type browserIdentity struct {
 	key    *rsa.PrivateKey
 	mu     sync.Mutex
 	claims map[string]map[string]any // by code, each spent once
+	server string                    // KyNotes, for the events KyIdentity sends it
+}
+
+// erase tells KyNotes that the person in the "as" parameter deleted everything of theirs.
+func (b *browserIdentity) erase(w http.ResponseWriter, r *http.Request) {
+	subject := r.URL.Query().Get("as")
+	_, org, _ := strings.Cut(subject, ".")
+	version := time.Now().UnixMilli()
+	body, _ := json.Marshal(map[string]any{"schemas": []string{"urn:ietf:params:scim:schemas:core:2.0:User"}, "id": subject, "externalId": subject, "userName": subject, "active": false,
+		"roles": []any{}, "org_id": org, "meta": map[string]string{"resourceType": "User", "version": fmt.Sprintf(`W/"%d"`, version)}})
+	signed, err := syncauth.Sign([]byte(strings.Repeat("h", 32)), time.Now().UTC(), "user.erased", "erase-"+subject, body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, b.server+"/api/v1/sync/events", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/scim+json")
+	signed.Apply(req)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer res.Body.Close()
+	w.WriteHeader(res.StatusCode)
+	_, _ = io.Copy(w, res.Body)
 }
 
 func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +206,11 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 	identity := &browserIdentity{t: t, key: key, claims: map[string]map[string]any{}}
 	f.identity = identity
 	f.start(t)
-	authorize := httptest.NewServer(http.HandlerFunc(identity.authorize))
+	identity.server = "http://" + f.c.Server.Bind
+	mux := http.NewServeMux()
+	mux.HandleFunc("/authorize", identity.authorize)
+	mux.HandleFunc("/erase", identity.erase)
+	authorize := httptest.NewServer(mux)
 	t.Cleanup(authorize.Close)
 
 	cmd := exec.CommandContext(t.Context(), "npx", append([]string{"playwright", "test"}, strings.Fields(os.Getenv("KYNOTES_BROWSER_E2E_ARGS"))...)...)

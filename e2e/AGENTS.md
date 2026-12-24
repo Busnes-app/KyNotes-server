@@ -7,7 +7,7 @@ Verify the environment-gated application startup and release refusal through exp
 ## Ownership
 
 - `serve_runtime_test.go` drives `app.Serve` with the suite test build, native PostgreSQL and a verified TLS S3 wire fixture.
-- `hosted_browser_test.go` starts that instance with a KyIdentity of its own (sign-in with key handoff, step-up, organizations) and runs `web/e2e/*.hosted.ts` in Chromium against it. Its authorization answers on a loopback port, to which the browser's requests for the issuer are routed.
+- `hosted_browser_test.go` starts that instance with a KyIdentity of its own (sign-in with key handoff, step-up, organizations) and runs `web/e2e/*.hosted.ts` in Chromium against it. Its authorization answers on a loopback port, to which the browser's requests for the issuer are routed. `/erase?as=<name>.<org>` there sends KyNotes the signed event that this person was erased.
 - `serve_release_test.go` proves direct `Serve` callers cannot bypass the release build gate.
 
 ## Local Contracts

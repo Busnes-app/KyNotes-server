@@ -189,9 +189,9 @@ describe("save queue wiring", () => {
     expect(read).toContain("unreadable += 1;");
     expect(read).not.toContain("Ignore an invalid local draft");
     const load = block("  async function loadContainer(");
-    // Only a browser without a single key of a shared notebook leaves it to the read-only notice.
-    expect(load).toContain("const keyless = keyed.sharedGeneration > 0 && !ringsRef.current[keyed.id]?.size;");
-    expect(load).toContain("if (objects.unreadable && !keyless) setError(unreadableNotice(objects.unreadable));");
+    // While a shared notebook's keys are missing the read-only notice explains it; with them the toast reports what stays unreadable.
+    expect(load).toContain("setUnread(objects.unreadable);");
+    expect(load).toContain("if (objects.unreadable && (keyed.sharedGeneration === 0 || writeKeyFor(keyed))) setError(unreadableNotice(objects.unreadable));");
   });
 
   it("revokes the object URLs the editor resolved when the page closes", () => {

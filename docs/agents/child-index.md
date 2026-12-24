@@ -1170,7 +1170,8 @@
   SHA-384 the build pins (`__PQ_ASSETS__`, `vite.config.ts`), and each build writes
   `kyverify-hashes.json` (KyVerify SRI form). Verify `keyService.test.ts` "hosted …" and `pq.test.ts`. Trust prompts and key notices name people
   only through `displayName(username, userId)`: one sanitized line, `<userId> · <name>`, ID first so a name
-  cannot pose as it, name capped at 64 characters. Reads: `readKeys` opens a row only with
+  cannot pose as it, name capped at 64 characters. Only a notice that asks for no trust (who waits for whom:
+  `shareNotice`, `shareElsewhere`, `waitingNotice`) uses the bare `shortName`. Reads: `readKeys` opens a row only with
   the container key of its own generation at or above the first keyed generation (`sharedGeneration`); below it,
   in an unkeyed container or with a malformed generation it gives no key. `ownCopyKeys` adds the identity's
   waiting key for this browser's own generation-0 copies only. `KeyRef` is branded and minted only in
@@ -1407,8 +1408,15 @@
   (`newTeam` in `main.tsx`: `createNamed` with kind `team`, then the invitation of the first person; a
   closed step leaves a named notebook with one member and a banner with Add person). Self-hosted keeps the
   administrator's way. An owner whose browser would set up the new key itself is told so
-  (`STEWARD_DEFERRED`), never sent to another owner, and a browser that holds none of a shared notebook's keys
-  shows only the read-only notice, not `unreadableNotice`. Verify `bash e2e/check-browsers.sh`.
+  (`STEWARD_DEFERRED`), with the button in the same notice, never sent to another owner, and a browser that
+  holds none of a shared notebook's keys shows only the read-only notice, not `unreadableNotice`.
+  Sharing keys after somebody joined stays the steward's own step under single sign-on (fingerprint
+  comparison, then the account confirmation); no background pass does it. The page only makes it easy to see:
+  the open notebook names who waits, `sharesDue` names the first one waiting in another notebook, and
+  `refreshKeysSoon` looks every 15 seconds (one request; the key pass follows only when there is something) while this browser waits for keys, or for an hour after it invited
+  somebody (else 90 seconds, and on return to the tab). The first keys of a notebook reload it (`openUnlocked`).
+  Envelopes sealed by an owner who is gone open only below this browser's mark, so the next owner reads the
+  older pages after their own "Set up keys". Verify `bash e2e/check-browsers.sh`.
   A replaced code stays valid in database backups; only a reset cuts it off. Awaiting Yoshi: D-P5-1
   (resets keep the identity), D-P5-2 (the stricter never-password-wrap-after-reset option, not built),
   and P3c (1) raw identity on plain HTTP (P5 adds restored identities), (3) the device-key layer and

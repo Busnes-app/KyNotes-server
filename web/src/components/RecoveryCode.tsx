@@ -27,7 +27,7 @@ export const RESET_UNFINISHED = "A reset of your encryption key from this browse
 export const RESET_RETRY = "The reset did not go through. Keep the code you saved: trying again sends the same new key.";
 export const TYPE_BACK_WRONG = "That group does not match. Check your saved copy, or go back to see the code again.";
 export const stepUpPrompt = (sso: boolean) => sso ? `Confirm it is you in the ${names.account} window that opens.` : "Confirming it is you…";
-export const keySetupLabel = (sso: boolean) => `Set up keys (confirm with ${sso ? names.account : "your password"})`;
+export const keySetupLabel = (sso: boolean, share = false) => `${share ? "Share" : "Set up"} keys (confirm with ${sso ? names.account : "your password"})`;
 
 /** Code fields: no autofill, no form history, no password-manager capture, no spelling help. */
 const NO_FILL = { autoComplete: "off", spellCheck: false, autoCapitalize: "characters", autoCorrect: "off", "data-1p-ignore": "true", "data-lpignore": "true", "data-bwignore": "true", "data-form-type": "other" } as const;
