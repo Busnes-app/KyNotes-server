@@ -220,6 +220,9 @@ func TestApplyAdminNeverAdoptsByUsername(t *testing.T) {
 	if subject != "" || setupAuditCount(t, db, "admin.user.create")+setupAuditCount(t, db, "admin.user.update") != 0 {
 		t.Fatal("local account was bound or audited")
 	}
+	if res, name := applyAdmin(db, cfg, setupTestIssuer, applysetup.Admin{Issuer: setupTestIssuer, Subject: "sub-y", Username: "Removed:usr_1"}); res.Status != applysetup.Failed || name != "" {
+		t.Fatalf("a reserved username: %+v %q", res, name)
+	}
 }
 
 func TestApplyAdminRefusesDisabledBindingAndForeignIssuer(t *testing.T) {

@@ -112,7 +112,7 @@ func TestEraseKeepsSharedNotebookAndDeletesSoleOnes(t *testing.T) {
 		t.Fatalf("incremental sync missed comment tombstones: %v", seen)
 	}
 	var username, secret, salt string
-	if err := tm.owner.db.QueryRow(`SELECT username,auth_secret_hash,login_salt FROM users WHERE id=?`, pairUser).Scan(&username, &secret, &salt); err != nil || username != pairUser || secret != "" || salt != "" {
+	if err := tm.owner.db.QueryRow(`SELECT username,auth_secret_hash,login_salt FROM users WHERE id=?`, pairUser).Scan(&username, &secret, &salt); err != nil || username != storage.RemovedPrefix+pairUser || secret != "" || salt != "" {
 		t.Fatalf("the erased account was not scrubbed: %q %q %q (%v)", username, secret, salt, err)
 	}
 }

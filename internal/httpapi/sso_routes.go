@@ -659,6 +659,9 @@ func provisionStaffAdmin(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg
 			return err
 		}
 		switch {
+		case storage.ReservedUsername(username):
+			refused = "admin_username_taken"
+			return nil
 		case erased != 0:
 			refused = "account_erased"
 			return nil
@@ -727,7 +730,7 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			WriteError(w, r, 500, "internal", "account lookup failed")
 			return
 		}
-		if occupied != 0 {
+		if occupied != 0 || storage.ReservedUsername(claims.Username) {
 			WriteError(w, r, 403, "account_link_required", "account must be linked by the trusted directory")
 			return
 		}

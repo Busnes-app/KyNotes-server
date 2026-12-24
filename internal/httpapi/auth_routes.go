@@ -126,7 +126,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 	}
 	valid := func(a *setupAccount) bool {
 		a.Username = strings.ToLower(strings.TrimSpace(a.Username))
-		return a.Username != "" && len(a.AuthSecret) == 64 && a.LoginSalt != "" && a.Iterations >= auth.LoginIterations && a.Iterations <= 1000000
+		return a.Username != "" && !storage.ReservedUsername(a.Username) && len(a.AuthSecret) == 64 && a.LoginSalt != "" && a.Iterations >= auth.LoginIterations && a.Iterations <= 1000000
 	}
 	// First-run setup creates the administrator account and the everyday account that writes notes,
 	// both with passwords the person at setup chose, and signs this browser in as the administrator.

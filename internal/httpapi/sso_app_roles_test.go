@@ -214,7 +214,7 @@ func TestDirectoryDeactivationIgnoresRoles(t *testing.T) {
 			}
 			var status string
 			var sessions, devices int
-			if err := f.db.QueryRow(`SELECT status FROM users WHERE username='alice'`).Scan(&status); err != nil {
+			if err := f.db.QueryRow(`SELECT status FROM users WHERE sso_subject='alice'`).Scan(&status); err != nil {
 				t.Fatal(err)
 			}
 			if err := f.db.QueryRow(`SELECT count(*) FROM sessions WHERE revoked_at=''`).Scan(&sessions); err != nil {

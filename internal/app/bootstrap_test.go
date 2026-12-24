@@ -98,7 +98,7 @@ func TestBootstrapCreatesSeparateAccounts(t *testing.T) {
 	}
 	t.Setenv("BOOTSTRAP_ADMIN_USER", "Ops")
 	t.Setenv("BOOTSTRAP_ADMIN_PASS", "operator-chosen-1")
-	for name, env := range map[string][2]string{"same username": {"ops", "operator-chosen-2"}, "user without pass": {"owner", ""}, "pass without user": {"", "operator-chosen-2"}} {
+	for name, env := range map[string][2]string{"same username": {"ops", "operator-chosen-2"}, "reserved username": {"Removed:usr_1", "operator-chosen-2"}, "user without pass": {"owner", ""}, "pass without user": {"", "operator-chosen-2"}} {
 		t.Setenv("BOOTSTRAP_EVERYDAY_USER", env[0])
 		t.Setenv("BOOTSTRAP_EVERYDAY_PASS", env[1])
 		store := open()

@@ -334,6 +334,7 @@ func TestSetupCreatesBothAccounts(t *testing.T) {
 	for name, body := range map[string][]byte{
 		"old shape":          []byte(`{"username":"admin","authSecret":"` + strings.Repeat("a", 64) + `"}`),
 		"same username":      setupBody("owner", "Owner"),
+		"reserved username":  setupBody("owner", "Removed:usr_1"),
 		"plaintext password": []byte(`{"admin":{"username":"admin","authSecret":"` + strings.Repeat("a", 64) + `","loginSalt":"x","iterations":600000,"password":"hunter2"},"everyday":{"username":"owner","authSecret":"` + strings.Repeat("b", 64) + `","loginSalt":"x","iterations":600000}}`),
 		"no everyday":        []byte(`{"admin":{"username":"admin","authSecret":"` + strings.Repeat("a", 64) + `","loginSalt":"x","iterations":600000}}`),
 	} {
