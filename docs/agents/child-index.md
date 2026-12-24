@@ -440,7 +440,8 @@
   `/readyz` adds a one-second cached ping; `/livez` stays independent of the database. Hosted (a router with the
   `orgsync.Poller`), its 200 adds `"tenancy_sync":"failing"` once no replica has read the org feed to its end for
   `storage.OrgFeedLateAfter` (`OrgFeedLate`: the one stamp all replicas share, the DB clock, never before this
-  server has run that long). It stays 200, a question without an answer keeps the last word, and the exact field
+  server has run that long). A restore's replay that still runs counts as failing too, so the monitoring may page
+  during a restore. It stays 200, a question without an answer keeps the last word, and the exact field
   is what the monitoring matches (`TestReadyzSaysWhenNoReplicaReadsTheOrgList`, `TestLateQuestionWithoutAnAnswerKeepsTheLast`).
   `VerifyReplicaConfig` prepares keyed, value-free per-field startup comparison; the app
   enumerates shared fields, and startup invocation stays gated until phase 6. `ResetTenancyAfterRestore`

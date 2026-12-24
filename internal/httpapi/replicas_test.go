@@ -486,6 +486,15 @@ func TestReadyzSaysWhenNoReplicaReadsTheOrgList(t *testing.T) {
 		t.Fatal(err)
 	}
 	each("recovered", well)
+	// Nobody can rely on the org list while a restore's replay still runs, however fresh the last read.
+	if err := exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'pending','t')`, storage.RestoreReplayKey); err != nil {
+		t.Fatal(err)
+	}
+	each("a restore's replay still runs", failing)
+	if err := exec(`DELETE FROM server_settings WHERE key=?`, storage.RestoreReplayKey); err != nil {
+		t.Fatal(err)
+	}
+	each("the replay is done", well)
 	if err := exec(`DELETE FROM server_settings WHERE key=?`, storage.OrgFeedReadKey); err != nil {
 		t.Fatal(err)
 	}
