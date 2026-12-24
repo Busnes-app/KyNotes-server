@@ -2,12 +2,14 @@ import { defineConfig } from "@playwright/test";
 
 // Real-browser checks against a throwaway server (e2e/server.sh). Never point this at real data.
 const hosted = process.env.KYNOTES_BROWSER_BRAND === "krotri";
+// Members of a multi-tenant server that Go starts, with its KyIdentity (e2e/hosted_browser_test.go).
+const members = Boolean(process.env.KYNOTES_E2E_AUTHORIZE);
 const url = process.env.KYNOTES_E2E_URL ?? `http://127.0.0.1:${hosted ? 18081 : 18080}`;
 // The checks create and delete accounts: only ever a loopback server.
 if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname)) throw new Error(`KYNOTES_E2E_URL must be a loopback server, not ${url}`);
 export default defineConfig({
   testDir: "e2e",
-  testMatch: hosted ? "legal.e2e.ts" : "*.e2e.ts",
+  testMatch: members ? "*.hosted.ts" : hosted ? "legal.e2e.ts" : "*.e2e.ts",
   timeout: 180_000,
   workers: 1,
   forbidOnly: !!process.env.CI,

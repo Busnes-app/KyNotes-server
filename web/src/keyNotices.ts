@@ -15,17 +15,20 @@ export const WAITING = "This notebook is read-only until its keys reach this bro
 export const UNRECOVERABLE = "This notebook gets its own key once your encryption key can be recovered. Save a recovery code in Settings first.";
 export const STEWARD_NO_KEY = "This notebook is read-only here: this browser does not hold your encryption key. Link it, or restore your key with your recovery code, in Settings.";
 export const STEWARD_SHARED = "This notebook is read-only until another owner's browser shares its current key with you.";
+export const STEWARD_DEFERRED = "This notebook is read-only until you set up its new key.";
 export const STEWARD_UNKEYED = "This notebook is read-only until its key is set up. Reopen it to try again.";
 
 export type WaitingNotice = { text: string; action?: "ask" | "settings" };
 /**
  * Why the open notebook is read-only for keys, and what helps. Only a member who cannot set keys up is
  * told to ask an owner; an owner (every personal notebook's user) is pointed at what this browser lacks.
+ * deferred: this browser would set the key up now and offers its button (single sign-on asks first), so nobody else is needed.
  */
-export function waitingNotice(input: { steward: boolean | undefined; held: boolean; recoverable: boolean; shared: boolean }): WaitingNotice {
+export function waitingNotice(input: { steward: boolean | undefined; held: boolean; recoverable: boolean; shared: boolean; deferred: boolean }): WaitingNotice {
   if (input.steward === undefined) return { text: WAITING };
   if (!input.steward) return { text: WAITING, action: "ask" };
   if (!input.held) return { text: STEWARD_NO_KEY, action: "settings" };
+  if (input.deferred) return { text: STEWARD_DEFERRED };
   if (input.shared) return { text: STEWARD_SHARED, action: "ask" };
   return input.recoverable ? { text: STEWARD_UNKEYED } : { text: UNRECOVERABLE, action: "settings" };
 }

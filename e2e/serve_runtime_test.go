@@ -36,6 +36,7 @@ type runtimeFixture struct {
 	identityCalls atomic.Int32
 	polls         atomic.Int32
 	wrong         bool
+	identity      http.Handler // KyIdentity, when a test needs more than an empty directory
 }
 type transportFunc func(*http.Request) (*http.Response, error)
 
@@ -82,6 +83,10 @@ func runtimeSetup(t *testing.T) *runtimeFixture {
 	}
 	t.Cleanup(func() { f.db.Close() })
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.identity != nil && r.Host == "id.runtime.test" {
+			f.identity.ServeHTTP(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			f.polls.Add(1)
 			w.Header().Set("Content-Type", "application/json")

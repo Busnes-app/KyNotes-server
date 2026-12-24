@@ -1402,7 +1402,13 @@
   committed reset whose answer never arrived; edits waiting under the replaced key are marked `previousKey`,
   never sent, and listed under Unsent edits. A notebook's creator (still its owner or admin) deletes it
   without the recent-sign-in window only while it was never keyed or named and holds nothing (spec P5 item 24).
-  Add person, Remove and New team notebook show only to stewards (member role from the server).
+  Add person, Remove and Create team notebook show only to stewards (member role from the server).
+  Hosted has no administrator who creates teams, so there every member starts one with New team notebook
+  (`newTeam` in `main.tsx`: `createNamed` with kind `team`, then the invitation of the first person; a
+  closed step leaves a named notebook with one member and a banner with Add person). Self-hosted keeps the
+  administrator's way. An owner whose browser would set up the new key itself is told so
+  (`STEWARD_DEFERRED`), never sent to another owner, and a browser that holds none of a shared notebook's keys
+  shows only the read-only notice, not `unreadableNotice`. Verify `bash e2e/check-browsers.sh`.
   A replaced code stays valid in database backups; only a reset cuts it off. Awaiting Yoshi: D-P5-1
   (resets keep the identity), D-P5-2 (the stricter never-password-wrap-after-reset option, not built),
   and P3c (1) raw identity on plain HTTP (P5 adds restored identities), (3) the device-key layer and

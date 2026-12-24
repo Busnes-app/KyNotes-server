@@ -23,10 +23,10 @@ describe("workspace keys after P5", () => {
     expect(create).toContain("}, deleteContainer);");
     expect(create).toContain("const container = await syncKeys(created, false, () => false, true);");
     expect(create).toContain("if (!write) throw new Error(NOT_KEYED);");
-    expect(main.match(/createNamed\(/g)).toHaveLength(3); // the definition, a notebook, a team workspace
+    expect(main.match(/createNamed\(/g)).toHaveLength(4); // the definition, a notebook, a team notebook, one more for a team's people
     // Every creation goes through createNamed.
     const creations = main.split("\n").filter((line) => /newContainer\(floorSink/.test(line));
-    expect(creations).toHaveLength(2);
+    expect(creations).toHaveLength(3);
     for (const line of creations) expect(line).toContain("createNamed(");
     expect(main).not.toMatch(/nameUnsharedTeam|renameTeam/);
     expect(main).toMatch(/writeKey\(container, ringsRef\.current\[container\.id\] \?\? noKeys, floor\)/);
@@ -135,9 +135,15 @@ describe("recovery code wiring (P5 Task 8)", () => {
 
   it("shows member management and team notebooks only to stewards, from the server's member list (M1)", () => {
     expect(main).toContain("const teamSteward = stewardOf(membersForTeam, auth.user.id) === true;");
-    expect(main).toContain('{selected.kind === "team" && teamSteward && <button className="quiet" onClick={() => { closeMenu("notebook-menu"); void invite(); }}>Add person</button>}');
+    expect(main).toContain('{selected.kind === "team" && teamSteward && <button className="quiet" onClick={() => { closeMenu("notebook-menu"); void invite(selected); }}>Add person</button>}');
     expect(main).toContain('{selected.kind === "team" && teamSteward && <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void newTeamWorkspace(selected); }}>Create team notebook</button>}');
     expect(main).toContain("{teamSteward && member.userId !== auth.user.id && (");
+  });
+
+  it("offers a new team notebook on hosted only, and says when it has one member", () => {
+    expect(main).toContain('{auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy} onClick={() => void newTeam()}>');
+    expect(main).toContain('{!selected && !queueMode && auth.hosted && (\n                  <button className="secondary" disabled={busy} onClick={() => void newTeam()}>New team notebook</button>');
+    expect(main).toContain('{auth.hosted && selected?.kind === "team" && teamSteward && membersForTeam.length === 1 && selected.metaVersion > 0 && (');
   });
 
   it("never sends an edit sealed for a key a reset replaced, and explains an unanswered reset (M4, M5)", () => {
@@ -182,7 +188,10 @@ describe("save queue wiring", () => {
     const read = block("  async function readContainerObjects(");
     expect(read).toContain("unreadable += 1;");
     expect(read).not.toContain("Ignore an invalid local draft");
-    expect(block("  async function loadContainer(")).toContain("if (objects.unreadable) setError(unreadableNotice(objects.unreadable));");
+    const load = block("  async function loadContainer(");
+    // Only a browser without a single key of a shared notebook leaves it to the read-only notice.
+    expect(load).toContain("const keyless = keyed.sharedGeneration > 0 && !ringsRef.current[keyed.id]?.size;");
+    expect(load).toContain("if (objects.unreadable && !keyless) setError(unreadableNotice(objects.unreadable));");
   });
 
   it("revokes the object URLs the editor resolved when the page closes", () => {
