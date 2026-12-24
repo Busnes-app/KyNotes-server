@@ -464,10 +464,10 @@ func TestReadyzSaysWhenNoReplicaReadsTheOrgList(t *testing.T) {
 		}
 	}
 	const well, failing = `{"status":"ready"}`, `{"status":"ready","tenancy_sync":"failing"}`
-	if !storage.OnPostgresTest() { // SQLite is always self-hosted
+	if !storage.OnPostgresTest() {
 		setFeedAge(t, exec, storage.OrgFeedMaxAge)
-		replica(0)("self-hosted on SQLite", well)
-		return
+		replica(0, poll)("SQLite, even with an org list", well)
+		t.Skip("the rest needs PostgreSQL: a server on SQLite is always self-hosted")
 	}
 	one, other, started, alone := replica(0, poll), replica(0, poll), replica(time.Hour, poll), replica(0)
 	each := func(when, body string) {

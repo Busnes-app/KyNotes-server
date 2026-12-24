@@ -441,8 +441,9 @@
   `orgsync.Poller`), its 200 adds `"tenancy_sync":"failing"` once no replica has read the org feed to its end for
   `storage.OrgFeedLateAfter` (`OrgFeedLate`: the one stamp all replicas share, the DB clock, never before this
   server has run that long). A restore's replay that still runs counts as failing too, so the monitoring may page
-  during a restore. It stays 200, a question without an answer keeps the last word, and the exact field
-  is what the monitoring matches (`TestReadyzSaysWhenNoReplicaReadsTheOrgList`, `TestLateQuestionWithoutAnAnswerKeepsTheLast`).
+  during a restore. It stays 200, and the exact field is what the monitoring matches
+  (`TestReadyzSaysWhenNoReplicaReadsTheOrgList`). Ping and question share the second the probe slot waits; a question without
+  an answer keeps the last word for five minutes, then counts as failing (`internal/health/replica.go`, `TestLateQuestionWithoutAnAnswerKeepsTheLast`).
   `VerifyReplicaConfig` prepares keyed, value-free per-field startup comparison; the app
   enumerates shared fields, and startup invocation stays gated until phase 6. `ResetTenancyAfterRestore`
   is PG restore preparation: use the credential-revocation transaction, retain erased-subject
@@ -1189,7 +1190,7 @@
   `kynotes/waiting/v1`) or are not kept; `planSweep` mints a first key for every keyed member only when
   the caller's identity is `recoverable` (plan `unrecoverable` otherwise; re-mints never wait).
   Notebooks are created only through `createNamed` (`observe.ts` `createKeyed`: a still-empty notebook
-  whose mint or naming failed is deleted). Waiting copy follows the member list, never `kind`
+  whose mint or naming failed is deleted, and `unkeyed` says why where it can). Waiting copy follows the member list, never `kind`
   (`web/src/keyNotices.ts`).   `web/src/components/RecoveryCode.tsx` is the only UI that shows, uploads, restores or resets a recovery
   code: shown once (print or download on a click, never the clipboard, URL or storage), type-back of a
   random group, autofill opt-outs on every code field, restore beside "Link this browser", and a reset
@@ -1427,14 +1428,16 @@
   browser's own envelopes changed (`ownEnvelopes`) or an invited person is there (looked for until a pass has worked, `passForJoined`), and never without an identity here, on a rollback or
   once the server says the notebook is gone (`awaitsKeys`, `goneNotebook`). Before a notebook's first key everybody waits but its steward. One background pass runs at a time (`passLane`).
   The click shares with the people named beside the button only (`Caller.only`; somebody new defers it and is named first). "Approve and share keys" is
-  for the person approved, and a notebook made inside a team asks first, naming everybody who gets its key (`newTeamNotebook`; with anybody else among its
-  members it is not created). The click ends when another
+  for the person approved under single sign-on (a password session's passes share with everybody by themselves), in every notebook of the team as the server lists them
+  then; where they got no key is said once, with the notebooks' names (`reloadTeamMembers`, `leftWithout`, `approvedWithout`). A notebook made inside a team asks first,
+  naming everybody who gets its key (`newTeamNotebook`); with anybody else among its members it is not created, and the question comes again with the new names (`createFor`). The click ends when another
   notebook is opened: asked again before each dialog, and by the `outbound.ts` gate before and after the account confirmation (`SupersededError`; `actionFetch` then gives the confirmation back, but asks and gives back nothing once a sign-out began).
   What a pass says is one function (`passNotices`): everybody the button beside it gives keys to is named. Older keys that a mint could not hand on stay on offer (`KeySync.deferred`).
   The dialogs name the notebook. "Compare fingerprints" shares nothing unless its label says so (`compareLabel`); a declined key stays
   behind that button, in every notebook, until the person compares it again.
   The first keys of a notebook open it in place (`openUnlocked`): this one only, from Settings too. Where only its name was missing, only that is read again (`openName`).
-  A queued edit or upload of a notebook this browser has no key for looks at its own envelopes only, under single sign-on, instead of running a full pass (`passToSend`).
+  A queued edit or upload of a notebook this browser has no key for looks at its own envelopes only, under single sign-on, instead of running a full pass (`passToSend`),
+  but only once a pass has opened what is there (`openedOwn`): after one that stopped, or failed to open the current key, the next is a full pass again. `ownSeen` also holds what a look has seen, so it never decides this.
   From the start of a sign-out, or once the workspace is closed, a key pass asks, stores, raises and sends nothing, also with an answer that arrives later (`over`, `whileThere.ts`); an edit refused then stays sealed in this browser.
   Envelopes sealed by an owner who is gone open only below this browser's mark, so the next owner reads the
   older pages after their own "Set up keys". Verify `bash e2e/check-browsers.sh`.

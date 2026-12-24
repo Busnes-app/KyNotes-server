@@ -73,8 +73,26 @@ export function waitingNotice(input: { steward: boolean | undefined; held: boole
 }
 
 /** Asked before a notebook inside a team is made: its key goes to the whole team at once. */
-export const newTeamNotebook = (people: readonly Recipient[]): string =>
-  `The keys of the new notebook go to everybody in this team: ${recipients(people)}. Create it?`;
+export const newTeamNotebook = (people: readonly Recipient[], changed = false): string =>
+  `${changed ? "Nothing was created: the people in this team changed meanwhile. " : ""}The keys of the new notebook go to everybody in this team: ${recipients(people)}. Create it?`;
+/** Why a new notebook got no key, where that can be said better than "try again". named: whom its question named. */
+export function unkeyed(result: Pick<KeySync, "plan" | "waiting" | "deferred" | "members">, named: ReadonlySet<string>): { why?: string; joined?: boolean } {
+  const { plan } = result;
+  if (plan.kind === "pq-upgrade") return { why: `The notebook was not created: ${recipients(result.members.filter((member) => plan.members.includes(member.userId)))} must upgrade encryption in Settings → Account first.` };
+  if (result.deferred && result.waiting.some((member) => !named.has(member.userId))) return { why: "The notebook was not created: the people in this team changed meanwhile.", joined: true };
+  return {};
+}
+/**
+ * After an approval, for whoever approved: where the person got no key, or that they have no encryption key to give
+ * one to. failed: what ended the passes, or kept them from the team's whole list of notebooks.
+ */
+export function approvedWithout(person: Recipient, notebooks: readonly string[], keyless: boolean, failed = ""): string | undefined {
+  const who = `${recipients([person])} is approved`;
+  const why = failed && ` (${failed})`;
+  if (notebooks.length) return `${who}, but can't read ${listOf(notebooks.map((name) => `“${name}”`), "and")} yet${why}. Open ${notebooks.length > 1 ? "each of them" : "it"}: its keys are shared there, or the page says what is missing.`;
+  if (failed) return `${who}, but this browser couldn't look at every notebook of the team${why}. Reload the page and open the team's notebooks to share their keys.`;
+  return keyless ? `${who}, but has no encryption key yet. Once they have set it up, open the team's notebooks to share the keys.` : undefined;
+}
 /** This person said no to these colleagues' keys: they are offered for comparison, never for plain sharing. */
 export const compareNotice = (declined: readonly Recipient[]): string =>
   `The encryption key of ${recipients(declined)} changed or is not verified. Compare fingerprints before this notebook's keys are exchanged with them.`;

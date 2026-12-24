@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadGate, passDue, passForJoined, passLane, type Expected } from "./loadGate";
+import { loadGate, passEach, passDue, passForJoined, passLane, type Expected } from "./loadGate";
 
 describe("background key passes", () => {
   it("run one at a time: a look is dropped meanwhile, the newest refresh waits, and a failure blocks nothing", async () => {
@@ -71,6 +71,22 @@ describe("loadGate", () => {
   });
 });
 
+describe("passEach", () => {
+  it("runs one after the other and names those whose pass says something is missing", async () => {
+    const ran: string[] = [];
+    const outcome = await passEach(["a", "b", "c"], async (id) => { ran.push(id); await Promise.resolve(); ran.push(`${id} done`); return id !== "b"; });
+    expect(outcome).toEqual({ left: ["a", "c"] });
+    expect(ran).toEqual(["a", "a done", "b", "b done", "c", "c done"]);
+  });
+
+  it("stops at the first failure, and counts that one and those after it as missing", async () => {
+    const error = new Error("offline"), ran: string[] = [];
+    const outcome = await passEach(["a", "b", "c"], async (id) => { ran.push(id); if (id === "b") throw error; return false; });
+    expect(outcome).toEqual({ left: ["b", "c"], error });
+    expect(ran).toEqual(["a", "b"]);
+  });
+});
+
 describe("main.tsx load wiring", () => {
   it("decides superseded loads by ticket, never by notebook ID", () => {
     const main = import.meta.glob<string>("./main.tsx", { query: "?raw", import: "default", eager: true })["./main.tsx"];
@@ -78,7 +94,7 @@ describe("main.tsx load wiring", () => {
     // A notebook opened while the list loaded discards that list and its automatic pick.
     expect(main).toMatch(/const opened = loads\.mark\(\);[\s\S]*?if \(opened\(\)\) return await loadContainers\(false\);\n\s+setNotebookNames\(nextNames\);/);
     // The key pass of a superseded load opens no fingerprint prompt and sets no error.
-    expect(main).toMatch(/syncKeys\(container, false, superseded\)\.catch\(\(error\) => \{\n\s+if \(!superseded\(\)\) setError/);
+    expect(main).toMatch(/syncKeys\(container, false, superseded, false, only\)\.catch\(\(error\) => \{\n\s+if \(!superseded\(\)\) setError/);
     expect(main).not.toMatch(/loadingContainerID\.current !== container\.id/);
     expect(main).not.toMatch(/if \(loadingContainerID\.current === container\.id\)/);
   });

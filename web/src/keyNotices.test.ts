@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { names } from "./brand";
-import { alsoWaiting, awaitsKeys, compareLabel, compareNotice, newTeamNotebook, NOTEBOOK_GONE, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, waitingNotice } from "./keyNotices";
+import { alsoWaiting, approvedWithout, awaitsKeys, compareLabel, compareNotice, newTeamNotebook, NOTEBOOK_GONE, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, unkeyed, UNRECOVERABLE, waitingNotice } from "./keyNotices";
 
 const me = "usr_me";
 const base = { held: true, recoverable: true, shared: false, deferred: false, stewards: ["anna"], locked: false };
@@ -78,6 +78,35 @@ describe("passNotices", () => {
     expect(passNotices(pass, [], true, false)).toEqual([]);
     expect(passNotices({ ...pass, minted: true }, [], true, true)).toEqual([]);
     expect(passNotices({ ...pass, waiting: [ben, cleo] }, [ben], true, true)).toEqual([compareNotice([ben]), alsoWaiting([cleo])]);
+  });
+});
+
+describe("after an approval", () => {
+  const cleo = { userId: "usr_c", username: "cleo" };
+  it("names every notebook the person can't read yet, once, and what to do", () => {
+    expect(approvedWithout(cleo, ["Plans"], false)).toBe("usr_c · cleo is approved, but can't read “Plans” yet. Open it: its keys are shared there, or the page says what is missing.");
+    expect(approvedWithout(cleo, ["Plans", "Budget"], true, "offline")).toBe("usr_c · cleo is approved, but can't read “Plans” and “Budget” yet (offline). Open each of them: its keys are shared there, or the page says what is missing.");
+  });
+  it("says when it couldn't look everywhere or there is no key to give one to, and nothing when all went well", () => {
+    expect(approvedWithout(cleo, [], true, "offline")).toMatch(/couldn't look at every notebook of the team \(offline\)/);
+    expect(approvedWithout(cleo, [], true)).toMatch(/has no encryption key yet/);
+    expect(approvedWithout(cleo, [], false)).toBeUndefined();
+  });
+});
+
+describe("a new notebook without a key", () => {
+  const anna = { userId: "usr_a", username: "anna", role: "editor" } as const, ben = { userId: "usr_b", username: "ben", role: "editor" } as const;
+  const pass = { plan: { kind: "idle" } as const, members: [anna, ben], waiting: [anna, ben], deferred: true };
+  it("is told apart: somebody joined, or somebody must upgrade first", () => {
+    expect(unkeyed(pass, new Set(["usr_a"]))).toEqual({ why: expect.stringContaining("changed meanwhile"), joined: true });
+    expect(unkeyed(pass, new Set(["usr_a", "usr_b"]))).toEqual({});
+    expect(unkeyed({ ...pass, deferred: false }, new Set(["usr_a"]))).toEqual({}); // it stopped for another reason
+    const old = unkeyed({ ...pass, plan: { kind: "pq-upgrade", members: ["usr_b"] }, waiting: [], deferred: false }, new Set(["usr_a", "usr_b"]));
+    expect(old.why).toBe("The notebook was not created: usr_b · ben must upgrade encryption in Settings → Account first.");
+    expect(old.joined).toBeUndefined();
+  });
+  it("asks again with the new names", () => {
+    expect(newTeamNotebook([anna, ben], true)).toBe(`Nothing was created: the people in this team changed meanwhile. ${newTeamNotebook([anna, ben])}`);
   });
 });
 

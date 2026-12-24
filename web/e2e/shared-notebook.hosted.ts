@@ -250,7 +250,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
 });
 
 test("opening another notebook ends a step under way, and keys that arrive leave the person where they are", async ({ browser }) => {
-  test.setTimeout(150_000);
+  test.setTimeout(180_000);
   const [hana, ivo] = await Promise.all([member(browser, "hana.org_a"), member(browser, "ivo.org_a")]);
   const ivos = await own(ivo.page);
   const start = async (who: Person, name: string) => {
@@ -325,7 +325,32 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   await inside(false);
   await open(ivo.page, await made(hana.page, "Minutes", cid), "Minutes");
   await expect(ivo.page.getByText(/^Waiting for/)).toHaveCount(0);
-  expect([hana.unexpected, ivo.unexpected]).toEqual([[], []]);
+
+  // Jana joins after Hana agreed to the names: nothing is made, and Hana is asked again with the new ones.
+  const jana = await member(browser, "jana.org_a");
+  const janas = await own(jana.page);
+  await open(hana.page, cid, "Team plans");
+  const options = async (name: string) => { await hana.page.getByRole("button", { name: "Notebook options" }).click(); await hana.page.locator("#notebook-menu").getByRole("button", { name }).click(); };
+  await answering(hana, [idPrompt(janas.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], () => options("Add person"));
+  let joined = false;
+  await hana.page.route("**/api/v1/containers", async (route) => {
+    if (route.request().method() === "POST" && !joined) {
+      joined = true;
+      await join(jana, link);
+      await expect(jana.page.getByText("You joined the team.")).toBeVisible();
+    }
+    await route.continue();
+  });
+  const both = [`${ivos.id} · ivo`, `${janas.id} · jana`].map((name) => `(?=.*${name})`).join("");
+  await answering(hana, [
+    { type: "prompt", text: "Notebook name", answer: "Decisions" },
+    { type: "confirm", text: `The keys of the new notebook go to everybody in this team: ${ivos.id} · ivo. Create it?` },
+    { type: "confirm", text: new RegExp(`^Nothing was created: the people in this team changed meanwhile\\. ${both}.*Create it\\?$`) },
+    compare(janas.fingerprint),
+  ], () => options("Create team notebook"));
+  await open(jana.page, await made(hana.page, "Decisions", cid), "Decisions");
+  await expect(jana.page.getByText(/^Waiting for/)).toHaveCount(0);
+  expect([hana.unexpected, ivo.unexpected, jana.unexpected]).toEqual([[], [], []]);
 });
 
 test("a notebook opened before its first key opens by itself, and a name that comes later leaves the page alone", async ({ browser }) => {

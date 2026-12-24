@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { base64, sha256, type KeyRef } from "./crypto";
 import type { PublicIdentity } from "./identity";
 import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, provenFloor, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
-import { confirmedPins, inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
+import { confirmedPins, inviteWithKeys, leftWithout, openedOwn, passUnlessSame, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
 import { clearFloors, floorOf, raiseFloorIn, reportedTo } from "./floors";
 import { passNotices } from "./keyNotices";
 import { PageGoneError } from "./whileThere";
@@ -960,6 +960,100 @@ describe("a steward who shares only on request (single sign-on)", () => {
 });
 
 // Owner D8, Daybreak DB-H1 and DB-H3: hosted keys move only with colleagues whose fingerprint the user compared.
+describe("what is queued while a key is missing", () => {
+  /** A member's browser that drains its queue: runs counts the full passes. */
+  const drain = (api: KeyAPI, member: User, store: ReturnType<typeof memoryStore>, confirm: () => boolean = never) => {
+    let opened: string | undefined;
+    const seen = { runs: 0, ring: new Map() as Keyring };
+    const pass = async () => {
+      seen.runs += 1;
+      const result = await syncContainerKeys(api, cnt, { ...as(member, false), verify: confirmedPins(store.verified) }, store, confirm);
+      opened = openedOwn(result, member.held!.deviceId);
+      seen.ring = result.ring;
+      return "passed";
+    };
+    return { seen, pass, send: (held: () => Promise<{ deviceId: string } | undefined> = async () => member.held) => passUnlessSame("same", opened, held, () => api.envelopes(cnt), pass) };
+  };
+  const team = async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
+    const { api } = server([owner, editor]);
+    return { owner, editor, api, share: () => syncContainerKeys(api, cnt, as(owner), memoryStore(), never) };
+  };
+
+  it("runs one full pass, then only looks until another key is there for this browser", async () => {
+    const { editor, api, share } = await team();
+    const store = memoryStore();
+    const { seen, send } = drain(api, editor, store, () => true);
+    expect(await send()).toBe("passed");
+    expect(await send()).toBe("same");
+    expect(seen.runs).toBe(1);
+    await share();
+    expect(await send()).toBe("passed");
+    expect(seen.ring.has(2)).toBe(true);
+    expect(await send()).toBe("same");
+  });
+
+  it("goes on with full passes while its key stays closed, so a verified sender lets it out", async () => {
+    const { owner, editor, api, share } = await team();
+    await share();
+    const store = memoryStore();
+    // A newer key from a steward this browser never compared: the pass stops there.
+    let agreed = false;
+    const { seen, send } = drain(api, editor, store, () => agreed);
+    store.loadKeyState = async () => ({ mark: 1, digests: {} });
+    await send();
+    expect(seen.ring.size).toBe(0);
+    await send();
+    expect(seen.runs).toBe(2);
+    agreed = true; // compared elsewhere: the same envelopes open now
+    await send();
+    expect(seen.ring.has(2)).toBe(true);
+    expect(await store.verified()).toEqual({ [owner.member.userId]: owner.public!.publicKey });
+    expect(await send()).toBe("same");
+  });
+
+  it("counts a pass that stopped, or left the current key closed, as one that must run again", () => {
+    const row = { deviceId: "dev_me", keyGeneration: 2 } as Envelope;
+    const done = { plan: { kind: "idle" } as const, ring: new Map([[2, newContainerKey()]]), envelopes: [row], container: { id: cnt, keyGeneration: 2, sharedGeneration: 2 } };
+    expect(openedOwn(done, "dev_me")).toBeDefined();
+    expect(openedOwn({ ...done, ring: new Map() }, "dev_me")).toBeUndefined();
+    expect(openedOwn({ ...done, ring: new Map() }, "dev_other")).toBeDefined(); // nothing there for this browser
+    const stops: Array<Parameters<typeof openedOwn>[0]["plan"]> = [{ kind: "untrusted", members: [], userIds: [] }, { kind: "pins-unsaved" }, { kind: "rollback" }];
+    for (const plan of stops) expect(openedOwn({ ...done, plan }, "dev_me")).toBeUndefined();
+  });
+
+  it("asks for this browser's own key where it isn't at hand yet, and runs no pass without one", async () => {
+    const { editor, api } = await team();
+    const { seen, send } = drain(api, editor, memoryStore());
+    expect(await send(async () => undefined)).toBe("same");
+    expect(seen.runs).toBe(0);
+    expect(await send(async () => { await Promise.resolve(); return editor.held; })).toBe("passed");
+  });
+});
+
+describe("somebody who was approved", () => {
+  it("is without a key where the pass stopped, held back or gave none, and not where it was shared", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), other = user("other", "d", "editor"), keyless = user("keyless", "f", "editor", false);
+    const { api, state } = server([owner, keyless]);
+    const store = memoryStore();
+    const hosted = { ...as(owner), verify: confirmedPins(store.verified) };
+    await syncContainerKeys(api, cnt, hosted, store, () => true);
+    state.members = [owner, editor, other, keyless];
+    const only = new Set([editor.member.userId]);
+    const id = editor.member.userId;
+    expect(leftWithout(await syncContainerKeys(api, cnt, { ...hosted, only }, store, () => true), id)).toBe("key"); // somebody else waits too
+    state.members = [owner, editor, keyless];
+    expect(leftWithout(await syncContainerKeys(api, cnt, { ...hosted, only }, store, never), id)).toBe("key"); // declined: the pass stopped
+    const shared = await syncContainerKeys(api, cnt, { ...hosted, only }, store, () => true);
+    expect(leftWithout(shared, id)).toBeUndefined();
+    expect(leftWithout(shared, keyless.member.userId)).toBe("identity");
+    expect(leftWithout(shared, other.member.userId)).toBeUndefined(); // not in this notebook
+    // Has the current key and waits for older ones; or a pass that could plan nothing, so nobody waits.
+    expect(leftWithout({ ...shared, waiting: [editor.member] }, id)).toBe("key");
+    expect(leftWithout({ ...shared, envelopes: [] }, id)).toBe("key");
+  });
+});
+
 describe("hosted verification", () => {
   const hosted = (u: User, store: ReturnType<typeof memoryStore>, canWrap = true) => ({ ...as(u, canWrap), verify: confirmedPins(store.verified) });
 
