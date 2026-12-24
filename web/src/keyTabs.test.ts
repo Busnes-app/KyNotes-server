@@ -120,6 +120,21 @@ describe("key memory across tabs and the vault", () => {
     expect(await b.writes(4)).toBe(true);
   });
 
+  it("a lower report doesn't replace an open higher one", async () => {
+    const a = await tab(), b = await tab();
+    await a.accept(2);
+    await b.listed(2);
+    FakeChannel.held = [];
+    await a.accept(3, false);
+    await b.listed(100);
+    await b.listed(3);
+    FakeChannel.deliver(); // A's "I have 3" comes last
+    expect(await b.writes(3)).toBe(false);
+    await a.accept(4);
+    await b.listed(4);
+    expect(await b.writes(4)).toBe(true);
+  });
+
   it("a key already known here doesn't use up the report, and a sign-out does", async () => {
     const a = await tab(), b = await tab();
     await a.accept(2);

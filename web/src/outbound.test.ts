@@ -5,13 +5,32 @@ import { clearFloors, floorOf, raiseFloorIn } from "./floors";
 import { keysAllowed, newContainerKey, WAITING_GENERATION, waitingKey, writeKey, type KeyState, type ReportedContainer } from "./keyring";
 import { generateIdentity } from "./teamKeys";
 import { confirmCheckCode, confirmTypedCheckCode, discardLinkKey, LINK_BUNDLE_BYTES, newLinkKey } from "./linking";
-import { collectLinkBundle, KeysWaitingError, sendCiphertext, sendLinkBundle, sendUploadChunk, setWriteKeySource } from "./outbound";
+import { openSession } from "./api";
+import { collectLinkBundle, KeysWaitingError, sendCiphertext, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendLinkBundle, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource } from "./outbound";
 import type { PendingUpload } from "./storage";
+
+const confirmed = vi.hoisted(() => ({ during: () => {} }));
+vi.mock("./reauth", async (original) => ({ ...(await original<object>()), confirmSSOAction: async () => confirmed.during() }));
 
 const cnt = `cnt_${"a".repeat(26)}`;
 const waiting = waitingKey(generateIdentity());
 const file = { name: "photo.png", type: "image/png", size: 4 };
 const shared: ReportedContainer = { id: cnt, kind: "team", keyGeneration: 2, sharedGeneration: 2 };
+
+// Everything that leaves with a container key, or sealed with one. A new wrapper goes in here ("outbound structure").
+const row = { deviceId: "dev", keyGeneration: 2, alg: "a", envelope: "AA==" };
+const sealed = { container: shared, generation: 2 };
+const senders: Record<string, () => Promise<unknown>> = {
+  saveObject: () => sendObject(sealed, "obj", new Uint8Array([1]), 1),
+  updateContainer: () => sendContainerName(sealed, "AA==", 1),
+  createComment: () => sendComment(sealed, "obj", "AA==", []),
+  createUpload: () => sendUploadStart(sealed, 4, "00"),
+  uploadChunk: () => sendUploadChunk(sealed, "upl", 0, new Uint8Array([1])),
+  finalizeUpload: () => sendUploadFinal(sealed, "upl", "AA=="),
+  putEnvelopes: () => sendEnvelopes(shared, [row]),
+  rotateKeys: () => sendNextKey(shared, [{ ...row, keyGeneration: 3 }]),
+  inviteMember: () => sendInvitation(shared, "usr_x", "editor", [{ ...row, containerId: cnt }]),
+};
 
 describe("outbound ciphertext gate", () => {
   const ring = new Map<number, KeyRef>();
@@ -90,6 +109,58 @@ describe("outbound ciphertext gate", () => {
     expect(fetches).toHaveBeenCalledOnce();
   });
 
+  const later = { shared: 1, generation: 3 }, retired = { shared: 1, generation: 2, retired: 2 };
+  describe.each(Object.entries(senders))("%s", (name, send) => {
+    beforeEach(() => { ring.set(2, newContainerKey()); raiseFloorIn(cnt, { shared: 1, generation: 2 }); });
+    // The next key is what a retired one waits for.
+    const refused: Array<{ generation: number; retired?: number }> = name === "rotateKeys" ? [later] : [later, retired];
+
+    it("leaves while the key is current, and not once this tab or only storage knows better, nor with no workspace mounted", async () => {
+      await send();
+      expect(fetches).toHaveBeenCalledOnce();
+      for (const { generation, retired } of refused) {
+        stored = async () => ({ mark: generation, digests: {}, retired });
+        await expect(send()).rejects.toThrow(KeysWaitingError);
+        stored = async () => ({ mark: 0, digests: {} });
+        await expect(send(), "raised in this tab by then").rejects.toThrow(KeysWaitingError);
+        clearFloors();
+        raiseFloorIn(cnt, { shared: 1, generation, retired });
+        await expect(send()).rejects.toThrow(KeysWaitingError);
+        clearFloors();
+        raiseFloorIn(cnt, { shared: 1, generation: 2 });
+      }
+      await send();
+      expect(fetches).toHaveBeenCalledTimes(2);
+      unregister();
+      await expect(send()).rejects.toThrow(KeysWaitingError);
+      expect(fetches).toHaveBeenCalledTimes(2);
+    });
+
+    it("asks again after a confirmation, and after the page's own session check", async () => {
+      fetches.mockImplementationOnce(async () => new Response(JSON.stringify({ error: { code: "sso_step_up_required", challenge: "c" } }), { status: 403 }));
+      confirmed.during = () => { raiseFloorIn(cnt, later); };
+      await expect(send()).rejects.toThrow(KeysWaitingError);
+      expect(fetches).toHaveBeenCalledOnce();
+      clearFloors();
+      raiseFloorIn(cnt, { shared: 1, generation: 2 });
+      // A page whose server gave its session no mark reads the session before every write.
+      const session = () => new Response(JSON.stringify({ user: { id: "usr_me" } }), { status: 200 });
+      fetches.mockImplementationOnce(async () => session());
+      await openSession();
+      fetches.mockClear();
+      fetches.mockImplementationOnce(async () => { raiseFloorIn(cnt, later); return session(); });
+      await expect(send()).rejects.toThrow(KeysWaitingError);
+      expect((fetches.mock.calls as unknown as [string][]).map(([path]) => path)).toEqual(["/api/v1/auth/session"]);
+      fetches.mockImplementationOnce(async () => new Response(JSON.stringify({ sessionMark: "m" }), { status: 200 }));
+      await openSession();
+    });
+  });
+  it("an invitation without keys needs none", async () => {
+    raiseFloorIn(cnt, retired);
+    await sendInvitation(shared, "usr_x", "editor", []);
+    expect(fetches).toHaveBeenCalledOnce();
+  });
+
   it("lets a link bundle leave only with that request's check-code confirmation", async () => {
     const id = `lnk_${"a".repeat(26)}`;
     const bundle = new Uint8Array(LINK_BUNDLE_BYTES);
@@ -117,11 +188,31 @@ describe("outbound ciphertext gate", () => {
 });
 
 describe("outbound structure", () => {
-  it("only outbound.ts reaches the ciphertext upload API functions", () => {
+  const source = (path: string) => import.meta.glob<string>(["./**/*.{ts,tsx}", "!./**/*.test.{ts,tsx}", "!./ky-ui/**"], { query: "?raw", import: "default", eager: true })[path];
+  const GATED = ["createComment", "createUpload", "finalizeUpload", "inviteMember", "putEnvelopes", "rotateKeys", "saveObject", "updateContainer", "uploadChunk"];
+
+  it("only outbound.ts reaches the API functions that carry a key or something sealed with one", () => {
     const sources = import.meta.glob<string>(["./**/*.{ts,tsx}", "!./**/*.test.{ts,tsx}", "!./api.ts", "!./outbound.ts", "!./ky-ui/**"], { query: "?raw", import: "default", eager: true });
     expect(Object.keys(sources)).toContain("./main.tsx");
-    const raw = /\b(saveObject|uploadChunk|finalizeUpload|createUpload|createComment|updateContainer|approveLinkRequest|collectLinkRequest)\b/;
+    const raw = new RegExp(`\\b(${[...GATED, "approveLinkRequest", "collectLinkRequest"].join("|")})\\b`);
     expect(Object.entries(sources).filter(([, text]) => raw.test(text)).map(([name]) => name)).toEqual([]);
+    // Nor does anything else send by itself: the confirmation (reauth.ts) and the wasm download (pq.ts) carry no key.
+    expect(Object.entries(sources).filter(([, text]) => /(?<![.\w])fetch\(|\b(?:XMLHttpRequest|sendBeacon|WebSocket)\b/.test(text)).map(([name]) => name).sort()).toEqual(["./pq.ts", "./reauth.ts"]);
+    expect(Object.entries(sources).filter(([, text]) => /\b(?:request|actionFetch)\b[^;]*from "\.\/api"/.test(text)).map(([name]) => name).sort()).toEqual(["./backup.ts", "./staffAPI.ts"]);
+  });
+
+  it("every API function that writes a key or something sealed is known here, and takes the gate", () => {
+    const functions = source("./api.ts").split(/^(?=export )/m).filter((text) => /^export (?:async )?(?:function|const) \w+/.test(text));
+    const nameOf = (text: string) => /^export (?:async )?(?:function|const) (\w+)/.exec(text)![1];
+    const carries = functions.filter((text) => /method: "(?:POST|PUT|PATCH)"/.test(text) && /ciphertext|envelope|keyGeneration|Uint8Array|digest/i.test(text.replace(/\/\*[^]*?\*\//g, "")));
+    // A share link is sealed with a key of its own that only the link carries.
+    expect(carries.map(nameOf).sort()).toEqual([...GATED, "createSealedShareLink"].sort());
+    for (const text of carries) if (nameOf(text) !== "createSealedShareLink") {
+      expect(text).toMatch(/^export (?:async )?(?:function|const) \w+(?: = )?\(gate: Gate, /);
+      expect(text.match(/request</g)).toHaveLength(1);
+      expect(text).toMatch(/\}, gate\);/);
+    }
+    expect(Object.keys(senders).sort()).toEqual(GATED);
   });
 
   it("never lets a failed local cache write stop an edit from being sent", () => {

@@ -1,8 +1,8 @@
-import { approveLinkRequest, collectLinkRequest, createComment, createUpload, finalizeUpload, saveObject, updateContainer, uploadChunk, type LinkState } from "./api";
+import { approveLinkRequest, collectLinkRequest, createComment, createUpload, finalizeUpload, inviteMember, putEnvelopes, rotateKeys, saveObject, updateContainer, uploadChunk, type LinkState } from "./api";
 import { base64, digestSha256Hex } from "./crypto";
 import { queuedSaveStep } from "./drain";
 import { floorOf, raiseFloorIn } from "./floors";
-import { provenFloor, type KeyState, type ReportedContainer, type WriteKey } from "./keyring";
+import { guardContainer, mergeFloor, provenFloor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type ReportedContainer, type WriteKey } from "./keyring";
 import { isLiveLinkKey, isTypedCheckCodeConfirmation, type CheckCodeConfirmation } from "./linking";
 import type { Identity } from "./teamKeys";
 
@@ -24,48 +24,56 @@ export function setWriteKeySource(source: WriteKeySource): () => void {
   return () => { if (current === source) current = undefined; };
 }
 
-/**
- * The one gate in front of every ciphertext upload: right before the
- * request, the sealing generation must be this tab's current write generation under the tab-wide
- * floor (queuedSaveStep "send"). Otherwise it throws KeysWaitingError and nothing is sent. What another
- * tab has stored as retired counts too, also before its message arrives; where storage can't be read, what
- * this tab holds decides.
- */
-export async function sendCiphertext(sealed: Sealed): Promise<void> {
-  const stored = await current?.stored(sealed.container.id).catch(() => undefined);
-  if (stored && (stored.retired ?? 0) > (floorOf(sealed.container.id)?.retired ?? 0)) raiseFloorIn(sealed.container.id, provenFloor(stored));
-  const write = current?.writeKey(sealed.container);
-  if (queuedSaveStep(floorOf(sealed.container.id), sealed.generation, write) !== "send") throw new KeysWaitingError();
+/** The floor as it is now: this tab's, raised to what another tab stored, also before its message arrives. Where storage can't be read, what this tab holds decides. */
+async function floorNow(containerID: string): Promise<KeyFloor | undefined> {
+  const stored = await current?.stored(containerID).catch(() => undefined);
+  const held = floorOf(containerID);
+  if (!stored) return held;
+  const proven = provenFloor(stored), { shared, generation, retired } = mergeFloor(held, proven);
+  if (shared === (held?.shared ?? 0) && generation === (held?.generation ?? 0) && retired === held?.retired) return held;
+  return raiseFloorIn(containerID, proven);
 }
 
-// main.tsx reaches these API calls only through the wrappers below (outbound.test.ts).
-export const sendObject = async (sealed: Sealed, objectID: string, bytes: Uint8Array, baseVersion: number) => {
-  const idempotencyKey = `${objectID}:${baseVersion}:${sealed.generation}:${await digestSha256Hex(bytes)}`;
-  await sendCiphertext(sealed);
-  return saveObject(objectID, bytes, baseVersion, sealed.generation, idempotencyKey);
-};
-export const sendContainerName = async (sealed: Sealed, metaCiphertext: string, baseVersion: number) => {
-  await sendCiphertext(sealed);
-  return updateContainer(sealed.container.id, metaCiphertext, baseVersion, sealed.generation);
-};
-export const sendComment = async (sealed: Sealed, objectID: string, bodyCiphertext: string, mentions: string[]) => {
-  await sendCiphertext(sealed);
-  return createComment(objectID, bodyCiphertext, sealed.generation, mentions);
-};
-export const sendUploadStart = async (sealed: Sealed, declaredBytes: number, expectedDigest: string) => {
-  await sendCiphertext(sealed);
-  return createUpload(sealed.container.id, declaredBytes, expectedDigest);
-};
-export const sendUploadChunk = async (sealed: Sealed, uploadID: string, index: number, bytes: Uint8Array) => {
-  await sendCiphertext(sealed);
-  return uploadChunk(uploadID, index, bytes);
-};
-export const sendUploadFinal = async (sealed: Sealed, uploadID: string, metadataCiphertext: string) => {
-  await sendCiphertext(sealed);
-  return finalizeUpload(uploadID, metadataCiphertext, sealed.generation);
-};
+/**
+ * The one gate in front of everything that leaves with a container key, asked right before each request
+ * (api.ts Gate). It throws KeysWaitingError and nothing is sent unless
+ * - something sealed with the key (content, names, comments, uploads), and the key itself in an invitation,
+ *   is at this tab's current write generation under the floor (queuedSaveStep "send");
+ * - envelopes for members (sendKeys) go to a server that isn't behind the floor, for a generation not retired.
+ */
+export async function sendCiphertext(sealed: Sealed): Promise<void> {
+  const floor = await floorNow(sealed.container.id);
+  if (queuedSaveStep(floor, sealed.generation, current?.writeKey(sealed.container)) !== "send") throw new KeysWaitingError();
+}
+/** generation: the newest one the envelopes make usable. */
+async function sendKeys(container: KeyedContainer, generation: number): Promise<void> {
+  const floor = await floorNow(container.id);
+  if (!current || !floor || guardContainer(container, floor).rollback || generation <= (floor.retired ?? 0)) throw new KeysWaitingError();
+}
 
-/** A device-link bundle leaves only after the user typed the newcomer's check code for that request (confirmTypedCheckCode). */
+// The only callers of these API functions (outbound.test.ts).
+export const sendObject = async (sealed: Sealed, objectID: string, bytes: Uint8Array, baseVersion: number) =>
+  saveObject(() => sendCiphertext(sealed), objectID, bytes, baseVersion, sealed.generation, `${objectID}:${baseVersion}:${sealed.generation}:${await digestSha256Hex(bytes)}`);
+export const sendContainerName = (sealed: Sealed, metaCiphertext: string, baseVersion: number) =>
+  updateContainer(() => sendCiphertext(sealed), sealed.container.id, metaCiphertext, baseVersion, sealed.generation);
+export const sendComment = (sealed: Sealed, objectID: string, bodyCiphertext: string, mentions: string[]) =>
+  createComment(() => sendCiphertext(sealed), objectID, bodyCiphertext, sealed.generation, mentions);
+export const sendUploadStart = (sealed: Sealed, declaredBytes: number, expectedDigest: string) =>
+  createUpload(() => sendCiphertext(sealed), sealed.container.id, declaredBytes, expectedDigest);
+export const sendUploadChunk = (sealed: Sealed, uploadID: string, index: number, bytes: Uint8Array) =>
+  uploadChunk(() => sendCiphertext(sealed), uploadID, index, bytes);
+export const sendUploadFinal = (sealed: Sealed, uploadID: string, metadataCiphertext: string) =>
+  finalizeUpload(() => sendCiphertext(sealed), uploadID, metadataCiphertext, sealed.generation);
+/** Keys members are missing, older ones included: what was written with them stays readable. */
+export const sendEnvelopes = (container: KeyedContainer, envelopes: Envelope[]) =>
+  putEnvelopes(() => sendKeys(container, container.keyGeneration), container.id, envelopes);
+/** The container's first key, or the next one. */
+export const sendNextKey = (container: KeyedContainer, envelopes: Envelope[]) =>
+  rotateKeys(() => sendKeys(container, container.keyGeneration + 1), container.id, container.keyGeneration, envelopes);
+export const sendInvitation = (container: ReportedContainer, inviteeID: string, role: string, envelopes: InvitationEnvelope[]) =>
+  inviteMember(async () => { for (const { keyGeneration } of envelopes) await sendCiphertext({ container, generation: keyGeneration }); }, container.id, inviteeID, role, envelopes);
+
+/** A device-link bundle carries this account's identity key and no container key; it leaves only after the user typed the newcomer's check code for that request (confirmTypedCheckCode). */
 export function sendLinkBundle(confirmation: CheckCodeConfirmation, requestID: string, bundle: Uint8Array): Promise<void> {
   if (!isTypedCheckCodeConfirmation(confirmation, requestID)) throw new Error("Compare the check codes on both screens first.");
   return approveLinkRequest(requestID, base64(bundle));

@@ -171,6 +171,15 @@ describe("pin and key-mark writes never downgrade", () => {
     for (const retired of [2, 1, undefined]) expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {}, retired })).toBe(true);
     expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 3, digests: {}, retired: 2 });
   });
+  it("reads a retired generation an unreleased build kept in the key state, and keeps it through a save", async () => {
+    await openVault("alice");
+    await storeKeyState("alice", userID, cnt, { mark: 2, digests: {} });
+    const row = await vaultRow("alice");
+    await putVaultRow({ ...row, keyStates: { userID, byContainer: { [cnt]: { mark: 2, digests: {}, retired: 2 } } } });
+    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 2, digests: {}, retired: 2 });
+    expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {} })).toBe(true);
+    expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 3, digests: {}, retired: 2 });
+  });
   it("a retirement is not carried over to another person on the same browser", async () => {
     await openVault("alice");
     expect(await storeKeyState("alice", userID, cnt, { mark: 2, digests: {}, retired: 2 })).toBe(true);

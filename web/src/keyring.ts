@@ -68,13 +68,13 @@ export const mergeFloor = <T extends KeyFloor>(floor: KeyFloor | undefined, next
 /**
  * The one choke point for a server-reported container: sharing state never goes backwards on
  * this device. rollback is true when the server reports a lower keyGeneration than one this device
- * accepted a key for, or no key at all after one; nothing may be written then (writeKey).
+ * accepted a key for or holds retired, or no key at all after one; nothing may be written then (writeKey).
  */
 export function guardContainer<C extends KeyedContainer>(container: C, floor: KeyFloor): { container: C; rollback: boolean } {
   const shared = floor.shared ?? 0, generation = floor.generation ?? 0;
   return {
     container: { ...container, sharedGeneration: Math.max(container.sharedGeneration, shared), keyGeneration: Math.max(container.keyGeneration, generation) },
-    rollback: container.sharedGeneration < shared || container.keyGeneration < generation,
+    rollback: container.sharedGeneration < shared || container.keyGeneration < Math.max(generation, floor.retired ?? 0),
   };
 }
 /** A container as the server lists it; kind and teamId are server claims, for layout only. */

@@ -28,7 +28,6 @@ import {
   deleteObject,
   downloadAttachment,
   fetchShareCiphertext,
-  inviteMember,
   login,
   loginParams,
   upgradeLoginIterations,
@@ -43,8 +42,6 @@ import {
   objectConflicts,
   conflictCiphertext,
   containerEnvelopes,
-  putEnvelopes,
-  rotateKeys,
   stepUp,
   userIdentity,
   resolveConflict,
@@ -79,7 +76,7 @@ import { keysAllowed, memberKeyStatus, NO_FLOOR, ownCopyKeys, type KeyFloor, typ
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type InviteKeys, type KeyAPI, type KeySync, type PinStore } from "./keyService";
 import { attachmentStep, liveUploadRows, noteConflictMessage, notSaved, readyToSend, sealAttachment, uploadOver, uploadRefusal, type AttachmentFile } from "./drain";
 import { mentionedUserIDs } from "./mentions";
-import { KeysWaitingError, sendComment, sendContainerName, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
+import { KeysWaitingError, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
 import { dropInvite, finalRefusal, inviteLink, keyRequestText, pendingInvite, sessionStore, takeInviteLink } from "./invitations";
 import { PinnedKeys } from "./components/PinnedKeys";
 import { UnsentEdits } from "./components/UnsentEdits";
@@ -1351,8 +1348,8 @@ function Workspace({
       asked.current ??= stepUpAsking(auth.username).then((secret) => { onAuthSecret(secret); return secret; });
       try { await stepUp(await asked.current); } catch (error) { asked.current = undefined; throw error; }
     },
-    putEnvelopes,
-    rotate: rotateKeys,
+    wrap: sendEnvelopes,
+    rotate: sendNextKey,
   };
   // Reads are not caught: empty pins or key memory would make a swapped key look first-seen.
   const pinStore: PinStore = {
@@ -3373,7 +3370,7 @@ function Workspace({
       const target = { container: team, ring: ringsRef.current[team.id] ?? noKeys, floor: floorFor(team) };
       const invitee = { userId: userID, username: colleagueNames.current[userID] ?? "", role: "editor" };
       const caller = { userId: auth.user.id, identity: await heldIdentity(), canWrap: !auth.sso, recoverable: recoverable(liveRef.current), verify };
-      const { invitation: made, keys, recipient } = await inviteWithKeys({ userIdentity, stepUp: keyAPI.stepUp, invite: inviteMember }, target, invitee, caller, pinStore, confirmChangedKeys(team.id));
+      const { invitation: made, keys, recipient } = await inviteWithKeys({ userIdentity, stepUp: keyAPI.stepUp, invite: sendInvitation }, target, invitee, caller, pinStore, confirmChangedKeys(team.id));
       const carried = keys === "sealed"
         ? `The invitation carries this team's keys, sealed for the key with fingerprint ${await fingerprintOf(recipient.identity.publicKey)}; compare it with ${displayName(invitee.username, userID)} (their Settings shows it).`
         : INVITE_WITHOUT_KEYS[keys];

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, pageSessionMark, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
 
 const obj = `obj_${"a".repeat(26)}`;
+const allow = async () => {};
 const serve = (headers: Record<string, string>) => vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]), { headers })));
 
 describe("readObject key generation", () => {
@@ -46,8 +47,8 @@ describe("inviteMember", () => {
     }));
     const cnt = `cnt_${"a".repeat(26)}`, usr = `usr_${"b".repeat(26)}`;
     const envelope = { containerId: cnt, deviceId: `dev_${"c".repeat(26)}`, keyGeneration: 2, alg: "x25519-hkdf-sha256-chacha20poly1305", envelope: "AA==" };
-    await inviteMember(cnt, usr, "editor");
-    await inviteMember(cnt, usr, "editor", [envelope]);
+    await inviteMember(allow, cnt, usr, "editor");
+    await inviteMember(allow, cnt, usr, "editor", [envelope]);
     expect(sent).toEqual([{ inviteeId: usr, role: "editor" }, { inviteeId: usr, role: "editor", envelopes: [envelope] }]);
   });
 });
@@ -144,11 +145,11 @@ describe("writes and creation", () => {
 
   it("every write carries the shared-v2 key scheme; reads carry none", async () => {
     const sent = capture();
-    await saveObject(obj, new Uint8Array([1]), 0, 2, "stable-save-key");
-    await updateContainer(cnt, "AA==", 0, 2);
-    await createComment(obj, "AA==", 2);
-    await finalizeUpload("upl_x", "AA==", 2);
-    await putEnvelopes(cnt, []);
+    await saveObject(allow, obj, new Uint8Array([1]), 0, 2, "stable-save-key");
+    await updateContainer(allow, cnt, "AA==", 0, 2);
+    await createComment(allow, obj, "AA==", 2);
+    await finalizeUpload(allow, "upl_x", "AA==", 2);
+    await putEnvelopes(allow, cnt, []);
     await createContainer();
     await members(cnt).catch(() => undefined); // the stub's body is no member list; only the request matters here
     expect(KEY_SCHEME).toBe("shared-v2");
@@ -168,7 +169,7 @@ describe("writes and creation", () => {
 
   it("sends a comment's mentioned user IDs", async () => {
     const sent = capture();
-    await createComment(obj, "AA==", 2, ["usr_bob"]);
+    await createComment(allow, obj, "AA==", 2, ["usr_bob"]);
     expect(sent[0].body).toEqual({ bodyCiphertext: "AA==", keyGeneration: 2, mentions: ["usr_bob"] });
   });
 });

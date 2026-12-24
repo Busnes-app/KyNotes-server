@@ -1131,7 +1131,7 @@
   `TestEnvelopeWriteAcceptsOnlyPQFormat`, `TestStoredV2RowsStillOpen` and the probe.
 - Team keys P3a (web): `web/src/keyring.ts` (pure: envelopes → generation keys, write key, exact-generation
   read key, steward sweep plan), `web/src/keyService.ts` (one sweep against an injected API: mint via
-  rotation, backfill wraps, one retry on 409) and `web/src/pins.ts` (add-only TOFU pins in the vault
+  rotation, backfill wraps, one retry on 409 or when the outbound gate refuses) and `web/src/pins.ts` (add-only TOFU pins in the vault
   record, local fingerprints; trust rules in the next bullet). Hosted (`tenancy` multi, owner D8): the
   caller's `KeyVerifier` (`confirmedPins` over `storage.getVerified`, the keys the user confirmed) must
   vouch for every recipient before `sealAll`/`inviteWithKeys` seal (`UnverifiedRecipientError`), and
@@ -1164,12 +1164,16 @@
   objects), and in-progress edits queue at generation 0, resealed on arrival, never uploaded at 0. The
   drain uploads an entry only through `readyToSend` (`web/src/drain.ts`): as is only when sealed for the
   current `writeKeyFor` generation, otherwise re-sealed from its own
-  generation's key first, or kept queued while no write key exists. Every container-key
-  ciphertext upload (object saves, attachment start/chunks/finalize, comments, container names) goes
-  through the `web/src/outbound.ts` gate, which re-checks the sealing generation against `floorOf`, what
-  storage holds retired and the workspace's `writeKeyFor` right before the request; pending attachments pass `attachmentStep`
-  (wait or reseal payload and metadata) before the first chunk, and `outbound.test.ts` fails if any other
-  module calls those API functions; queue
+  generation's key first, or kept queued while no write key exists. Everything that leaves with a
+  container key (object saves, attachment start/chunks/finalize, comments, container names, envelopes, first
+  and next keys, invitations) goes through the `web/src/outbound.ts` gate. Its API functions take the gate as
+  their first argument, and `actionFetch` asks it right before each send, also after a confirmation: what is
+  sealed must be at the workspace's `writeKeyFor` generation, and envelopes may go only to a server not behind
+  the floor, for a generation not retired; the floor there is `floorOf` raised to what storage holds. An
+  invitation it refuses goes out without keys ("moved"). `outbound.test.ts` lists these functions and fails
+  when a new one isn't among them, has no gate or is called from elsewhere. A link bundle carries the identity
+  key, no container key, and has its own confirmation. Pending attachments pass `attachmentStep`
+  (wait or reseal payload and metadata) before the first chunk; queue
   replacements go through `replaceQueuedSave` (compare-and-set). `api.ts`
   `serverGeneration` turns malformed server generations into `undefined`. The first mint re-seals the shown name and says so.
   Rollback rule: the floor is what accepted keys prove (`provenFloor` of `KeyState.mark`); generations a
@@ -1178,7 +1182,7 @@
   `observe.ts` raises the stored floor first, and records it also when another tab retired it): no new
   content, no invitation and no first key is sealed with it or an older one, and `planSweep` mints the next
   key; older generations are still wrapped for current members, for reading. A retired generation counts at
-  mark 0 too. A report above everything a tab knew also retires the first lower key another tab names after
+  mark 0 too. The highest report above what a tab knew also retires the first lower key another tab names after
   it, once. `storage.ts` keeps retirements beside the key states (`retirements`), where a tab of the version
   before leaves them alone, writes `generation` (retired + 1) in the state for it, and takes the mark of a
   state whose `generation` is higher as retired once per number (`used`); `keyTabs.test.ts` runs the orders

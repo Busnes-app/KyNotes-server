@@ -9,7 +9,7 @@ let floors: Readonly<Record<string, KeyFloor>> = {};
 /** Peer raises for containers this tab has not loaded: never a loaded floor, only a minimum applied on load. */
 let pending: Record<string, KeyFloor> = {};
 /**
- * The last generation the server reported here above everything this tab knew. It is used up by the first
+ * The highest generation the server reported here above what this tab knew. It is used up by the first
  * key another tab names below it: that key may have been accepted before the report, so it is retired too.
  * Only once, so that a number that is far too high can't retire every key made after it.
  */
@@ -57,7 +57,7 @@ const hold = (containerID: string, floor: KeyFloor) => {
  */
 export function reportedTo(containerID: string, generation: number): KeyFloor {
   const known = heard(containerID).generation ?? 0;
-  if (generation > known) claims[containerID] = generation;
+  if (generation > known) claims[containerID] = Math.max(claims[containerID] ?? 0, generation);
   const retired = retiredBy(generation, { mark: known });
   if (retired && floors[containerID]) return raiseFloorIn(containerID, { retired });
   if (retired) hold(containerID, { retired });

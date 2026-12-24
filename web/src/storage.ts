@@ -306,7 +306,7 @@ type VaultIdentity = SealedIdentity | RawIdentity;
  * for the lowest to write at. They raise it to whatever a server reported to them, which retires the mark of
  * then (claimOf), and write that same number again with every save.
  */
-type StoredKeyState = Omit<KeyState, "retired"> & { generation?: number };
+type StoredKeyState = KeyState & { generation?: number };
 /**
  * What this device holds retired, beside the key states because an older version rewrites a whole state and
  * leaves the rest of the record alone. used: the reported numbers of older versions that have retired a mark;
@@ -502,6 +502,11 @@ export async function getVerified(username: string, userID: string): Promise<Pin
 const statesOf = (record: VaultRecord, userID: string): Record<string, StoredKeyState> => (record.keyStates?.userID === userID ? record.keyStates.byContainer : {});
 
 const retirementsOf = (record: VaultRecord, userID: string): Record<string, Retirement> => (record.retirements?.userID === userID ? record.retirements.byContainer : {});
+/** What the record holds about containerID's retired keys. An unreleased build kept the generation in the state itself. */
+const retirementOf = (record: VaultRecord, userID: string, containerID: string): Retirement => {
+  const past = retirementsOf(record, userID)[containerID];
+  return { ...past, retired: Math.max(past?.retired ?? 0, statesOf(record, userID)[containerID]?.retired ?? 0) };
+};
 /** Numbers kept in used: an older version can only write one of the last few back. */
 const usedClaims = 32;
 /** The number in state an older version was told that hasn't retired anything yet. */
@@ -512,7 +517,7 @@ export async function getKeyState(username: string, userID: string, containerID:
   const record = await readRecord(username);
   const state = record && statesOf(record, userID)[containerID];
   if (!state) return { mark: 0, digests: {} };
-  const past = retirementsOf(record, userID)[containerID] ?? { retired: 0 };
+  const past = retirementOf(record, userID, containerID);
   const claim = claimOf(state, past);
   const retired = Math.max(past.retired, claim ? state.mark : 0);
   // Used up now, at this mark: the next key is not retired by it.
@@ -526,7 +531,7 @@ export async function storeKeyState(username: string, userID: string, containerI
   return updateRecord(username, (record) => {
     const byContainer = statesOf(record, userID);
     const prior: StoredKeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
-    const past = retirementsOf(record, userID)[containerID] ?? { retired: 0 };
+    const past = retirementOf(record, userID, containerID);
     const claim = claimOf(prior, past);
     const retired = Math.max(past.retired, claim ? prior.mark : 0, state.retired ?? 0);
     const used = [...(past.used ?? []), ...(claim ? [claim] : [])].slice(-usedClaims);
