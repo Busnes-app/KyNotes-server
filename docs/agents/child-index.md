@@ -365,7 +365,16 @@
 - Tenancy PR 4e: `org_pool` is report/grant state; PostgreSQL-only `org_usage.bytes` is
   maintained by content triggers. Keep new charged content in both the counter and the full-sum
   regression. Pool checks run inside each growth transaction; upload finalization subtracts its
-  live reservation. The reporter caps the old grant at the reported figure (charge plus a flight
+  live reservation. While KyIdentity answers no report, the ceiling it last answered
+  (`org_pool.granted_bytes`, migration 0046) counts for `storage.PoolGrantOutage` (24 hours) after the
+  report it answered, on the database's clock (`storage.PoolGrant`): preparing a report, or getting no
+  answer, never touches it, a lower answer counts at once. A change of a serving org in KyIdentity's feed makes it
+  report at once and drops the answer on its way (`askAgain`, `TestAChangedOrgWaitsForItsOwnAnswer`). A write that can't be judged now (no answer
+  yet, one on its way, none for a day) is a `storage.PoolWait`, which `writeQuota` answers 503 `unavailable` with
+  Retry-After; only a write over the ceiling, or an `unknown_org`, is 413. Every route that checks quota
+  answers through `writeQuota`. Verify `TestPoolGrant*`, `TestPoolWaitsAnswer503`,
+  `TestAnOutageLeavesTheLastCeiling`, `TestAnswersThatLeaveNoLastCeiling`,
+  `TestALowerAnswerEndsTheLastCeilingAtOnce`, `TestALowerAnswerLostWithItsServerCountsAfterOneRound`, `web/e2e/storage-wait.e2e.ts`. The reporter caps the old grant at the reported figure (charge plus a flight
   reservation, `TestReportKeepsServingWithinTheReportedFigure`, `TestSaveDuringGrantRenewal`)
   instead of wiping it, rejects redirects and
   malformed replies, and treats stale responses as sequence resync only. Unchanged usage skips
@@ -391,7 +400,7 @@
   deadline over locks, statements and commit (`batchTxLimit` 1 s, or the org's wait); with a deadline,
   `lock_timeout` and `statement_timeout` follow what is left of it, and on PostgreSQL 17+ the server ends
   the whole transaction, COMMIT included, 500 ms past it (`transaction_timeout`). An answer that takes
-  headroom away (`takesAway`) is never dropped: `lowerCap` lowers `org_pool.ceiling_bytes` at once in one
+  headroom away (`takesAway`) is never dropped: `lowerCap` lowers `org_pool.ceiling_bytes` and `granted_bytes` at once in one
   atomic statement without the org's key (it only lowers, only for the answered `seq`; never lock an
   `org_pool` row in a save, or it would wait), and the rest is kept in `Reporter.owed` (`revocation_busy`)
   and installed first each round (`TestAReducedGrantStopsGrowthBeforeTheNextRound`,

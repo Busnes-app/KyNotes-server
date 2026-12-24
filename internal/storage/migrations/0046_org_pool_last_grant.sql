@@ -1,0 +1,5 @@
+-- As PostgreSQL's 0046_org_pool_last_grant.sql.
+ALTER TABLE org_pool ADD COLUMN granted_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE org_pool ADD COLUMN granted_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE org_pool ADD COLUMN granted_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE org_pool ADD COLUMN sent_at INTEGER NOT NULL DEFAULT 0;

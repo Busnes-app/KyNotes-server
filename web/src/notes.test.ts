@@ -207,6 +207,6 @@ describe("save refusals", () => {
     expect(saveRefusal("password_change_required")).toMatch(/signed out/);
     expect(saveRefusal("quota_exceeded")).toMatch(/storage is full/);
     expect(saveRefusal("payload_too_large")).toMatch(/too large/);
-    for (const code of [undefined, "already_exists", "internal", "rate_limited"]) expect(saveRefusal(code)).toBeUndefined();
+    for (const code of [undefined, "already_exists", "internal", "rate_limited", "unavailable"]) expect(saveRefusal(code)).toBeUndefined();
   });
 });

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -80,7 +81,7 @@ func TestPoolReservationNeedsNoFreshHeadroom(t *testing.T) {
 		refuse bool
 	}{{0, false}, {32, false}, {33, true}} {
 		got, err := PoolRefuses(s.db, s.db, "org_b", "ups_bbb", tc.n)
-		if err != nil || got != tc.refuse {
+		if got != tc.refuse || errors.As(err, new(PoolWait)) != tc.refuse || (err != nil && !tc.refuse) {
 			t.Fatalf("n=%d: refused=%v err=%v", tc.n, got, err)
 		}
 	}

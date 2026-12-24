@@ -72,6 +72,7 @@ type storageReport struct {
 	WantBytes int64  `json:"want_bytes"`
 	charged   int64  // UsedBytes less the flight reservation
 	ceiling   int64  // the cap prepare stored while the report is out
+	granted   int64  // the last answered ceiling, which counts again if no answer comes
 	attempted time.Time
 }
 
@@ -255,13 +256,14 @@ func (r *Reporter) beginOrgs(ctx context.Context, orgs []string, wait time.Durat
 
 // poolState is what prepare and send read about one org under its writer lock.
 type poolState struct {
-	fresh                   bool // no org_pool row yet
-	serving                 bool
-	unanswered              bool // the last prepared report's answer was never installed
-	reported, ceiling, pool int64
-	expires, attempted      string
-	used                    int64 // OrgChargedBytesAt
-	nextExpiry              int64 // unix micros of the next live upload or share expiry, 0 if none
+	fresh          bool // no org_pool row yet
+	serving        bool
+	unanswered     bool // the last prepared report's answer was never installed
+	reported, pool int64
+	grant          storage.PoolGrant
+	attempted      string
+	used           int64 // OrgChargedBytesAt
+	nextExpiry     int64 // unix micros of the next live upload or share expiry, 0 if none
 }
 
 // rowsErr closes rows and reports whether they were all read: a lock timeout or deadline while
@@ -284,6 +286,7 @@ func (r *Reporter) readPoolStates(ctx context.Context, tx *sql.Tx, orgs []string
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT o.id, o.status='active' AND o.enabled=1, p.org_id IS NULL, COALESCE(p.seq<>p.answered_seq,FALSE),
  COALESCE(p.reported_bytes,0), COALESCE(p.ceiling_bytes,0), COALESCE(p.pool_bytes,0), COALESCE(p.expires_at,''), COALESCE(p.attempted_at,''),
+ COALESCE(p.answered_seq,0), COALESCE(p.granted_bytes,0), COALESCE(p.granted_at,0), COALESCE(p.granted_seq,0), unixepoch(),
  COALESCE((SELECT MIN(expires_at) FROM upload_sessions WHERE org_id=o.id AND status='pending' AND expires_at>?1),''),
  COALESCE((SELECT MIN(expires_at) FROM sealed_share_links WHERE org_id=o.id AND revoked_at='' AND expires_at>?1),'')
  FROM orgs o LEFT JOIN org_pool p ON p.org_id=o.id WHERE o.id IN (?`+strings.Repeat(",?", len(orgs)-1)+`)`, args...)
@@ -295,7 +298,8 @@ func (r *Reporter) readPoolStates(ctx context.Context, tx *sql.Tx, orgs []string
 	for rows.Next() {
 		var org, upload, link string
 		var st poolState
-		if err := rows.Scan(&org, &st.serving, &st.fresh, &st.unanswered, &st.reported, &st.ceiling, &st.pool, &st.expires, &st.attempted, &upload, &link); err != nil {
+		if err := rows.Scan(&org, &st.serving, &st.fresh, &st.unanswered, &st.reported, &st.grant.Ceiling, &st.pool, &st.grant.Expires, &st.attempted,
+			&st.grant.AnsweredSeq, &st.grant.Granted, &st.grant.GrantedAt, &st.grant.GrantedSeq, &st.grant.Now, &upload, &link); err != nil {
 			return nil, err
 		}
 		for _, at := range []string{upload, link} {
@@ -334,11 +338,12 @@ func (r *Reporter) leaveOut(org, reason string) {
 // prepare snapshots usage and caps growth for a batch of orgs in one short writer transaction,
 // which holds every org's lock and costs a fixed number of statements. KyIdentity replaces the
 // old grant on receipt with used_bytes plus new headroom, which may be none, and frees the rest
-// for other apps. Invariant: charged bytes never pass what KyIdentity holds for this app. So the
-// report reserves a flight allowance inside the old grant (used_bytes = charged + flight), and
-// until an answer, growth is capped at that figure and at the old grant's expiry. Both the old
-// grant and any new one cover the cap, so a save during the round trip, or after a lost answer,
-// still passes, and an expired grant still refuses. It returns the orgs due a report, in order.
+// for other apps. So the report reserves a flight allowance inside the old grant (used_bytes =
+// charged + flight), and until an answer, growth is capped at that figure: both the old grant and
+// any new one cover it, so a save during the round trip still passes. A report that isn't answered
+// in time leaves the last answered ceiling (granted_bytes), which it never touches, to count again
+// (storage.PoolGrant): the owner accepts that an answer lost on its way may have given the rest
+// away already. It returns the orgs due a report, in order.
 //
 // It never waits for a busy org (beginOrgs): orgs whose writer key another transaction holds are
 // returned as busy, untouched and still due, for Report to try alone.
@@ -387,14 +392,14 @@ func (r *Reporter) prepareHeld(ctx context.Context, tx *sql.Tx, orgs []string) (
 			}
 			continue
 		}
-		until, _ := time.Parse(time.RFC3339Nano, st.expires)
+		until, _ := time.Parse(time.RFC3339Nano, st.grant.Expires)
 		tried, _ := time.Parse(time.RFC3339Nano, st.attempted)
 		if st.unanswered && tried.Before(r.since) {
 			tried = time.Time{} // an earlier process's report: send it again now
 		}
 		var next int64
 		if !st.fresh {
-			next = nextReportAfter(st.serving, st.unanswered, st.used, st.reported, st.ceiling, until, tried, now)
+			next = nextReportAfter(st.serving, st.unanswered, st.used, st.reported, st.grant.Ceiling, until, tried, now)
 		}
 		if next != 0 {
 			if pg {
@@ -402,11 +407,15 @@ func (r *Reporter) prepareHeld(ctx context.Context, tx *sql.Tx, orgs []string) (
 			}
 			continue
 		}
-		var flight int64
-		if st.serving && st.ceiling > st.used && now.Before(until) {
-			flight = min(st.ceiling-st.used, flightBytes)
+		last, err := st.grant.Last(now)
+		if err != nil {
+			last = 0 // no answer that counts: nothing to reserve in
 		}
-		rep := storageReport{OrgID: org, UsedBytes: st.used + flight, charged: st.used, ceiling: min(st.ceiling, st.used+flight), attempted: now}
+		var flight int64
+		if st.serving && last > st.used {
+			flight = min(last-st.used, flightBytes)
+		}
+		rep := storageReport{OrgID: org, UsedBytes: st.used + flight, charged: st.used, ceiling: min(last, st.used+flight), granted: last, attempted: now}
 		if st.serving {
 			rep.WantBytes = max(minWant, st.pool/10)
 		}
@@ -425,12 +434,12 @@ func (r *Reporter) prepareHeld(ctx context.Context, tx *sql.Tx, orgs []string) (
 		attempted := now.UTC().Format(time.RFC3339Nano)
 		for i := range due {
 			due[i].Seq = seqs[i]
-			values[i] = "(?,?,?,?)"
+			values[i] = "(?,?,?,?,unixepoch())"
 			args = append(args, due[i].OrgID, seqs[i], attempted, caps[i])
 		}
 		// A new row's ceiling is min(0, usage) = 0, the column default.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO org_pool(org_id,seq,attempted_at,ceiling_bytes) VALUES `+strings.Join(values, ",")+
-			` ON CONFLICT(org_id) DO UPDATE SET seq=excluded.seq,attempted_at=excluded.attempted_at,ceiling_bytes=excluded.ceiling_bytes`, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO org_pool(org_id,seq,attempted_at,ceiling_bytes,sent_at) VALUES `+strings.Join(values, ",")+
+			` ON CONFLICT(org_id) DO UPDATE SET seq=excluded.seq,attempted_at=excluded.attempted_at,ceiling_bytes=excluded.ceiling_bytes,sent_at=excluded.sent_at`, args...); err != nil {
 			return nil, err
 		}
 	}
@@ -490,10 +499,15 @@ func nextReportAfter(serving, unanswered bool, used, reported, ceiling int64, un
 	retryAt, renewAt := tried.Add(time.Minute), until.Add(-450*time.Second)
 	halfSpent := ceiling > reported && used > reported && used-reported >= (ceiling-reported+1)/2
 	switch {
-	case !unanswered && !serving && used == reported && ceiling == 0:
+	// In an outage growth goes on (storage.PoolGrantOutage), so a figure that changed is no reason to hurry.
+	case unanswered && now.Before(retryAt):
+		return retryAt.UnixMicro()
+	case unanswered:
+		return 0
+	case !serving && used == reported && ceiling == 0:
 		return math.MaxInt64
 	// Only usable headroom earns the unchanged-usage shortcut.
-	case !unanswered && serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
+	case serving && ceiling > used && used == reported && (now.Before(retryAt) || now.Before(renewAt)):
 		return max(retryAt.UnixMicro(), renewAt.UnixMicro())
 	// Retry failures and zero grants once per minute. A lower figure is reported immediately.
 	case used >= reported && now.Before(retryAt) && !halfSpent:
@@ -639,29 +653,44 @@ func (r *Reporter) send(ctx context.Context, reports []storageReport, round *bus
 	return failed
 }
 
-// takesAway reports an answer that leaves the org less than the cap prepare stored: no grant
-// (unknown_org), a resync (stale, installed as no grant), or a lower ceiling.
+// takesAway reports an answer that leaves the org less than it could still use: no grant
+// (unknown_org), a resync (stale, installed as no grant), or a ceiling below the last one, which
+// would count again soon.
 func takesAway(report storageReport, result storageResult) bool {
-	return result.Result != "ok" || *result.CeilingBytes < report.ceiling
+	return result.Result != "ok" || *result.CeilingBytes < max(report.ceiling, report.granted)
 }
 
 // lowerCap makes an answer that takes headroom away count at once, although a save holds its org's
 // writer key: it lowers the stored cap to what the answer leaves, in one atomic statement without
 // that key. The quota check reads the cap in each growth transaction, so growth stops with the next
-// check, and a restart keeps it. It is safe without the key: it only ever lowers, only while the
-// answered report is the latest, and saves never lock org_pool rows. A row held outside the
-// protocol is not waited for past busyWait; payOwed tries again.
+// check, and a restart keeps it. It is safe without the key: it only ever lowers (a resync also
+// ends the last answer), only while the answered report is the latest, and saves never lock
+// org_pool rows. A row held outside the protocol is not waited for past busyWait; payOwed tries again.
 func (r *Reporter) lowerCap(ctx context.Context, report storageReport, result storageResult) error {
-	var ceiling int64
-	if result.Result == "ok" {
+	var ceiling, resync int64
+	switch result.Result {
+	case "ok":
 		ceiling = *result.CeilingBytes
+	case "stale":
+		resync = 1
 	}
 	ctx, cancel := context.WithTimeout(storage.AtomicWrite(ctx), busyWait)
 	defer cancel()
-	_, err := r.DB.ExecContext(ctx, `UPDATE org_pool SET ceiling_bytes=? WHERE org_id=? AND seq=? AND ceiling_bytes>?`, ceiling, report.OrgID, report.Seq, ceiling)
+	_, err := r.DB.ExecContext(ctx, `UPDATE org_pool SET ceiling_bytes=CASE WHEN ceiling_bytes>?1 THEN ?1 ELSE ceiling_bytes END,granted_bytes=CASE WHEN granted_bytes>?1 THEN ?1 ELSE granted_bytes END,
+ granted_at=CASE WHEN ?4=1 THEN 0 ELSE granted_at END WHERE org_id=?2 AND seq=?3 AND (ceiling_bytes>?1 OR granted_bytes>?1 OR (?4=1 AND granted_at<>0))`, ceiling, report.OrgID, report.Seq, resync)
 	if storage.WriteBusy(err) {
 		return nil
 	}
+	return err
+}
+
+// askAgain makes an org that KyIdentity's feed says has changed, and that serves, report at once. The
+// answers from before may be to the org as it was: to a stopped one KyIdentity names what the report
+// reserved (at most flightBytes over the charge) and no more, which would read as full. An answer like
+// that is no longer the last one (granted_seq): what it covers still fits, more than that waits. An
+// answer still on its way is dropped by the new seq, which is never sent.
+func askAgain(ctx context.Context, tx *sql.Tx, org string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE org_pool SET seq=seq+1,attempted_at='',granted_seq=CASE WHEN granted_bytes<=reported_bytes+? THEN 0 ELSE granted_seq END WHERE org_id=?`, flightBytes, org)
 	return err
 }
 
@@ -732,11 +761,17 @@ func (r *Reporter) installHeld(ctx context.Context, tx *sql.Tx, reports []storag
 	now := r.clock()
 	// One UPDATE installs every answer; the org_id/seq predicate keeps a stale answer from
 	// reopening headroom.
-	values, args := make([]string, len(reports)), make([]any, 0, 9*len(reports))
+	values, args := make([]string, len(reports)), make([]any, 0, 10*len(reports))
 	untils := make(map[string]time.Time, len(reports))
 	for i, res := range results {
 		// reported_bytes is the true charge, so the flight reservation alone never looks like a drop.
 		seq, used, ceiling, expiry, pool, orgUsed := reports[i].Seq, reports[i].charged, int64(0), "", int64(0), int64(0)
+		// How long ago the report was sent; -1 for an answer that says nothing about later: a resync,
+		// or one to a stopped org, whose next report asks for room again.
+		ago := int64(max(0, now.Sub(sent)+time.Second-1) / time.Second)
+		if res.Result == "stale" || reports[i].WantBytes == 0 {
+			ago = -1
+		}
 		if res.Result == "ok" {
 			until := sent.Add(time.Duration(*res.TTLSeconds) * time.Second)
 			untils[res.OrgID] = until
@@ -747,10 +782,11 @@ func (r *Reporter) installHeld(ctx context.Context, tx *sql.Tx, reports []storag
 			seq = *res.Seq
 			used = -1
 		} // resync, then send a fresh report; never extend an old grant
-		values[i] = "SELECT CAST(? AS TEXT) AS rorg,CAST(? AS BIGINT) AS rold,CAST(? AS BIGINT) AS rseq,CAST(? AS BIGINT) AS rused,CAST(? AS BIGINT) AS rceiling,CAST(? AS TEXT) AS rexpires,CAST(? AS BIGINT) AS rpool,CAST(? AS BIGINT) AS rorgused,CAST(? AS BIGINT) AS rover"
-		args = append(args, res.OrgID, reports[i].Seq, seq, used, ceiling, expiry, pool, orgUsed, res.OverSince)
+		values[i] = "SELECT CAST(? AS TEXT) AS rorg,CAST(? AS BIGINT) AS rold,CAST(? AS BIGINT) AS rseq,CAST(? AS BIGINT) AS rused,CAST(? AS BIGINT) AS rceiling,CAST(? AS TEXT) AS rexpires,CAST(? AS BIGINT) AS rpool,CAST(? AS BIGINT) AS rorgused,CAST(? AS BIGINT) AS rover,CAST(? AS BIGINT) AS rago"
+		args = append(args, res.OrgID, reports[i].Seq, seq, used, ceiling, expiry, pool, orgUsed, res.OverSince, ago)
 	}
-	rows, err := tx.QueryContext(ctx, `UPDATE org_pool SET seq=v.rseq,answered_seq=v.rseq,reported_bytes=v.rused,ceiling_bytes=v.rceiling,expires_at=v.rexpires,pool_bytes=v.rpool,org_used_bytes=v.rorgused,over_since=v.rover
+	rows, err := tx.QueryContext(ctx, `UPDATE org_pool SET seq=v.rseq,answered_seq=v.rseq,reported_bytes=v.rused,ceiling_bytes=v.rceiling,expires_at=v.rexpires,pool_bytes=v.rpool,org_used_bytes=v.rorgused,over_since=v.rover,
+ granted_bytes=v.rceiling,granted_seq=v.rseq,granted_at=CASE WHEN v.rago<0 THEN 0 ELSE unixepoch()-v.rago END
  FROM (`+strings.Join(values, " UNION ALL ")+`) v WHERE org_id=v.rorg AND seq=v.rold RETURNING org_id`, args...)
 	if err != nil {
 		return err
@@ -790,7 +826,7 @@ func (r *Reporter) installHeld(ctx context.Context, tx *sql.Tx, reports []storag
 			continue // removed meanwhile: nothing left to schedule
 		}
 		rep := byOrg[org]
-		if next := nextReportAfter(st.serving, false, st.used, rep.charged, st.ceiling, untils[org], rep.attempted, now); next != 0 {
+		if next := nextReportAfter(st.serving, false, st.used, rep.charged, st.grant.Ceiling, untils[org], rep.attempted, now); next != 0 {
 			later = append(later, reportAfter{org, next, st.nextExpiry})
 		}
 	}
