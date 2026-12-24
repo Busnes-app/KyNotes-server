@@ -73,6 +73,13 @@ func unhurried(t *testing.T) {
 	busyWait, busyBudget, batchTxLimit = time.Minute, time.Minute, time.Minute
 }
 
+// unhurriedBatch lifts a batch's time limit only: a key that a save holds is still given up after busyWait.
+func unhurriedBatch(t *testing.T) {
+	limit := batchTxLimit
+	t.Cleanup(func() { batchTxLimit = limit })
+	batchTxLimit = time.Minute
+}
+
 // A lock timeout or a deadline that ends one of the round's reads partway is busy, never a short
 // result: the batch rolls back and each org is tried alone in the same round, so all are reported
 // and granted, numbered above what is stored, and scheduled. Any other error fails the round.
