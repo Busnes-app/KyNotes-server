@@ -886,6 +886,36 @@ describe("a steward who shares only on request (single sign-on)", () => {
     expect(api.rotate).not.toHaveBeenCalled();
   });
 
+  it("names the people anew when somebody joined or left while the new key was being confirmed", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), ben = user("ben", "d", "editor");
+    const only = new Set([editor.member.userId, ben.member.userId]);
+    /** The server's answer to a new key whose envelopes are not exactly those of the people there now. */
+    const racing = (meanwhile: User[]) => {
+      const { state, api } = server([owner, editor]);
+      const rotate = api.rotate;
+      api.stepUp = vi.fn(async () => { state.members = meanwhile; });
+      api.rotate = vi.fn(async (at, rows) => {
+        if (rows.length !== state.members.length) throw Object.assign(new Error("invalid request"), { code: "invalid_request" });
+        return rotate(at, rows);
+      });
+      return { state, api };
+    };
+    const joined = racing([owner, editor, ben]);
+    const held = await syncContainerKeys(joined.api, cnt, { ...as(owner), only: new Set([editor.member.userId]) }, memoryStore(), never);
+    expect(held.deferred).toBe(true);
+    expect(held.waiting.map((member) => member.userId)).toEqual([...only]);
+    expect(joined.api.rotate).toHaveBeenCalledOnce();
+    expect(joined.state.envelopes).toEqual([]);
+    // Fewer than agreed, or a session that shares with everybody: the key goes to whoever is there.
+    expect((await syncContainerKeys(racing([owner]).api, cnt, { ...as(owner), only }, memoryStore(), never)).minted).toBe(true);
+    expect((await syncContainerKeys(racing([owner, editor, ben]).api, cnt, as(owner), memoryStore(), never)).minted).toBe(true);
+    // Refused for any other reason, it is tried once more and then said.
+    const { api } = server([owner, editor]);
+    api.rotate = vi.fn(async () => { throw Object.assign(new Error("invalid request"), { code: "invalid_request" }); });
+    await expect(syncContainerKeys(api, cnt, as(owner), memoryStore(), never)).rejects.toThrow("invalid request");
+    expect(api.rotate).toHaveBeenCalledTimes(2);
+  });
+
   it("says which of those waiting have a key to compare first, also while it asks nothing", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), ben = user("ben", "d", "editor");
     const { api } = server([owner, editor, ben]);

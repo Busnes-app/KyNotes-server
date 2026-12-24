@@ -85,12 +85,19 @@ describe("after an approval", () => {
   const cleo = { userId: "usr_c", username: "cleo" };
   it("names every notebook the person can't read yet, once, and what to do", () => {
     expect(approvedWithout(cleo, ["Plans"], false)).toBe("usr_c · cleo is approved, but can't read “Plans” yet. Open it: its keys are shared there, or the page says what is missing.");
-    expect(approvedWithout(cleo, ["Plans", "Budget"], true, "offline")).toBe("usr_c · cleo is approved, but can't read “Plans” and “Budget” yet (offline). Open each of them: its keys are shared there, or the page says what is missing.");
+    expect(approvedWithout(cleo, ["Plans", "Budget"], false, "offline")).toBe("usr_c · cleo is approved, but can't read “Plans” and “Budget” yet (offline). Open each of them: its keys are shared there, or the page says what is missing.");
   });
-  it("says when it couldn't look everywhere or there is no key to give one to, and nothing when all went well", () => {
-    expect(approvedWithout(cleo, [], true, "offline")).toMatch(/couldn't look at every notebook of the team \(offline\)/);
-    expect(approvedWithout(cleo, [], true)).toMatch(/has no encryption key yet/);
+  it("says that there is no key to give one to, instead of naming notebooks to open", () => {
+    const keyless = "usr_c · cleo is approved, but has no encryption key yet. Once they have set it up, open the team's notebooks to share the keys.";
+    expect(approvedWithout(cleo, [], true)).toBe(keyless);
+    expect(approvedWithout(cleo, ["Plans"], true, "offline")).toBe(keyless);
     expect(approvedWithout(cleo, [], false)).toBeUndefined();
+  });
+  it("always says when the list of notebooks couldn't be read, whatever else there is to say", () => {
+    const reload = "This browser couldn't read the team's list of notebooks (offline), so some may be missing here. Reload the page and open the team's notebooks to share their keys.";
+    expect(approvedWithout(cleo, [], false, "", "offline")).toBe(`usr_c · cleo is approved. ${reload}`);
+    for (const [notebooks, keyless] of [[["Plans"], false], [[], true]] as const)
+      expect(approvedWithout(cleo, notebooks, keyless, "", "offline")).toBe(`${approvedWithout(cleo, notebooks, keyless)} ${reload}`);
   });
 });
 

@@ -101,8 +101,8 @@ const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item,
  * members' identities and this device's pins. When the caller is an owner or admin whose
  * session may wrap, it then shares keys: the first mint, the re-mint after a removal, and
  * wraps for members missing a generation. A changed colleague key stops everything unless
- * the user confirms it. Another steward winning a race (409 already_exists), and keys that changed
- * before the upload (KeysWaitingError), are retried once from fresh server state. Key memory is written after every attempt, even one that throws.
+ * the user confirms it. Another steward winning a race (409 already_exists), people who changed before a new
+ * key was accepted (400 invalid_request), and keys that changed before the upload (KeysWaitingError), are retried once from fresh server state. Key memory is written after every attempt, even one that throws.
  * onFloor receives the stored floor before any envelope fetch, again after a mint, and what an attempt
  * accepted when it ends, also where it throws or the key memory can't be written, so the caller's floor
  * (merged with mergeFloor) is at least as high; it returns that floor.
@@ -247,8 +247,11 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       }
     } catch (error) {
       // already_exists: another steward rotated or wrapped first. Re-read once; the caller's container may be stale.
+      // invalid_request: a first or next key must reach exactly who is there, and somebody joined or left while this
+      // was confirmed. Whoever nobody named gets nothing: the next attempt then only reports them (only).
       // KeysWaitingError: nothing left; what changed is in the caller's floor, so the next attempt plans with it.
-      if ((code(error) !== "already_exists" && !(error instanceof KeysWaitingError)) || attempt > 0) throw error;
+      const moved = code(error) === "already_exists" || (sweep.kind === "mint" && code(error) === "invalid_request");
+      if ((!moved && !(error instanceof KeysWaitingError)) || attempt > 0) throw error;
       carried.push(...fresh);
       return "retry";
     }

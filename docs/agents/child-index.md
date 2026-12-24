@@ -1189,8 +1189,10 @@
   container, so the `outbound.ts` gate refuses it; local copies wait under `waitingKey(identity)` (HKDF
   `kynotes/waiting/v1`) or are not kept; `planSweep` mints a first key for every keyed member only when
   the caller's identity is `recoverable` (plan `unrecoverable` otherwise; re-mints never wait).
-  Notebooks are created only through `createNamed` (`observe.ts` `createKeyed`: a still-empty notebook
-  whose mint or naming failed is deleted, and `unkeyed` says why where it can). Waiting copy follows the member list, never `kind`
+  Notebooks are created only through `createNamed` (`observe.ts` `createKeyed`: one that
+  got no key is deleted through `DELETE /api/v1/containers/{id}/blank`, which refuses anything but a blank notebook with 409
+  `not_blank` whoever asks (`TestTheCleanUpOfAFailedCreationDeletesOnlyABlankNotebook`), and `unkeyed` says why where it can;
+  one that has its key stays, listed without its name. Never the ordinary delete: that takes along what somebody wrote meanwhile). Waiting copy follows the member list, never `kind`
   (`web/src/keyNotices.ts`).   `web/src/components/RecoveryCode.tsx` is the only UI that shows, uploads, restores or resets a recovery
   code: shown once (print or download on a click, never the clipboard, URL or storage), type-back of a
   random group, autofill opt-outs on every code field, restore beside "Link this browser", and a reset
@@ -1429,8 +1431,8 @@
   once the server says the notebook is gone (`awaitsKeys`, `goneNotebook`). Before a notebook's first key everybody waits but its steward. One background pass runs at a time (`passLane`).
   The click shares with the people named beside the button only (`Caller.only`; somebody new defers it and is named first). "Approve and share keys" is
   for the person approved under single sign-on (a password session's passes share with everybody by themselves), in every notebook of the team as the server lists them
-  then; where they got no key is said once, with the notebooks' names (`reloadTeamMembers`, `leftWithout`, `approvedWithout`). A notebook made inside a team asks first,
-  naming everybody who gets its key (`newTeamNotebook`); with anybody else among its members it is not created, and the question comes again with the new names (`createFor`). The click ends when another
+  then; where they got no key is said once, with the notebooks' names (`reloadTeamMembers`, `leftWithout`, `approvedWithout`); one refused fingerprint ends the round (`passEach` "stop"). A notebook made inside a team asks first,
+  naming everybody who gets its key (`newTeamNotebook`); with anybody else among its members it is not created, and the question comes again with the new names (`createFor`), also when somebody joined during the account confirmation (400 `invalid_request` to a new key: `syncContainerKeys` reads the people again). The click ends when another
   notebook is opened: asked again before each dialog, and by the `outbound.ts` gate before and after the account confirmation (`SupersededError`; `actionFetch` then gives the confirmation back, but asks and gives back nothing once a sign-out began).
   What a pass says is one function (`passNotices`): everybody the button beside it gives keys to is named. Older keys that a mint could not hand on stay on offer (`KeySync.deferred`).
   The dialogs name the notebook. "Compare fingerprints" shares nothing unless its label says so (`compareLabel`); a declined key stays

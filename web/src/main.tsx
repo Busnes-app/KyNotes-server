@@ -23,7 +23,7 @@ import {
   createObject,
   deleteUpload,
   createSealedShareLink,
-  deleteContainer,
+  deleteBlankContainer, deleteContainer,
   deleteComment,
   deleteObject,
   downloadAttachment,
@@ -84,7 +84,7 @@ import { UnsentEdits } from "./components/UnsentEdits";
 import { ShareLinks } from "./components/ShareLinks";
 import { keepShareLabel } from "./shareLabels";
 import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from "./floors";
-import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, type FloorSink } from "./observe";
+import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
 import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
@@ -2358,8 +2358,8 @@ function Workspace({
   /**
    * Creates a notebook, mints its first key before anything is written (the user's click is the consent;
    * an SSO session confirms the rotation with KySignOn) and seals its name with that key. The login key
-   * never seals. A notebook whose mint or naming failed is deleted while still empty (createKeyed); if that
-   * is refused it stays unnamed and read-only until its owner reopens it. people: who else gets its key; with
+   * never seals. A notebook that got no key is deleted while still blank (createKeyed); if that is refused it stays
+   * unnamed and read-only until its owner reopens it. One that has its key stays, whatever became of its name. people: who else gets its key; with
    * anybody else among its members it is not created.
    */
   async function createNamed(create: () => Promise<Container>, name: string, people: ReadonlySet<string> = new Set()): Promise<Container> {
@@ -2373,10 +2373,14 @@ function Workspace({
       const write = writeKeyFor(container);
       if (!write) throw new UnkeyedError(NOT_KEYED, found.why, found.joined);
       // Empty, so already migrated: its first name carries the marker.
-      const encoded = base64(await encryptContainerMeta(write.key, container.id, name, true));
-      const result = await sendContainerName({ container, generation: write.generation }, encoded, container.metaVersion);
-      return { ...container, metaCiphertext: encoded, metaVersion: result.metaVersion, changeSeq: result.changeSeq };
-    }, deleteContainer);
+      try {
+        const encoded = base64(await encryptContainerMeta(write.key, container.id, name, true));
+        const result = await sendContainerName({ container, generation: write.generation }, encoded, container.metaVersion);
+        return { ...container, metaCiphertext: encoded, metaVersion: result.metaVersion, changeSeq: result.changeSeq };
+      } catch (error) {
+        throw new UnnamedError({ cause: error });
+      }
+    }, deleteBlankContainer, (kept) => setItems((value) => value.some((entry) => entry.id === kept.id) ? value : [...value, kept]));
     await noteMigrated(named.id);
     setNotebookNames((value) => ({ ...value, [named.id]: name }));
     setItems((value) => [...value.filter((entry) => entry.id !== named.id), named]);
@@ -3637,26 +3641,28 @@ function Workspace({
    */
   async function reloadTeamMembers(team: Container, approved?: Pick<MemberKey, "userId" | "username">) {
     // Read anew: a notebook made in another browser may be missing from this tab's list.
-    let failed: unknown;
-    const listed = await listContainers(floorSink).catch((error) => { failed = error; return items; });
+    const reason = (error: unknown) => error instanceof Error ? error.message : "the server did not answer";
+    let unlisted = "";
+    const listed = await listContainers(floorSink).catch((error) => { unlisted = reason(error); return items; });
     const inTeam = listed.filter((entry) => entry.teamId === team.id);
     setItems((value) => [...value, ...inTeam.filter((entry) => !value.some((item) => item.id === entry.id))]);
     const only = approved && auth.sso ? new Set([approved.userId]) : undefined;
     const shown = new Map<string, string>();
-    let keyless = false;
+    let keyless = false, declined = false;
     const { left, error } = await passEach([...inTeam, team], async (entry) => {
       let without: ReturnType<typeof leftWithout>;
-      const next = await syncKeys(entry, false, () => false, approved !== undefined, only, (result) => { without = approved && leftWithout(result, approved.userId); });
+      const next = await syncKeys(entry, false, () => false, approved !== undefined, only, (result) => { without = approved && leftWithout(result, approved.userId); declined = approved !== undefined && result.plan.kind === "untrusted"; });
       if (without === "identity") keyless = true;
       // The key pass can take a while (each SSO wrap asks KySignOn): apply it only to the notebook still open.
       if (entry.id === team.id) setSelected((value) => (value?.id === next.id ? next : value));
       else if (!namesRef.current[entry.id]) shown.set(entry.id, (await openName(next)).name || nameOf(entry));
-      return without === "key";
+      // One no is the answer for all of them: asked again at each, a wrong key gets its yes by mistake.
+      return declined ? "stop" : without === "key";
     });
     if (error !== undefined && !approved) throw error;
     if (over()) return;
-    failed = error ?? failed;
-    const notice = approved && approvedWithout(approved, left.map((entry) => shown.get(entry.id) ?? namesRef.current[entry.id] ?? nameOf(entry)), keyless, failed === undefined ? "" : failed instanceof Error ? failed.message : "the server did not answer");
+    const why = error !== undefined ? reason(error) : declined ? "you did not confirm an encryption key" : "";
+    const notice = approved && approvedWithout(approved, left.map((entry) => shown.get(entry.id) ?? namesRef.current[entry.id] ?? nameOf(entry)), keyless, why, unlisted);
     if (notice) setError(notice);
     // What the approval left undone stays on the page, whatever else fails now.
     const people = await members(team.id).catch((error) => { if (!notice) throw error; return undefined; });

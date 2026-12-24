@@ -85,6 +85,13 @@ describe("passEach", () => {
     expect(outcome).toEqual({ left: ["b", "c"], error });
     expect(ran).toEqual(["a", "b"]);
   });
+
+  it("asks no further once the person said no, and counts that one and those after it as missing", async () => {
+    const ran: string[] = [];
+    const outcome = await passEach(["a", "b", "c"], async (id) => { ran.push(id); return id === "b" && "stop"; });
+    expect(outcome).toEqual({ left: ["b", "c"] });
+    expect(ran).toEqual(["a", "b"]);
+  });
 });
 
 describe("main.tsx load wiring", () => {

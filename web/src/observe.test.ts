@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { newContainerKey, writeKey, type KeyState } from "./keyring";
 import { clearFloors, floorOf, raiseFloorIn } from "./floors";
-import { createFor, createKeyed, NOT_CREATED, observeContainer, UnkeyedError, type FloorSink } from "./observe";
+import { createFor, createKeyed, NOT_CREATED, observeContainer, UNNAMED, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { clearAllDeviceKeys, getKeyState, openVault, storeKeyState } from "./storage";
 
 vi.stubGlobal("localStorage", { getItem: () => null, removeItem: () => undefined });
@@ -102,6 +102,18 @@ describe("createKeyed", () => {
     await expect(createKeyed(async () => made, setUp, async () => {})).rejects.toThrow("Anna must upgrade");
     await expect(createKeyed(async () => made, setUp, async () => { throw new Error("forbidden"); })).rejects.toThrow("reopen it");
     await expect(createKeyed(async () => made, async () => { throw new UnkeyedError("reopen it"); }, async () => {})).rejects.toThrow(NOT_CREATED);
+  });
+
+  it("never asks to delete a notebook that has its key and only no name, and lists what stays", async () => {
+    const remove = vi.fn(async () => {}), kept = vi.fn();
+    await expect(createKeyed(async () => made, async () => { throw new UnnamedError({ cause: new Error("offline") }); }, remove, kept)).rejects.toThrow(UNNAMED);
+    expect(remove).not.toHaveBeenCalled();
+    expect(kept).toHaveBeenCalledExactlyOnceWith(made);
+    // The server keeps one somebody already writes in; one it deleted is not listed.
+    await expect(createKeyed(async () => made, async () => { throw new Error("no answer"); }, async () => { throw new Error("in use"); }, kept)).rejects.toThrow("no answer");
+    expect(kept).toHaveBeenCalledTimes(2);
+    await expect(createKeyed(async () => made, async () => { throw new Error("no answer"); }, remove, kept)).rejects.toThrow(NOT_CREATED);
+    expect(kept).toHaveBeenCalledTimes(2);
   });
 
   it("creates nothing to delete when create itself fails", async () => {

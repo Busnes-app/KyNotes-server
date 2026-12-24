@@ -38,17 +38,26 @@ export class UnkeyedError extends Error {
     this.name = "UnkeyedError";
   }
 }
+export const UNNAMED = "The notebook was created, but its name could not be saved. It is in your list without a name: open it and rename it.";
+/** A new notebook has its key, and others may have it too: only its name is missing, so it stays. */
+export class UnnamedError extends Error {
+  constructor(options?: ErrorOptions) {
+    super(UNNAMED, options);
+    this.name = "UnnamedError";
+  }
+}
 /**
- * Creates a container, then keys and names it (setUp). If setUp fails the new container is still empty
- * and unnamed, so it is deleted rather than left behind as an "Unnamed" notebook; NOT_CREATED, or why
- * (UnkeyedError), then says so. If the delete is refused too, setUp's own error stands (NOT_KEYED: reopen it to finish).
+ * Creates a container, then keys and names it (setUp). If setUp fails before it has a key, remove may delete it
+ * while it is blank, rather than leave an "Unnamed" notebook behind; NOT_CREATED, or why (UnkeyedError), then says
+ * so. Otherwise it stays (kept), somebody may already write in it, and setUp's own error stands (UNNAMED; NOT_KEYED: reopen it to finish).
  */
-export async function createKeyed<C extends { id: string }>(create: () => Promise<C>, setUp: (created: C) => Promise<C>, remove: (id: string) => Promise<void>): Promise<C> {
+export async function createKeyed<C extends { id: string }>(create: () => Promise<C>, setUp: (created: C) => Promise<C>, remove: (id: string) => Promise<void>, kept: (created: C) => void = () => {}): Promise<C> {
   const created = await create();
   try {
     return await setUp(created);
   } catch (error) {
-    if (await remove(created.id).then(() => true, () => false)) throw new Error((error instanceof UnkeyedError && error.why) || NOT_CREATED, { cause: error });
+    if (!(error instanceof UnnamedError) && await remove(created.id).then(() => true, () => false)) throw new Error((error instanceof UnkeyedError && error.why) || NOT_CREATED, { cause: error });
+    kept(created);
     throw error;
   }
 }

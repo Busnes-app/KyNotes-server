@@ -83,15 +83,17 @@ export function unkeyed(result: Pick<KeySync, "plan" | "waiting" | "deferred" | 
   return {};
 }
 /**
- * After an approval, for whoever approved: where the person got no key, or that they have no encryption key to give
- * one to. failed: what ended the passes, or kept them from the team's whole list of notebooks.
+ * After an approval, for whoever approved: that the person has no encryption key to give one to, or else where they
+ * got none and why (what ended the passes). unlisted: what kept this browser from the team's list of notebooks;
+ * always said, since nobody else would name the notebooks missing here.
  */
-export function approvedWithout(person: Recipient, notebooks: readonly string[], keyless: boolean, failed = ""): string | undefined {
+export function approvedWithout(person: Recipient, notebooks: readonly string[], keyless: boolean, why = "", unlisted = ""): string | undefined {
   const who = `${recipients([person])} is approved`;
-  const why = failed && ` (${failed})`;
-  if (notebooks.length) return `${who}, but can't read ${listOf(notebooks.map((name) => `“${name}”`), "and")} yet${why}. Open ${notebooks.length > 1 ? "each of them" : "it"}: its keys are shared there, or the page says what is missing.`;
-  if (failed) return `${who}, but this browser couldn't look at every notebook of the team${why}. Reload the page and open the team's notebooks to share their keys.`;
-  return keyless ? `${who}, but has no encryption key yet. Once they have set it up, open the team's notebooks to share the keys.` : undefined;
+  const said = keyless ? `${who}, but has no encryption key yet. Once they have set it up, open the team's notebooks to share the keys.`
+    : notebooks.length ? `${who}, but can't read ${listOf(notebooks.map((name) => `“${name}”`), "and")} yet${why && ` (${why})`}. Open ${notebooks.length > 1 ? "each of them" : "it"}: its keys are shared there, or the page says what is missing.`
+    : undefined;
+  if (!unlisted) return said;
+  return `${said ?? `${who}.`} This browser couldn't read the team's list of notebooks (${unlisted}), so some may be missing here. Reload the page and open the team's notebooks to share their keys.`;
 }
 /** This person said no to these colleagues' keys: they are offered for comparison, never for plain sharing. */
 export const compareNotice = (declined: readonly Recipient[]): string =>
