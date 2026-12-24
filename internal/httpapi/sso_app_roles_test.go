@@ -120,7 +120,7 @@ func TestSSOAppRolesRequireExplicitTokenAndAccountPermission(t *testing.T) {
 
 	// Failed audit cannot partially demote or consume a role revision.
 	refuseTrigger(t, f.db, "fail_role_audit", "BEFORE INSERT", "audit_events", `NEW.event='directory.apply'`, "fixture")
-	provision(3, []any{}, 500)
+	provision(3, []any{}, 503)
 	if admin(elevated.Result().Cookies()) != 204 {
 		t.Fatal("failed role mutation changed access")
 	}

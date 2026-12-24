@@ -41,6 +41,11 @@ type directoryUser struct {
 	} `json:"meta"`
 }
 
+// eventMFAReset says that an administrator reset the person's second factor. KyIdentity ends their
+// sign-ins with ordinary back-channel logouts; the event itself changes neither account nor sign-ins.
+// It must be answered 200 whatever its version: KyIdentity holds everything behind one that was refused.
+const eventMFAReset = "user.mfa_reset"
+
 func directoryIdentifier(s string) bool { return applysetup.Identifier(s) }
 
 func (u directoryUser) revision(kind string) (int64, error) {
@@ -49,7 +54,7 @@ func (u directoryUser) revision(kind string) (int64, error) {
 		return 0, errors.New("invalid versioned user")
 	}
 	switch kind {
-	case "user.created", "user.updated":
+	case "user.created", "user.updated", eventMFAReset:
 	case "user.deleted":
 		if *u.Active {
 			return 0, errors.New("active deletion")
@@ -233,7 +238,12 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	sum := sha256.Sum256(append([]byte(event.Type+"\n"), body...))
 	incoming := hex.EncodeToString(sum[:])
 	// 409 on user.created is treated as success by the sender; use 422 for conflicts.
+	reset := event.Type == eventMFAReset
 	if revision < prior || (revision == prior && incoming != digest) {
+		if reset {
+			writeJSON(w, map[string]any{"status": "ignored", "eventId": event.ID, "version": u.Meta.Version})
+			return
+		}
 		WriteError(w, r, 422, "directory_version_conflict", "stale or conflicting resource version")
 		return
 	}
@@ -243,7 +253,8 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	}
 	var oldIssuer, oldDigest string
 	err = tx.QueryRow(`SELECT issuer,digest FROM sso_sync_events WHERE event_id=?`, event.ID).Scan(&oldIssuer, &oldDigest)
-	if err == nil && (oldIssuer != settings.IssuerURL || oldDigest != incoming) {
+	// KyIdentity sends a reset whose outcome it doesn't know again with the same ID and a new version.
+	if err == nil && !reset && (oldIssuer != settings.IssuerURL || oldDigest != incoming) {
 		WriteError(w, r, 422, "event_conflict", "event ID already used")
 		return
 	}
@@ -268,7 +279,20 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		}
 	}
 	mismatch := tenancy.Multi() && (u.OrgID == "" || accountOrg != "" && u.OrgID != accountOrg)
-	if err == nil && revision > prior && tenancy.Multi() && *u.Active && (mismatch || accountOrg == "") {
+	if err == nil && revision > prior && reset {
+		switch {
+		case mismatch:
+			status = "ignored"
+			err = storage.RecordAuditOutcomeTx(tx, "", "sso.webhook_org_mismatch", "", u.ID, "denied", "event="+event.ID, RequestID(r))
+		case prior == 0: // nobody the directory has named here
+			status = "ignored"
+		default: // active, revoked_before and the account stay as they are
+			status = "applied"
+			if _, err = tx.Exec(`UPDATE sso_directory_state SET revision=?,digest=?,event_id=? WHERE issuer=? AND subject=?`, revision, incoming, event.ID, settings.IssuerURL, u.ID); err == nil {
+				err = storage.RecordAuditOutcomeTx(tx, "", "directory.apply", "", u.ID, "success", fmt.Sprintf("revision=%d,mfa_reset,event=%s", revision, event.ID), RequestID(r))
+			}
+		}
+	} else if err == nil && revision > prior && tenancy.Multi() && *u.Active && (mismatch || accountOrg == "") {
 		status = "ignored"
 		if mismatch {
 			err = storage.RecordAuditOutcomeTx(tx, "", "sso.webhook_org_mismatch", "", u.ID, "denied", "event="+event.ID, RequestID(r))

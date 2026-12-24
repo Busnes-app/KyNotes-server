@@ -236,8 +236,8 @@ must be an explicit boolean. IDs and usernames are bounded to 256 bytes with no
 control/format characters or surrounding whitespace. Active users require a
 username; inactive resources may omit it. Version is a canonical positive signed
 64-bit integer weak ETag. Supported event types are `user.created`,
-`user.updated`, and `user.deleted`; deletion must carry `active:false`.
-Other events, including `user.mfa_reset`, and unversioned legacy envelopes/batch
+`user.updated`, `user.deleted` and `user.mfa_reset`; deletion must carry `active:false`.
+Other events and unversioned legacy envelopes/batch
 resyncs return 400. KySignOn resync sends individual versioned user events.
 Extra profile fields are accepted. `roles` accepts string entries or SCIM objects
 with a string `value`; only exact `kynotes.admin` requests local administration for
@@ -245,6 +245,13 @@ active accounts. Other names, absent roles and unfamiliar shapes request user
 permission. Global `admin` and `user` never grant administration. Inactive events
 ignore roles entirely. The last-active-admin retention exception is described under
 Application roles below.
+
+`user.mfa_reset` (an administrator reset the person's second factor) is checked like the others and
+changes nothing but the stored version: it enables and disables nobody, whatever its `active` says,
+and ends no sign-in. KyIdentity ends those with back-channel logouts of their own. Because it holds
+everything behind a reset that was refused, one that is stale, conflicts, names another organisation or
+concerns somebody the directory never sent here is answered 200 `status:ignored`, and a reset may
+come again under the same event ID with a higher version.
 
 A 200 `status:applied` acknowledges that the revision, signed-body digest, replay
 record, account changes, credential revocation and `directory.apply` audit have
@@ -258,7 +265,7 @@ current account state after a local administrator's later edit. The version
 fence survives replay expiry, process restart and local account deletion.
 
 Stale revisions, differing content at the same revision, reused event IDs with
-changed contents, and a configuration change during admission return 422.
+changed contents (all but `user.mfa_reset`), and a configuration change during admission return 422.
 The sender treats create/409 as successful, so 409 cannot express these failures.
 When the database fails or is busy the event is rolled back and answered 503 `unavailable` with
 `Retry-After`: send it again. The answer comes within 4 seconds of the request, waiting included.
