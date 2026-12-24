@@ -174,7 +174,7 @@ func (f *directoryFixture) send(id, kind string, payload any) *httptest.Response
 	}
 	started := time.Now()
 	res := sendDirectory(f.t, f.router, path, f.secret, id, kind, payload)
-	if took := time.Since(started); took > 4*time.Second {
+	if took := time.Since(started); took > 4500*time.Millisecond { // KyIdentity gives up after 5 s
 		f.t.Fatalf("%s: answered after %v", id, took)
 	}
 	return res
@@ -326,9 +326,10 @@ func TestDirectoryEventStopsAStatementThatHangs(t *testing.T) {
 // Too little time is left for the commit: it isn't begun, so the 503 is true.
 func TestDirectoryEventIsNotCommittedAtTheLastMoment(t *testing.T) {
 	f := newDirectoryFixture(t)
+	var last time.Time
 	hook := func(q string) error {
 		if strings.Contains(q, "INSERT INTO audit_events") {
-			time.Sleep(directoryTime - directoryCommitTime/2)
+			time.Sleep(time.Until(last))
 		}
 		return nil
 	}
@@ -336,6 +337,7 @@ func TestDirectoryEventIsNotCommittedAtTheLastMoment(t *testing.T) {
 	commits := 0
 	count := func(commit, _ func() error) error { commits++; return commit() }
 	f.faults.commit.Store(&count)
+	last = time.Now().Add(directoryTime - directoryCommitTime/2)
 	res := f.send("remove", "user.updated", removeAlice)
 	f.faults.statement.Store(nil)
 	if commits != 0 {
@@ -365,21 +367,19 @@ func TestDirectoryTimeIncludesTheWaitForAPlace(t *testing.T) {
 		go func() { done <- send(fmt.Sprintf("first-%d", i), fmt.Sprintf("192.0.2.%d", i+1)).Code }()
 		<-entered
 	}
-	waiting := make(chan struct{}, 1)
-	onWait := func() { waiting <- struct{}{} }
+	waiting := make(chan time.Time, 1)
+	onWait := func() { waiting <- time.Now() }
 	onAdmissionWait.Store(&onWait)
 	defer onAdmissionWait.Store(nil)
 	var deadline atomic.Pointer[time.Time]
-	started := time.Now()
 	go func() { done <- send("third", "192.0.2.9").Code }()
-	<-waiting
+	waited := <-waiting
 	note := func(ctx context.Context) {
 		if at, ok := ctx.Deadline(); ok {
 			deadline.CompareAndSwap(nil, &at)
 		}
 	}
 	f.faults.begin.Store(&note)
-	time.Sleep(600 * time.Millisecond)
 	close(release)
 	for range 3 {
 		if code := <-done; code != 200 {
@@ -387,8 +387,8 @@ func TestDirectoryTimeIncludesTheWaitForAPlace(t *testing.T) {
 		}
 	}
 	at := deadline.Load()
-	if at == nil || at.Sub(started) > directoryTime+300*time.Millisecond {
-		t.Fatalf("deadline %v after the arrival, want %v", at, directoryTime)
+	if at == nil || at.After(waited.Add(directoryTime)) { // set before the wait began, not after it
+		t.Fatalf("deadline %v, waiting since %v", at, waited)
 	}
 }
 
