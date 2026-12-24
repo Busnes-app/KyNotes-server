@@ -139,8 +139,8 @@ func poolRefuses(db *sql.DB, q rowQuerier, org, skip string, n, used int64) (boo
 		}
 	}
 	var g PoolGrant
-	err = q.QueryRow(`SELECT ceiling_bytes,expires_at,seq,answered_seq,granted_bytes,granted_at,granted_seq,sent_at,unixepoch() FROM org_pool WHERE org_id=?`, org).
-		Scan(&g.Ceiling, &g.Expires, &g.Seq, &g.AnsweredSeq, &g.Granted, &g.GrantedAt, &g.GrantedSeq, &g.SentAt, &g.Now)
+	err = q.QueryRow(`SELECT ceiling_bytes,expires_at,seq,answered_seq,granted_bytes,granted_at,granted_seq,sent_at,attempted_at,unixepoch() FROM org_pool WHERE org_id=?`, org).
+		Scan(&g.Ceiling, &g.Expires, &g.Seq, &g.AnsweredSeq, &g.Granted, &g.GrantedAt, &g.GrantedSeq, &g.SentAt, &g.Attempted, &g.Now)
 	if err == sql.ErrNoRows {
 		return true, poolSoon
 	}
@@ -168,6 +168,8 @@ const (
 	poolMaxAhead = 5 * time.Minute
 	// poolAnswerWait is how long a report may wait for its answer; longer than its request can take.
 	poolAnswerWait = 30 * time.Second
+	// poolSkew is how far ahead another server's clock may be for its attempted_at to count.
+	poolSkew = 5 * time.Second
 )
 
 // PoolWait refuses growth for now, not for good: KyIdentity's answer is on its way, or it has
@@ -188,6 +190,7 @@ type PoolGrant struct {
 	Seq, AnsweredSeq int64
 	// The last answer (migration 0046), with the database's unix seconds.
 	Granted, GrantedAt, GrantedSeq, SentAt, Now int64
+	Attempted                                   string // the latest report by its server's clock; all that a server from before 0046 fills
 }
 
 // Last is the ceiling KyIdentity last answered, or a PoolWait where none counts now.
@@ -216,12 +219,16 @@ func (g PoolGrant) refuses(used, n int64, now time.Time) (bool, error) {
 	}
 	past := func(ceiling int64) bool { return n > ceiling || used > ceiling-n }
 	unanswered := g.Seq != g.AnsweredSeq
+	sent := g.SentAt
+	if at, err := time.Parse(time.RFC3339Nano, g.Attempted); err == nil && at.Before(now.Add(poolSkew)) {
+		sent = max(sent, at.Unix())
+	}
 	switch {
 	case past(last) && unanswered && g.GrantedSeq != g.AnsweredSeq: // last is only the reservation
 		return true, poolSoon
 	case past(last):
 		return true, nil
-	case unanswered && g.SentAt > g.Now-int64(poolAnswerWait/time.Second) && past(g.Ceiling):
+	case unanswered && sent > g.Now-int64(poolAnswerWait/time.Second) && past(g.Ceiling):
 		return true, poolSoon
 	}
 	return false, nil

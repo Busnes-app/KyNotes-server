@@ -1429,7 +1429,8 @@ contract (#290, `docs/SUITE-DIRECTORY.md`, Storage pool; owner decision 14).
   charged bytes never pass the ceiling KyIdentity holds for KyNotes, which it replaces on
   receipt with `used_bytes` plus new headroom (possibly none), as long as KyIdentity answers. A
   short transaction snapshots usage, reports it plus a flight reservation (at most 64 MiB, within
-  the last ceiling), and caps growth at that figure for 30 s at most. Growth during the round trip
+  the last ceiling), and caps growth at that figure for 30 s at most (from `sent_at`, or from
+  `attempted_at` where a server from before migration 0046 reported). Growth during the round trip
   stays within both the old and any new ceiling. A report without an answer leaves `granted_bytes`
   alone, so the last ceiling counts again, for 24 hours after `granted_at` (the database's clock,
   as for the answer's age; an answer dated more than 5 minutes ahead doesn't count). An answer lost

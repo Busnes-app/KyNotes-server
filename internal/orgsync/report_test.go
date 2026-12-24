@@ -800,3 +800,31 @@ func TestAChangedOrgKeepsItsRoom(t *testing.T) {
 		}
 	}
 }
+
+// A server from before migration 0046 that reports after a newer one got a grant fills only
+// attempted_at: growth stays within what it reserved while its answer may come, as for a newer one's.
+func TestAnOlderServersReportHoldsGrowth(t *testing.T) {
+	r := poolStore(t)
+	pool := &fakePool{answer: okAnswer}
+	r.Dir = suitedir.Client{Issuer: pool.serve(t).URL, ClientID: "kynotes", ClientSecret: "suite-secret"}
+	if err := r.Report(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.DB.Exec(`UPDATE org_pool SET seq=seq+1,ceiling_bytes=100,sent_at=sent_at-300,granted_at=granted_at-300 WHERE org_id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		sent time.Duration // by that server's clock
+		want string        // for a write past what it reserved
+	}{{-time.Second, "wait 5s"}, {2 * time.Second, "wait 5s"}, {-32 * time.Second, "fits"}, {time.Minute, "fits"}} {
+		if _, err := r.DB.Exec(`UPDATE org_pool SET attempted_at=? WHERE org_id='org_a'`, time.Now().Add(c.sent).UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		if got := poolVerdict(t, r, 101); got != c.want {
+			t.Errorf("sent %v from now: %s, want %s", c.sent, got, c.want)
+		}
+		if got := poolVerdict(t, r, 100); got != "fits" {
+			t.Errorf("sent %v from now, within what it reserved: %s", c.sent, got)
+		}
+	}
+}
