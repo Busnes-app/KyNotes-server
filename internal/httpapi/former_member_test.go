@@ -422,7 +422,17 @@ func TestSomebodyDisabledBeforeTheirFirstSignIn(t *testing.T) {
 	refused("an enabling that names no organization")
 	event(12, true, "org_a", 200, "applied")
 	event(11, false, "org_a", 422, "directory_version_conflict") // a late disabling
-	pastCutoff()                                                 // a sign-in begun in the disabling's own second is refused
+	event(13, false, "org_a", 200, "applied")
+	refused("disabled again after an enabling")
+	event(12, true, "org_a", 422, "directory_version_conflict") // a late enabling
+	refused("a late enabling")
+	// KyIdentity's Resync sends everybody again as created, with a new version.
+	p := directoryPayload("cleo-1", "cleo", 14, true)
+	p["org_id"] = "org_a"
+	if res := send("resync", "user.created", p); res.Code != 200 || !strings.Contains(res.Body.String(), `"applied"`) {
+		t.Fatalf("a resync: %d %s", res.Code, res.Body)
+	}
+	pastCutoff() // a sign-in begun in the disabling's own second is refused
 	if res := signIn(); res.Code != 302 {
 		t.Fatalf("enabled again: %d %s", res.Code, res.Body)
 	}
