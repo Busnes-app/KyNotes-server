@@ -360,6 +360,12 @@ func TestALogoutThatAsksForANewSignInExpires(t *testing.T) {
 	q := newPauseFixture(t)
 	ok200(t, "logout", q.logoutFor("something_new"))
 	q.revoked("an unknown reason")
+
+	r := newPauseFixture(t)
+	ok200(t, "logout", r.logoutFor("sign_in_again"))
+	r.expired("sign_in_again")
+	ok200(t, "disable", r.update("user.updated", 2, false, nil))
+	r.revoked("disabled after expiring")
 }
 
 // A sign-in ended on purpose, without a reason or as access_revoked, is told to the phone, also when it had been
