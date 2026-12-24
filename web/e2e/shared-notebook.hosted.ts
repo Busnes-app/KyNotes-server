@@ -73,7 +73,13 @@ const waitingFor = (name: string) => `Waiting for ${name} to open KyNotes. Once 
 const ITSELF = { timeout: 40_000 };
 const share = (page: Page) => page.getByRole("button", { name: "Share keys (confirm with KyIdentity)", exact: true });
 const setUp = (page: Page) => page.getByRole("button", { name: "Set up keys (confirm with KyIdentity)" });
-const cidOf = (page: Page) => /#\/(cnt_[0-9a-z]+)/.exec(page.url())![1];
+const cidOf = (page: Page) => /#\/(cnt_[0-9a-z]+)/.exec(page.url())?.[1] ?? "";
+/** The notebook just made: its name is on the page a moment before its address is. */
+async function made(page: Page, name: string, before = "") {
+  await expect(page.locator(".workspace-title")).toHaveText(name);
+  await expect.poll(() => cidOf(page)).not.toBe(before);
+  return cidOf(page);
+}
 
 /** A hosted browser asks once about each key it has not seen; the person compares it with the other's Settings. */
 const compare = (fingerprint: string): Dialog => ({ type: "confirm", text: new RegExp(`^Notebook “(?:Team plans|Notebook \\w+)”.*compare each fingerprint.*${fingerprint}`, "s") });
@@ -197,8 +203,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   const sent: Dialog = { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } };
   await openNotebooks(eva.page);
   await answering(eva, [{ type: "prompt", text: "Notebook name", answer: "Eva's own" }], () => eva.page.getByRole("button", { name: "＋ New notebook" }).click());
-  await expect(eva.page.locator(".workspace-title")).toHaveText("Eva's own");
-  const evas = cidOf(eva.page);
+  const evas = await made(eva.page, "Eva's own");
   await openNotebooks(eva.page);
   await answering(eva, [NAME, sent], async () => { await eva.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(eva.page, finns.id); });
   const cid = cidOf(eva.page);
@@ -275,8 +280,7 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   const start = async (who: Person, name: string) => {
     await openNotebooks(who.page);
     await answering(who, [{ type: "prompt", text: "Notebook name", answer: name }], () => who.page.getByRole("button", { name: "＋ New notebook" }).click());
-    await expect(who.page.locator(".workspace-title")).toHaveText(name);
-    return cidOf(who.page);
+    return made(who.page, name);
   };
   const [hanas] = await Promise.all([start(hana, "Hana's own"), start(ivo, "Ivo's own")]);
   let link = "";
@@ -334,6 +338,17 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   await backToNotes(ivo.page);
   await expect(ivo.page.locator(".workspace-title")).toHaveText(NAME.answer!);
   await expect(ivo.page.getByText(waitingFor("hana"))).toHaveCount(0);
+
+  // A notebook inside the team goes to the whole team at once, so its people are named before it is made. A no makes none.
+  const inside = async (decline: boolean) => answering(hana, [{ type: "prompt", text: "Notebook name", answer: "Minutes" }, { type: "confirm", text: `The keys of the new notebook go to everybody in this team: ${ivos.id} · ivo. Create it?`, decline }], async () => {
+    await hana.page.getByRole("button", { name: "Notebook options" }).click();
+    await hana.page.locator("#notebook-menu").getByRole("button", { name: "Create team notebook" }).click();
+  });
+  await inside(true);
+  await expect(hana.page.getByText("Minutes")).toHaveCount(0);
+  await inside(false);
+  await open(ivo.page, await made(hana.page, "Minutes", cid), "Minutes");
+  await expect(ivo.page.getByText(/^Waiting for/)).toHaveCount(0);
   expect([hana.unexpected, ivo.unexpected]).toEqual([[], []]);
 });
 

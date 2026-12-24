@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Create team notebook** inside a team now asks first and names everybody who gets the new notebook's key, by user ID and name; "No" creates nothing. **Approve and share keys** gives keys to the person approved; if others wait as well, the page names them and asks separately. An edit that waits for a notebook's key no longer repeats the whole key check every 15 seconds under single sign-on. No configuration or schema change.
+
+- Multi-tenant: `GET /readyz` adds `"tenancy_sync":"failing"` once no replica has finished reading KyIdentity's organizations for five minutes; a server that just started waits five minutes before it says so. The answer stays 200: everybody can still work until 24 hours have passed, so there is time to repair it. Watch for this field. Single-tenant installs never show it. No configuration or schema change.
+
 - The share links of a person KyIdentity deletes stop working with that message, since nobody could revoke them any more. Whoever only had the link gets "not found"; the page itself stays in its notebook. The links of somebody who is disabled still work until they expire (7 days when made in KyNotes, 30 at most). No configuration or schema change.
 
 - Multi-tenant: when KyIdentity erases a person for good, a message about them that arrives later no longer changes their account here, so the erasure always runs to its end. An erasure that an earlier version left unfinished is finished within minutes of the update; nothing has to be done. Somebody erased before they first opened KyNotes is refused at once, no longer only after the next read of KyIdentity's list. No configuration or schema change.
