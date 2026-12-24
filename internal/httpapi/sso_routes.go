@@ -730,7 +730,8 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	// 3. Auto-provision if user does not exist
 	if userID == "" {
 		var occupied int
-		if err := db.QueryRow(`SELECT count(*) FROM users WHERE username=?`, strings.ToLower(claims.Username)).Scan(&occupied); err != nil {
+		// Not by this same person, whose other first sign-in may have made the account since step 1.
+		if err := db.QueryRow(`SELECT count(*) FROM users WHERE username=? AND NOT (sso_issuer=? AND sso_subject=?)`, strings.ToLower(claims.Username), settings.IssuerURL, claims.Subject).Scan(&occupied); err != nil {
 			WriteError(w, r, 500, "internal", "account lookup failed")
 			return
 		}
@@ -767,7 +768,7 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		if tenancy.Multi() {
 			org = claims.OrgID
 		}
-		refused := ""
+		refused, raced := "", false
 		// The org's write lock orders this with an erasure and a disabling.
 		err = dbTxContext(storage.OrgWrite(context.Background(), org), db, func(tx *sql.Tx) error {
 			var erased, ended int
@@ -783,8 +784,13 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 				refused = "account_disabled"
 				return nil
 			}
-			_, err := tx.Exec(`INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) VALUES(?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ?)`,
+			res, err := tx.Exec(`INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) VALUES(?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
 				userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			raced = n == 0
 			return err
 		})
 		if storage.WriteBusy(err) {
@@ -802,6 +808,11 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			recordAuditOutcome(db, "", "auth.sso_refused", "", claims.Subject, "denied", "reason="+refused, RequestID(r))
 			WriteError(w, r, http.StatusForbidden, refused, message)
 			return
+		}
+		if raced {
+			// This person's other first sign-in has just made the account, or somebody else took the name:
+			// the checks above take the one and refuse the other.
+			return provisionSSOUser(w, r, db, cfg, settings, tenancy, claims)
 		}
 		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), org), db, userID, "user.auto_provision", "", "", "success", "", RequestID(r))
 	}
