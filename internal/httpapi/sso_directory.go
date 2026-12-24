@@ -336,7 +336,15 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			err = storage.RecordAuditOutcomeTx(tx, "", "directory.apply", "", u.ID, "success", fmt.Sprintf("revision=%d,active=%t,role=%s,event=%s", revision, *u.Active, role, event.ID)+note, RequestID(r))
 		}
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, errUsernameRefused):
+		writeLogged(w, r, http.StatusUnprocessableEntity, "username_conflict", err.Error(), "directory.sync", err)
+		return
+	case errors.Is(err, errUsernameInUse):
+		w.Header().Set("Retry-After", "5")
+		writeLogged(w, r, http.StatusServiceUnavailable, "username_conflict", err.Error(), "directory.sync", err)
+		return
+	case err != nil:
 		unavailable(err)
 		return
 	}
@@ -346,12 +354,17 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 	writeJSON(w, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version})
 }
 
+// Why an active update is not applied: its username is taken here. No event can free the name of a local
+// administrator or of another issuer's account, so that is refused for good (422). One of this
+// issuer's may be about to change its name or to be removed: the sender repeats (503).
+var (
+	errUsernameRefused = errors.New("the username belongs to a local administrator here, or to an account of another identity provider")
+	errUsernameInUse   = errors.New("the username belongs to another person here")
+)
+
 // syncSingleUser applies u and returns the role it stored, with an audit note when that differs
 // from the directory's.
 func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUser) (role, note string, err error) {
-	if u.ID == "" {
-		return "", "", errors.New("missing directory subject")
-	}
 	var existingID, existingUsername, existingRole, existingKind, existingStatus, existingSubject, existingIssuer string
 	err = db.QueryRow(`SELECT id, username, role, account_kind, status, coalesce(sso_subject,''),sso_issuer FROM users WHERE sso_subject=? AND sso_issuer=?`, u.ID, issuer).Scan(&existingID, &existingUsername, &existingRole, &existingKind, &existingStatus, &existingSubject, &existingIssuer)
 	if errors.Is(err, sql.ErrNoRows) && u.UserName != "" {
@@ -364,12 +377,18 @@ func syncSingleUser(db *sql.Tx, cfg config.Config, issuer string, u *directoryUs
 		if !*u.Active {
 			return u.localRole(), "", nil // the username is another person's: the one removed has no account here
 		}
-		return "", "", errors.New("directory subject conflict")
+		if existingIssuer != issuer {
+			return "", "", errUsernameRefused
+		}
+		return "", "", errUsernameInUse
 	}
 	// A local administrator account (the break-glass one) is never taken over by a username match:
 	// linking, demoting or disabling it is for the operator, not a directory user who shares its name.
 	if err == nil && existingSubject == "" && existingKind == auth.KindAdmin {
-		return "", "", errors.New("directory subject conflict")
+		if !*u.Active {
+			return u.localRole(), "", nil
+		}
+		return "", "", errUsernameRefused
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 

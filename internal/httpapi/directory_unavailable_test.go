@@ -473,12 +473,30 @@ func TestDirectoryEventWhoseCommitHangsIsAnsweredInTime(t *testing.T) {
 
 // Someone without an account here is removed while their username belongs to another person: the
 // removal is recorded, or KyIdentity would repeat it for ever, and that person keeps their account.
-// Adding them stays refused.
+// Adding them stays refused, and works once that person has another name: 503 until then.
 func TestDirectoryRemovalOfAStrangerWithATakenUsername(t *testing.T) {
 	f := newDirectoryFixture(t)
-	f.undone(f.send("add", "user.created", directoryPayload("bob", "alice", 1, true)), 1)
-	f.applied(f.send("end", "user.deleted", directoryPayload("bob", "alice", 2, false)), "applied")
+	add := directoryPayload("bob", "alice", 1, true)
+	taken := func(status int, retry bool) {
+		t.Helper()
+		res := f.send("add", "user.created", add)
+		if res.Code != status || errorCode(t, res.Body.String()) != "username_conflict" || (res.Header().Get("Retry-After") != "") != retry {
+			t.Fatalf("got %d %v %s, want %d username_conflict", res.Code, res.Header(), res.Body, status)
+		}
+	}
+	taken(503, true)
+	f.applied(f.send("end", "user.deleted", directoryPayload("eve", "alice", 2, false)), "applied")
 	if got := f.state(); got != "revision=1 active live=1" {
 		t.Fatalf("alice: %s", got)
 	}
+	// Another provider's account keeps its name whatever this one sends: refused for good.
+	if _, err := f.db.Exec(`UPDATE users SET sso_issuer='https://former.example' WHERE sso_subject='alice'`); err != nil {
+		t.Fatal(err)
+	}
+	taken(422, false)
+	if _, err := f.db.Exec(`UPDATE users SET sso_issuer=? WHERE sso_subject='alice'`, directoryIssuer); err != nil {
+		t.Fatal(err)
+	}
+	f.applied(f.send("rename", "user.updated", directoryPayload("alice", "alicia", 2, true)), "applied")
+	f.applied(f.send("add", "user.created", add), "applied")
 }

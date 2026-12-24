@@ -273,8 +273,14 @@ When the database fails or is busy the event is rolled back and answered 503 `un
 while it ran). Sending the event again is safe there too: it answers `already_applied` if the commit
 took effect and applies the event if it did not. The sender may retain an uncertainty fence after
 losing a response or seeing 500; follow its operator recovery process instead of assuming this
-endpoint automatically clears that fence. Removing someone who has no account here succeeds also when
-their username belongs to another person here, whose account stays as it is. Exact replay means identical body bytes, including ignored profile
+endpoint automatically clears that fence.
+
+An active update whose username is taken here is not applied, code `username_conflict`: 503 with
+`Retry-After` while the name belongs to another person of the same issuer, whose new name or removal may
+be on its way; 422 when it belongs to a local administrator or to an account of another issuer, because
+no event can change that: give one of the two another username, then send the event again. Removing
+someone who has no account here succeeds whoever has their username, and that account stays as it
+is. Exact replay means identical body bytes, including ignored profile
 fields and formatting; a changed resource needs a higher version.
 
 Disablement and deletion preserve the user row, ciphertext, memberships and

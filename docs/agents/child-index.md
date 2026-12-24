@@ -782,6 +782,9 @@
   request's arrival (`directoryDeadline`, outside admission; 500 ms are kept for the commit); 500 only
   for a commit whose result is unknown (`storage.CommitRefused`), since KyIdentity then holds the
   person's later messages. Verify `TestDirectoryEvent*`, `TestDirectoryTimeIncludesTheWaitForAPlace`;
+  an active update whose username is taken gets `username_conflict`, 503 while another event may free the name
+  and 422 when none can, and a removal is recorded whoever has the name
+  (`TestDirectoryRemovalOfAStrangerWithATakenUsername`, `TestDirectoryNeverAdoptsTheLocalAdministratorByUsername`);
   only a successful probe proving changed settings returns 422. `user.mfa_reset` moves only the
   stored version and is never refused for its version, event ID or organisation (`ignored`), as
   KyIdentity holds everything behind a refused one; its logouts end the sign-ins. Verify `TestAnMFAReset*`. Deactivation

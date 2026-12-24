@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Directory updates from KyIdentity (`/api/v1/sync/events`, `/api/v1/sync/readback`) are now answered 503 `unavailable` with `Retry-After`, within 4 seconds, when the database fails or is busy; it used to be 500. Nothing of the update is stored then, and KyIdentity sends it again by itself. 500 `sync_failed` is left for a commit whose result is unknown; sending the update again is safe there too. Removing someone who has no account here no longer fails when their username belongs to another person here. No configuration or schema change.
+- Directory updates from KyIdentity (`/api/v1/sync/events`, `/api/v1/sync/readback`) are now answered 503 `unavailable` with `Retry-After`, within 4 seconds, when the database fails or is busy; it used to be 500. Nothing of the update is stored then, and KyIdentity sends it again by itself. 500 `sync_failed` is left for a commit whose result is unknown; sending the update again is safe there too. Removing someone who has no account here no longer fails when their username belongs to another person or to a local administrator here. Adding someone whose username belongs to a local administrator answers 422 `username_conflict`, so KyIdentity shows it at once instead of repeating it; while the name belongs to another person it is 503 with the same code. No configuration or schema change.
 
 - KyNotes now accepts KyIdentity's message that a person's second factor was reset (`user.mfa_reset` on `/api/v1/sync/events`); it used to answer 400, after which KyIdentity sent nothing more about that person. The message itself changes neither the account nor its sign-ins: KyIdentity ends those with its normal logouts. No configuration or schema change.
 
