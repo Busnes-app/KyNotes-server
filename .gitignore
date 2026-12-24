@@ -26,3 +26,22 @@
 web/public/assets/pq/
 internal/web/dist/assets/pq/
 internal/web/hosted/dist/assets/pq/
+
+# Local scratch, artifacts, and agent worktrees
+.claude/worktrees/
+.artifacts/
+core
+core.[0-9]*
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.patch
+*.tmp
+*.swp
+*.swo
+*.xcf
+.DS_Store
+Thumbs.db
+playwright-report/
+test-results/
