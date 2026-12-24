@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { mergeFloor, type KeyFloor } from "./keyring";
+import { mergeFloor, retiredBy, type KeyFloor } from "./keyring";
 
 /**
  * This tab's one in-memory sharing floor per container, shared by every component. Add-only: a
@@ -8,6 +8,12 @@ import { mergeFloor, type KeyFloor } from "./keyring";
 let floors: Readonly<Record<string, KeyFloor>> = {};
 /** Peer raises for containers this tab has not loaded: never a loaded floor, only a minimum applied on load. */
 let pending: Record<string, KeyFloor> = {};
+/**
+ * The last generation the server reported here above everything this tab knew. It is used up by the first
+ * key another tab names below it: that key may have been accepted before the report, so it is retired too.
+ * Only once, so that a number that is far too high can't retire every key made after it.
+ */
+let claims: Record<string, number> = {};
 const listeners = new Set<() => void>();
 const changed = () => { for (const listener of listeners) listener(); };
 const merge = (containerID: string, floor: KeyFloor) => {
@@ -33,9 +39,30 @@ if (channel) channel.onmessage = (event: MessageEvent) => {
   const { containerID, shared, generation, retired = 0 } = (event.data ?? {}) as Record<string, unknown>;
   if (typeof containerID !== "string" || !containerIDPattern.test(containerID)) return;
   if (!count(shared) || !count(generation) || !count(retired)) return;
-  if (floors[containerID]) merge(containerID, { shared, generation, retired });
-  else pending[containerID] = mergeFloor(pending[containerID], { shared, generation, retired });
+  const isNew = generation > (heard(containerID).generation ?? 0);
+  hold(containerID, { shared, generation, retired });
+  if (isNew && claims[containerID] > generation) {
+    delete claims[containerID];
+    hold(containerID, { retired: generation });
+  }
 };
+const heard = (containerID: string): KeyFloor => floors[containerID] ?? pending[containerID] ?? {};
+const hold = (containerID: string, floor: KeyFloor) => {
+  if (floors[containerID]) merge(containerID, floor);
+  else pending[containerID] = mergeFloor(pending[containerID], floor);
+};
+/**
+ * The server reports generation for a container: one above what this tab holds or was told retires that
+ * (retiredBy). Returns the floor, or the minimum for a container this tab hasn't loaded: that stays unknown.
+ */
+export function reportedTo(containerID: string, generation: number): KeyFloor {
+  const known = heard(containerID).generation ?? 0;
+  if (generation > known) claims[containerID] = generation;
+  const retired = retiredBy(generation, { mark: known });
+  if (retired && floors[containerID]) return raiseFloorIn(containerID, { retired });
+  if (retired) hold(containerID, { retired });
+  return heard(containerID);
+}
 
 /** undefined: not loaded in this tab, so no key. */
 export const floorOf = (containerID: string): KeyFloor | undefined => floors[containerID];
@@ -50,6 +77,7 @@ export function raiseFloorIn(containerID: string, floor: KeyFloor): KeyFloor {
 export function clearFloors(): void {
   floors = {};
   pending = {};
+  claims = {};
   changed();
 }
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };

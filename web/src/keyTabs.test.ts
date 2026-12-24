@@ -1,0 +1,229 @@
+import "fake-indexeddb/auto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { asContentKey } from "./crypto";
+import type { KeyState } from "./keyring";
+
+vi.stubGlobal("localStorage", { getItem: () => null, removeItem: () => undefined });
+const cnt = `cnt_${"a".repeat(26)}`, other = `cnt_${"c".repeat(26)}`, me = `usr_${"b".repeat(26)}`;
+
+/** Same-origin tabs: every channel of a name hears every other one, never itself. held keeps messages back until deliver. */
+class FakeChannel {
+  static open: FakeChannel[] = [];
+  static held: Array<() => void> | undefined;
+  static deliver() { const held = FakeChannel.held ?? []; FakeChannel.held = undefined; for (const send of held) send(); }
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  constructor(readonly name: string) { FakeChannel.open.push(this); }
+  postMessage(data: unknown) {
+    const send = () => { for (const peer of FakeChannel.open) if (peer !== this && peer.name === this.name) peer.onmessage?.({ data } as MessageEvent); };
+    if (FakeChannel.held) FakeChannel.held.push(send); else send();
+  }
+}
+
+/** One browser tab: its own copy of every module, over the vault and the channel all tabs share. As main.tsx wires them. */
+async function tab() {
+  vi.resetModules();
+  const [floors, observe, outbound, storage, keyring] = [await import("./floors"), await import("./observe"), await import("./outbound"), await import("./storage"), await import("./keyring")];
+  const load = (id: string) => storage.getKeyState("me", me, id);
+  const sink = { load, save: (id: string, state: KeyState) => storage.storeKeyState("me", me, id, state) };
+  const row = (keyGeneration: number) => ({ id: cnt, kind: "team", keyGeneration, sharedGeneration: 1 });
+  /** Every key there is, so that only the floor decides. */
+  const ring = new Map(Array.from({ length: 9 }, (_, n) => [n + 1, asContentKey(new Uint8Array(32).fill(n + 1))]));
+  outbound.setWriteKeySource({ stored: load, writeKey: (container) => {
+    const floor = floors.floorOf(container.id);
+    return floor && keyring.keysAllowed(container, floor) ? keyring.writeKey(container, ring, floor) : undefined;
+  } });
+  return {
+    floors, storage, load,
+    /** This tab opened a key and took it; stored false: the vault didn't keep it. */
+    accept: async (mark: number, stored = true) => {
+      if (stored) await sink.save(cnt, { mark, digests: {} });
+      floors.raiseFloorIn(cnt, keyring.provenFloor({ mark }));
+    },
+    /** The server lists the container at this generation. */
+    listed: (keyGeneration: number, broken: { load?: true; save?: true } = {}) => observe.observeContainer({
+      load: broken.load ? async () => { throw new Error("no storage"); } : sink.load,
+      save: broken.save ? async () => false : sink.save,
+    }, row(keyGeneration)),
+    /** Whether ciphertext sealed at this generation leaves while the server reports the same one. */
+    writes: (generation: number) => outbound.sendCiphertext({ container: row(generation), generation }).then(() => true, () => false),
+  };
+}
+type Tab = Awaited<ReturnType<typeof tab>>;
+
+/** What storeKeyState did in the version before retirements: whole states by maximum, the record kept by a spread. Without a look after it. */
+async function olderWrite(state: { mark: number; generation: number }, id = cnt) {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => { const open = indexedDB.open("kynotes-web"); open.onsuccess = () => resolve(open.result); open.onerror = () => reject(open.error); });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("keys", "readwrite"), store = tx.objectStore("keys"), get = store.get("me");
+    get.onsuccess = () => {
+      const record = get.result, prior = record.keyStates?.byContainer[id];
+      const next = { mark: Math.max(prior?.mark ?? 0, state.mark), digests: prior?.digests ?? {}, shared: 1, generation: Math.max(prior?.generation ?? 0, state.generation) };
+      store.put({ ...record, keyStates: { userID: me, byContainer: { ...record.keyStates?.byContainer, [id]: next } } });
+    };
+    tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+async function olderSave(one: Tab, state: { mark: number; generation: number }) {
+  await olderWrite(state);
+  return one.load(cnt);
+}
+
+describe("key memory across tabs and the vault", () => {
+  beforeEach(async () => {
+    vi.stubGlobal("BroadcastChannel", FakeChannel);
+    const { storage } = await tab();
+    await storage.clearAllDeviceKeys();
+    await storage.openVault("me");
+    FakeChannel.open = [];
+  });
+  afterEach(() => { FakeChannel.held = undefined; vi.unstubAllGlobals(); vi.stubGlobal("localStorage", { getItem: () => null, removeItem: () => undefined }); });
+
+  // Tab A took key 3 and couldn't store it; the vault says 2. Tab B is told by A, and by the server that 4 is
+  // current. In every order of the two, and of B's own first load, 3 is retired: B writes with neither 2 nor 3
+  // when the server names them afterwards, and with 4 once it has that key.
+  const orders: Array<[string, Array<"loads" | "hears A" | "hears 4" | "fails to load at 4">]> = [
+    ["A, then B loads at 4", ["hears A", "hears 4"]],
+    ["A, B loads, then 4", ["hears A", "loads", "hears 4"]],
+    ["B loads, A, then 4", ["loads", "hears A", "hears 4"]],
+    ["B loads at 4, then A", ["hears 4", "hears A"]],
+    ["B loads, 4, then A", ["loads", "hears 4", "hears A"]],
+    ["A, B can't read the vault at 4, then loads", ["hears A", "fails to load at 4", "loads"]],
+    ["B can't read the vault at 4, A, then loads", ["fails to load at 4", "hears A", "loads"]],
+  ];
+  for (const saved of [true, false]) it.each(orders)(`retires a key only another tab knows of (${saved ? "" : "B can't store either; "}%s)`, async (_name, steps) => {
+    const a = await tab(), b = await tab();
+    await a.accept(2);
+    b.floors.clearFloors(); // B heard that while it opened
+    FakeChannel.held = [];
+    await a.accept(3, false);
+    const broken = saved ? {} : { save: true as const };
+    for (const step of steps) {
+      if (step === "hears A") FakeChannel.deliver();
+      if (step === "loads") await b.listed(2, broken);
+      if (step === "hears 4") await b.listed(4, broken);
+      if (step === "fails to load at 4") await b.listed(4, { ...broken, load: true });
+    }
+    for (const generation of [2, 3]) {
+      await b.listed(generation, broken);
+      expect(await b.writes(generation), `writes with ${generation}`).toBe(false);
+    }
+    // A hears of it too, and a tab opened later reads it where B could store it.
+    expect(await a.writes(3)).toBe(false);
+    if (saved) {
+      const c = await tab();
+      await c.listed(3);
+      expect(await c.writes(3)).toBe(false);
+    }
+    await b.accept(4, saved);
+    await b.listed(4, broken);
+    expect(await b.writes(4)).toBe(true);
+  });
+
+  it("a key already known here doesn't use up the report, and a sign-out does", async () => {
+    const a = await tab(), b = await tab();
+    await a.accept(2);
+    await b.listed(2);
+    await b.listed(4);
+    await a.listed(3); // A retires 2 and says so: no news for B
+    await a.accept(3, false);
+    expect(await b.writes(3)).toBe(false);
+    await b.listed(9);
+    b.floors.clearFloors();
+    await a.accept(4);
+    await b.listed(4);
+    expect(await b.writes(4)).toBe(true);
+  });
+
+  it("a report leaves a notebook unknown while the vault can't be read", async () => {
+    const a = await tab(), b = await tab();
+    await a.accept(2);
+    await b.listed(4, { load: true, save: true });
+    expect(b.floors.floorOf(cnt)).toBeUndefined();
+    await b.listed(2);
+    expect(b.floors.floorOf(cnt)).toEqual({ shared: 1, generation: 2, retired: 2 });
+  });
+
+  it.each([["at once", false], ["after a first look without it", true]])("the tab that couldn't store a retirement leaves it to the next one that can (%s)", async (_name, looked) => {
+    const a = await tab(), b = await tab();
+    await a.accept(2);
+    await b.listed(2);
+    await a.listed(3, { save: true });
+    expect((await b.load(cnt)).retired).toBeUndefined();
+    if (looked) expect(await b.writes(2)).toBe(false); // from A's message
+    await b.listed(2);
+    expect(await b.load(cnt)).toEqual({ mark: 2, digests: {}, retired: 2 });
+    const c = await tab();
+    await c.listed(2);
+    expect(await c.writes(2)).toBe(false);
+  });
+
+  it("a retirement counts without a key of our own in the vault", async () => {
+    vi.stubGlobal("BroadcastChannel", undefined); // no message: the vault alone says it
+    const a = await tab(), b = await tab();
+    b.floors.raiseFloorIn(cnt, { shared: 1, generation: 2 }); // taken here, and not stored
+    expect(await b.writes(2)).toBe(true);
+    await a.accept(2, false);
+    await a.listed(3);
+    expect(await a.load(cnt)).toEqual({ mark: 0, digests: {}, retired: 2 });
+    expect(await b.writes(2)).toBe(false);
+  });
+
+  it("a number an older tab was told once retires one key, however often it writes it back", async () => {
+    vi.stubGlobal("BroadcastChannel", undefined); // tabs of that version aren't heard
+    const b = await tab();
+    await b.accept(2);
+    // A server said 100. The old tab writes it, and again with each of its saves.
+    expect(await olderSave(b, { mark: 2, generation: 100 })).toEqual({ mark: 2, digests: {}, retired: 2 });
+    await b.listed(2);
+    expect(await b.writes(2)).toBe(false);
+    for (const next of [3, 4]) {
+      await b.accept(next);
+      expect(await olderSave(b, { mark: 2, generation: 100 })).toEqual({ mark: next, digests: {}, retired: 2 });
+      await b.listed(next);
+      expect(await b.writes(next)).toBe(true);
+    }
+    // The old tab takes key 5 itself: nor does that make its old number news.
+    expect(await olderSave(b, { mark: 5, generation: 100 })).toEqual({ mark: 5, digests: {}, retired: 2 });
+    // What this device retires itself survives the old tab, whose save knows no such field.
+    await b.accept(5);
+    await b.listed(6);
+    expect(await olderSave(b, { mark: 2, generation: 100 })).toEqual({ mark: 5, digests: {}, retired: 5 });
+    await b.accept(6);
+    // Two old tabs, each with a number of its own, in turn.
+    expect((await olderSave(b, { mark: 2, generation: 101 })).retired).toBe(6);
+    await b.accept(7);
+    for (const generation of [102, 101, 100, 102]) await olderSave(b, { mark: 2, generation });
+    expect((await b.load(cnt)).retired).toBe(7);
+    await b.accept(8);
+    for (const generation of [100, 101, 102]) await olderSave(b, { mark: 2, generation });
+    expect(await b.load(cnt)).toEqual({ mark: 8, digests: {}, retired: 7 });
+  });
+
+  it("an older tab's number belongs to the mark it was first found with", async () => {
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const b = await tab();
+    await b.accept(2);
+    // Found by a look: used up then, so the key the old tab takes next isn't retired by it.
+    expect((await olderSave(b, { mark: 2, generation: 100 })).retired).toBe(2);
+    expect((await olderSave(b, { mark: 3, generation: 100 })).retired).toBe(2);
+    // Found by a save, with no look before it.
+    await b.storage.storeKeyState("me", me, other, { mark: 2, digests: {} });
+    await olderWrite({ mark: 2, generation: 100 }, other);
+    await b.storage.storeKeyState("me", me, other, { mark: 3, digests: {} });
+    expect(await b.load(other)).toEqual({ mark: 3, digests: {}, retired: 2 });
+  });
+
+  it("one report far too high costs one key per tab, not every key made after it", async () => {
+    const a = await tab(), b = await tab();
+    await a.accept(2);
+    await b.listed(2);
+    await b.listed(4_000_000_000);
+    await a.accept(3); // the next key, made in A: it may be older than the report, so it goes too
+    expect(await b.writes(3)).toBe(false);
+    await a.accept(4);
+    await b.listed(4);
+    expect(await a.writes(4)).toBe(true);
+    expect(await b.writes(4)).toBe(true);
+  });
+});

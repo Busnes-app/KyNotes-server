@@ -50,8 +50,11 @@ export type KeyFloor = { shared?: number; generation?: number; retired?: number 
 /** For containers this device never tracks (a container this tab has not loaded a floor for). */
 export const NO_FLOOR: KeyFloor = {};
 
-/** The floor the accepted keys prove: the notebook has a key, and its generation is at least the mark. */
-export const provenFloor = ({ mark, retired }: Pick<KeyState, "mark" | "retired">): KeyFloor => (mark > 0 ? { shared: 1, generation: mark, ...(retired ? { retired } : {}) } : {});
+/**
+ * The floor the accepted keys prove: the notebook has a key, and its generation is at least the mark. A
+ * retired generation holds without one: another tab may have accepted that key and not stored it.
+ */
+export const provenFloor = ({ mark, retired }: Pick<KeyState, "mark" | "retired">): KeyFloor => ({ ...(mark > 0 ? { shared: 1, generation: mark } : {}), ...(retired ? { retired } : {}) });
 
 /** This device's own generation, once the server reports a higher one: the notebook has moved on from it. Undefined otherwise. */
 export const retiredBy = (reported: number, { mark }: Pick<KeyState, "mark">): number | undefined => (mark > 0 && reported > mark ? mark : undefined);

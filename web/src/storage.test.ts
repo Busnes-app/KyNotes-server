@@ -171,6 +171,13 @@ describe("pin and key-mark writes never downgrade", () => {
     for (const retired of [2, 1, undefined]) expect(await storeKeyState("alice", userID, cnt, { mark: 3, digests: {}, retired })).toBe(true);
     expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 3, digests: {}, retired: 2 });
   });
+  it("a retirement is not carried over to another person on the same browser", async () => {
+    await openVault("alice");
+    expect(await storeKeyState("alice", userID, cnt, { mark: 2, digests: {}, retired: 2 })).toBe(true);
+    const next = `usr_${"z".repeat(26)}`;
+    expect(await storeKeyState("alice", next, cnt, { mark: 1, digests: {} })).toBe(true);
+    expect(await getKeyState("alice", next, cnt)).toEqual({ mark: 1, digests: {} });
+  });
   it("takes the mark of an older build's record as retired when it had seen a higher generation, once", async () => {
     await openVault("alice");
     const read = () => getKeyState("alice", userID, cnt);
@@ -182,6 +189,13 @@ describe("pin and key-mark writes never downgrade", () => {
     expect(await storeKeyState("alice", userID, cnt, { mark: 0, digests: {}, retired: 3 })).toBe(true);
     await olderSave({ mark: 3, digests: {}, shared: 1, generation: 3 });
     expect(await read()).toEqual({ mark: 3, digests: {}, retired: 3 });
+    // The number it still holds from before is used up: written again after the next key, it retires nothing.
+    expect(await storeKeyState("alice", userID, cnt, { mark: 4, digests: {} })).toBe(true);
+    await olderSave({ mark: 2, digests: {}, shared: 1, generation: 4_000_000_000 });
+    expect(await read()).toEqual({ mark: 4, digests: {}, retired: 3 });
+    // Another one is news.
+    await olderSave({ mark: 2, digests: {}, shared: 1, generation: 4_000_000_001 });
+    expect(await read()).toEqual({ mark: 4, digests: {}, retired: 4 });
     // One that had seen no more than its own key retires nothing.
     await clearDeviceKey("alice");
     await openVault("alice");
@@ -200,7 +214,7 @@ describe("pin and key-mark writes never downgrade", () => {
     await putVaultRow({ ...row, keyStates: { userID, byContainer: { [cnt]: { mark: 1, digests: { 1: "d1" }, shared: 2, generation: 999999, closed: 2, reopened: true } } } });
     expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 1, digests: { 1: "d1" }, retired: 1 });
     await storeKeyState("alice", userID, cnt, { mark: 1, digests: {} });
-    expect((await vaultRow("alice"))?.keyStates.byContainer[cnt]).toEqual({ mark: 1, digests: { 1: "d1" }, retired: 1, generation: 2 });
+    expect((await vaultRow("alice"))?.keyStates.byContainer[cnt]).toEqual({ mark: 1, digests: { 1: "d1" }, generation: 2 });
   });
 });
 

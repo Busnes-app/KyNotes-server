@@ -302,12 +302,18 @@ type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey
 type VaultIdentity = SealedIdentity | RawIdentity;
 /** resetSent: the public key a reset from this browser sent; cleared once this browser keeps that key. */
 /**
- * generation is written for tabs and versions before `retired`, one above it: they take it for the lowest
- * generation to write at, and keep it when they save the record without `retired`. One they raised to what
- * a server reported says the same: the mark of then is retired (retiredOf). The number itself is not kept.
+ * generation is for tabs and versions before Retirement: one above the retired generation, which they take
+ * for the lowest to write at. They raise it to whatever a server reported to them, which retires the mark of
+ * then (claimOf), and write that same number again with every save.
  */
-type StoredKeyState = KeyState & { generation?: number };
-type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; resetSent?: { userID: string; publicKey: Uint8Array } };
+type StoredKeyState = Omit<KeyState, "retired"> & { generation?: number };
+/**
+ * What this device holds retired, beside the key states because an older version rewrites a whole state and
+ * leaves the rest of the record alone. used: the reported numbers of older versions that have retired a mark;
+ * the same number never retires a later one.
+ */
+type Retirement = { retired: number; used?: number[] };
+type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; retirements?: { userID: string; byContainer: Record<string, Retirement> }; resetSent?: { userID: string; publicKey: Uint8Array } };
 
 /**
  * How the vault stores the private key, not how well it is protected. "wrapped": sealed under a
@@ -495,15 +501,24 @@ export async function getVerified(username: string, userID: string): Promise<Pin
 
 const statesOf = (record: VaultRecord, userID: string): Record<string, StoredKeyState> => (record.keyStates?.userID === userID ? record.keyStates.byContainer : {});
 
-const retiredOf = ({ mark, retired = 0, generation = 0 }: StoredKeyState): number => Math.max(retired, generation > mark ? mark : 0);
+const retirementsOf = (record: VaultRecord, userID: string): Record<string, Retirement> => (record.retirements?.userID === userID ? record.retirements.byContainer : {});
+/** Numbers kept in used: an older version can only write one of the last few back. */
+const usedClaims = 32;
+/** The number in state an older version was told that hasn't retired anything yet. */
+const claimOf = ({ mark, generation = 0 }: StoredKeyState, { used = [] }: Retirement): number | undefined => (mark > 0 && generation > mark && !used.includes(generation) ? generation : undefined);
 
 /** This device's key memory for containerID (high-water mark, digests of accepted keys); empty when unknown. */
 export async function getKeyState(username: string, userID: string, containerID: string): Promise<KeyState> {
   const record = await readRecord(username);
   const state = record && statesOf(record, userID)[containerID];
-  const retired = state ? retiredOf(state) : 0;
+  if (!state) return { mark: 0, digests: {} };
+  const past = retirementsOf(record, userID)[containerID] ?? { retired: 0 };
+  const claim = claimOf(state, past);
+  const retired = Math.max(past.retired, claim ? state.mark : 0);
+  // Used up now, at this mark: the next key is not retired by it.
+  if (claim) await storeKeyState(username, userID, containerID, { mark: 0, digests: {}, retired });
   // Only the current fields: what else an older build stored (a closure) is ignored.
-  return state ? { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}) } : { mark: 0, digests: {} };
+  return { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}) };
 }
 
 /** Merges key memory: the mark and the retired generation only rise and a stored digest is never replaced. False means it is not kept. */
@@ -511,15 +526,19 @@ export async function storeKeyState(username: string, userID: string, containerI
   return updateRecord(username, (record) => {
     const byContainer = statesOf(record, userID);
     const prior: StoredKeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
-    const retired = Math.max(retiredOf(prior), state.retired ?? 0);
+    const past = retirementsOf(record, userID)[containerID] ?? { retired: 0 };
+    const claim = claimOf(prior, past);
+    const retired = Math.max(past.retired, claim ? prior.mark : 0, state.retired ?? 0);
+    const used = [...(past.used ?? []), ...(claim ? [claim] : [])].slice(-usedClaims);
     const next: StoredKeyState = {
       mark: Math.max(prior.mark, state.mark),
-      ...(retired ? { retired, generation: retired + 1 } : {}),
+      ...(retired ? { generation: retired + 1 } : {}),
       digests: { ...state.digests, ...prior.digests },
       // The migration marker, once seen, stays.
       ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),
     };
-    return { ...record, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
+    const retirements = retired ? { retirements: { userID, byContainer: { ...retirementsOf(record, userID), [containerID]: { retired, ...(used.length ? { used } : {}) } } } } : {};
+    return { ...record, ...retirements, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
   });
 }
 

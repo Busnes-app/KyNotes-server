@@ -379,6 +379,8 @@ describe("sharing-state rollback", () => {
   it("proves only what an accepted key shows: a key exists, and its generation is at least the mark", async () => {
     expect(seen).toEqual({ shared: 1, generation: 3 });
     expect(provenFloor({ mark: 0 })).toEqual({});
+    // A retired generation holds without a key of our own, and claims nothing else.
+    expect(provenFloor({ mark: 0, retired: 2 })).toEqual({ retired: 2 });
   });
 
   it("writes and hands out nothing at a retired generation, and a steward's sweep makes the next key", async () => {

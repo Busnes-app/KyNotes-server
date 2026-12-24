@@ -282,7 +282,7 @@ device's own generation: no new content, no invitation and no first key is seale
 one again, also if the server goes back to it. What was written with them stays readable, so they are
 still wrapped for current members. An owner's or admin's browser that holds it retired makes the
 next key instead of sharing the old one, which opens writing for everybody. One wrong
-number so costs the notebook one new key, never the notebook. A device with a
+number so costs the notebook a new key, at most one more per other open tab, never the notebook. A device with a
 post-quantum identity accepts an envelope of the older kinds only below the mark, as history.
 This applies to every container. Relabelling a notebook as personal or team changes nothing, because `kind` and `teamId` never decide keys. A team's first key is minted for every member with an identity; members without one are wrapped by a later sweep.
 

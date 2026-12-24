@@ -1174,11 +1174,15 @@
   `serverGeneration` turns malformed server generations into `undefined`. The first mint re-seals the shown name and says so.
   Rollback rule: the floor is what accepted keys prove (`provenFloor` of `KeyState.mark`); generations a
   server only reports are never stored or merged into it, but a higher one retires this device's own
-  (`retiredBy` against the higher of the stored mark and this tab's floor, `KeyState.retired`, recorded by the
-  observer): no new content, no invitation and no first key is sealed with it or an older one, and
-  `planSweep` mints the next key; older generations are still wrapped for current members, for reading.
-  `storage.ts` writes `generation` (retired + 1) beside it for tabs of the version before, which drop
-  `retired` when they save, and takes the mark of a record whose `generation` is higher as retired; `writeKey`/`readKeys` require that floor and
+  (`reportedTo` in `floors.ts`, against the higher of the stored mark and what this tab holds or was told;
+  `observe.ts` raises the stored floor first, and records it also when another tab retired it): no new
+  content, no invitation and no first key is sealed with it or an older one, and `planSweep` mints the next
+  key; older generations are still wrapped for current members, for reading. A retired generation counts at
+  mark 0 too. A report above everything a tab knew also retires the first lower key another tab names after
+  it, once. `storage.ts` keeps retirements beside the key states (`retirements`), where a tab of the version
+  before leaves them alone, writes `generation` (retired + 1) in the state for it, and takes the mark of a
+  state whose `generation` is higher as retired once per number (`used`); `keyTabs.test.ts` runs the orders
+  of two tabs, the vault and older saves; `writeKey`/`readKeys` require that floor and
   `guardContainer` applies it, `main.tsx` passes it only through `floorFor`, a thin lookup for every
   container (no loaded floor, no key; `ensureFloor` before first use; every server container read
   passes the observer (`web/src/observe.ts`: list, current, create, admin team list/create), which

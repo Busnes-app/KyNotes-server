@@ -1173,8 +1173,7 @@ function Workspace({
     const known = floorFor(container);
     if (known) return known;
     const loaded = await pinStore.loadKeyState(container.id);
-    raiseFloorIn(container.id, provenFloor(loaded));
-    return provenFloor(loaded);
+    return raiseFloorIn(container.id, provenFloor(loaded));
   }
   /** Keys a server row may be read with: its own generation's container key, never a default. */
   const readKeysFor = (container: Container, generation: number | undefined) => {

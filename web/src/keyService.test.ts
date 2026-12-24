@@ -6,6 +6,7 @@ import { base64, sha256, type KeyRef } from "./crypto";
 import type { PublicIdentity } from "./identity";
 import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, provenFloor, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
 import { confirmedPins, inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
+import { clearFloors } from "./floors";
 import { observeContainer } from "./observe";
 import { confirmFingerprintChange, displayName, isPinConfirmation, type PinChange, type PinConfirmation, type Pins } from "./pins";
 
@@ -402,6 +403,7 @@ describe("sharing-state rollback", () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
     const { state, api } = server([owner, editor]);
     const stores = { owner: memoryStore(), editor: vault(editor) };
+    clearFloors();
     /** As main.tsx: every container row passes the observer first. */
     const listed = async (who: "owner" | "editor") => observeContainer({ load: stores[who].loadKeyState, save: stores[who].saveKeyState }, await api.container(cnt));
     const sync = (who: "owner" | "editor") => syncContainerKeys({ ...api, container: () => listed(who) }, cnt, as(who === "owner" ? owner : editor), stores[who], never);
