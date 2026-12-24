@@ -4,7 +4,42 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
+
+	"github.com/Busnes-app/kynotes-server/internal/storage/pgdialect"
 )
+
+// A start waits for another replica's migration however long that takes; the limits of a request's
+// statements and lock waits are not for it, and hold again on every connection afterwards.
+func TestStartWaitsForAnotherMigration(t *testing.T) {
+	st := requirePostgres(t)
+	var schema string
+	if err := st.DB().QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	_, key := pgdialect.LockKeys(schema)
+	other, err := st.DB().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.ExecContext(t.Context(), `SELECT pg_advisory_lock(?)`, key); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(1500*time.Millisecond, func() { _, _ = other.ExecContext(t.Context(), `SELECT pg_advisory_unlock(?)`, key) })
+	dsn := withParam(withParam(os.Getenv("KYNOTES_TEST_DATABASE_URL"), "lock_timeout", "900ms", true), "statement_timeout", "950ms", true)
+	start := time.Now()
+	started, err := openPostgres(dsn, schema, true)
+	if err != nil || time.Since(start) < time.Second {
+		t.Fatalf("after %s: %v", time.Since(start), err)
+	}
+	defer started.Close()
+	started.DB().SetMaxOpenConns(1)
+	var limits string
+	if err := started.DB().QueryRow(`SELECT current_setting('lock_timeout')||' '||current_setting('statement_timeout')`).Scan(&limits); err != nil || limits != "900ms 950ms" {
+		t.Fatalf("%q %v", limits, err)
+	}
+}
 
 func TestPostgresCurrentNeverMigratesRestoredSchema(t *testing.T) {
 	st := requirePostgres(t)
@@ -15,7 +50,7 @@ func TestPostgresCurrentNeverMigratesRestoredSchema(t *testing.T) {
 	if _, err := st.DB().Exec(`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`); err != nil {
 		t.Fatal(err)
 	}
-	dsn := withSearchPath(os.Getenv("KYNOTES_TEST_DATABASE_URL"), schema)
+	dsn := withParam(os.Getenv("KYNOTES_TEST_DATABASE_URL"), "search_path", schema, true)
 	current, err := OpenPostgresCurrent(t.Context(), dsn)
 	if err != nil {
 		t.Fatal(err)

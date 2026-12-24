@@ -143,7 +143,10 @@ func openPostgresBound(ctx context.Context, dsn, searchPath string, migrate bool
 	}
 	where := pgdialect.Describe(dsn)
 	if searchPath != "" {
-		dsn = withSearchPath(dsn, searchPath)
+		dsn = withParam(dsn, "search_path", searchPath, true)
+	}
+	if tenancy != nil { // a serving replica; commands, restores and single mode run as long as they need
+		dsn = withParam(dsn, "statement_timeout", replicaStatementLimit, false)
 	}
 	c, err := pgdialect.NewConnector(dsn, false)
 	if err != nil {
@@ -199,10 +202,23 @@ func (s *Store) migratePostgres(ctx context.Context, tenancy *replicaBinding) er
 		return err
 	}
 	defer conn.Close()
+	// Another replica's migration and this one may each take longer than a request's limits allow, so
+	// this session has none while it waits, and the migration only that for a lock. It isn't used again.
+	defer conn.Raw(func(any) error { return driver.ErrBadConn })
+	var lockLimit string
+	if err = conn.QueryRowContext(ctx, `SELECT current_setting('lock_timeout')`).Scan(&lockLimit); err != nil {
+		return err
+	}
+	if _, err = conn.ExecContext(ctx, `SELECT set_config('lock_timeout','0',false), set_config('statement_timeout','0',false)`); err != nil {
+		return err
+	}
 	if _, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock(?)`, s.migrationKey); err != nil {
 		return err
 	}
 	defer conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(?)`, s.migrationKey)
+	if _, err = conn.ExecContext(ctx, `SELECT set_config('lock_timeout',?,false)`, lockLimit); err != nil {
+		return err
+	}
 	if tenancy != nil {
 		if err = verifyExistingReplicaTarget(ctx, conn, *tenancy); err != nil {
 			return err
@@ -270,13 +286,19 @@ func migrationCount() (int, error) {
 	return len(rows), err
 }
 
-func withSearchPath(dsn, searchPath string) string {
+// replicaStatementLimit ends a statement of a serving replica; the operator's own value in the URL wins.
+const replicaStatementLimit = "60s"
+
+func withParam(dsn, name, value string, replace bool) string {
 	u, err := url.Parse(dsn)
 	if err != nil {
 		return dsn // NewConnector reports it
 	}
 	q := u.Query()
-	q.Set("search_path", searchPath)
+	if q.Has(name) && !replace {
+		return dsn
+	}
+	q.Set(name, value)
 	u.RawQuery = q.Encode()
 	return u.String()
 }
