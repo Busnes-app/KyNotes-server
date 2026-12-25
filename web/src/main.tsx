@@ -490,7 +490,9 @@ function App() {
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
           const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
           const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
-          if (keyringLocked === "restarting") return;
+          // The browser is on its way to sign in again. Ending here would show the sign-in page, which starts a
+          // second sign-in beside it and leaves that one's temporary key in this browser.
+          if (keyringLocked === "restarting") return new Promise<void>(() => undefined);
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, keyringLocked: keyringLocked ?? undefined });
           return;
         }
