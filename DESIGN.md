@@ -329,7 +329,7 @@ and unpinned v1 children, and pins that fact in its per-user, per-notebook key m
 is refused like a key rollback: the browser hides the name and says so, the bridge refuses every
 tool. Viewers never migrate; they follow the marker. Residual risks: a server can still roll an
 object back to an older v2 revision of the same object (no revision tracking), swap one page's own
-children among themselves (they are bound to the page, not to their own IDs), and show a pre-marker
+comments, or attachments older than the digest below, among themselves (they are bound to the page, not to their own IDs), and show a pre-marker
 copy of the name to a browser that never saw the marker; the migrating client pins whatever v1
 children the server serves at migration time (trust on first use). An older client writing v1 after
 the marker produces content every migrated client refuses.
@@ -341,7 +341,9 @@ the security model.
 
 Attachments accept arbitrary binary bytes. Clients encrypt the content and all
 attachment metadata, including filenames, MIME types, dimensions, and
-plaintext sizes, before upload. The server sees only routing data and
+plaintext sizes, before upload. The metadata also holds `ciphertextDigest`, the SHA-256 (lowercase
+hex) of the sealed content, and a client that finds one refuses other bytes than those. Attachments
+made before it have none and stay readable. The server sees only routing data and
 ciphertext properties required for transport and storage.
 
 Attachments are immutable and content-addressed by their encrypted digest.

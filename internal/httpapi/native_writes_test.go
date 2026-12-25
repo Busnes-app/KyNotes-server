@@ -241,6 +241,12 @@ func TestAPhoneAndTheBrowserShareTheNotebooks(t *testing.T) {
 			}
 		}
 	}
+	for who, res := range map[string]*httptest.ResponseRecorder{"phone": p.call("GET", "/api/v1/users/"+p.UserID+"/identity", "", nil), "browser": p.inBrowser("GET", "/api/v1/users/"+p.UserID+"/identity", "", nil)} {
+		var identity struct{ OrgID, UserID string }
+		if err := json.Unmarshal(res.Body.Bytes(), &identity); err != nil || identity.OrgID != "org_a" || identity.UserID != p.UserID {
+			t.Errorf("%s reads an identity without its organization: %s", who, res.Body)
+		}
+	}
 	p.want(t, 404, "GET", "/api/v1/attachments/"+n.attachment+"/preview", "", nil)
 	if err := f.db.QueryRow(`SELECT blob_digest FROM attachments WHERE id=?`, n.attachment).Scan(&digestPath); err != nil {
 		t.Fatal(err)
