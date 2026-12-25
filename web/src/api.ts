@@ -2,6 +2,7 @@ import { confirmSSOAction } from "./reauth";
 import { PageGoneError } from "./whileThere";
 import type { IdentityAPI, IdentityRecord, IdentityUpload, PublicIdentity } from "./identity";
 import type { Envelope, InvitationEnvelope, Member } from "./keyring";
+import type { SenderNote } from "./keyService";
 import type { RecoveryAPI, RecoveryCopy } from "./recovery";
 import type { LoginUpgrade } from "./loginUpgrade";
 import type { Legacy } from "./pages";
@@ -362,6 +363,8 @@ export const cancelSSOStepUp = (challenge: string) => request<void>(`/api/v1/aut
 export const identityAPI: IdentityAPI = { myIdentity, putMyIdentity, stepUp: async (authSecret) => (await stepUp(authSecret))?.identity };
 export const containerEnvelopes = (containerID: string) => request<Envelope[]>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`);
 export const putEnvelopes = (gate: Gate, containerID: string, envelopes: Envelope[]) => request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`, { method: "PUT", body: JSON.stringify({ envelopes }) }, gate);
+/** This account's signed notes about who sealed its own envelopes: public keys, nothing sealed and no key. */
+export const putSenderNotes = (containerID: string, notes: SenderNote[]) => request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/sender-notes`, { method: "PUT", body: JSON.stringify({ notes }) });
 export const rotateKeys = (gate: Gate, containerID: string, expectedGeneration: number, envelopes: Envelope[]) => request<{ keyGeneration: number }>(`/api/v1/containers/${encodeURIComponent(containerID)}/key-rotations`, { method: "POST", body: JSON.stringify({ expectedGeneration, envelopes }) }, gate);
 /** A colleague's public identity; undefined when they have none or the server will not show it. */
 export async function userIdentity(userID: string): Promise<PublicIdentity | undefined> {

@@ -3,7 +3,6 @@ package teamkeys
 import (
 	"crypto/ecdh"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"io"
 
@@ -39,16 +38,9 @@ var (
 
 func validID(prefix, id string) bool { return keyprotocol.ValidID(prefix, id) }
 
-// envelopeContext is label | containerID | generation (u32 BE) | recipientDeviceID |
-// senderDeviceID: the v3 HPKE info and, with the v2 label, the v2 AAD.
+// envelopeContext is the v3 HPKE info and, with the v2 label, the v2 AAD.
 func envelopeContext(label, containerID string, generation uint32, recipientDeviceID, senderDeviceID string) ([]byte, error) {
-	if !validID("cnt", containerID) || !validID("dev", recipientDeviceID) || !validID("dev", senderDeviceID) || generation == 0 {
-		return nil, errors.New("teamkeys: invalid envelope binding")
-	}
-	ctx := append([]byte(label), containerID...)
-	ctx = binary.BigEndian.AppendUint32(ctx, generation)
-	ctx = append(ctx, recipientDeviceID...)
-	return append(ctx, senderDeviceID...), nil
+	return keyprotocol.EnvelopeContext(label, containerID, generation, recipientDeviceID, senderDeviceID)
 }
 
 // Deprecated: classical interoperability fixtures only; production writes use SealPQEnvelope.

@@ -294,7 +294,7 @@ func TestBridgeEndToEnd(t *testing.T) {
 	stateDir := privateDir(t)
 	var stderr bytes.Buffer
 	b, cs := agentSession(t, s, "agent password", cid, false, stateDir, &stderr)
-	if !strings.Contains(stderr.String(), "trusting the owner "+owner.userID) || !strings.Contains(stderr.String(), fingerprint(owner.identity.PublicKey().Bytes())) {
+	if !strings.Contains(stderr.String(), "taking keys of this notebook from the owner "+owner.userID) || !strings.Contains(stderr.String(), fingerprint(owner.identity.PublicKey().Bytes())) {
 		t.Fatalf("first contact not reported: %q", stderr.String())
 	}
 	if got := toolNames(t, cs); !slices.Equal(got, []string{"append_to_page", "create_page", "list_pages", "read_page", "search"}) {
