@@ -93,7 +93,7 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
     for (const answers of [[true, true], [false, true]]) {
       const pk = await started();
       const b = binding(pk);
-      expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), ended: () => answers.shift()! })).toEqual({ locked: "storage_unavailable" });
+      expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), ended: async () => answers.shift()! })).toEqual({ locked: "storage_unavailable" });
       expect(answers).toEqual([]);
       expect(await keyringStore.getKek()).toBeUndefined();
       expect(await keyringStore.getSeed(pk)).toBeUndefined();

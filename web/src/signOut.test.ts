@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearDeviceKey, clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, WAITING_READ_MS, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, STAYS_OUT_MS, staysSignedOut, WAITING_READ_MS, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -238,6 +238,27 @@ describe("Forget this device's key removal", () => {
       expect(answer).toBe(false); // blocked past KEY_WIPE_MS: a failure, never "signed out"
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("remembers a sign-out on purpose until the click on Sign in, at most fifteen minutes", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
+    try {
+      const at = Date.parse("2026-10-07T00:00:00Z");
+      expect(staysSignedOut(at)).toBe(false);
+      noteSignedOut(at);
+      for (const [later, stays] of [[0, true], [STAYS_OUT_MS - 1, true], [STAYS_OUT_MS, false], [-STAYS_OUT_MS, false]] as const) expect(staysSignedOut(at + later), String(later)).toBe(stays);
+      forgetSignedOut();
+      expect(staysSignedOut(at)).toBe(false);
+      store.set("kynotes-signed-out-at", "soon");
+      expect(staysSignedOut(at)).toBe(false);
+      vi.stubGlobal("localStorage", { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); }, removeItem: () => { throw new Error("blocked"); } });
+      noteSignedOut(at);
+      forgetSignedOut();
+      expect(staysSignedOut(at)).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

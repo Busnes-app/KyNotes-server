@@ -138,6 +138,25 @@ export function rememberKeyKept(kept: KeyKept | null): void {
 export const SIGNED_OUT_PARAM = "signedOut";
 
 /**
+ * Who signed out of a single sign-on session on purpose isn't signed in again by itself: until the click on "Sign in",
+ * at most STAYS_OUT_MS, a 401 in any tab shows the signed-out page. Storage blocked: only that page's address says it.
+ */
+export const STAYS_OUT_MS = 15 * 60_000;
+const SIGNED_OUT_AT = "kynotes-signed-out-at";
+export function noteSignedOut(now = Date.now()): void {
+  try { localStorage.setItem(SIGNED_OUT_AT, String(now)); } catch { /* storage blocked */ }
+}
+export function forgetSignedOut(): void {
+  try { localStorage.removeItem(SIGNED_OUT_AT); } catch { /* storage blocked */ }
+}
+export function staysSignedOut(now = Date.now()): boolean {
+  try {
+    const at = Number(localStorage.getItem(SIGNED_OUT_AT));
+    return at > 0 && Math.abs(now - at) < STAYS_OUT_MS;
+  } catch { return false; }
+}
+
+/**
  * After a confirmed sign-out: waits for the key wipe (at most KEY_WIPE_MS), then loads a fresh page,
  * which checks the session before it says "You signed out", so nothing of the old account stays in
  * memory and a sign-in made meanwhile in another tab is opened, never covered. A wipe that didn't

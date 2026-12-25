@@ -87,7 +87,7 @@ import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from ".
 import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newTeamNotebook, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -137,6 +137,9 @@ import {
   clearDeviceKey,
   markFromKeyring,
   releaseIdentityKey,
+  noteSessionEnded,
+  sessionEnded,
+  unmarkFromKeyring,
   deleteNote as deleteCachedNote,
   getIdentityKey,
   getNote,
@@ -384,31 +387,43 @@ async function openVaultFor(username: string, userID: string, exportOnly?: boole
  * identity, made silently on a first open and kept in this browser's vault. Null: unlocked. "restarting":
  * sign-in was restarted with a fresh keyring_pk. Else why every encrypted surface stays locked.
  */
+const NOT_DELIVERED: ReadonlySet<LockReason> = new Set<LockReason>(["decrypt_failed", "legacy_key", "nothing_kept", "continued_without_key", "write_refused"]);
 let hostedOpening: Promise<LockReason | "restarting" | null> | undefined;
 /** One run per page load: the handoff's binding and fragment are single-use, so a repeated effect must not claim them again. */
 const openHostedKeyring = (username: string, userID: string, scope: string[], readOnly = false, borrowed = false) => (hostedOpening ??= unlockHosted(username, userID, scope, readOnly, borrowed));
 async function unlockHosted(username: string, userID: string, scope: string[], readOnly: boolean, borrowed: boolean): Promise<LockReason | "restarting" | null> {
-  const ended = signedOutElsewhere;
-  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart: restartKeyringSignIn, persistKek: !borrowed, ended });
+  const keyring = { ended: signedOutElsewhere, mark: pageSessionMark() };
+  // Signed out meanwhile, nothing starts a sign-in by itself.
+  const restart = async () => (await signedOutMeanwhile()) ? followSignOut() : restartKeyringSignIn();
+  /** Why it stays locked. If no sign-in brings the key back as things are, a sign-out may not remove this browser's copy. */
+  const locked = async (reason: LockReason) => {
+    if (NOT_DELIVERED.has(reason)) await unmarkFromKeyring(userID).catch(() => undefined);
+    return reason;
+  };
+  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile });
   if ("restarting" in unlocked) return "restarting";
-  if ("locked" in unlocked) return unlocked.locked;
-  if ("none" in unlocked) return "continued_without_key"; // a member whose handoff was not expected stays locked
+  if ("locked" in unlocked) return locked(unlocked.locked);
+  if ("none" in unlocked) return locked("continued_without_key"); // a member whose handoff was not expected stays locked
   const opened = await keyringIdentity(unlocked.kek, scope, { get: myIdentity, put: putKeyringIdentity, readOnly }).catch(() => ({ locked: "unavailable" as const }));
   if ("locked" in opened) {
+    const why = await locked(opened.locked);
     // A refused first write (no delivery proof, spent allowance): restart sign-in once, then a retry screen.
-    if (opened.locked === "write_refused" && (await restartAfterRefusal(restartKeyringSignIn).catch(() => false))) return "restarting";
-    return opened.locked;
+    if (why === "write_refused" && (await restartAfterRefusal(restart).catch(() => false))) return "restarting";
+    return why;
   }
   const local = await loadIdentityRecord(username, userID).catch(() => undefined);
   if (!local || !sameBytes(local.publicKey, opened.identity.publicKey) || local.deviceId !== opened.identity.deviceId) {
-    if (!(await storeIdentityKey(username, userID, opened.identity, local ?? null, { ended }).catch(() => false))) return "storage_unavailable";
-  } else await markFromKeyring(username, userID, local.publicKey, { ended });
+    if (!(await storeIdentityKey(username, userID, opened.identity, local ?? null, keyring).catch(() => false))) return "storage_unavailable";
+  } else await markFromKeyring(username, userID, local.publicKey, keyring);
   return null;
 }
 
 // Whether this is the fresh page a confirmed sign-out loaded (leaveSignedOut). Anyone can send that
 // address, so it only opens the early listener below and lets a 401 say "You signed out": no wipe.
 const signedOutPage = new URLSearchParams(location.search).has(SIGNED_OUT_PARAM);
+
+/** A shared link's page: its address holds the key, and it shows nothing of an account, so it goes nowhere at a sign-out. */
+const sharedLink = location.pathname.startsWith("/share/");
 
 /** Another tab signed out while this page was starting: this page heard it. */
 let heardSignOut = false;
@@ -418,10 +433,17 @@ let heardSignOut = false;
  */
 const followSignOut = () => {
   heardSignOut = true;
-  location.replace(`${location.pathname}?${SIGNED_OUT_PARAM}`);
+  if (!sharedLink) location.replace(`${location.pathname}?${SIGNED_OUT_PARAM}`);
 };
 /** Heard, or its cookie names this page's session: from then on this page keeps no key. */
 const signedOutElsewhere = () => heardSignOut || signOutsPending().includes(pageSessionMark() || NO_MARK);
+/** Or it says so in this browser's storage, which goes on after the server ended the session and the cookie went. */
+const signedOutMeanwhile = async () => signedOutElsewhere() || sessionEnded(pageSessionMark());
+/**
+ * The subkey goes at once, and again once this browser's storage says that mark's session is over: a starting tab
+ * that kept it in between looks there afterwards (appKeyring.ts keptUnless).
+ */
+const wipeKek = (mark: string): Promise<unknown> => Promise.all([forgetKeyring(), noteSessionEnded(mark).catch(() => undefined).then(forgetKeyring)]);
 
 function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
@@ -449,7 +471,7 @@ function App() {
   // Ended, the page is replaced by a fresh one that checks the session before saying "You signed out".
   // flag: the waiting sign-out this one settles, when that is not the session's own mark (NO_MARK).
   // again: the person's Try again, which ends this account's session even when the page can't tell it is its own.
-  const finishSignOut = (mark: string, wipe = forgetKeyring(), flag = mark, again = false) => {
+  const finishSignOut = (mark: string, wipe = wipeKek(mark), flag = mark, again = false) => {
     leavePageSession();
     setEnding("pending");
     void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark, again)).then((ended) => {
@@ -457,7 +479,7 @@ function App() {
       // The browser now holds another sign-in, which the server kept: show that account, never "You signed out".
       if (ended === "changed") return recheck();
       clearSignOutPending(flag);
-      return leaveSignedOut(wipe, (url) => location.replace(url));
+      return leaveSignedOut(wipe, (url) => { if (!sharedLink) location.replace(url); });
     }, () => setEnding("failed"));
   };
   // This page's listener from before its session check, until the usual one takes over.
@@ -468,6 +490,22 @@ function App() {
     setChecking(true);
     location.reload();
   };
+  /** Another tab signed out. What this one shows and holds goes first: the server may be slow to send the next page. */
+  const follow = () => {
+    leavePageSession();
+    closeMemoryVault();
+    clearFloors();
+    setAuth(null);
+    setSessionUser(null);
+    setEnding("pending");
+    followSignOut();
+  };
+  // A page the browser kept whole for Back shows what was open then, also after a sign-out.
+  useEffect(() => {
+    const shown = (event: PageTransitionEvent) => { if (event.persisted) location.reload(); };
+    window.addEventListener("pageshow", shown);
+    return () => window.removeEventListener("pageshow", shown);
+  }, []);
   useEffect(() => {
     applyStoredTheme();
     // A sign-out this browser started and the server has not confirmed: finish it, never reopen that
@@ -480,7 +518,7 @@ function App() {
     early.current?.close();
     early.current = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kynotes-account") : null;
     if (early.current) early.current.onmessage = (event) => {
-      if (!event.data) followSignOut();
+      if (!event.data) follow();
       else if (!checked) location.reload();
     };
     const listened = () => { early.current?.close(); early.current = null; };
@@ -516,10 +554,7 @@ function App() {
           const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
           const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
           if (keyringLocked === "restarting") return;
-          if (signedOutElsewhere()) {
-            setEnding("pending");
-            return followSignOut();
-          }
+          if (await signedOutMeanwhile()) return follow();
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, keyringLocked: keyringLocked ?? undefined });
           return;
         }
@@ -539,7 +574,7 @@ function App() {
             for (const mark of pending) clearSignOutPending(mark);
             setEnding(null);
           }
-          if (pending.length || signedOutPage) setSignedOut(true);
+          if (pending.length || signedOutPage || staysSignedOut()) setSignedOut(true);
           // Also what finishes a sign-out's wipe that its page left running. On the page a sign-out
           // loaded, a wipe that fails again is said: the key is still in this browser.
           if (!pending.length && !signedOutPage) return void forgetKeyring();
@@ -567,7 +602,7 @@ function App() {
     early.current?.close(); // it would hear this page
     early.current = null;
     const channel = new BroadcastChannel("kynotes-account");
-    channel.onmessage = (event) => { if (!event.data) followSignOut(); else if (event.data !== signedIn) location.reload(); };
+    channel.onmessage = (event) => { if (!event.data) follow(); else if (event.data !== signedIn) location.reload(); };
     channel.postMessage(signedIn);
     account.current = channel;
     return () => { account.current = null; channel.close(); };
@@ -603,7 +638,7 @@ function App() {
     return () => { channel?.close(); document.removeEventListener("visibilitychange", onVisible); };
   }, [afterSignOut]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
-  if (location.pathname.startsWith("/share/")) return <SharedNote />;
+  if (sharedLink) return <SharedNote />;
   // While a flag is set, Try again checks which session this is first; without one (a browser that
   // keeps no cookie) this page's session is the one. A sign-out without a mark names none: this click
   // signs out the session the browser holds, unless that is another account's.
@@ -624,8 +659,8 @@ function App() {
   // A hosted sign-out also removes the account's key, which KyIdentity delivers again at the next sign-in,
   // unless edits that only it opens are left here, or it may be the only copy. The question says what is so now;
   // what counts is the removal itself, and the signed-out page says what stayed.
-  const releaseKey = async (key: { username: string; userID: string }) => {
-    const fate = await within(releaseIdentityKey(key.username, key.userID, true), KEY_WIPE_MS);
+  const releaseKey = async (key: { username: string; userID: string }, mark = "") => {
+    const fate = await within(releaseIdentityKey(key.username, key.userID, true, mark), KEY_WIPE_MS);
     keepKey(fate === "removed" ? null : fate ? { kind: "stays", why: fate } : { kind: "identity", ...key });
   };
   const signOut = async (owner: string | undefined, forget?: string, asked = false) => {
@@ -641,9 +676,12 @@ function App() {
     }
     const mark = pageSessionMark();
     leavePageSession(); // from here on no write of this page reloads it
+    if (auth?.sso) noteSignedOut();
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
-    const wipe = Promise.all([forgetKeyring(), key && releaseKey(key)]);
+    // Told now, no other tab writes a key back: what one wrote since the deletion above goes with this one.
+    const again = forget !== undefined && removed(() => clearDeviceKey(forget, auth?.user.id ?? sessionUser?.id, mark)).then((ok) => { if (!ok) keepKey({ kind: "device", username: forget }); });
+    const wipe = Promise.all([wipeKek(mark), key && releaseKey(key, mark), again]);
     closeMemoryVault();
     await within(wipe, KEY_WIPE_MS);
     clearFloors();
@@ -807,7 +845,7 @@ function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void
           Try again
         </button>
         {/* This sign-in began before the deletion was scheduled; only a new one is let in, to export. */}
-        {paused && <button type="button" className="ky-auth-link" onClick={() => { setFailed(false); void restartKeyringSignIn().catch(() => setFailed(true)); }}>Sign in again</button>}
+        {paused && <button type="button" className="ky-auth-link" onClick={() => { setFailed(false); forgetSignedOut(); void restartKeyringSignIn().catch(() => setFailed(true)); }}>Sign in again</button>}
       </div>
     </AuthScreen>
   );
@@ -817,7 +855,10 @@ function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: Reac
   const [autoFailed, setAutoFailed] = useState(false);
   // A key that is still here after this tab's sign-out is said first: signing in by itself would take the notice away.
   const failed = signInFailed() || autoFailed;
-  const out = signedOut || (Boolean(notice) && !failed);
+  // Said once, it stays: "Try again" in the notice removes the key and signs nobody in.
+  const said = useRef(false);
+  said.current ||= signedOut || (Boolean(notice) && !failed);
+  const out = said.current;
   const stopped = out || failed;
   const [busy, setBusy] = useState(false);
   const [retryFailed, setRetryFailed] = useState(false);
@@ -832,6 +873,7 @@ function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: Reac
   async function retry() {
     setBusy(true);
     setRetryFailed(false);
+    forgetSignedOut();
     try {
       rememberSignInPath(returnTo);
       await beginKeyringSignIn(returnTo, hostedStart);

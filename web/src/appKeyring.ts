@@ -81,7 +81,7 @@ export type UnlockDeps = {
   /** False: a delivered subkey stays in this page's memory; one this browser already held still opens it. */
   persistKek?: boolean;
   /** Signed out meanwhile in another tab: a delivered subkey is not kept, or goes again. */
-  ended?: () => boolean;
+  ended?: () => boolean | Promise<boolean>;
   origin?: string;
   fetcher?: typeof fetch;
   /** Tests inject the captured fragment; the app reads it once at startup (takeKeyringFragment). */
@@ -128,12 +128,12 @@ export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek }
   }
 }
 
-/** The store for one sign-in. A sign-out sets its cookie, then deletes the subkey; so looking again after the write leaves none. */
-const keptUnless = (ended = () => false): ky.KeyringStore => ({
+/** The store for one sign-in. A sign-out notes that the session ended, then deletes the subkey; so looking again after the write leaves none. */
+const keptUnless = (ended: NonNullable<UnlockDeps["ended"]> = () => false): ky.KeyringStore => ({
   ...keyringStore,
   async putKek(record) {
-    if (!ended()) await keyringStore.putKek(record);
-    if (ended()) { await keyringStore.deleteKek(); throw new Error("signed out meanwhile"); }
+    if (!(await ended())) await keyringStore.putKek(record);
+    if (await ended()) { await keyringStore.deleteKek(); throw new Error("signed out meanwhile"); }
   },
 });
 

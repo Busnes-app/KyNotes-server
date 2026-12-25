@@ -167,11 +167,15 @@ in the IndexedDB vault with the other device secrets; "Forget this device"
 clears it. On a self-hosted server logout keeps it. On a hosted one, where the next sign-in brings the
 key back from KyIdentity, "Sign out" removes it from the vault, and keeps only what is no secret there
 (colleague key pins, key states). The key itself says whether it may go: the vault marks it once this
-browser opened the server's copy with the subkey from KyIdentity, or the server took a new one (`fromKeyring`). One transaction over keys, pages, queue and uploads removes it only if it is
-this person's, carries the mark, and nothing unsent of theirs is here (`releaseIdentityKey`). It needs no
+browser opened the server's copy with the subkey from KyIdentity, or the server took a new one (`fromKeyring`), and takes the mark
+back once a sign-in shows that the key can't be delivered as things are. One transaction over keys, pages, queue and uploads removes it only if it is
+this person's, carries the mark, and nothing unsent of theirs is here (`releaseIdentityKey`), also from a record under an earlier username. It needs no
 crypto program and no network. Otherwise the key stays, sign-out asks first, and the signed-out page says why and
-starts no sign-in by itself. A page that is just starting hears a sign-out in another tab, or finds its cookie inside
-the write's own transaction, and brings no key back. A sign-in that is ended elsewhere or runs out removes nothing. The vault never holds the login verifier (`authSecret`): what a
+starts no sign-in by itself. A page that is just starting hears a sign-out in another tab, or finds its cookie or its
+session on the list of ended sessions inside the write's own transaction, and brings no key back. That list (the last 16
+session marks) is written in the transaction that removes the key, so it holds after the server has ended the session and
+the cookie is gone. Who signed out of a single sign-on session on purpose isn't signed in again by itself: every tab shows the signed-out page until
+the click on "Sign in", at most 15 minutes. A tab that follows another one's sign-out closes its notes before it asks for the next page. A sign-in that is ended elsewhere or runs out removes nothing. The vault never holds the login verifier (`authSecret`): what a
 device keeps can open its notes but cannot sign in or step up, so a reopened tab asks for the
 password before its first step-up. In secure contexts the vault stores the private key
 encrypted under a non-extractable WebCrypto key kept in the same record; that is not
