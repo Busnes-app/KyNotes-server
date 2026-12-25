@@ -27,6 +27,7 @@ import {
   deleteBlankContainer, deleteContainer,
   deleteComment,
   deleteObject,
+  accessEnded,
   downloadAttachment,
   fetchShareCiphertext,
   login,
@@ -216,6 +217,7 @@ const exportOnlyText = (status?: string) => {
   if (status === "active") return `This sign-in is only for saving your notes: ${how} Sign out and in again to work on them.`;
   return `Your organization is due for deletion. Until then ${how}`;
 };
+const EXPORT_ENDED = "Your access to these notes ended before the export was complete, so no file was saved. Sign in again to find out whether you can still export them.";
 const ROLE_LOST = "You can no longer edit the page an unsent edit belongs to, so it cannot be saved. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const ROLE_UNKNOWN = "Your role in this notebook could not be loaded, so it is read-only for now. Reopen the notebook to try again.";
 const structureTaken = (kind: "section" | "group", title: string) => `Another device changed ${kind === "section" ? "the section" : "the group"} "${title}" first, so its version is shown here. Make your change again if you still want it.`;
@@ -563,6 +565,17 @@ function App() {
     document.addEventListener("visibilitychange", onVisible);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [signedIn]);
+  // The organization's status may change under an export-only sign-in: its words are read again with the tab.
+  const exportOnly = auth?.exportOnly;
+  useEffect(() => {
+    if (!exportOnly) return;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      void session().then((now) => setAuth((value) => value?.exportOnly && now.exportOnly && now.user.id === value.user.id ? { ...value, organizationStatus: now.organizationStatus } : value), () => undefined);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [exportOnly]);
   // After a sign-out (finished or not), this page still listens: another tab's sign-in, or a session
   // found signed in when the tab comes back into view, reloads it as the account now signed in. A
   // waiting sign-out is left to Try again, and a page whose session is the one signing out stays put.
@@ -2180,7 +2193,8 @@ function Workspace({
           // The server copy's format still decides migration.
           if (useCache && (await server(false).then(() => false, () => true))) legacy.add(change.id);
           add(change.id, payload, useCache ? cached!.version : object.version, useCache ? cached!.updatedAt : object.savedAt);
-        } catch (refused) {
+        } catch (error) {
+          if (mode === "read" && accessEnded(error)) throw error; // an export is whole or says so, never what was left
           try {
             const cached = await getNote(auth.user.id, change.id);
             if (!cached) throw new Error("no local copy");
@@ -2189,7 +2203,7 @@ function Workspace({
           } catch {
             unreadable += 1;
             if (noKey) keyless += 1;
-            missing.push({ what: "A page, section or group", id: change.id, reason: noKey ? NO_KEY : exportReason(refused) });
+            missing.push({ what: "A page, section or group", id: change.id, reason: noKey ? NO_KEY : exportReason(error) });
           }
         }
       }
@@ -2612,6 +2626,7 @@ function Workspace({
             const v1 = await legacyChildOpens(pageOf(item.pageID), done, item.id, encrypted);
             return { id: item.id, ...metadata, bytes: await openFirst(keys, (key) => decryptAttachment(key, container.id, item.pageID, encrypted, v1)) };
           } catch (error) {
+            if (accessEnded(error)) throw error;
             throw new ExportError(exportReason(error), metadata.name);
           }
         },
@@ -2644,7 +2659,7 @@ function Workspace({
       downloadFile(`${safeName(name, "notebook")}.zip`, zip(result.entries), "application/zip");
       setError(`Exported ${result.pages} pages.${result.missing.length ? ` ${result.missing.length} items could not be read. “Not exported.txt” in the file names them and says why.` : ""}`);
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Unable to export notebook");
+      setError(accessEnded(error) ? EXPORT_ENDED : error instanceof Error ? error.message : "Unable to export notebook");
     } finally {
       setBusy(false);
     }
@@ -2687,6 +2702,7 @@ function Workspace({
           items += result.missing.length;
         } catch (error) {
           if (over()) return;
+          if (accessEnded(error)) throw error;
           left.push({ what: `The notebook “${name}”`, id: listed.id, reason: exportReason(error) });
         }
       }
@@ -2698,7 +2714,7 @@ function Workspace({
         items ? `${items} items could not be read. “Not exported.txt” in the notebook's folder names them and says why.` : "",
       ].filter(Boolean).join(" "));
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Unable to export the notebooks");
+      setError(accessEnded(error) ? EXPORT_ENDED : error instanceof Error ? error.message : "Unable to export the notebooks");
     } finally {
       setBusy(false);
     }

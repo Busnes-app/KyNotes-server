@@ -18,6 +18,9 @@ the other. As when a notebook is opened, it may ask you to compare a colleague's
 - a whole notebook, such as one whose key you never got: on the page and in `Not exported.txt` at the
   top of the zip. So is one with which the zip would go past its limits; "Export notebook" saves it alone.
 
+If the sign-in or its access ends while the export runs (the server answers 401 or 403), the page says so and saves
+no file. That holds for "Export all notebooks" too.
+
 **Not in the export:** earlier versions of a page, and who the members of a notebook are.
 
 ## Layout (`kynotes.export.v2`)

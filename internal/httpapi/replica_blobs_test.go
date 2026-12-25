@@ -415,7 +415,7 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 	if _, err := u.db.Exec(`UPDATE sessions SET export_only=1`); err != nil {
 		t.Fatal(err)
 	}
-	for _, state := range []string{`status='deletion_scheduled'`, `status='suspended',export_open=1`} {
+	for _, state := range []string{`status='deletion_scheduled'`, `status='suspended',revision=7,export_revision=7`} {
 		if _, err := u.db.Exec(`UPDATE orgs SET `+state+` WHERE id=?`, storage.DefaultOrgID); err != nil {
 			t.Fatal(err)
 		}

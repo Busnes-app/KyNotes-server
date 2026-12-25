@@ -189,10 +189,11 @@ func OrgExports(col string) string {
 }
 
 // exportStates: a paused plan exports only while KyIdentity says so ("export"), which it never does for an
-// org blocked for abuse. A scheduled deletion exports without it, for a KyIdentity older than the field;
+// org blocked for abuse. export_revision is the revision that said so: another one, written by a server that
+// doesn't know the field, says nothing about it. A scheduled deletion exports without it, for a KyIdentity older than the field;
 // a newer one that closes such an org lists it as not enabled.
 func exportStates(o string) string {
-	return `(` + o + `.status='deletion_scheduled' OR ` + o + `.status='suspended' AND ` + o + `.export_open=1)`
+	return `(` + o + `.status='deletion_scheduled' OR ` + o + `.status='suspended' AND ` + o + `.export_revision=` + o + `.revision AND ` + o + `.revision>0)`
 }
 
 // OrgPending is SQL true, in multi mode, for a customer org whose state is unknown: KyIdentity's

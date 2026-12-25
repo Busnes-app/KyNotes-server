@@ -358,7 +358,7 @@ func TestPollMirrorsExport(t *testing.T) {
 		if err := p.Poll(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.DB().QueryRow(`SELECT CAST((SELECT export_open FROM orgs WHERE id='org_a') AS TEXT)||CAST((SELECT export_open FROM orgs WHERE id='org_b') AS TEXT)`).Scan(&out); err != nil {
+		if err := s.DB().QueryRow(`SELECT CASE WHEN ` + storage.OrgExports("'org_a'") + ` THEN '1' ELSE '0' END||CASE WHEN ` + storage.OrgExports("'org_b'") + ` THEN '1' ELSE '0' END`).Scan(&out); err != nil {
 			t.Fatal(err)
 		}
 		return out
@@ -369,6 +369,18 @@ func TestPollMirrorsExport(t *testing.T) {
 	dir.orgs = []suitedir.Org{listed("org_a", "suspended", 10, false), listed("org_b", "suspended", 11, true)}
 	if got := open(); got != "01" {
 		t.Fatalf("after a block and a pause: %q", got)
+	}
+	// A server from before the field, polling in a rolling update, writes the block of org_b as it always did.
+	if _, err := s.DB().Exec(`INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at) VALUES('org_b','suspended',12,1,'eu','t') ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=excluded.enabled,seen_at=excluded.seen_at WHERE excluded.revision>=orgs.revision`); err != nil {
+		t.Fatal(err)
+	}
+	dir.orgs = nil
+	if got := open(); got != "00" {
+		t.Fatalf("after a block an older server took: %q", got)
+	}
+	dir.orgs = []suitedir.Org{listed("org_b", "suspended", 12, true)}
+	if got := open(); got != "01" {
+		t.Fatalf("after reading that revision here: %q", got)
 	}
 }
 

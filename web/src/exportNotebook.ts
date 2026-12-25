@@ -1,5 +1,5 @@
 import type { PartialBlock } from "@blocknote/core";
-import type { Note } from "./api";
+import { accessEnded, type Note } from "./api";
 import { CANVAS_FORMAT, isStructuredNoteBody, pageBlocks } from "./document";
 import { displayLevels, groupParents, groupPath, sectionGroup } from "./outline";
 import { compareOrdered, pagesInSection, QUICK_NOTES, sortedSections, type Group, type Section } from "./pages";
@@ -114,6 +114,7 @@ const commentMarkdown = (comment: ExportedComment) =>
  * Builds the plaintext export of one decrypted notebook: Markdown per page, canvas pages also as
  * their kynotes.canvas.v1 JSON, attachments as files, and manifest.json. Runs in the browser only.
  * folder: the notebook's folder, where it shares a zip with others.
+ * An item that can't be read is named in missing; access that ends on the way (accessEnded) fails the whole export.
  */
 export async function buildNotebookExport<T extends { id: string }>(input: NotebookInput<T>, exportedAt = new Date(), folder?: string): Promise<{ entries: ZipEntry[]; pages: number; missing: Missing[] }> {
   const encoder = new TextEncoder();
@@ -150,7 +151,7 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
   const failed = new Set<string>();
   const pageAttachments = async (pageID: string, title: string) => {
     let refs: T[];
-    try { refs = await input.attachments.list(pageID); } catch (error) { missing.push({ what: `The attachments of “${title}”`, id: pageID, reason: exportReason(error) }); return []; }
+    try { refs = await input.attachments.list(pageID); } catch (error) { if (accessEnded(error)) throw error; missing.push({ what: `The attachments of “${title}”`, id: pageID, reason: exportReason(error) }); return []; }
     const found: Array<{ id: string; name: string; type: string; path: string }> = [];
     for (const ref of refs) {
       if (failed.has(ref.id) || found.some((entry) => entry.id === ref.id)) continue;
@@ -165,6 +166,7 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
           attachmentPaths.set(ref.id, path);
           entries.push({ path, data: opened.bytes });
         } catch (error) {
+          if (accessEnded(error)) throw error;
           failed.add(ref.id);
           const known = (error as { itemName?: string }).itemName;
           missing.push({ what: known ? `The attachment “${known}” of “${title}”` : `An attachment of “${title}”`, id: ref.id, reason: exportReason(error) });
@@ -182,6 +184,7 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
       missing.push(...read.missing);
       return read.found;
     } catch (error) {
+      if (accessEnded(error)) throw error;
       missing.push({ what: `The comments on “${title}”`, id: pageID, reason: exportReason(error) });
       return [];
     }

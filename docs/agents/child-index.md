@@ -255,8 +255,8 @@
   missing entry. Such a session claims KyIdentity's key handoff like any other, but never the first-key
   allowance (`TestKeyringExportOnlySessionOnlyOpensItsKey`), so a new browser opens the key the account has,
   in memory only unless it held the account's key before (`openVaultFor` in `web/src/main.tsx`);
-  the org admits it while `storage.exportStates` holds (`deletion_scheduled`, or `suspended` with `orgs.export_open`, KyIdentity's
-  `export`), always with `enabled`; `Session.organizationStatus` picks the page's words (`exportOnlyText`);
+  the org admits it while `storage.exportStates` holds (`deletion_scheduled`, or `suspended` with `orgs.export_revision` = `orgs.revision`, KyIdentity's
+  `export`; a server that doesn't know the column moves the revision on, which closes it), always with `enabled`; `Session.organizationStatus` picks the page's words (`exportOnlyText`);
   `Session.exportOnly` makes the whole page read-only (`writer`, `drainQueue`, `resumeUploads` in
   `web/src/main.tsx`; the browser check "people of an organization that is due for deletion …" and "a paused organization's people …"). The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
   confirmation keeps the session's server-recorded `export_only` through verify and consume, so
@@ -840,7 +840,8 @@
 - Migration `0016_sso_logout.sql` binds users by issuer/subject and SSO sessions
   by issuer/client/subject/sid/issued-at. The canonical back-channel logout POST
   uses `oidcverify@v0.7.0`; replay admission, pending-callback fences, session/device
-  revocation and audit commit together. `ky_reason` `org_not_active` waits for
+  revocation and audit commit together. `ky_reason` `org_not_active` first ends the export_only sign-ins it names
+  (`auth.EndExportSignIns`, a fence of its own under `exportFence`, `TestALogoutForAStoppedOrgEndsItsExportSignIns`), then waits for
   `orgsync.Poller.Refresh`, then keeps the sign-ins if the org or the person is off here, else expires
   them (`logoutAlreadyRefused`, `TestAStopNotKnownHereExpiresTheSignIn`); `sign_in_again` expires instead of revoking (`org_pause_test.go`).
   Audit names the JWT ID and counts sessions

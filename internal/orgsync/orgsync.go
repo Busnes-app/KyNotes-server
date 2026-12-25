@@ -14,7 +14,7 @@ import (
 )
 
 // cursorKey is the server_settings row holding the revision to ask for next. It was org_poll_revision
-// before orgs.export_open: under the new name an upgraded server reads every org once more, also those
+// before orgs.export_revision: under the new name an upgraded server reads every org once more, also those
 // whose revision an older one took without that field, before or during a rolling update.
 const cursorKey = "org_feed_revision"
 
@@ -126,12 +126,12 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 	seen := p.now().UTC().Format(time.RFC3339)
 	serves := `SELECT count(*) FROM orgs o WHERE o.id=? AND o.status='active' AND o.enabled=1 AND ` + storage.InServedCell("o")
 	for _, o := range orgs {
-		enabled, export := 0, 0
+		enabled, export := 0, int64(0)
 		if o.Enabled {
 			enabled = 1
 		}
 		if o.Export {
-			export = 1
+			export = o.Revision
 		}
 		var before int
 		if err = tx.QueryRowContext(ctx, serves, o.ID).Scan(&before); err != nil {
@@ -159,7 +159,7 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 		// Staff: KyIdentity gives the staff org a region of its own ("local"), not the cell this
 		// database binds it to, and sells it no apps. Its region and enabled say nothing here; only
 		// its status stops it.
-		if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at,export_open) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN ?=1 THEN orgs.enabled WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at,export_open=excluded.export_open WHERE excluded.revision>=orgs.revision AND (orgs.status<>'deleted' OR excluded.status='deleted')`, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen, export, staff); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at,export_revision) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN ?=1 THEN orgs.enabled WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at,export_revision=excluded.export_revision WHERE excluded.revision>=orgs.revision AND (orgs.status<>'deleted' OR excluded.status='deleted')`, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen, export, staff); err != nil {
 			return false, err
 		}
 		if !staff && cell != "" && cell != o.HomeRegion && o.Revision >= revision {
