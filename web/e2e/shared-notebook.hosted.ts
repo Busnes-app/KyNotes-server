@@ -533,34 +533,34 @@ test("people of an organization that is due for deletion read and export their n
 
 test("a paused organization's people save a shared notebook with its files in a new browser", async ({ browser }) => {
   test.setTimeout(240_000);
-  const [mona, theo] = await Promise.all([member(browser, "mona.org_d"), member(browser, "theo.org_d")]);
-  const theos = await own(theo.page);
+  const [vera, walt] = await Promise.all([member(browser, "vera.org_d"), member(browser, "walt.org_d")]);
+  const walts = await own(walt.page);
   let link = "";
-  await openNotebooks(mona.page);
-  await answering(mona, [NAME, idPrompt(theos.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
-    () => mona.page.getByRole("button", { name: "＋ New team notebook" }).click());
-  await openNotebooks(mona.page);
-  await mona.page.getByRole("button", { name: "New page" }).click();
-  await mona.page.getByRole("button", { name: "Add text" }).click();
-  await write(mona.page, "Written by Mona");
-  await mona.page.locator(".attachment-picker input").setInputFiles({ name: "budget.txt", mimeType: "text/plain", buffer: Buffer.from("the budget itself") });
-  await expect(mona.page.getByText("Attachment uploaded and encrypted.")).toBeVisible();
-  await saved(mona.page);
-  await join(theo, link);
-  await expect(theo.page.getByText(waitingFor("mona"))).toBeVisible();
-  await expect(share(mona.page)).toBeVisible(ITSELF);
-  await answering(mona, [compare(theos.fingerprint)], () => share(mona.page).click());
-  await expect(theo.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
+  await openNotebooks(vera.page);
+  await answering(vera, [NAME, idPrompt(walts.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
+    () => vera.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  await openNotebooks(vera.page);
+  await vera.page.getByRole("button", { name: "New page" }).click();
+  await vera.page.getByRole("button", { name: "Add text" }).click();
+  await write(vera.page, "Written by Vera");
+  await vera.page.locator(".attachment-picker input").setInputFiles({ name: "budget.txt", mimeType: "text/plain", buffer: Buffer.from("the budget itself") });
+  await expect(vera.page.getByText("Attachment uploaded and encrypted.")).toBeVisible();
+  await saved(vera.page);
+  await join(walt, link);
+  await expect(walt.page.getByText(waitingFor("vera"))).toBeVisible();
+  await expect(share(vera.page)).toBeVisible(ITSELF);
+  await answering(vera, [compare(walts.fingerprint)], () => share(vera.page).click());
+  await expect(walt.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
 
   const answer = await fetch(`${authorize}/pause?org=org_d`);
   if (!answer.ok) throw new Error(await answer.text());
-  await expect.poll(async () => (await theo.page.request.get("/api/v1/containers")).status(), { timeout: 100_000 }).toBe(403);
+  await expect.poll(async () => (await walt.page.request.get("/api/v1/containers")).status(), { timeout: 100_000 }).toBe(403);
   // Nothing goes from the browser that was signed in, and it says what to do.
-  await theo.page.reload();
-  await expect(theo.page.getByText("If its plan is paused or it is being deleted, sign in again to export your notes.", { exact: false })).toBeVisible();
-  expect(await keptHere(theo.page)).toContain("kynotes-web/keys");
+  await walt.page.reload();
+  await expect(walt.page.getByText("If its plan is paused or it is being deleted, sign in again to export your notes.", { exact: false })).toBeVisible();
+  expect(await keptHere(walt.page)).toContain("kynotes-web/keys");
 
-  const again = await member(browser, "theo.org_d");
+  const again = await member(browser, "walt.org_d");
   await expect(again.page.getByText("Your organization's plan is paused.", { exact: false })).toBeVisible();
   await expect(again.page.locator(".workspace-title")).toHaveText(NAME.answer!);
   again.expected.push({ type: "confirm", text: /^The export is not encrypted/ });
@@ -568,9 +568,9 @@ test("a paused organization's people save a shared notebook with its files in a 
   await again.page.getByRole("button", { name: "Notebook options" }).click();
   await again.page.getByRole("button", { name: "Export notebook" }).click();
   const zip = (await readFile(await (await download).path())).toString("latin1");
-  for (const text of ["Written by Mona", "the budget itself", '"unreadable": 0']) expect(zip).toContain(text);
+  for (const text of ["Written by Vera", "the budget itself", '"unreadable": 0']) expect(zip).toContain(text);
   expect(await keptHere(again.page)).toEqual([]);
-  expect([mona.unexpected, theo.unexpected, again.unexpected]).toEqual([[], [], []]);
+  expect([vera.unexpected, walt.unexpected, again.unexpected]).toEqual([[], [], []]);
 });
 
 test("a section another browser changed first shows that version, and nothing stays unsent", async ({ browser }) => {
