@@ -543,6 +543,7 @@ test("a sign-out without a mark never ends a sign-in made before it was sent", a
       await page.evaluate(() => sessionStorage.setItem("stall-kek-wipe", "1")); // holds the sign-out for KEY_WIPE_MS
       logouts = 0;
       await page.getByRole("button", { name: "Sign out", exact: true }).click();
+      await expect.poll(() => flagOf(page)).toBeDefined(); // it names the session it signs out before that one is replaced
       await newer();
       await context.addCookies(later);
       expect(logouts).toBe(0);
