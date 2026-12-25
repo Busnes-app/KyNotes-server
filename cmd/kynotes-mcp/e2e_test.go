@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
@@ -510,8 +511,286 @@ func TestOneBridgePerStateDirectory(t *testing.T) {
 	if again.nb.trust.Pins[owner.userID] == "" {
 		t.Fatalf("the owner's pin did not survive a restart: %+v", again.nb.trust.Pins)
 	}
-	if k := again.nb.trust.Containers[cid]; k == nil || k.Generation < 2 || k.Mark < 2 {
+	if k := again.nb.trust.Containers[cid]; k == nil || k.Mark < 2 {
 		t.Fatalf("the generation floor did not survive a restart: %+v", k)
+	}
+}
+
+// A server that names a generation nobody made a key for, and then the real one again: the bridge keeps reading,
+// also after a restart, and writes again once there is a new key. A generation below one it has a key for is refused.
+func TestAReportedGenerationDoesNotCloseTheNotebook(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newStack(t)
+	owner := s.browser(t, "owner-high", "owner password")
+	agent := s.browser(t, "agent-high", "agent password")
+	cid, k2 := owner.team(t, agent, "editor")
+	page := owner.put(t, cid, k2, 2, notecrypto.Payload{Type: "page", Title: "Plan"})
+	report := func(generation int64) {
+		t.Helper()
+		_, err := s.db.Exec(`UPDATE containers SET key_generation=? WHERE id=?`, generation, cid)
+		must(t, err)
+	}
+	c := config{server: s.url, username: "agent-high", password: "agent password", notebook: cid, stateDir: privateDir(t)}
+	start := func() *bridge {
+		t.Helper()
+		b, err := newBridge(ctx, c, io.Discard)
+		must(t, err)
+		return b
+	}
+	reads := func(b *bridge) {
+		t.Helper()
+		p, err := b.nb.open(ctx, page)
+		if err != nil || p.Title != "Plan" {
+			t.Fatalf("%+v %v", p, err)
+		}
+	}
+
+	report(9)
+	b := start()
+	reads(b)
+	report(2)
+	must(t, b.nb.refresh(ctx))
+	reads(b)
+	b.close()
+	b = start()
+	defer func() { b.close() }()
+	reads(b)
+	if _, _, err := b.nb.writeKey(); err == nil {
+		t.Fatal("wrote with a key the server had said was replaced")
+	}
+	owner.rotate(t, cid, 2, owner.client, agent.client)
+	must(t, b.nb.refresh(ctx))
+	reads(b)
+	if _, g, err := b.nb.writeKey(); err != nil || g != 3 {
+		t.Fatalf("generation %d: %v", g, err)
+	}
+	report(2)
+	if err := b.nb.refresh(ctx); !errors.Is(err, errRollback) {
+		t.Fatal("a real rollback:", err)
+	}
+}
+
+// keyedNotebook is a team notebook at generation 2 whose reported state the test changes behind the server's back.
+type keyedNotebook struct {
+	stack
+	owner, agent browser
+	cid          string
+	conf         config
+}
+
+func newKeyedNotebook(t *testing.T, name string) keyedNotebook {
+	t.Helper()
+	s := newStack(t)
+	owner := s.browser(t, "owner-"+name, "owner password")
+	agent := s.browser(t, "agent-"+name, "agent password")
+	cid, _ := owner.team(t, agent, "editor")
+	return keyedNotebook{s, owner, agent, cid, config{server: s.url, username: "agent-" + name, password: "agent password", notebook: cid, stateDir: privateDir(t)}}
+}
+
+func (k keyedNotebook) exec(t *testing.T, query string, args ...any) {
+	t.Helper()
+	r, err := k.db.Exec(query, args...)
+	must(t, err)
+	if n, _ := r.RowsAffected(); n != 1 {
+		t.Fatalf("%s: %d rows", query, n)
+	}
+}
+
+func (k keyedNotebook) report(t *testing.T, generation int64) {
+	t.Helper()
+	k.exec(t, `UPDATE containers SET key_generation=? WHERE id=?`, generation, k.cid)
+}
+
+// moveKey gives the agent's envelope of one generation another number: under a wrong one it doesn't open.
+func (k keyedNotebook) moveKey(t *testing.T, from, to int64) {
+	t.Helper()
+	k.exec(t, `UPDATE key_envelopes SET key_generation=? WHERE container_id=? AND device_id=? AND key_generation=?`, to, k.cid, k.agent.identityDevice, from)
+}
+
+func (k keyedNotebook) start(t *testing.T, log io.Writer) *bridge {
+	t.Helper()
+	b, err := newBridge(context.Background(), k.conf, log)
+	must(t, err)
+	t.Cleanup(b.close)
+	return b
+}
+
+// writes checks the generation the bridge writes with, 0 for none.
+func writes(t *testing.T, b *bridge, want int64) {
+	t.Helper()
+	if _, g, err := b.nb.writeKey(); g != want || (err == nil) != (want > 0) {
+		t.Fatalf("writes with generation %d, want %d: %v", g, want, err)
+	}
+}
+
+// One answer holds the next key and still reports the generation before it: refused, and the next key is remembered.
+func TestANewerKeyThanReportedIsARollback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	k := newKeyedNotebook(t, "newer")
+	b := k.start(t, io.Discard)
+	writes(t, b, 2)
+	k.owner.rotate(t, k.cid, 2, k.owner.client, k.agent.client)
+	k.report(t, 2)
+	if err := b.nb.refresh(ctx); !errors.Is(err, errRollback) {
+		t.Fatal(err)
+	}
+	writes(t, b, 0)
+	k.moveKey(t, 3, 77) // leaving the newer key out next time doesn't help
+	if err := b.nb.refresh(ctx); !errors.Is(err, errRollback) {
+		t.Fatal(err)
+	}
+	b.close()
+	if _, err := newBridge(ctx, k.conf, io.Discard); !errors.Is(err, errRollback) {
+		t.Fatal("after a restart:", err)
+	}
+	k.moveKey(t, 77, 3)
+	k.report(t, 3)
+	writes(t, k.start(t, io.Discard), 3)
+}
+
+// The person who made the newer key leaves before the server reports it: the key a refused answer proved still opens.
+func TestAKeyFromARefusedAnswerOpensAfterItsSenderLeft(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	k := newKeyedNotebook(t, "gone")
+	b := k.start(t, io.Discard)
+	before := b.nb.state()
+	k.owner.rotate(t, k.cid, 2, k.owner.client, k.agent.client)
+	k.report(t, 2)
+	if err := b.nb.refresh(ctx); !errors.Is(err, errRollback) {
+		t.Fatal(err)
+	}
+	if st := b.nb.state(); st.Mark != 3 || st.Digests["3"] == "" || st.Digests["2"] != before.Digests["2"] || before.Digests["3"] != "" {
+		t.Fatalf("%+v, before %+v", st, before)
+	}
+	k.exec(t, `UPDATE memberships SET role='editor' WHERE container_id=? AND user_id=?`, k.cid, k.owner.userID)
+	k.report(t, 3)
+	must(t, b.nb.refresh(ctx))
+	writes(t, b, 3)
+	b.close()
+	writes(t, k.start(t, io.Discard), 3)
+}
+
+// The same, where the reported generation's key is from somebody who has left and the next one from an owner
+// this bridge meets for the first time.
+func TestARemovedPersonsKeyIsNotWrittenWith(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	k := newKeyedNotebook(t, "left")
+	next := k.browser(t, "next-left", "next password")
+	var inv struct{ ID, Token string }
+	must(t, k.owner.call(ctx, http.MethodPost, "/api/v1/containers/"+k.cid+"/invitations", map[string]string{"inviteeId": next.userID, "role": "admin"}, &inv, false))
+	must(t, next.call(ctx, http.MethodPost, "/api/v1/invitations/"+inv.ID+"/accept", map[string]string{"token": inv.Token}, nil, false))
+	var log bytes.Buffer
+	b := k.start(t, &log)
+	log.Reset()
+
+	k.owner.rotate(t, k.cid, 2, k.owner.client, k.agent.client, next.client)
+	k.exec(t, `UPDATE memberships SET role='editor' WHERE container_id=? AND user_id=?`, k.cid, k.owner.userID)
+	k.exec(t, `UPDATE memberships SET role='owner' WHERE container_id=? AND user_id=?`, k.cid, next.userID)
+	next.rotate(t, k.cid, 3, next.client, k.owner.client, k.agent.client)
+	k.report(t, 3)
+	for range 2 { // no pin is taken from a refused answer, so it is refused each time
+		if err := b.nb.refresh(ctx); !errors.Is(err, errRollback) {
+			t.Fatal(err)
+		}
+		writes(t, b, 0)
+		if b.nb.ring[3] != nil || b.nb.trust.Pins[next.userID] != "" || log.Len() != 0 {
+			t.Fatalf("a refused answer left something behind: %+v %s", b.nb.trust, log.String())
+		}
+	}
+	k.report(t, 4)
+	must(t, b.nb.refresh(ctx))
+	writes(t, b, 4)
+	if b.nb.ring[3] == nil || b.nb.trust.Pins[next.userID] == "" || strings.Count(log.String(), "for the first time") != 1 {
+		t.Fatalf("%+v %s", b.nb.trust, log.String())
+	}
+}
+
+// The same with a classical envelope at the reported generation, on a bridge that has seen nothing yet.
+func TestAClassicalKeyIsNotWrittenWith(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	k := newKeyedNotebook(t, "classic")
+	sender, err := ecdh.X25519().NewPrivateKey(k.owner.identity.Bytes()[1:33])
+	must(t, err)
+	env, err := teamkeys.SealEnvelope(randomKey(), k.agent.identity.PublicKey().Bytes()[1:33], k.cid, 2, k.agent.identityDevice, sender, k.owner.identityDevice)
+	must(t, err)
+	k.exec(t, `UPDATE key_envelopes SET alg=?,envelope=? WHERE container_id=? AND device_id=? AND key_generation=2`, teamkeys.EnvelopeAlg, env, k.cid, k.agent.identityDevice)
+	k.owner.rotate(t, k.cid, 2, k.owner.client, k.agent.client)
+	k.report(t, 2)
+	var log bytes.Buffer
+	if _, err := newBridge(ctx, k.conf, &log); !errors.Is(err, errRollback) {
+		t.Fatal(err)
+	}
+	st, err := loadTrust(filepath.Join(k.conf.stateDir, "trust.json"))
+	must(t, err)
+	if len(st.Pins) != 0 || log.Len() != 0 {
+		t.Fatalf("a refused answer left something behind: %+v %s", st, log.String())
+	}
+	k.report(t, 3)
+	b := k.start(t, &log)
+	writes(t, b, 3)
+	if b.nb.ring[2] == nil {
+		t.Fatal("the classical key is no history here")
+	}
+}
+
+// The higher generation was reported while this bridge had no key at all, and the real one with the first key.
+func TestAGenerationReportedBeforeTheFirstKey(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	k := newKeyedNotebook(t, "before")
+	k.moveKey(t, 2, 77)
+	k.report(t, 9)
+	b := k.start(t, io.Discard)
+	writes(t, b, 0)
+	b.close()
+	k.moveKey(t, 77, 2)
+	k.report(t, 2)
+	b = k.start(t, io.Discard)
+	writes(t, b, 0)
+	if readKey(b.nb.ring, b.nb.shared, 2) == nil {
+		t.Fatal("the first key must stay readable")
+	}
+	k.owner.rotate(t, k.cid, 2, k.owner.client, k.agent.client)
+	must(t, b.nb.refresh(ctx))
+	writes(t, b, 3)
+}
+
+// What can't be stored isn't believed: no pin, no key and no line in the log until the file is written.
+func TestNothingIsBelievedBeforeItIsStored(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	ctx := context.Background()
+	k := newKeyedNotebook(t, "store")
+	k.moveKey(t, 2, 77)
+	var log bytes.Buffer
+	b := k.start(t, &log)
+	k.moveKey(t, 77, 2)
+	log.Reset()
+	must(t, os.Chmod(k.conf.stateDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(k.conf.stateDir, 0o700) })
+	for range 2 {
+		if err := b.nb.refresh(ctx); !errors.Is(err, fs.ErrPermission) {
+			t.Fatal(err)
+		}
+		writes(t, b, 0)
+		if st := b.nb.state(); len(b.nb.trust.Pins) != 0 || len(b.nb.ring) != 0 || st.Mark != 0 || log.Len() != 0 {
+			t.Fatalf("believed without being stored: %+v %+v %s", b.nb.trust, st, log.String())
+		}
+	}
+	must(t, os.Chmod(k.conf.stateDir, 0o700))
+	for range 2 {
+		must(t, b.nb.refresh(ctx))
+	}
+	writes(t, b, 2)
+	if b.nb.trust.Pins[k.owner.userID] == "" || strings.Count(log.String(), "for the first time") != 1 {
+		t.Fatalf("%+v %s", b.nb.trust, log.String())
 	}
 }
 
