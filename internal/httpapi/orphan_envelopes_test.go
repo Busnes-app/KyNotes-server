@@ -20,6 +20,7 @@ func TestOnlyAnOrphanedEnvelopeIsReplaced(t *testing.T) {
 	}
 	const nobody = "dev_00000000000000000000000000"
 	tm.rotate(t, tm.id, 1)
+	tm.rotate(t, tm.id, 2)
 	tm.admin.stepUp(t)
 	tm.editor.stepUp(t)
 	set := func(query string, args ...any) {
@@ -65,9 +66,14 @@ func TestOnlyAnOrphanedEnvelopeIsReplaced(t *testing.T) {
 		c.before()
 		code := share(c.by, c.sender, tm.editorID, 2)
 		c.after()
-		var now []byte
-		if err := db.QueryRow(`SELECT envelope FROM key_envelopes WHERE container_id=? AND device_id=? AND key_generation=2`, tm.id, tm.editorID).Scan(&now); err != nil {
-			t.Fatal(err)
+		var now, next []byte
+		for generation, at := range map[int]*[]byte{2: &now, 3: &next} {
+			if err := db.QueryRow(`SELECT envelope FROM key_envelopes WHERE container_id=? AND device_id=? AND key_generation=?`, tm.id, tm.editorID, generation).Scan(at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !bytes.Equal(next, c.stored) {
+			t.Errorf("%s: the envelope of another generation changed", name)
 		}
 		want := c.stored
 		if c.replaced {
@@ -81,7 +87,7 @@ func TestOnlyAnOrphanedEnvelopeIsReplaced(t *testing.T) {
 	if n := countEnvelopes(t, tm.owner, tm.id, 2); n != 3 {
 		t.Fatal("envelopes", n)
 	}
-	if generation, shared := generationOf(t, tm.owner, tm.id); generation != 2 || shared != 2 {
+	if generation, shared := generationOf(t, tm.owner, tm.id); generation != 3 || shared != 2 {
 		t.Fatal("generation moved", generation, shared)
 	}
 }
