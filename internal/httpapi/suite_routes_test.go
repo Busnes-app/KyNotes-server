@@ -278,9 +278,9 @@ func TestSuitePeople(t *testing.T) {
 		return f.send(withCookies(httptest.NewRequest("GET", "/api/v1/suite/people?q="+q, nil), cookies))
 	}
 	res := ask(alice, "+Be+")
-	want := `{"people":[{"name":"Be ben","email":"ben@example.com","userId":"` + ben + `","username":"ben-user` + home + `"},` +
-		`{"name":"Be beata","email":"beata@example.com","userId":"","username":""},{"name":"Be bella","email":"bella@example.com","userId":"","username":""},` +
-		`{"name":"Be beth","email":"beth@example.com","userId":"","username":""}]}`
+	want := `{"people":[{"name":"Be ben","email":"ben@example.com","userId":"` + ben + `"},` + // and no username
+		`{"name":"Be beata","email":"beata@example.com","userId":""},{"name":"Be bella","email":"bella@example.com","userId":""},` +
+		`{"name":"Be beth","email":"beth@example.com","userId":""}]}`
 	if res.Code != 200 || strings.TrimSpace(res.Body.String()) != want || res.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("%d %s\nwant %s", res.Code, res.Body, want)
 	}
@@ -317,6 +317,14 @@ func TestSuitePeople(t *testing.T) {
 	if res := ask(nil, "Be"); res.Code != 401 {
 		t.Fatalf("signed out: %d", res.Code)
 	}
+	// Nor under a sign-in from another provider than the one configured now.
+	f.logoutFixture.suite = func(http.ResponseWriter, *http.Request) { t.Error("KyIdentity was asked") }
+	if _, err := f.db.Exec(`UPDATE sessions SET sso_issuer='https://other.example' WHERE sso_issuer=?`, f.issuer.URL); err != nil {
+		t.Fatal(err)
+	}
+	if res := ask(alice, "Be"); res.Code != 404 {
+		t.Fatalf("another provider's session: %d", res.Code)
+	}
 	// One account's searches in a minute, whatever they ask; somebody else's go on.
 	limited := rateLimitMiddleware(config.Defaults(), f.db, f.router)
 	ask = func(cookies []*http.Cookie, path string) *httptest.ResponseRecorder {
@@ -329,11 +337,29 @@ func TestSuitePeople(t *testing.T) {
 		if n == 60 {
 			want = 429
 		}
-		if res := ask(alice, []string{"/api/v1/suite/people", "/api/suite/people"}[n%2]); res.Code != want && !(want == 400 && res.Code == 404) {
+		res := ask(alice, []string{"/api/v1/suite/people", "/api/suite/people"}[n%2])
+		if res.Code != want && !(want == 400 && res.Code == 404) {
 			t.Fatalf("search %d: %d", n+1, res.Code)
+		}
+		if after := res.Header().Get("Retry-After"); (after != "") != (n == 60) {
+			t.Fatalf("search %d: Retry-After %q", n+1, after)
 		}
 	}
 	if res := ask(liveCookies(rec), "/api/v1/suite/people"); res.Code != 400 {
 		t.Fatalf("somebody else: %d", res.Code)
+	}
+}
+
+// A paused organization's people find nobody, and KyIdentity isn't asked.
+func TestSuitePeopleOfAPausedOrganization(t *testing.T) {
+	p := newPauseFixture(t)
+	p.at("suspended", true)
+	if err := p.orgPoll.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.suite = func(_ http.ResponseWriter, r *http.Request) { t.Errorf("KyIdentity was asked %s", r.URL) }
+	res := p.send(withCookies(httptest.NewRequest("GET", "/api/v1/suite/people?q=Be", nil), p.cookies))
+	if res.Code != 403 || authErrorCode(t, res) != "org_not_active" {
+		t.Fatalf("%d %s", res.Code, res.Body)
 	}
 }

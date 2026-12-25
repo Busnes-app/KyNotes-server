@@ -82,13 +82,12 @@ func SuiteRoutes(mux RouteMux, db *sql.DB, settings *sso.Store) {
 	})))
 }
 
-// invitee is somebody KyIdentity lets the caller find. UserID and Username are their account here, both ""
-// while they have none: they open KyNotes once first.
+// invitee is somebody KyIdentity lets the caller find. UserID is their account here, "" while they have none:
+// they open KyNotes once first. Their username stays here: it may be an address they sign in with.
 type invitee struct {
-	Name     string `json:"name"`
-	Email    string `json:"email"`
-	UserID   string `json:"userId"`
-	Username string `json:"username"`
+	Name   string `json:"name"`
+	Email  string `json:"email"`
+	UserID string `json:"userId"`
 }
 
 // peopleHere names the accounts of the people KyIdentity found for s. An administrator's account or one of
@@ -96,15 +95,15 @@ type invitee struct {
 func peopleHere(ctx context.Context, db *sql.DB, s auth.Session, found []suitedir.Person) ([]invitee, error) {
 	people := []invitee{}
 	for _, p := range found {
-		var id, username, status, kind, org string
-		err := db.QueryRowContext(ctx, `SELECT id,username,status,account_kind,org_id FROM users WHERE sso_issuer=? AND sso_subject=?`, s.SSOIssuer, p.Sub).Scan(&id, &username, &status, &kind, &org)
+		var id, status, kind, org string
+		err := db.QueryRowContext(ctx, `SELECT id,status,account_kind,org_id FROM users WHERE sso_issuer=? AND sso_subject=?`, s.SSOIssuer, p.Sub).Scan(&id, &status, &kind, &org)
 		switch {
 		case err == sql.ErrNoRows || err == nil && org == s.OrgID && kind == auth.KindEveryday && status != "active":
 			people = append(people, invitee{Name: p.Name, Email: p.Email})
 		case err != nil:
 			return nil, err
 		case org == s.OrgID && kind == auth.KindEveryday:
-			people = append(people, invitee{p.Name, p.Email, id, username})
+			people = append(people, invitee{p.Name, p.Email, id})
 		}
 	}
 	return people, nil

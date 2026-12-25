@@ -167,6 +167,24 @@ test("members of one organization share a notebook that one of them started", as
     await expect(adding(anna.page)).toContainText(text);
     await expect(adding(anna.page).getByRole("button")).toHaveText(["Cancel"]);
   }
+  // A long address is shown whole and can be searched for; while a search runs again, nobody found before can be chosen.
+  const long = `${"d".repeat(70)}@example.com`, asked: string[] = [];
+  let hold: Promise<void> | undefined, go = () => {};
+  await anna.page.route("**/api/v1/suite/people?*", async (route) => {
+    asked.push(new URL(route.request().url()).searchParams.get("q")!);
+    await hold;
+    await route.fulfill({ json: { people: [{ name: "", email: long, userId: cleos.id }] } });
+  });
+  await looking(anna.page, long);
+  const found = adding(anna.page).getByRole("button", { name: long });
+  await expect(found).toBeVisible();
+  hold = new Promise((resolve) => { go = resolve; });
+  await adding(anna.page).getByRole("textbox").press("Enter");
+  await expect(found).toHaveCount(0);
+  go();
+  await expect(found).toBeVisible();
+  expect(asked).toEqual([long.slice(0, 64), long.slice(0, 64)]);
+  await anna.page.unroute("**/api/v1/suite/people?*");
   await choose(anna.page, cleos.id);
   await expect(anna.page.getByText(UNKNOWN)).toBeVisible();
   await join(cleo, link);
