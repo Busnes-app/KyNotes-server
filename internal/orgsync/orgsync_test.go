@@ -335,6 +335,80 @@ func TestPollKeepsSessionsForDeletion(t *testing.T) {
 	}
 }
 
+// A listing that says the org serves ends its export_only sign-ins, as expired, and nothing else. The org serving
+// here is no reason by itself: with a pause not mirrored yet, every new sign-in is export_only.
+func TestPollEndsExportSignInsOfAnActiveOrg(t *testing.T) {
+	s := open(t)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.DB().Exec(q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`)
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('region','eu','t'),('cell:eu','','t'),('staff_org_id','org_staff','t')`)
+	exec(`INSERT INTO orgs(id,status,revision,home_region,export_revision) VALUES('org_a','suspended',3,'eu',3),('org_b','suspended',3,'eu',3)`)
+	exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at,org_id) VALUES('usr_a','a','x','x',1,'t','t','org_a'),('usr_b','b','x','x',1,'t','t','org_b')`)
+	session := func(id, user string, export int) {
+		t.Helper()
+		exec(`INSERT INTO sessions(id,user_id,token_hash,csrf_hash,created_at,expires_at,hard_expires_at,export_only) VALUES(?,?,?,'c','t','2099-01-01T00:00:00Z','2099-01-01T00:00:00Z',?)`, id, user, id, export)
+	}
+	session("a_export", "usr_a", 1)
+	session("a_plain", "usr_a", 0)
+	session("b_export", "usr_b", 1)
+	now := time.Now().UTC()
+	dir := &fakeDirectory{}
+	p := New(s.DB(), dir.list)
+	check := func(when, want string, audits int) {
+		t.Helper()
+		if err := p.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := s.DB().Query(`SELECT id,expires_at,revoked_at FROM sessions ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		live := ""
+		for rows.Next() {
+			var id, expires, revoked string
+			if err := rows.Scan(&id, &expires, &revoked); err != nil {
+				t.Fatal(err)
+			}
+			if revoked != "" {
+				t.Errorf("%s: %s was revoked", when, id)
+			}
+			if expires > now.Format(time.RFC3339) {
+				live += id + " "
+			}
+		}
+		if live != want {
+			t.Errorf("%s: live %q, want %q", when, live, want)
+		}
+		var n int
+		if err := s.DB().QueryRow(`SELECT count(*) FROM audit_events WHERE event='org.export_sign_ins_ended' AND object_id='org_a'`).Scan(&n); err != nil || n != audits {
+			t.Errorf("%s: %d audit rows (%v), want %d", when, n, err, audits)
+		}
+	}
+	listed := func(status string, revision int64) {
+		dir.orgs = []suitedir.Org{{ID: "org_a", Status: status, Revision: revision, HomeRegion: "eu", Enabled: true, Export: suitedir.OptIn(status != "active")}}
+	}
+	listed("suspended", 4)
+	check("still paused", "a_export a_plain b_export ", 0)
+	listed("active", 5)
+	check("active again", "a_plain b_export ", 1)
+	session("a_later", "usr_a", 1) // KyIdentity paused the org again, and that isn't mirrored yet
+	check("nothing new listed", "a_later a_plain b_export ", 1)
+	listed("suspended", 6)
+	check("paused again", "a_later a_plain b_export ", 1)
+	listed("active", 7)
+	check("active once more", "a_plain b_export ", 2)
+	// A pause and its end between two polls: only the revision tells.
+	session("a_between", "usr_a", 1)
+	listed("active", 9)
+	check("paused and resumed in between", "a_plain b_export ", 3)
+}
+
 // KyIdentity's "export" is mirrored with each listing, and gone with the next one that lacks it. A server
 // upgraded from one that didn't know the field reads every org again, whatever revision that one had reached.
 func TestPollMirrorsExport(t *testing.T) {

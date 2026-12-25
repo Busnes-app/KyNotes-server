@@ -175,6 +175,9 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 			if err = askAgain(ctx, tx, o.ID); err != nil {
 				return false, err
 			}
+			if err = endExportSignIns(ctx, tx, o.ID, p.now()); err != nil {
+				return false, err
+			}
 		}
 		// An org that stops serving is refused everywhere and keeps its sessions, devices,
 		// identities and envelopes, so a resume needs no new sign-in or re-linking (spec, Lifecycle).
@@ -215,6 +218,22 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 		err = errors.New("orgsync: org list did not advance")
 	}
 	return done, err
+}
+
+// endExportSignIns ends, as expired, the export_only sign-ins of an org that a new listing says serves: their
+// people sign in again and can write. It goes by the listing, never by "the org serves here" alone: a token
+// issued after a pause that isn't mirrored yet is export_only too, and ending that sign-in would only bring the
+// next one like it. One under way during the listing is ended when it is made (auth.MintSSOSession).
+func endExportSignIns(ctx context.Context, tx *sql.Tx, org string, now time.Time) error {
+	past := now.UTC().Add(-time.Hour).Format(time.RFC3339) // past on every replica's clock, so none renews it
+	res, err := tx.ExecContext(ctx, `UPDATE sessions SET expires_at=? WHERE export_only=1 AND revoked_at='' AND expires_at>? AND user_id IN (SELECT id FROM users WHERE org_id=?)`, past, past, org)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return storage.RecordAuditOutcomeTx(tx, "", "org.export_sign_ins_ended", "", org, "success", "sessions="+strconv.FormatInt(n, 10), "org-poll")
+	}
+	return nil
 }
 
 // stampFeedRead records a feed read that reached the end, at the database's time.

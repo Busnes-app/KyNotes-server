@@ -605,7 +605,21 @@ test("a paused organization's people save a shared notebook with its files in a 
   await again.page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(again.page.getByText("Your organization is due for deletion.", { exact: false })).toBeVisible();
   await expect(again.page.getByText("Your organization's plan is paused.", { exact: false })).toBeHidden();
+  await again.page.unroute("**/api/v1/auth/session");
   expect(await keptHere(again.page)).toEqual([]);
+
+  // The plan is paid while the page is open: it signs in again by itself, without a click, and can write.
+  const signIns = signInsOf(again.page);
+  const paid = await fetch(`${authorize}/resume?org=org_d`);
+  if (!paid.ok) throw new Error(await paid.text());
+  await expect(again.page.getByRole("button", { name: "New page" })).toBeEnabled({ timeout: 100_000 });
+  await expect(again.page.locator(".conflict-banner")).toBeHidden();
+  expect(signIns).toEqual(["POST"]);
+  await openNotebooks(again.page);
+  await again.page.getByRole("button", { name: /^Team plans/ }).first().click();
+  await again.page.locator(".note-row").first().click();
+  await write(again.page, ", and paid for");
+  await expect(editor(again.page)).toContainText("Written by Vera, and paid for");
   expect([vera.unexpected, walt.unexpected, again.unexpected]).toEqual([[], [], []]);
 });
 

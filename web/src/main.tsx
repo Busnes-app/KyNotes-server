@@ -223,6 +223,8 @@ const exportOnlyText = (status?: string) => {
   if (status === "active") return `This sign-in is only for saving your notes: ${how} Sign out and in again to work on them.`;
   return `Your organization is due for deletion. Until then ${how}`;
 };
+/** An export is being built: the page must not reload under it. */
+let exportRunning = false;
 const EXPORT_ENDED = "Your access to these notes ended before the export was complete, so no file was saved. Sign in again to find out whether you can still export them.";
 const ROLE_LOST = "You can no longer edit the page an unsent edit belongs to, so it cannot be saved. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const ROLE_UNKNOWN = "Your role in this notebook could not be loaded, so it is read-only for now. Reopen the notebook to try again.";
@@ -631,16 +633,24 @@ function App() {
     document.addEventListener("visibilitychange", onVisible);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [signedIn]);
-  // The organization's status may change under an export-only sign-in: its words are read again with the tab.
+  // The organization's status may change under an export-only sign-in: its words are read again with the tab and
+  // every 15 seconds. Once the organization is active the server ends this sign-in (401), or another tab has signed
+  // in again already: the page reloads and signs in by itself. An export under way says itself how it ended first.
   const exportOnly = auth?.exportOnly;
   useEffect(() => {
     if (!exportOnly) return;
+    let on = true;
+    const over = () => { if (on && !exportRunning) location.reload(); };
     const onVisible = () => {
-      if (document.visibilityState !== "visible") return;
-      void session().then((now) => setAuth((value) => value?.exportOnly && now.exportOnly && now.user.id === value.user.id ? { ...value, organizationStatus: now.organizationStatus } : value), () => undefined);
+      if (document.visibilityState !== "visible" || exportRunning) return;
+      void session().then((now) => {
+        if (!now.exportOnly) return over();
+        setAuth((value) => value?.exportOnly && now.user.id === value.user.id && now.organizationStatus !== value.organizationStatus ? { ...value, organizationStatus: now.organizationStatus } : value);
+      }, (error) => { if (error instanceof APIRequestError && error.status === 401) over(); });
     };
+    const timer = setInterval(onVisible, 15_000);
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    return () => { on = false; clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [exportOnly]);
   // After a sign-out (finished or not), this page still listens: another tab's sign-in, or a session
   // found signed in when the tab comes back into view, reloads it as the account now signed in. A
@@ -2741,6 +2751,7 @@ function Workspace({
     const name = nameOf(selected);
     if (!confirm(`${EXPORT_WARNING}\n\nExport "${name}"?`)) return;
     setBusy(true);
+    exportRunning = true;
     try {
       const { safeName } = await import("./exportNotebook");
       const result = await exportFiles(selected, name);
@@ -2750,6 +2761,7 @@ function Workspace({
       setError(accessEnded(error) ? EXPORT_ENDED : error instanceof Error ? error.message : "Unable to export notebook");
     } finally {
       setBusy(false);
+      exportRunning = false;
     }
   }
   /** Why this browser can open nothing of a notebook whose key pass has just run, or "". */
@@ -2768,6 +2780,7 @@ function Workspace({
     const all = [...personal, ...teams.flatMap((team) => [team, ...teamWorkspaces(team.id)])];
     if (!confirm(`${EXPORT_WARNING}\n\nExport all ${all.length} notebooks?`)) return;
     setBusy(true);
+    exportRunning = true;
     try {
       const { namer, notExported, safeName } = await import("./exportNotebook");
       const file = zipFile(), folderName = namer(), left: Missing[] = [];
@@ -2805,6 +2818,7 @@ function Workspace({
       setError(accessEnded(error) ? EXPORT_ENDED : error instanceof Error ? error.message : "Unable to export the notebooks");
     } finally {
       setBusy(false);
+      exportRunning = false;
     }
   }
   async function newNote() {

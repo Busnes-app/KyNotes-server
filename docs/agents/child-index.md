@@ -257,6 +257,8 @@
   in memory only unless it held the account's key before (`openVaultFor` in `web/src/main.tsx`);
   the org admits it while `storage.exportStates` holds (`deletion_scheduled`, or `suspended` with `orgs.export_revision` = `orgs.revision`, KyIdentity's
   `export`; a server that doesn't know the column moves the revision on, which closes it), always with `enabled`; `Session.organizationStatus` picks the page's words (`exportOnlyText`);
+  a listing that says the org serves ends these sign-ins as expired, and one that began before it (`orgsync.endExportSignIns`, `auth.MintSSOSession`,
+  `TestPollEndsExportSignInsOfAnActiveOrg`, `TestAnActiveOrgEndsItsExportSignIns`), and the page, which looks every 15 s, signs in again by itself;
   `Session.exportOnly` makes the whole page read-only (`writer`, `drainQueue`, `resumeUploads` in
   `web/src/main.tsx`; the browser check "people of an organization that is due for deletion …" and "a paused organization's people …"). The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
   confirmation keeps the session's server-recorded `export_only` through verify and consume, so

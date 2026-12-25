@@ -702,6 +702,9 @@ browser runs the existing export (`exportNotebook.ts`), so the server produces n
 link and recovery routes write rows, so the allowlist includes writes. Open question 6 asks
 whether that is acceptable.
 
+Once a listing says the org is active, its `export_only` sessions end as expired (audit
+`org.export_sign_ins_ended`), and the browser signs in again by itself for an ordinary one.
+
 ### Deleted (purge)
 
 On the elected worker, in batches, as C "Deleted":
