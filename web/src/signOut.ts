@@ -1,25 +1,31 @@
-import { pendingSaves, pendingUploads } from "./storage";
+import { pendingSaves, pendingUploads, type KeyFate } from "./storage";
 
 /**
  * This account's changes still waiting in this browser: queued saves the next sign-in here sends
- * (not those sealed for a replaced key, or for a page deleted elsewhere: Settings → Unsent edits
- * lists those) and pending uploads. undefined when the browser's storage could not be read within
+ * (not those sealed for a replaced key, for a page deleted elsewhere, or in conflict with another version:
+ * they wait for the person) and pending uploads. undefined when the browser's storage could not be read within
  * WAITING_READ_MS: a stalled read never holds the sign-out, or keeps the notes open.
  */
 export function waitingChanges(userID: string): Promise<number | undefined> {
   const count = async () => {
     const saves = (await pendingSaves()).filter((item) => item.owner === userID);
     const uploads = await pendingUploads(userID);
-    return saves.filter((item) => !item.previousKey && !item.gone).length + uploads.length;
+    return saves.filter((item) => !item.previousKey && !item.gone && !item.conflicted).length + uploads.length;
   };
   return within(count(), WAITING_READ_MS);
 }
 export const WAITING_READ_MS = 3000;
 
-/** What sign-out asks first, or undefined when nothing is waiting. An unknown count still asks, never blocks. */
-export function signOutQuestion(waiting: number | undefined): string | undefined {
-  if (waiting === 0) return undefined;
-  const later = "the next time you sign in here. Sign out anyway?";
+/**
+ * What sign-out asks first, or undefined when nothing is waiting. An unknown count still asks, never blocks.
+ * keyStays: why a hosted sign-out, which removes the key otherwise, would leave it here (releaseIdentityKey).
+ */
+export type KeyStays = Exclude<KeyFate, "removed">;
+export const ONLY_COPY = "This browser may hold the only copy of your encryption key, so it stays here.";
+export function signOutQuestion(waiting: number | undefined, keyStays?: KeyStays): string | undefined {
+  if (waiting === 0 && keyStays === "only-copy") return `${ONLY_COPY} Sign out anyway?`;
+  if (waiting === 0) return keyStays ? "Edits that were not sent are still in this browser. They stay here, and so does your encryption key. Sign out anyway?" : undefined;
+  const later = `the next time you sign in here.${keyStays ? " Your encryption key stays in this browser too." : ""} Sign out anyway?`;
   if (waiting === undefined) return `Some changes may not have been saved to the server yet. Any that weren’t stay encrypted in this browser and are sent ${later}`;
   if (waiting === 1) return `1 change hasn’t been saved to the server yet. It stays encrypted in this browser and is sent ${later}`;
   return `${waiting} changes haven’t been saved to the server yet. They stay encrypted in this browser and are sent ${later}`;
@@ -103,17 +109,19 @@ export async function removed(remove: () => Promise<unknown>, ms = KEY_WIPE_MS):
 }
 
 /**
- * A key this tab could not remove: an everyday account's device key ("Sign out anyway" after Forget
- * this device failed), or the hosted app key the signed-out page could not wipe. Kept in this tab's
+ * A key that is still here after a sign-out. This tab could not remove it: an everyday account's device key
+ * ("Sign out anyway" after Forget this device failed), the identity a hosted sign-out removes, or the hosted app
+ * key the signed-out page could not wipe. Or it stays on purpose ("stays"). Kept in this tab's
  * sessionStorage, so the signed-out page it loads keeps saying the key is still here until a
- * removal succeeds or someone signs in. Storage blocked: only this page knows.
+ * removal succeeds or someone signs in, and starts no sign-in by itself. Storage blocked: only this page knows.
  */
-export type KeyKept = { kind: "device"; username: string } | { kind: "hosted" };
+export type KeyKept = { kind: "device"; username: string } | { kind: "identity"; username: string; userID: string } | { kind: "stays"; why: KeyStays } | { kind: "hosted" };
 const KEY_KEPT = "kynotes-key-kept";
 export function keyKept(): KeyKept | null {
   try {
     const kept = JSON.parse(sessionStorage.getItem(KEY_KEPT) ?? "null") as KeyKept | null;
-    if (kept?.kind === "hosted" || (kept?.kind === "device" && typeof kept.username === "string")) return kept;
+    if (kept?.kind === "hosted" || (kept?.kind === "stays" && (kept.why === "unsent" || kept.why === "only-copy"))
+      || ((kept?.kind === "device" || (kept?.kind === "identity" && typeof kept.userID === "string")) && typeof kept.username === "string")) return kept;
   } catch { /* unreadable: nothing was kept */ }
   return null;
 }
@@ -128,6 +136,25 @@ export function rememberKeyKept(kept: KeyKept | null): void {
  * so it does nothing by itself: never a wipe, and "You signed out" only after the session check's 401.
  */
 export const SIGNED_OUT_PARAM = "signedOut";
+
+/**
+ * Who signed out of a single sign-on session on purpose isn't signed in again by itself: until the click on "Sign in",
+ * at most STAYS_OUT_MS, a 401 in any tab shows the signed-out page. Storage blocked: only that page's address says it.
+ */
+export const STAYS_OUT_MS = 15 * 60_000;
+const SIGNED_OUT_AT = "kynotes-signed-out-at";
+export function noteSignedOut(now = Date.now()): void {
+  try { localStorage.setItem(SIGNED_OUT_AT, String(now)); } catch { /* storage blocked */ }
+}
+export function forgetSignedOut(): void {
+  try { localStorage.removeItem(SIGNED_OUT_AT); } catch { /* storage blocked */ }
+}
+export function staysSignedOut(now = Date.now()): boolean {
+  try {
+    const at = Number(localStorage.getItem(SIGNED_OUT_AT));
+    return at > 0 && Math.abs(now - at) < STAYS_OUT_MS;
+  } catch { return false; }
+}
 
 /**
  * After a confirmed sign-out: waits for the key wipe (at most KEY_WIPE_MS), then loads a fresh page,

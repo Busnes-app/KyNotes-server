@@ -110,7 +110,7 @@ func pqUpgradeRoutes(mux RouteMux, db *sql.DB) {
 			return storage.RecordAuditOutcomeTx(tx, s.UserID, "identity.pq_upgrade", "", device, "success", fmt.Sprintf("containers_retired=%d", retired), RequestID(r))
 		})
 		if errors.Is(err, errDeviceOnlyRequired) {
-			WriteError(w, r, 409, "device_only_required", "an account linked to KySignOn keeps no password copy of its key")
+			WriteError(w, r, 409, "device_only_required", "an account linked to "+identityBrandName(isHostedRequest(r.Context(), db))+" keeps no password copy of its key")
 			return
 		}
 		if errors.Is(err, errEnvelopeInvalid) {

@@ -313,10 +313,11 @@ export async function rememberAfter<T>(call: () => Promise<T>, username: string,
  * of the record's plain values: it is not at-rest protection (the browser writes deviceKey's bytes
  * to the same profile) and page script can call decrypt. Plain-HTTP origins have no WebCrypto and
  * keep the raw key, as before. deviceId "" marks an identity created here that the server has not
- * confirmed yet (settleSSOIdentity).
+ * confirmed yet (settleSSOIdentity). fromKeyring: this browser opened the server's copy of this very key with the subkey from KyIdentity, or the server took it,
+ * so the next one brings it back and a sign-out may remove it (releaseIdentityKey). Without it this may be the only copy.
  */
-type SealedIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; sealed: Uint8Array; deviceKey: CryptoKey };
-type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; privateKey: Uint8Array };
+type SealedIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; sealed: Uint8Array; deviceKey: CryptoKey };
+type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; privateKey: Uint8Array };
 type VaultIdentity = SealedIdentity | RawIdentity;
 /** resetSent: the public key a reset from this browser sent; cleared once this browser keeps that key. */
 /**
@@ -379,17 +380,65 @@ const holds = (record: VaultRecord, userID: string, expected: HeldIdentity | nul
  * transaction): another tab's key is never overwritten. False: nothing was kept (no record, no
  * IndexedDB, or the record no longer holds expected).
  */
-export async function storeIdentityKey(username: string, userID: string, identity: HeldIdentity, expected?: HeldIdentity | null): Promise<boolean> {
-  const stored = await sealForDevice(userID, identity).catch(() => undefined);
+export async function storeIdentityKey(username: string, userID: string, identity: HeldIdentity, expected?: HeldIdentity | null, keyring?: FromKeyring): Promise<boolean> {
+  const plain = await sealForDevice(userID, identity).catch(() => undefined);
+  const stored = plain && keyring ? { ...plain, fromKeyring: true as const } : plain;
   // Only in an opened vault record: updateRecord never creates one.
   const kept = stored ? await updateRecord(username, (record) => {
-    if (expected !== undefined && !holds(record, userID, expected)) return undefined;
+    if (keyring?.ended() || (expected !== undefined && !holds(record, userID, expected))) return undefined;
     const { resetSent, ...rest } = record;
     // Keeping the key a reset sent finishes that reset here.
     return resetSent && resetSent.userID === userID && sameBytes(resetSent.publicKey, identity.publicKey) ? { ...rest, identity: stored } : { ...record, identity: stored };
-  }) : false;
+  }, keyring?.mark) : false;
   if (kept && !memoryVault) void keepStorage();
   return kept;
+}
+
+/**
+ * The key came with, or was taken at, a hosted sign-in. ended: that sign-in was signed out meanwhile in another tab.
+ * It is asked inside the write's transaction, and so is the list of ended sessions for mark, the sign-in's session:
+ * the sign-out writes that in the transaction that removes the key, so whichever is second sees the other, and no
+ * key comes back after it was removed, however late the write comes.
+ */
+export type FromKeyring = { ended: () => boolean; mark?: string };
+/**
+ * The sessions this browser signed out of, by their marks, in a row of their own beside the vault records: neither
+ * "Forget this device" nor a new username loses it. A mark is no secret (signOut.ts names a cookie by it).
+ */
+const ENDED = "", ENDED_KEPT = 16;
+const endedIn = (row: unknown): string[] => (row as { ended?: string[] } | undefined)?.ended ?? [];
+/** Adds mark within the caller's transaction. A page of an older server has none (""). */
+const putEnded = (keys: IDBObjectStore, mark: string) => {
+  if (!mark) return;
+  const read = keys.get(ENDED);
+  read.onsuccess = guarded(keys.transaction, () => keys.put({ username: ENDED, ended: [...endedIn(read.result).filter((each) => each !== mark), mark].slice(-ENDED_KEPT) }));
+};
+export const noteSessionEnded = (mark: string): Promise<void> => write("keys", (keys) => putEnded(keys, mark));
+/** Whether this browser signed out of mark's session. false too when its storage can't be read: then nothing is kept in it either. */
+export async function sessionEnded(mark: string): Promise<boolean> {
+  return mark !== "" && endedIn(await readRow(ENDED).catch(() => undefined)).includes(mark);
+}
+/** Marks the key this browser already holds as one a hosted sign-in delivers. False: it holds another, or keeps nothing. */
+export async function markFromKeyring(username: string, userID: string, publicKey: Uint8Array, { ended, mark }: FromKeyring): Promise<boolean> {
+  return updateRecord(username, (record) => (!ended() && record.identity?.userID === userID && sameBytes(record.identity.publicKey, publicKey) ? { ...record, identity: { ...record.identity, fromKeyring: true } } : undefined), mark);
+}
+/** KyIdentity or this server just showed that it can't give userID's key back: what this browser holds may be the only copy. */
+export async function unmarkFromKeyring(userID: string): Promise<void> {
+  await write("keys", (keys) => eachRecord(keys, (record, row) => {
+    if (record.identity?.userID !== userID || !record.identity.fromKeyring) return;
+    const { fromKeyring: _, ...identity } = record.identity;
+    row.update({ ...record, identity });
+  }));
+}
+/** Every vault record, then end. */
+function eachRecord(keys: IDBObjectStore, each: (record: VaultRecord, row: IDBCursorWithValue) => void, end = () => {}): void {
+  const rows = keys.openCursor();
+  rows.onsuccess = guarded(keys.transaction, () => {
+    const row = rows.result;
+    if (!row) return end();
+    each(row.value as VaultRecord, row);
+    row.continue();
+  });
 }
 
 /** Records, before a reset is sent, the new public key; best-effort (M4: an unanswered reset is explained on the next load). */
@@ -411,7 +460,7 @@ export async function loadIdentityRecord(username: string, userID: string): Prom
   if (held && "privateKey" in stored && identityStorage() === "wrapped") {
     // Written raw by an earlier version: sealed now, only while the record still holds that copy.
     const upgraded = await sealForDevice(userID, held).catch(() => undefined);
-    if (upgraded) await updateRecord(username, (record) => (record.identity && "privateKey" in record.identity && sameBytes(record.identity.privateKey, stored.privateKey) ? { ...record, identity: upgraded } : undefined));
+    if (upgraded) await updateRecord(username, (record) => (record.identity && "privateKey" in record.identity && sameBytes(record.identity.privateKey, stored.privateKey) ? { ...record, identity: { ...upgraded, ...(record.identity.fromKeyring ? { fromKeyring: true as const } : {}) } } : undefined));
   }
   return held;
 }
@@ -428,7 +477,9 @@ export async function vaultReady(username: string): Promise<boolean> {
 }
 
 async function readRecord(username: string): Promise<VaultRecord | undefined> {
-  if (memoryVault?.username === username) return memoryVault;
+  return memoryVault?.username === username ? memoryVault : readRow(username);
+}
+async function readRow(username: string): Promise<VaultRecord | undefined> {
   const db = await openDatabase();
   const record = await new Promise<VaultRecord | undefined>((resolve, reject) => {
     const request = db.transaction("keys").objectStore("keys").get(username);
@@ -440,8 +491,8 @@ async function readRecord(username: string): Promise<VaultRecord | undefined> {
 }
 
 /** Read-modify-write of an existing vault record in one transaction. False: nothing kept (no record, no IndexedDB). */
-/** change returning undefined leaves the record as it is, and the result is false. */
-async function updateRecord(username: string, change: (record: VaultRecord) => VaultRecord | undefined): Promise<boolean> {
+/** change returning undefined leaves the record as it is, and the result is false. So does a session this browser signed out of. */
+async function updateRecord(username: string, change: (record: VaultRecord) => VaultRecord | undefined, session = ""): Promise<boolean> {
   let found = false;
   try {
     if (memoryVault?.username === username) {
@@ -450,12 +501,17 @@ async function updateRecord(username: string, change: (record: VaultRecord) => V
       return next !== undefined;
     }
     await write("keys", (store) => {
-      const read = store.get(username);
-      read.onsuccess = guarded(store.transaction, () => {
-        const record = read.result as VaultRecord | undefined;
-        const next = record && change(record);
-        if (next) { store.put(next); found = true; }
-      });
+      const apply = () => {
+        const read = store.get(username);
+        read.onsuccess = guarded(store.transaction, () => {
+          const record = read.result as VaultRecord | undefined;
+          const next = record && change(record);
+          if (next) { store.put(next); found = true; }
+        });
+      };
+      if (!session) return apply();
+      const row = store.get(ENDED);
+      row.onsuccess = guarded(store.transaction, () => { if (!endedIn(row.result).includes(session)) apply(); });
     });
     return found;
   } catch {
@@ -597,9 +653,61 @@ function withKeyState(record: VaultRecord, userID: string, containerID: string, 
   return { ...record, ...retirements, ...holders, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
 }
 
-export async function clearDeviceKey(username: string): Promise<void> {
+/** Deletes username's vault record, and with userID that person's under an earlier username. mark: the session it ends. */
+export async function clearDeviceKey(username: string, userID?: string, mark = ""): Promise<void> {
   if (memoryVault?.username === username) closeMemoryVault();
-  await write("keys", (store) => store.delete(username));
+  await write("keys", (store) => {
+    putEnded(store, mark);
+    store.delete(username);
+    if (userID) eachRecord(store, (record, row) => { if (record.identity?.userID === userID) row.delete(); });
+  });
+}
+
+/** What a hosted sign-out does with this person's key: "removed" (or none was here), or why it stays. */
+export type KeyFate = "removed" | "unsent" | "only-copy";
+/**
+ * Removes userID's identity from every vault record that holds it, also one under an earlier username, only if
+ * KyIdentity has it too (fromKeyring) and nothing unsent of theirs, which only it opens, is in this browser. One
+ * transaction over all four stores, so no other tab writes in between; without opening the key, so it works offline
+ * too. The same transaction notes that mark's session has ended. remove false: only says what it would do.
+ * Everything else stays: the colleague pins and key states are no secret. Somebody else's key under the same
+ * username is not touched, and is none of theirs.
+ */
+export async function releaseIdentityKey(username: string, userID: string, remove: boolean, mark = ""): Promise<KeyFate> {
+  // An export-only sign-in works from memory, also where a key is stored that didn't open: the record below decides.
+  if (remove && memoryVault?.username === username) closeMemoryVault();
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction(["keys", storeName, "pending", "uploads"], remove ? "readwrite" : "readonly");
+    let fate: KeyFate = "removed";
+    const done = committed(tx, () => fate);
+    const mine = IDBKeyRange.bound([userID], [userID, []]);
+    /** Reads rows until one is unsent, then stops; next runs when none is. */
+    const unless = (name: string, range: IDBKeyRange | undefined, unsent: (row: unknown) => boolean, next: () => void) => {
+      const rows = tx.objectStore(name).openCursor(range);
+      rows.onsuccess = guarded(tx, () => {
+        const row = rows.result;
+        if (!row) return next();
+        if (unsent(row.value)) { if (fate === "removed") fate = "unsent"; return; }
+        row.continue();
+      });
+    };
+    guarded(tx, () => {
+      const keys = tx.objectStore("keys");
+      if (remove) putEnded(keys, mark);
+      const copies: Array<VaultRecord & { identity: VaultIdentity }> = [];
+      eachRecord(keys, (record) => { if (record.identity?.userID === userID) copies.push({ ...record, identity: record.identity }); }, () => {
+        const going = copies.filter((copy) => copies.some(({ identity }) => identity.fromKeyring && sameBytes(identity.publicKey, copy.identity.publicKey)));
+        if (going.length < copies.length) fate = "only-copy";
+        if (!going.length) return;
+        unless("pending", mine, () => true, () =>
+          unless("uploads", undefined, (row) => (row as PendingUpload).owner === userID, () =>
+            // Also a page in conflict, and what was typed before it was queued.
+            unless(storeName, mine, (row) => (row as CachedNote).unsent === true, () => { if (remove) for (const { identity: _, ...rest } of going) keys.put(rest); })));
+      });
+    })();
+    return await done;
+  } finally { db.close(); }
 }
 
 export async function clearAllDeviceKeys(): Promise<void> {
