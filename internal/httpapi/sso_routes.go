@@ -587,7 +587,8 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 			return
 		}
 
-		if hostedClient(tenancy) && strings.HasPrefix(state, browserSSOState) {
+		// A sign-in made as expired (auth.MintSSOSession) keeps the marker, so the next one doesn't start by itself.
+		if hostedClient(tenancy) && strings.HasPrefix(state, browserSSOState) && minted.ExpiresAt.After(time.Now()) {
 			writeSSOLoopCookie(w, "", -1)
 		}
 		if transaction.KeyringPK != "" {

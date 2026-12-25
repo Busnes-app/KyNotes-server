@@ -682,7 +682,7 @@ these routes:
   the fetch and the approval ask an SSO session to confirm, and the confirmation keeps the
   session's `export_only` mark through verify and consume (KyNotes H4, 29 Nov);
 - `GET /containers`, `GET /containers/{id}/envelopes`, `GET /containers/{id}/changes`,
-  `GET /containers/{id}/objects`, `GET /objects/{id}`, `GET /objects/{id}/attachments`,
+  `GET /containers/{id}/objects`, `GET /objects/{id}`, `GET /objects/{id}/comments` (since the export holds them), `GET /objects/{id}/attachments`,
   `GET /attachments/{id}`.
 
 The browser export reads a notebook through `readContainerObjects` (`web/src/main.tsx:1475`),
@@ -702,6 +702,9 @@ The routes are an allowlist in code. Every other route answers `403 export_only`
 browser runs the existing export (`exportNotebook.ts`), so the server produces no plaintext. The
 link and recovery routes write rows, so the allowlist includes writes. Open question 6 asks
 whether that is acceptable.
+
+Once a listing says the org is active, its `export_only` sessions end as expired (audit
+`org.export_sign_ins_ended`), and the browser signs in again by itself for an ordinary one.
 
 ### Deleted (purge)
 

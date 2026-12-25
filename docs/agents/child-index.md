@@ -265,6 +265,9 @@
   in memory only unless it held the account's key before (`openVaultFor` in `web/src/main.tsx`);
   the org admits it while `storage.exportStates` holds (`deletion_scheduled`, or `suspended` with `orgs.export_revision` = `orgs.revision`, KyIdentity's
   `export`; a server that doesn't know the column moves the revision on, which closes it), always with `enabled`; `Session.organizationStatus` picks the page's words (`exportOnlyText`);
+  a listing that says the org serves ends these sign-ins as expired, and one that began before it (`orgsync.endExportSignIns`, `auth.MintSSOSession`,
+  `TestPollEndsExportSignInsOfAnActiveOrg`, `TestAnActiveOrgEndsItsExportSignIns`), and the page, which looks every 15 s, signs in again by itself, or after a click where it ran an export or the browser held no key (`stopExport`, `isBorrowed`);
+  an empty comment or attachment list is 404 to anybody but a member of an existing page's notebook (`objectListed`, `TestAnEmptyListOfAPageIsOnlyForItsMembers`);
   `Session.exportOnly` makes the whole page read-only (`writer`, `drainQueue`, `resumeUploads` in
   `web/src/main.tsx`; the browser check "people of an organization that is due for deletion …" and "a paused organization's people …"). The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
   confirmation keeps the session's server-recorded `export_only` through verify and consume, so
@@ -641,10 +644,12 @@
   group reparents its children first and stops before the delete on any failed write. An
   open group without sections shows no page list and disables new pages. "Move to section"
   labels sections with their group path (`sectionTargets`). Verify `outline.test.ts`.
-- `web/` notebook export (`exportNotebook.ts`, `zip.ts`, docs/EXPORT.md `kynotes.export.v1`): the browser reads the
+- `web/` notebook export (`exportNotebook.ts`, `zip.ts`, `exportReasons.ts`, docs/EXPORT.md `kynotes.export.v2`): the browser reads the
   notebook through `readContainerObjects` and attachments with `readKeysFor`, converts pages with BlockNote's
   `blocksToMarkdownLossy` (lazy-loaded) and downloads a stored zip; it sends nothing. Names pass `safeName`
-  (no path escapes or clashes); unreadable items are counted, not fatal. Verify `exportNotebook.test.ts`,
+  (no path escapes or clashes); unreadable items are named with a reason (`Missing`), never fatal and never dropped without a word. `exportAll` runs the key pass of each
+  listed notebook with an empty `only` (it may ask to compare a key, and writes none) and fills one `zipFile`, one folder each; one file, since browsers block a
+  page's second download without a word. Verify `exportNotebook.test.ts`,
   `zip.test.ts` and `web/e2e/export.e2e.ts` (real browser: GET-only requests, zip read back).
 - `web/` exposes a client-only work queue for open checklist items across
   personal notebooks; task parsing remains browser-side because the server

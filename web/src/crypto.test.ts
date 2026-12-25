@@ -130,6 +130,14 @@ describe("content v2 binding", () => {
     await expect(decryptComment(key, cnt, "obj_b", await encryptComment(key, cnt, "obj_a", "hi"), false)).rejects.toThrow();
   });
 
+  it("refuses a comment or an attachment's metadata that is not one", async () => {
+    const sealed = (label: string, value: unknown) => sealV1(key, cnt, label, json(value));
+    for (const value of [null, 1, "x", [], {}, { body: 1 }, { body: "x", section: 1 }]) await expect(decryptComment(key, cnt, "obj_a", await sealed("kynotes/comment/v1", value), true)).rejects.toThrow("Invalid comment");
+    await expect(decryptComment(key, cnt, "obj_a", await sealed("kynotes/comment/v1", { body: "x", section: null }), true)).resolves.toEqual({ body: "x" });
+    for (const value of [null, 1, [], {}, { name: 1 }, { name: "x", type: 1 }, { name: "x", size: "1" }, { name: "x", ciphertextDigest: 1 }]) await expect(decryptAttachmentMetadata(key, cnt, "obj_a", await sealed("kynotes/attachment-meta/v1", value), true)).rejects.toThrow("Invalid attachment metadata");
+    await expect(decryptAttachmentMetadata(key, cnt, "obj_a", await sealed("kynotes/attachment-meta/v1", { name: "x" }), true)).resolves.toEqual({ name: "x", type: "", size: 0 });
+  });
+
   it("reads v1 only while allowed, including a v1 nonce starting with the v2 byte", async () => {
     for (const nonce of [new Uint8Array(12), new Uint8Array(12).fill(2)]) {
       const old = await sealV1(key, cnt, "kynotes/object/v1", json({ type: "page", title: "Old", body: "" }), nonce);

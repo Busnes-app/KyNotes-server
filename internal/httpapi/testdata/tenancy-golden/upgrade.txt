@@ -574,16 +574,16 @@ X-Frame-Options: DENY
 
 
 == d attachments: GET /api/v1/objects/<obj12>/attachments
-200
+404
 Cache-Control: no-store
-Content-Length: 3
+Content-Length: 98
 Content-Security-Policy: default-src 'none'
 Content-Type: application/json; charset=utf-8
 Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-[]
+{"error":{"code":"not_found","message":"not found","requestId":"<req43>"}}
 
 
 == d attachment: GET /api/v1/attachments/<att14>
@@ -622,7 +622,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"error":{"code":"not_found","message":"not found","requestId":"<req43>"}}
+{"error":{"code":"not_found","message":"not found","requestId":"<req44>"}}
 
 
 == d bob reads alice's notebook: GET /api/v1/containers/<cnt10>/changes
@@ -635,7 +635,7 @@ Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 
-{"error":{"code":"not_found","message":"not found","requestId":"<req44>"}}
+{"error":{"code":"not_found","message":"not found","requestId":"<req45>"}}
 
 
 == d admin users: GET /api/v1/admin/users

@@ -4,6 +4,7 @@ import { ensureSetup, OWNER, person, saved, signIn, withDialog, openNotebooks } 
 
 const NOTEBOOK = "Export E2E";
 const BODY = "Plaintext only in this browser";
+const REMARK = "A remark on this page";
 const ATTACHED = "attached bytes ✓";
 const INLINE = "inline-secret-name.png";
 // A 1x1 PNG.
@@ -63,6 +64,11 @@ test("a notebook exports as Markdown and attachments, decrypted only in the brow
     await page.locator(".attachment-picker input").setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from(ATTACHED) });
     await expect(page.getByText("Attachment uploaded and encrypted.")).toBeVisible();
 
+    await page.locator(".page-panel.comments summary").click();
+    await page.getByLabel("Comment", { exact: true }).fill(REMARK);
+    await page.getByRole("button", { name: "Comment", exact: true }).click();
+    await expect(page.locator(".comment")).toContainText(REMARK);
+
     // Export sends nothing: every request it makes is a read, and none names a decrypted file.
     const sent: string[] = [];
     const record = (request: Request) => {
@@ -80,7 +86,7 @@ test("a notebook exports as Markdown and attachments, decrypted only in the brow
 
     const files = unzip(await readFile((await file.path())!));
     const manifest = JSON.parse(files.get(`${NOTEBOOK}/manifest.json`)!.toString());
-    expect(manifest).toMatchObject({ format: "kynotes.export.v1", notebook: NOTEBOOK, unreadable: 0 });
+    expect(manifest).toMatchObject({ format: "kynotes.export.v2", notebook: NOTEBOOK, unreadable: 0 });
     expect(manifest.pages).toHaveLength(1);
     const markdown = files.get(`${NOTEBOOK}/${manifest.pages[0].path}`)!.toString();
     expect(markdown).toContain("# Exported page");
@@ -93,6 +99,28 @@ test("a notebook exports as Markdown and attachments, decrypted only in the brow
     expect(attachment).toMatchObject({ name: "notes.txt", type: "text/plain" });
     expect(files.get(`${NOTEBOOK}/${attachment.path}`)!.toString()).toBe(ATTACHED);
     expect(markdown).toContain(`](../attachments/${attachment.id}/notes.txt)`);
+    expect(markdown).toContain(`> ${REMARK}\n`);
+    expect(manifest.pages[0].comments).toMatchObject([{ author: OWNER.username, text: REMARK }]);
+
+    // All of them in one file, a folder each; the second one of a name gets its own.
+    await withDialog(owner, { type: "prompt", text: "Notebook name", answer: NOTEBOOK }, () => page.getByRole("button", { name: "＋ New notebook" }).click());
+    await expect(page.locator("#notebook-navigation").getByRole("button", { name: NOTEBOOK, exact: true })).toHaveCount(2);
+    await expect(page.locator(".note-row")).toHaveCount(0);
+    await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
+    const listed = await page.locator("#notebook-navigation .notebook-item").count();
+    page.on("request", record);
+    const all = page.waitForEvent("download");
+    await withDialog(owner, { type: "confirm", text: `${EXPORT_WARNING}\n\nExport all ${listed} notebooks?` }, () => page.getByRole("button", { name: "Export all notebooks" }).click());
+    const together = await all;
+    await expect(page.getByText(`Exported ${listed} of ${listed} notebooks`, { exact: false })).toBeVisible();
+    expect(sent).toEqual([]);
+    expect(together.suggestedFilename()).toMatch(/ export \d{4}-\d\d-\d\d\.zip$/);
+    const everything = unzip(await readFile((await together.path())!));
+    const folders = [NOTEBOOK, `${NOTEBOOK} (2)`].filter((folder) => everything.has(`${folder}/manifest.json`));
+    expect(folders).toHaveLength(2);
+    const texts = [...everything].filter(([path]) => path.endsWith(".md")).map(([, data]) => data.toString());
+    expect(texts.filter((text) => text.includes(REMARK) && text.includes(BODY))).toHaveLength(1);
+    expect(everything.has("Not exported.txt")).toBe(false);
     expect(owner.unexpected).toEqual([]);
   } finally {
     await owner.page.context().close();

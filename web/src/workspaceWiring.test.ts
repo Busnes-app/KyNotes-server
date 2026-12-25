@@ -127,7 +127,7 @@ describe("recovery code wiring (P5 Task 8)", () => {
 
   it("never asks a single sign-on session for a password; a refused password lets no one in (I1)", () => {
     expect(main).toContain("if (res.user.accountKind === \"admin\" || res.passwordChangeRequired) {");
-    expect(main).toContain("if (res.sso) {\n          await openVaultFor(res.user.username, res.user.id, res.exportOnly);\n          setAuth({ username: res.user.username, authSecret: \"\", user: res.user, sso: true, exportOnly: res.exportOnly, organizationStatus: res.organizationStatus });\n          return;\n        }\n        setSessionUser(res.user);");
+    expect(main).toContain("if (res.sso) {\n          const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);\n          if (borrowed) noteBorrowed();\n          setAuth({ username: res.user.username, authSecret: \"\", user: res.user, sso: true, exportOnly: res.exportOnly, borrowed, organizationStatus: res.organizationStatus });\n          return;\n        }\n        setSessionUser(res.user);");
     expect(main.indexOf("res.passwordChangeRequired) {")).toBeLessThan(main.indexOf("if (res.sso) {"));
     expect(main).not.toMatch(/master password|Master Password|note-encryption keys|storeDeviceKey|getDeviceKey/);
     const submit = block("  async function submit(");

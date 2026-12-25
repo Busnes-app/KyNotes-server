@@ -175,6 +175,18 @@ export function noteSignedOut(now = Date.now()): void {
 }
 export function forgetSignedOut(): void {
   try { localStorage.removeItem(SIGNED_OUT_AT); } catch { /* storage blocked */ }
+  try { sessionStorage.removeItem(BORROWED); } catch { /* storage blocked */ }
+}
+/**
+ * This tab opened an export-only sign-in in a browser that holds no key of the account, maybe somebody else's. An
+ * ordinary sign-in would keep one, so from then on only a click starts it (forgetSignedOut), also after a reload.
+ */
+const BORROWED = "kynotes-borrowed";
+export function noteBorrowed(): void {
+  try { sessionStorage.setItem(BORROWED, "1"); } catch { /* storage blocked: nothing can be kept here either */ }
+}
+export function isBorrowed(): boolean {
+  try { return sessionStorage.getItem(BORROWED) === "1"; } catch { return false; }
 }
 export function staysSignedOut(now = Date.now()): boolean {
   try {

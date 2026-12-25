@@ -1029,6 +1029,16 @@ A paused plan exports the same way (migration 0049, `orgs.export_revision`: the 
 newer one lists such a closed org as not enabled. Closing ends a running export with its next request: the page saves no file and says that access has ended. Phones get no
 exception and keep their notes.
 
+An org that is active again must not stay read-only. The poll that reads such a listing ends the org's export-only
+sign-ins as expired, never as revoked (`orgsync.endExportSignIns`), and one that began before that listing is made as expired
+(`auth.MintSSOSession`). The open page asks for its session every 15 seconds, sees 401, reloads and signs in again by itself.
+Two pages wait for a click on "Sign in" instead (`stopExport`): one that has run an export, whose result a reload would take away, and
+one in a browser that held no key of the account, where an ordinary sign-in would keep one. That tab remembers it
+(`isBorrowed`), so neither a reload nor a sign-in that came back by itself opens anything there. A sign-in made as expired
+leaves the loop marker in place.
+The listing decides, not that the org serves here: while a pause isn't mirrored yet every new sign-in is export-only
+too, and ending those would send the browser round in circles.
+
 ## Tenancy amendment, PR 4d (purging a deleted org)
 
 `storage.PurgeDeletedOrgs` deletes every row of an org KyIdentity reports `deleted`, in
