@@ -573,8 +573,8 @@ test("a paused organization's people save a shared notebook with its files in a 
   const walts = await own(walt.page);
   let link = "";
   await openNotebooks(vera.page);
-  await answering(vera, [NAME, idPrompt(walts.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
-    () => vera.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  await answering(vera, [NAME, { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
+    async () => { await vera.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(vera.page, walts.id); });
   await openNotebooks(vera.page);
   await vera.page.getByRole("button", { name: "New page" }).click();
   await vera.page.getByRole("button", { name: "Add text" }).click();
