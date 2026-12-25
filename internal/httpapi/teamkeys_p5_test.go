@@ -576,6 +576,53 @@ func TestNonStewardsCannotManageMembersOrCreateTeamNotebooks(t *testing.T) {
 	}
 }
 
+// A creation that failed halfway is cleaned up by its page: never what somebody uses by then.
+func TestTheCleanUpOfAFailedCreationDeletesOnlyABlankNotebook(t *testing.T) {
+	tm := newTeam(t)
+	create := func() string {
+		t.Helper()
+		code, out := status(t, tm.owner.do(t, http.MethodPost, "/api/v1/containers", []byte(`{"kind":"workbook","teamId":`+quote(tm.id)+`}`), true, false))
+		var c struct{ ID string }
+		if code != http.StatusOK || json.Unmarshal([]byte(out), &c) != nil {
+			t.Fatal("create", code, out)
+		}
+		return c.ID
+	}
+	cleanUp := func(m *pairClient, cid string) (int, string) {
+		return status(t, m.do(t, http.MethodDelete, "/api/v1/containers/"+cid+"/blank", nil, true, false))
+	}
+	// Between its key and its name somebody else writes into it. The owner signed in just now, so an ordinary
+	// delete would take that along.
+	written, paged, keyed, blank := create(), create(), create(), create()
+	tm.rotate(t, written, 1)
+	oid, code := tm.editor.save(t, written, "", 2)
+	if code != http.StatusOK {
+		t.Fatal("save", code)
+	}
+	tm.rotate(t, keyed, 1)
+	if _, code := tm.editor.save(t, paged, "", 1); code == http.StatusOK {
+		t.Fatal("saved without a key")
+	}
+	for name, cid := range map[string]string{"written": written, "a new page": paged, "keyed only": keyed} {
+		if code, out := cleanUp(tm.owner, cid); code != http.StatusConflict || !strings.Contains(out, `"not_blank"`) {
+			t.Fatal(name, code, out)
+		}
+	}
+	var live, versions int
+	if err := tm.owner.db.QueryRow(`SELECT (SELECT COUNT(*) FROM containers WHERE id IN (?,?,?) AND deleted_at=''),(SELECT COUNT(*) FROM object_versions WHERE object_id=?)`, written, paged, keyed, oid).Scan(&live, &versions); err != nil || live != 3 || versions != 1 {
+		t.Fatal("something was deleted", live, versions, err)
+	}
+	if code, out := cleanUp(tm.admin.pairClient, blank); code != http.StatusConflict {
+		t.Fatal("somebody else's blank notebook", code, out)
+	}
+	if code, out := cleanUp(tm.owner, blank); code != http.StatusNoContent {
+		t.Fatal("blank", code, out)
+	}
+	if code, _ := status(t, tm.owner.do(t, http.MethodDelete, "/api/v1/containers/"+written, nil, true, false)); code != http.StatusNoContent {
+		t.Fatal("the owner's own delete", code)
+	}
+}
+
 // The creator undoes a failed creation at any time, a team admin included: the server checks in the
 // transaction that the notebook was never keyed and holds nothing. Anything else keeps the owner-only,
 // recent-sign-in rule.

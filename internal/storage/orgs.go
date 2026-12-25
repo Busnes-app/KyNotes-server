@@ -255,6 +255,17 @@ func orgFeedReadWithin(age time.Duration) string {
 		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplayKey + `'))`
 }
 
+// OrgFeedLateAfter is several missed polls (one a minute), long before OrgFeedMaxAge runs out.
+const OrgFeedLateAfter = 5 * time.Minute
+
+// OrgFeedLate reports whether no replica has finished an org feed read for OrgFeedLateAfter, by the
+// rule OrgFeedCurrent serves by: a restore whose replay is still running counts as late too.
+func OrgFeedLate(ctx context.Context, db *sql.DB) (late bool, err error) {
+	var n int
+	err = db.QueryRowContext(ctx, `SELECT CASE WHEN `+orgFeedReadWithin(OrgFeedLateAfter)+` THEN 0 ELSE 1 END`).Scan(&n)
+	return n == 1, err
+}
+
 // seedOrgFeedRead stamps a feed that was never read: a database from before the stamp, or a new
 // one, serves from its first start rather than refusing every org until the first poll. The stamp
 // is just past OrgDeleteFeedMaxAge, so nothing is deleted for good before KyIdentity has answered.

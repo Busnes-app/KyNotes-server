@@ -86,7 +86,8 @@ test("client fixes: comment drafts, read-only roles", async ({ browser }) => {
     await reader.page.unrouteAll({ behavior: "ignoreErrors" });
 
     // A team's child notebook copies the team's roles: the viewer reads it read-only too.
-    await withDialog(owner, { type: "prompt", text: "Notebook name", answer: "Council child" }, () =>
+    owner.expected.push({ type: "prompt", text: "Notebook name", answer: "Council child" });
+    await withDialog(owner, { type: "confirm", text: new RegExp(`^The keys of the new notebook go to everybody in this team: usr_\\w+ · ${READER}\\. Create it\\?$`) }, () =>
       owner.page.getByRole("button", { name: "Notebook options" }).click().then(() => owner.page.getByRole("button", { name: "Create team notebook" }).click()));
     await expect(owner.page.locator(".workspace-title")).toHaveText("Council child");
     await newPage(owner.page, "Child page");

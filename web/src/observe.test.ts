@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { newContainerKey, writeKey, type KeyState } from "./keyring";
 import { clearFloors, floorOf, raiseFloorIn } from "./floors";
-import { createKeyed, NOT_CREATED, observeContainer, type FloorSink } from "./observe";
+import { createFor, createKeyed, NOT_CREATED, observeContainer, UNNAMED, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { clearAllDeviceKeys, getKeyState, openVault, storeKeyState } from "./storage";
 
 vi.stubGlobal("localStorage", { getItem: () => null, removeItem: () => undefined });
@@ -97,9 +97,72 @@ describe("createKeyed", () => {
     expect(remove).not.toHaveBeenCalled();
   });
 
+  it("says why there was no key once the notebook is deleted, and the setup error while it is still there", async () => {
+    const setUp = async () => { throw new UnkeyedError("reopen it", "Anna must upgrade"); };
+    await expect(createKeyed(async () => made, setUp, async () => {})).rejects.toThrow("Anna must upgrade");
+    await expect(createKeyed(async () => made, setUp, async () => { throw new Error("forbidden"); })).rejects.toThrow("reopen it");
+    await expect(createKeyed(async () => made, async () => { throw new UnkeyedError("reopen it"); }, async () => {})).rejects.toThrow(NOT_CREATED);
+  });
+
+  it("never asks to delete a notebook that has its key and only no name, and lists what stays", async () => {
+    const remove = vi.fn(async () => {}), kept = vi.fn();
+    await expect(createKeyed(async () => made, async () => { throw new UnnamedError({ cause: new Error("offline") }); }, remove, kept)).rejects.toThrow(UNNAMED);
+    expect(remove).not.toHaveBeenCalled();
+    expect(kept).toHaveBeenCalledExactlyOnceWith(made);
+    // The server keeps one somebody already writes in; one it deleted is not listed.
+    await expect(createKeyed(async () => made, async () => { throw new Error("no answer"); }, async () => { throw new Error("in use"); }, kept)).rejects.toThrow("no answer");
+    expect(kept).toHaveBeenCalledTimes(2);
+    await expect(createKeyed(async () => made, async () => { throw new Error("no answer"); }, remove, kept)).rejects.toThrow(NOT_CREATED);
+    expect(kept).toHaveBeenCalledTimes(2);
+  });
+
   it("creates nothing to delete when create itself fails", async () => {
     const remove = vi.fn(async () => {});
     await expect(createKeyed(async () => { throw new Error("offline"); }, async (c: { id: string }) => c, remove)).rejects.toThrow("offline");
     expect(remove).not.toHaveBeenCalled();
+  });
+});
+
+describe("createFor", () => {
+  /** The people of each reading, and a creation that refuses as long as somebody joined after it. */
+  const team = (...readings: string[][]) => {
+    let read = 0;
+    const asked: Array<[string[], boolean]> = [];
+    return {
+      asked,
+      people: async () => readings[Math.min(read++, readings.length - 1)],
+      ask: (people: string[], changed: boolean) => { asked.push([people, changed]); return true; },
+      create: vi.fn((people: string[]) => createKeyed(async () => ({ id: "cnt_new", people }), async (made) => {
+        if (people.length < readings[readings.length - 1].length) throw new UnkeyedError("reopen it", "somebody joined", true);
+        return made;
+      }, async () => {})),
+    };
+  };
+
+  it("names the people anew when somebody joined after the question, and only then creates", async () => {
+    const { asked, people, ask, create } = team(["anna"], ["anna", "ben"]);
+    await expect(createFor(people, ask, create)).resolves.toEqual({ id: "cnt_new", people: ["anna", "ben"] });
+    expect(asked).toEqual([[["anna"], false], [["anna", "ben"], true]]);
+  });
+
+  it("creates nothing after a no, also to the second question", async () => {
+    const { people, create } = team(["anna"], ["anna", "ben"]);
+    await expect(createFor(people, (_, changed) => !changed, create)).resolves.toBeUndefined();
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it("asks nothing where nobody else is in the team, and doesn't try for ever", async () => {
+    const alone = team([]);
+    await createFor(alone.people, alone.ask, alone.create);
+    expect(alone.asked).toEqual([]);
+    const gone = vi.fn(() => createKeyed(async () => ({ id: "cnt_new" }), async () => { throw new UnkeyedError("reopen it", "somebody joined", true); }, async () => {}));
+    await expect(createFor(async () => [], () => true, gone)).rejects.toThrow("somebody joined");
+    expect(gone).toHaveBeenCalledOnce();
+  });
+
+  it("passes every other failure on at once", async () => {
+    const create = vi.fn(() => createKeyed(async () => ({ id: "cnt_new" }), async () => { throw new UnkeyedError("reopen it", "must upgrade"); }, async () => {}));
+    await expect(createFor(async () => ["anna"], () => true, create)).rejects.toThrow("must upgrade");
+    expect(create).toHaveBeenCalledOnce();
   });
 });

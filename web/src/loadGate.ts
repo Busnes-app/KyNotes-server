@@ -20,6 +20,24 @@ export function passLane() {
   };
 }
 
+/**
+ * A pass for each notebook in turn. left: those whose pass says so. The first that fails, or where the person said
+ * no ("stop"), ends it, since the next would ask the same again; it and those after it are left too.
+ */
+export async function passEach<C>(notebooks: readonly C[], pass: (notebook: C) => Promise<boolean | "stop">): Promise<{ left: C[]; error?: unknown }> {
+  const left: C[] = [];
+  for (const [at, notebook] of notebooks.entries()) {
+    try {
+      const without = await pass(notebook);
+      if (without === "stop") return { left: [...left, ...notebooks.slice(at)] };
+      if (without) left.push(notebook);
+    } catch (error) {
+      return { left: [...left, ...notebooks.slice(at)], error };
+    }
+  }
+  return { left };
+}
+
 /** Coming back to a tab starts a key pass only when it can matter: soon while somebody waits for keys, otherwise after a longer pause. */
 export const passDue = (sinceLast: number, waits: boolean): boolean => sinceLast > (waits ? 15_000 : 5 * 60_000);
 
