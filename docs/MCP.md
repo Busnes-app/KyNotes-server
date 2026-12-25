@@ -113,7 +113,8 @@ The bridge also remembers the highest key generation it has opened a key for. If
 reports a lower one (a rollback), every tool refuses. A higher number the server only reports is not
 remembered, but the bridge then writes nothing more with the key it has, also if the server takes the
 number back. It writes again once an owner or admin has opened the notebook in KyNotes and their
-browser has shared the next key.
+browser has shared the next key. If nothing changes after an owner has opened the notebook, the
+server gave a wrong number or was restored; ask your administrator.
 
 Pages are bound to their own ID (content v2). The bridge reads pages in the older, unbound format
 only until the notebook's name carries the migration marker the web app writes; it then remembers

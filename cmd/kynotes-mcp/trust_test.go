@@ -215,68 +215,78 @@ func TestTrustRules(t *testing.T) {
 }
 
 func TestGenerationRollbackRefused(t *testing.T) {
-	k := keyState{Mark: 3}
-	for _, c := range []container{{KeyGeneration: 2, SharedGeneration: 2}, {KeyGeneration: 3}, {}} {
-		if err := k.report(c); !errors.Is(err, errRollback) {
-			t.Fatalf("%+v: %v", c, err)
+	for _, k := range []keyState{{Mark: 3}, {Mark: 2, Retired: 3}} {
+		for _, c := range []container{{KeyGeneration: 2, SharedGeneration: 2}, {KeyGeneration: 3}, {KeyGeneration: 3, SharedGeneration: -1}, {}} {
+			if err := k.check(c); !errors.Is(err, errRollback) {
+				t.Fatalf("%+v %+v: %v", k, c, err)
+			}
 		}
-	}
-	if k.Mark != 3 || k.Retired != 0 {
-		t.Fatalf("a refused report changed the memory: %+v", k)
-	}
-	if err := k.report(container{KeyGeneration: 3, SharedGeneration: 1}); err != nil || k.Retired != 0 {
-		t.Fatalf("%+v %v", k, err)
+		if err := k.check(container{KeyGeneration: 3, SharedGeneration: 1}); err != nil {
+			t.Fatalf("%+v %v", k, err)
+		}
 	}
 }
 
-// Only an accepted key is a floor: a number the server reported is replaced by the next one.
+func TestRetiredNeverFalls(t *testing.T) {
+	k := keyState{Mark: 2, Retired: 5}
+	if k.hear(3); k.Retired != 5 {
+		t.Fatalf("%+v", k)
+	}
+}
+
+// Only an accepted key is a floor. A higher number the server reported costs the key at hand, once.
 func TestAReportedGenerationIsNoFloor(t *testing.T) {
 	cid, _ := ids.Mint("cnt")
 	agent, owner := newPerson(t), newPerson(t)
 	me := self{userID: agent.userID, deviceID: agent.deviceID, key: agent.key}
 	members, pins := []member{agent.as("editor"), owner.as("owner")}, map[string]string{owner.userID: owner.pub()}
 	rows := []envelopeRow{seal(t, cid, 2, randomKey(), owner, agent)}
+	report := func(k *keyState, generation int64) error {
+		if err := k.check(container{KeyGeneration: generation, SharedGeneration: 1}); err != nil {
+			return err
+		}
+		k.hear(generation)
+		return nil
+	}
 
 	k := keyState{}
-	if err := k.report(container{KeyGeneration: 9, SharedGeneration: 9}); err != nil || k.Mark != 0 || k.Retired != 0 {
-		t.Fatalf("a report before any key: %+v %v", k, err)
-	}
-	if err := k.report(container{KeyGeneration: 2, SharedGeneration: 1}); err != nil {
-		t.Fatal("the real generation after one that was too high:", err)
+	for _, generation := range []int64{9, 2} {
+		if err := report(&k, generation); err != nil || k.Mark != 0 || k.Retired != 0 || k.Claimed != 9 {
+			t.Fatalf("a report of %d before any key: %+v %v", generation, k, err)
+		}
 	}
 	got, err := openKeyring(cid, rows, me, members, pins, k)
-	if err != nil || got.ring[2] == nil || got.known.Mark != 2 {
-		t.Fatalf("%+v %v", got, err)
-	}
 	k = got.known
-	// A server restored to before the next key was made: what the bridge has stays readable, and it writes nothing with it.
-	n := notebook{ring: got.ring, shared: 1, keyGeneration: 2}
-	if _, _, err := n.writeKey(); err != nil {
-		t.Fatal(err)
-	}
-	if err := k.report(container{KeyGeneration: 3, SharedGeneration: 1}); err != nil || k.Mark != 2 || k.Retired != 2 {
+	k.settle()
+	if err != nil || got.ring[2] == nil || k.Mark != 2 || k.Retired != 2 || k.Claimed != 0 {
 		t.Fatalf("%+v %v", k, err)
 	}
-	if err := k.report(container{KeyGeneration: 2, SharedGeneration: 1}); err != nil || k.Retired != 2 {
-		t.Fatalf("%+v %v", k, err)
-	}
-	n.retired = k.Retired
+	n := notebook{id: cid, trust: &trustState{Containers: map[string]*keyState{cid: &k}}, ring: got.ring, shared: 1, keyGeneration: 2}
 	if _, _, err := n.writeKey(); err == nil || readKey(n.ring, n.shared, 2) == nil {
 		t.Fatal("wrote with a retired key, or could not read with it:", err)
 	}
-	// The next key ends that.
-	got, err = openKeyring(cid, append(rows, seal(t, cid, 3, randomKey(), owner, agent)), me, members, pins, k)
-	n.ring, n.keyGeneration, n.retired = got.ring, 3, got.known.Retired
-	if _, g, werr := n.writeKey(); err != nil || werr != nil || g != 3 || got.known.Mark != 3 {
-		t.Fatalf("%+v %v %v", got.known, err, werr)
+	// The next key ends that: the number is used up.
+	if err := report(&k, 3); err != nil || k.Retired != 2 {
+		t.Fatalf("%+v %v", k, err)
 	}
+	got, err = openKeyring(cid, append(rows, seal(t, cid, 3, randomKey(), owner, agent)), me, members, pins, k)
 	k = got.known
-	if err := k.report(container{KeyGeneration: 2, SharedGeneration: 1}); !errors.Is(err, errRollback) {
+	k.settle()
+	n.ring, n.keyGeneration = got.ring, 3
+	if _, g, werr := n.writeKey(); err != nil || werr != nil || g != 3 || k.Mark != 3 {
+		t.Fatalf("%+v %v %v", k, err, werr)
+	}
+	if err := report(&k, 2); !errors.Is(err, errRollback) {
 		t.Fatal("a real rollback:", err)
+	}
+	// Whatever generation the notebook was left at, nothing below the mark is written with.
+	n.keyGeneration = 2
+	if _, _, err := n.writeKey(); !errors.Is(err, errRollback) {
+		t.Fatal("wrote below the mark:", err)
 	}
 }
 
-func TestAnOlderTrustFileRetiresItsMarkOnly(t *testing.T) {
+func TestAnOlderTrustFileHasAReportedGeneration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "trust.json")
 	if err := os.WriteFile(path, []byte(`{"pins":{},"containers":{
 		"high":{"mark":2,"shared":9,"generation":9,"digests":{},"holders":[]},
@@ -288,12 +298,12 @@ func TestAnOlderTrustFileRetiresItsMarkOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, retired := range map[string]int64{"high": 2, "same": 0, "none": 0} {
+	for id, want := range map[string][2]int64{"high": {2, 0}, "same": {0, 0}, "none": {0, 9}} {
 		k := st.Containers[id]
-		if k.Retired != retired {
+		if k.Retired != want[0] || k.Claimed != want[1] {
 			t.Fatalf("%s: %+v", id, k)
 		}
-		if err := k.report(container{KeyGeneration: 2, SharedGeneration: 1}); err != nil {
+		if err := k.check(container{KeyGeneration: 2, SharedGeneration: 1}); err != nil {
 			t.Fatalf("%s: the real generation: %v", id, err)
 		}
 	}
@@ -301,7 +311,7 @@ func TestAnOlderTrustFileRetiresItsMarkOnly(t *testing.T) {
 
 func TestReadKeyOnlyAtOrAboveTheFirstKey(t *testing.T) {
 	ring := map[int64][]byte{1: {1}, 2: {2}}
-	if readKey(ring, 2, 1) != nil || readKey(ring, 0, 2) != nil || readKey(ring, 2, 3) != nil || readKey(ring, 2, 2) == nil {
+	if readKey(ring, 2, 1) != nil || readKey(ring, 0, 2) != nil || readKey(ring, -1, 2) != nil || readKey(ring, 2, 3) != nil || readKey(ring, 2, 2) == nil {
 		t.Fatal("readKey opened a row it must not")
 	}
 }
