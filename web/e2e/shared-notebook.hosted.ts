@@ -501,6 +501,7 @@ test("people of an organization that is due for deletion read and export their n
   await again.page.reload();
   await again.page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(again.page)).toContainText("Keep this sentence");
+  expect(written.filter((request) => request === "POST /api/v1/auth/oidc/login")).toHaveLength(1); // one sign-in, not two side by side
   expect(await keptHere(again.page)).toEqual([]);
 
   // The browser that was signed in before gets there with a new sign-in, and keeps its key.
