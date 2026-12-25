@@ -43,6 +43,7 @@ import {
   objectConflicts,
   conflictCiphertext,
   containerEnvelopes,
+  putSenderNotes,
   stepUp,
   userIdentity,
   resolveConflict,
@@ -77,7 +78,7 @@ import { keyMissing, keysAllowed, memberKeyStatus, NO_FLOOR, ownCopyKeys, ownEnv
 import { confirmedPins, inviteWithKeys, leftWithout, openedOwn, passUnlessSame, syncContainerKeys, type InviteKeys, type KeyAPI, type KeySync, type PinStore } from "./keyService";
 import { attachmentStep, liveUploadRows, noteConflictMessage, notSaved, readyToSend, sealAttachment, uploadOver, uploadRefusal, type AttachmentFile } from "./drain";
 import { mentionedUserIDs } from "./mentions";
-import { KeysWaitingError, SupersededError, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendNextKey, sendObject, sendOwnCopies, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
+import { KeysWaitingError, SupersededError, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
 import { dropInvite, finalRefusal, inviteLink, keyRequestText, pendingInvite, sessionStore, takeInviteLink } from "./invitations";
 import { PinnedKeys } from "./components/PinnedKeys";
 import { UnsentEdits } from "./components/UnsentEdits";
@@ -89,7 +90,7 @@ import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./
 import { names, profile } from "./brand";
 import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
-import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
+import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
   decryptComment,
   decryptAttachment,
@@ -490,9 +491,7 @@ function App() {
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
           const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
           const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
-          // The browser is on its way to sign in again. Ending here would show the sign-in page, which starts a
-          // second sign-in beside it and leaves that one's temporary key in this browser.
-          if (keyringLocked === "restarting") return new Promise<void>(() => undefined);
+          if (keyringLocked === "restarting") return;
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, keyringLocked: keyringLocked ?? undefined });
           return;
         }
@@ -1307,12 +1306,9 @@ function Workspace({
   // Who waits for this steward in which notebook, so that it is seen whichever one is open.
   const [sharesDue, setSharesDue] = useState<Array<{ containerID: string; people: MemberKey[] }>>([]);
   /** Those waiting whose key this person said no to: they are offered for comparison again, never as an ordinary "Share keys". */
-  const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declinedKeys.current.has(declineID(change, result.container.id))).map((change) => change.member) : [];
-  /** Whoever only gets older keys again can read the notebook: that is offered in the notebook itself, not beside others. */
-  const shareDue = (id: string, result: KeySync) => {
-    const people = result.waiting.filter((member) => !result.again.includes(member.userId));
-    return !auth.exportOnly && result.deferred && people.length && !declinedBy(result).length ? [{ containerID: id, people }] : [];
-  };
+  const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declined(change, result.container.id)).map((change) => change.member) : [];
+  const shareDue = (id: string, result: KeySync) =>
+    !auth.exportOnly && result.deferred && result.waiting.length && !declinedBy(result).length ? [{ containerID: id, people: result.waiting }] : [];
   // The open notebook, once the server said it is gone or no longer this person's; a key pass that works says otherwise.
   const [goneNotebook, setGoneNotebook] = useState("");
   /** The notebook is gone, or no longer this person's: nobody waits for keys there, nor for it. */
@@ -1332,7 +1328,7 @@ function Workspace({
   /** The login secret this tab asked for (keyAPI.stepUp), shared by every caller; dropped when cancelled or refused. */
   const asked = useRef<Promise<string> | undefined>(undefined);
   // The open notebook's members as its last key pass saw them, and what each holds (informational only).
-  const [keyMembers, setKeyMembers] = useState<{ containerID: string; members: MemberKey[]; status: Record<string, MemberKeyStatus>; waiting: MemberKey[]; again: string[] } | undefined>(undefined);
+  const [keyMembers, setKeyMembers] = useState<{ containerID: string; members: MemberKey[]; status: Record<string, MemberKeyStatus>; waiting: MemberKey[] } | undefined>(undefined);
   /** The compare button also shares: this browser holds keys that people named beside it wait for. */
   const compareShares = Boolean(selected && keyMembers?.containerID === selected.id && keyMembers.waiting.length);
   // A key pass also sees who joined, left or became owner since the notebook was opened, this person included.
@@ -1449,7 +1445,7 @@ function Workspace({
     wrap: (container, envelopes) => sendEnvelopes(container, envelopes, over),
     rotate: (container, envelopes) => sendNextKey(container, envelopes, over),
     // The server refuses it to an export-only sign-in; the keys are open all the same.
-    keepOwn: async (container, envelopes) => { if (!auth.exportOnly) await sendOwnCopies(container, envelopes, over); },
+    noteSenders: async (containerID, notes) => { if (!auth.exportOnly) await putSenderNotes(containerID, notes); },
   }, over);
   // Reads are not caught: empty pins or key memory would make a swapped key look first-seen.
   const pinStore: PinStore = whileThere<PinStore>({
@@ -1466,8 +1462,11 @@ function Workspace({
   const floorSink: FloorSink = { load: pinStore.loadKeyState, save: pinStore.saveKeyState };
   const fingerprintOf = (publicKey: string) => fingerprint(publicKey).catch(() => "unreadable key");
   // Pins are per user, so a decline covers every notebook; a different new key asks again.
+  const declineID = (change: PinChange) => `${change.member.userId}:${change.member.identity?.publicKey ?? ""}`;
   /** A no to somebody as a key holder is for that notebook alone. */
-  const declineID = (change: PinChange, containerID: string) => `${change.member.userId}:${change.member.identity?.publicKey ?? ""}${change.holder ? `:${containerID}` : ""}`;
+  const holderID = (change: PinChange, containerID: string) => `${declineID(change)}:${containerID}`;
+  const declined = (change: PinChange, containerID: string) =>
+    (change.holder && declinedKeys.current.has(holderID(change, containerID))) || (!change.keyKnown && declinedKeys.current.has(declineID(change)));
   /**
    * The only path to a pin replacement: an explicit yes in a dialog that shows the fingerprints and names the
    * notebook. left: the person opened another notebook or signed out meanwhile, so nothing is asked any more.
@@ -1475,22 +1474,30 @@ function Workspace({
    */
   function confirmChangedKeys(containerID: string, left: () => boolean = over, again = false) {
     return async (changes: PinChange[]) => {
-      if (left() || (!again && changes.some((change) => declinedKeys.current.has(declineID(change, containerID))))) return false;
+      if (left() || (!again && changes.some((change) => declined(change, containerID)))) return false;
       const notebook = `“${shortName(namesRef.current[containerID] ?? "", `Notebook ${containerID.slice(-6)}`)}”`;
+      for (const change of changes.filter((entry) => entry.holder)) {
+        if (left()) return false;
+        if (confirm(newHolderQuestion(change.member, notebook))) continue;
+        declinedKeys.current.add(holderID(change, containerID));
+        return false;
+      }
+      const keys = changes.filter((change) => !change.keyKnown);
+      if (!keys.length) return !left();
       // Hosted: a key this browser never verified is checked before any key is exchanged with it (owner D8).
-      const unseen = changes.filter((change) => change.pinned === undefined || sameKey(change.pinned, change.member.identity!.publicKey));
+      const unseen = keys.filter((change) => change.pinned === undefined || sameKey(change.pinned, change.member.identity!.publicKey));
       if (unseen.length) {
-        const prints = await Promise.all(unseen.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)}${change.holder ? " (gives you keys of this notebook for the first time)" : ""}`));
+        const prints = await Promise.all(unseen.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)}`));
         if (left()) return false;
         const verified = confirm(`Notebook ${notebook}\n\n${VERIFY_KEYS}\n\n${prints.join("\n")}\n\nDo these match what each person's Settings shows?`);
-        if (!verified) for (const change of unseen) declinedKeys.current.add(declineID(change, containerID));
-        if (!verified || unseen.length === changes.length) return verified;
+        if (!verified) for (const change of unseen) declinedKeys.current.add(declineID(change));
+        if (!verified || unseen.length === keys.length) return verified;
       }
-      const moved = changes.filter((change) => !unseen.includes(change));
+      const moved = keys.filter((change) => !unseen.includes(change));
       const lines = await Promise.all(moved.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)} (was ${await fingerprintOf(change.pinned!)})`));
       if (left()) return false;
       const accepted = confirm(`The encryption key of ${moved.map((change) => displayName(change.member.username, change.member.userId)).join(", ")} changed since this browser last saw it. A password reset or account recovery does this; so would a server substituting its own key. Compare these fingerprints with the person (Settings shows theirs) before continuing:\n\n${lines.join("\n")}\n\nTrust the new key and exchange the keys of the notebook ${notebook} with it?`);
-      if (!accepted) for (const change of moved) declinedKeys.current.add(declineID(change, containerID));
+      if (!accepted) for (const change of moved) declinedKeys.current.add(declineID(change));
       return accepted;
     };
   }
@@ -1549,10 +1556,10 @@ function Workspace({
       if (!superseded() && (loadingContainerID.current ?? selectedRef.current?.id) === container.id) {
         delete unannounced.current[container.id];
         // A rolled-back server's generations would mislabel every member; the rollback notice explains the pause.
-        setKeyMembers({ containerID: container.id, members: result.members, status: result.plan.kind === "rollback" ? {} : memberKeyStatus(result.container, result.members, result.envelopes), waiting: result.waiting, again: result.again });
-        const declined = declinedBy(result).length > 0;
-        setKeyDeferred(!auth.exportOnly && result.deferred && !declined);
-        setKeyUnverified(result.plan.kind === "untrusted" || declined);
+        setKeyMembers({ containerID: container.id, members: result.members, status: result.plan.kind === "rollback" ? {} : memberKeyStatus(result.container, result.members, result.envelopes), waiting: result.waiting });
+        const refused = declinedBy(result).length > 0;
+        setKeyDeferred(!auth.exportOnly && result.deferred && !refused);
+        setKeyUnverified(result.plan.kind === "untrusted" || refused);
         setKeyNotice(notice);
       } else {
         unannounced.current[container.id] = fresh;
@@ -4117,7 +4124,7 @@ function Workspace({
                 return <>{notice.text}{reset && <> {reset}</>}{notice.action === "ask" && <> <button className="quiet" onClick={() => void askForKeys()}>Ask an owner</button></>}{notice.action === "setup" && <> <button className="secondary" onClick={() => void shareKeysNow()}>{keySetupLabel(Boolean(auth.sso))}</button></>}{notice.action === "settings" && <> <button className="quiet" onClick={() => openSettings(identityState === "held" ? "account" : "devices")}>Open Settings</button></>}</>;
               })()}</div>}
               {!queueMode && keyNotice && <div className={keyUnverified ? "conflict-banner" : "workspace-kind"} role="status">{keyNotice}{keyUnverified && <> <button className="secondary" onClick={() => void shareKeysNow(compareShares)}>{compareLabel(Boolean(auth.sso), compareShares)}</button></>}</div>}
-              {!queueMode && keyDeferred && !keyWait && <div className="conflict-banner" role="status">{keyMembers && keyMembers.containerID === selected?.id ? shareNotice(keyMembers.waiting, keyMembers.again) : shareNotice([])} <button className="secondary" onClick={() => void shareKeysNow()}>{keySetupLabel(Boolean(auth.sso), true)}</button></div>}
+              {!queueMode && keyDeferred && !keyWait && <div className="conflict-banner" role="status">{shareNotice(keyMembers && keyMembers.containerID === selected?.id ? keyMembers.waiting : [])} <button className="secondary" onClick={() => void shareKeysNow()}>{keySetupLabel(Boolean(auth.sso), true)}</button></div>}
               {/* One at a time: the next one shows once this one is done. */}
               {items.filter((item) => item.id !== selected?.id || queueMode).flatMap((item) => sharesDue.filter((due) => due.containerID === item.id).map((due) => (
                 <div className="conflict-banner" role="status" key={item.id}>{shareElsewhere(nameOf(item), due.people)} <button className="secondary" disabled={busy} onClick={() => void chooseNotebook(item)}>Open notebook</button></div>

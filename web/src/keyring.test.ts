@@ -66,7 +66,7 @@ describe("keyring", () => {
 
     it("accepts a current steward whose key matches its pin", async () => {
       const pins = { [owner.member.userId]: owner.member.identity!.publicKey };
-      const opened = await open(2, fromOwner, editor.held, members, pins);
+      const opened = await open(2, fromOwner, editor.held, members, pins, undefined, { 2: bytesToHex(sha256(k2)) });
       expect(opened.ring.get(2)).toEqual(k2);
       expect(opened).toMatchObject({ pins, fresh: [], changed: [] });
     });
@@ -80,10 +80,12 @@ describe("keyring", () => {
 
     it("rejects and surfaces a steward whose key no longer matches its pin", async () => {
       const pinned = admin.member.identity!.publicKey;
-      const opened = await open(2, fromOwner, editor.held, members, { [owner.member.userId]: pinned });
+      const opened = await open(2, fromOwner, editor.held, members, { [owner.member.userId]: pinned }, undefined, { 2: bytesToHex(sha256(k2)) });
       expect(opened.ring.size).toBe(0);
       expect(opened.changed).toEqual([{ member: owner.member, pinned }]);
       expect(opened.pins).toEqual({ [owner.member.userId]: pinned });
+      // They never gave a key here either: that is a question of its own.
+      expect((await open(2, fromOwner, editor.held, members, { [owner.member.userId]: pinned })).changed).toEqual([{ member: owner.member, pinned, holder: true }]);
     });
 
     it("ignores senders that are not current stewards", async () => {
@@ -121,6 +123,10 @@ describe("keyring", () => {
       const demoted = [{ ...owner.member, role: "editor" }, editor.member];
       expect((await listed(3, demoted)).ring.get(2)).toEqual(k2);
       expect((await listed(2, demoted)).ring.size).toBe(0);
+      // Unless this device accepted that very key: nobody loses reading until the next one.
+      const digests = { 2: bytesToHex(sha256(k2)) };
+      for (const members of [remaining, demoted]) expect((await open(2, fromOwner, editor.held, members, pins, undefined, digests)).ring.get(2)).toEqual(k2);
+      expect((await open(1, fromOwner, editor.held, remaining, pins, undefined, digests)).ring.size).toBe(0);
     });
 
     it("ignores a pinned former steward at a generation this device never accepted from a current steward", async () => {
@@ -247,14 +253,21 @@ describe("keyring", () => {
       expect((await from(elsewhere.held)).size).toBe(0);
     });
 
-    it("starts the list with whoever hands out the first key, and memory from before it with the owners and admins of that moment", async () => {
+    it("starts the list with whoever hands out the first key, and memory from before it with whoever sent a key it holds", async () => {
       const first = [await seal(editor.member, 2, k2, owner.held)];
       const empty = { mark: 0, digests: {} };
       for (const known of [{ ...pins }, {}]) expect((await take(first, { pins: known, known: empty })).known.holders).toEqual([owner.member.userId]);
-      expect((await take(first, { known: { mark: 2, digests } })).known.holders).toEqual([owner.member.userId, elsewhere.member.userId]);
-      // Not whoever is no owner or admin, nor one with another key than the pinned one.
-      expect((await take(first, { known: { mark: 2, digests }, members: [owner.member, { ...elsewhere.member, role: "editor" }, editor.member] })).known.holders).toEqual([owner.member.userId]);
-      expect((await take(first, { known: { mark: 2, digests }, pins: { ...pins, [elsewhere.member.userId]: pins[owner.member.userId] } })).known.holders).toEqual([owner.member.userId]);
+      // The server's roles prove nothing: the other admin isn't on it, the owner is, also once they are gone.
+      for (const roles of [members, [elsewhere.member, editor.member]]) expect((await take(first, { known: { mark: 2, digests }, members: roles })).known.holders).toEqual([owner.member.userId]);
+      // Nobody can prove it: the list starts empty, and whoever sends the next key is asked about.
+      const next = [await seal(editor.member, 3, newContainerKey(), elsewhere.held)];
+      const asked = await take(next, { known: { mark: 2, digests } });
+      expect(asked).toMatchObject({ known: { holders: [], mark: 2 }, changed: [{ member: elsewhere.member, holder: true }] });
+      // The proof is found before the new key is looked at, in whatever order the rows come.
+      const both = [await seal(editor.member, 3, newContainerKey(), owner.held), ...first];
+      expect(await take(both, { known: { mark: 2, digests } })).toMatchObject({ changed: [], known: { mark: 3, holders: [owner.member.userId] } });
+      // An envelope with another key than the one this device holds proves nothing.
+      expect((await take([await seal(editor.member, 2, newContainerKey(), elsewhere.held)], { known: { mark: 2, digests } })).known.holders).toEqual([]);
       // A list that is there, also an empty one, is never filled from the server's roles again.
       expect((await take([], { known: { mark: 2, digests, holders: [] } })).known.holders).toEqual([]);
     });
@@ -398,20 +411,6 @@ describe("planSweep", () => {
     const plan = planSweep({ container: container(4, 2), recoverable: true, me: owner.member.userId, members: [owner.member, editor.member, newcomer.member], envelopes, ring: new Map([[2, k2], [4, k4]]) });
     expect(plan).toEqual({ kind: "wrap", grants: [{ member: newcomer.member, generation: 2 }, { member: newcomer.member, generation: 4 }] });
     expect(planSweep({ container: container(4, 2), recoverable: true, me: owner.member.userId, members: [owner.member, editor.member], envelopes, ring: new Map([[2, k2], [4, k4]]) }).kind).toBe("idle");
-  });
-
-  it("gives a key again that only came from somebody who is no owner or admin any more, but no own copy and not its own", async () => {
-    const gone = person("gone", "e", "admin");
-    const k2 = newContainerKey();
-    const plan = async (by: Me, members: MemberKey[], rest: Envelope[] = []) => planSweep({ container: container(2, 2), recoverable: true, me: owner.member.userId, members, envelopes: [await seal(owner.member, 2, k2, gone.held), await seal(editor.member, 2, k2, by), ...rest], ring: new Map([[2, k2]]) });
-    const again = { kind: "wrap", grants: [{ member: editor.member, generation: 2, again: true }] };
-    const here = [owner.member, editor.member];
-    expect(await plan(gone.held, here)).toEqual(again);
-    const demoted = { ...gone.member, role: "editor" };
-    expect(await plan(gone.held, [...here, demoted], [await seal(demoted, 2, k2, gone.held)])).toEqual(again);
-    expect((await plan(gone.held, [...here, gone.member], [await seal(gone.member, 2, k2, gone.held)])).kind).toBe("idle");
-    expect((await plan(owner.held, here)).kind).toBe("idle");
-    expect((await plan(editor.held, here)).kind).toBe("idle");
   });
 });
 

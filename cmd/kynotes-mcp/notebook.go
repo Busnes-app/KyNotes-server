@@ -142,7 +142,7 @@ func (n *notebook) refresh(ctx context.Context) error {
 	if closed := n.closedGenerations(rows); closed != n.closed {
 		n.closed = closed
 		if closed != "" {
-			fmt.Fprintf(n.log, "kynotes-mcp: pages sealed with key generation %s stay closed: this bridge accepted no key for them. An owner or admin must open the notebook in KyNotes and share its keys again\n", closed)
+			fmt.Fprintf(n.log, "kynotes-mcp: pages sealed with key generation %s stay closed: this bridge accepted no key for them. An owner or admin who can still read them in KyNotes can copy them into new pages\n", closed)
 		}
 	}
 	return nil
@@ -231,7 +231,7 @@ func (n *notebook) index(ctx context.Context) error {
 	return nil
 }
 
-var errUnreadable = errors.New("this page cannot be opened with the keys this bridge accepted; if it is an older page, an owner or admin must open the notebook in KyNotes and share its keys again")
+var errUnreadable = errors.New("this page cannot be opened with the keys this bridge accepted; if it is an older page, somebody who can still read it in KyNotes can copy it into a new one")
 
 type opened struct {
 	notecrypto.Payload

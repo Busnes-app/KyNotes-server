@@ -234,20 +234,13 @@ checksum; `testdata/protocol/recovery_vectors.json` pins the format.
 An owner or admin mints a container's content key for each key generation
 through `POST /containers/{id}/key-rotations`. In one transaction it advances
 the generation and installs envelopes for the caller and every active member
-identity. Envelopes are insert-only per container, generation and recipient, with
-two exceptions. A member may re-wrap their own identity's envelope, but never write it
-first: a steward or an accepted invitation supplies it. And an owner or admin may replace a member's
-envelope whose sender is no longer an owner or admin with one from their own identity
-(`replaceOrphanTx`); the member's own copy, and one from a present owner or admin, stays. Recipients must be live devices or identities of active members. Any member
+identity. Envelopes are insert-only per container, generation and recipient.
+The one exception is a member's own identity envelope, which that member may
+re-wrap but never write first: a steward or an accepted invitation supplies
+it. Recipients must be live devices or identities of active members. Any member
 may write envelopes for its own paired devices; owners and admins may write for
 any member. Envelope writes and rotations need a fresh step-up: a password re-proof for
-local sessions, a KySignOn confirmation of the exact request for SSO sessions. The one exception
-is `PUT /containers/{id}/own-envelopes`: a member replaces their own identity's envelopes with v4 ones that
-identity sealed itself, and the server checks its signature for exactly this container, generation and
-recipient, which a session alone can't produce. After each pass that kept its pins, the web client does this
-for every key it accepted from somebody else, so a new browser, which has no pins, still opens them once the
-sender is no longer an owner or admin. A copy vouches for what that browser accepted, first contact included;
-classical envelopes are never sealed again, since v4 would hide that they were classical. A container has no key until its first rotation (`containers.shared_generation`, the first keyed generation); until then it takes no content, name or envelope, and it is created without a name. Afterwards a write needs the writer's own identity to hold an envelope at the current generation. Both gates also need a live membership, and
+local sessions, a KySignOn confirmation of the exact request for SSO sessions. A container has no key until its first rotation (`containers.shared_generation`, the first keyed generation); until then it takes no content, name or envelope, and it is created without a name. Afterwards a write needs the writer's own identity to hold an envelope at the current generation. Both gates also need a live membership, and
 the write transaction checks them again. Object saves also recheck the writer's
 role there; comment and attachment writes recheck only the gate.
 
@@ -273,18 +266,36 @@ copy's `keyGeneration`. Owners and admins mint keys only through rotation;
 envelope `PUT` may add a member to any shared generation that already has
 envelopes (history for newcomers) and never mints one. Envelopes are sender-authenticated:
 a browser accepts a key only from its own identity, from a current owner or
-admin whose identity matches its pin, or, for a
-generation below the device's high-water mark, from a pinned identity it took keys from in this notebook before.
-A pin says which key a person has, in every notebook; whose word counts in one is a list of its own there
-(`KeyState.holders`), because the role is only the server's word. Once a browser holds a key of a notebook, an owner
-or admin who isn't on that list is treated as somebody it never saw: hosted asks for the fingerprint to be compared, a
-single-tenant browser names them with it. A key whose SHA-256 the browser already has may come from anybody pinned.
-Two limits: a browser from before the list starts it with the owners and admins the server names at that moment, and
-whoever is on it stays on it after losing the role, so a server that calls them admin again is believed. An older
-generation without an accepted key stays closed, and the notebook says how many pages that concerns and whom to ask;
-an owner's or admin's browser offers to share such a key again when its sender lost the role. The first key per generation
+admin whose identity matches its pin, or, for a generation below the device's high-water mark, from a pinned
+identity it took keys from in this notebook before. The first key per generation
 wins, its SHA-256 is stored add-only on the device, and a different key for
-that generation is a refused conflict. Pins are trust-on-first-use and
+that generation is a refused conflict. A key whose SHA-256 is stored may come from anybody pinned, at the mark too.
+
+A pin says which key a person has, in every notebook. Whose word counts in one is a list of its own there
+(`KeyState.holders`), because the role is only the server's word. Once a browser holds a key of a notebook, an owner
+or admin who isn't on the list is treated as somebody it never saw: hosted asks whether that person manages the
+notebook now, and separately for the fingerprint to be compared; a single-tenant browser names them with it. A
+browser from before the list starts it with whoever's envelope opens to a key it already holds. Nobody proven is an
+empty list, and the next owner or admin is asked about once. A pass that was rolled back or refused starts no list.
+
+A browser also leaves a **sender note** for each envelope it accepted from somebody else: which public key
+sealed it, signed by its person's identity for exactly this container, generation, recipient, sender and envelope
+(`PUT /containers/{id}/sender-notes`, `docs/PQC.md`). The server checks that signature, keeps the first note beside the
+envelope (`key_envelopes.sender_note`) and shows it to that person alone. It needs no confirmation: a note gives nobody
+a key. A browser that knows nothing of the notebook opens the noted envelopes with it, so it reads the notebook also
+after whoever shared the keys has left; from the first envelope that opens this way, or from its own, it counts as
+knowing the notebook, and other owners and admins are asked about. A browser that knows the notebook uses a note only
+where the key inside is one it already accepted. The MCP bridge doesn't read notes yet.
+
+Known limits. First contact still believes the server, so a browser that was deceived then may leave a note about a
+false admin, which another new browser believes as it would have believed the server; one that knows the notebook never
+does. Someone who hasn't opened the notebook since before whoever shared a key left has no note, and that key stays
+closed for their next new browser. A key a browser never saw, from somebody who has left and isn't on its list, stays
+closed there and isn't asked about. Whoever is on the list stays on it after losing the role, so a server that calls
+them admin again is believed. An older generation without an accepted key stays closed; the notebook says how many pages
+that concerns and whom to ask.
+
+Pins are trust-on-first-use and
 add-only: replacing one needs an explicit confirmation showing both
 fingerprints, and a decline is remembered for the session, per member and key.
 A pin write that conflicts with a pin another pass stored meanwhile writes

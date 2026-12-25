@@ -117,11 +117,12 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		query := `SELECT id,device_id,key_generation,alg,envelope,created_at FROM key_envelopes WHERE container_id=?`
-		args := []any{cid}
+		// A sender note is for the person it was written by: the others get the envelope alone.
+		query := `SELECT k.id,k.device_id,k.key_generation,k.alg,k.envelope,k.created_at,CASE WHEN d.user_id=? AND d.platform='identity' THEN k.sender_note END FROM key_envelopes k JOIN devices d ON d.id=k.device_id WHERE k.container_id=?`
+		args := []any{uid, cid}
 		if isDevice && device.Native {
 			// Its own copies and those of the person's identity, never another device's.
-			query = `SELECT k.id,k.device_id,k.key_generation,k.alg,k.envelope,k.created_at FROM key_envelopes k JOIN devices d ON d.id=k.device_id AND d.user_id=? AND (d.id=? OR d.platform='identity') WHERE k.container_id=?`
+			query = `SELECT k.id,k.device_id,k.key_generation,k.alg,k.envelope,k.created_at,k.sender_note FROM key_envelopes k JOIN devices d ON d.id=k.device_id AND d.user_id=? AND (d.id=? OR d.platform='identity') WHERE k.container_id=?`
 			args = []any{uid, device.ID, cid}
 		} else if isDevice {
 			var selected int
@@ -129,8 +130,8 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 				WriteError(w, r, 404, "not_found", "not found")
 				return
 			}
-			query = `SELECT k.id,k.device_id,k.key_generation,k.alg,k.envelope,k.created_at FROM key_envelopes k JOIN device_containers dc ON dc.container_id=k.container_id AND dc.device_id=k.device_id WHERE k.container_id=? AND k.device_id=?`
-			args = append(args, device.ID)
+			query = `SELECT k.id,k.device_id,k.key_generation,k.alg,k.envelope,k.created_at,NULL FROM key_envelopes k JOIN device_containers dc ON dc.container_id=k.container_id AND dc.device_id=k.device_id WHERE k.container_id=? AND k.device_id=?`
+			args = []any{cid, device.ID}
 		}
 		rows, e := db.Query(query, args...)
 		if e != nil {
@@ -142,9 +143,13 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		for rows.Next() {
 			var id, did, alg, created string
 			var gen int
-			var env []byte
-			_ = rows.Scan(&id, &did, &gen, &alg, &env, &created)
-			out = append(out, map[string]any{"id": id, "deviceId": did, "keyGeneration": gen, "alg": alg, "envelope": base64.StdEncoding.EncodeToString(env), "createdAt": created})
+			var env, note []byte
+			_ = rows.Scan(&id, &did, &gen, &alg, &env, &created, &note)
+			row := map[string]any{"id": id, "deviceId": did, "keyGeneration": gen, "alg": alg, "envelope": base64.StdEncoding.EncodeToString(env), "createdAt": created}
+			if len(note) > 0 {
+				row["senderNote"] = base64.StdEncoding.EncodeToString(note)
+			}
+			out = append(out, row)
 		}
 		writeJSON(w, out)
 	})))
@@ -187,7 +192,7 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	mux.Handle("PUT /api/v1/containers/{id}/own-envelopes", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { putOwnCopies(w, r, db) })))
+	mux.Handle("PUT /api/v1/containers/{id}/sender-notes", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { putSenderNotes(w, r, db) })))
 	mux.Handle("GET /api/v1/devices", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
 		rows, e := db.Query(`SELECT id,fingerprint,platform,created_at,last_seen_at,revoked_at FROM devices WHERE user_id=? AND platform<>'identity'`, s.UserID)

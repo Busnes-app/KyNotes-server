@@ -1,4 +1,4 @@
-import { approveLinkRequest, collectLinkRequest, createComment, createUpload, finalizeUpload, inviteMember, pageSessionLeaving, putEnvelopes, putOwnEnvelopes, rotateKeys, saveObject, updateContainer, uploadChunk, type LinkState } from "./api";
+import { approveLinkRequest, collectLinkRequest, createComment, createUpload, finalizeUpload, inviteMember, pageSessionLeaving, putEnvelopes, rotateKeys, saveObject, updateContainer, uploadChunk, type LinkState } from "./api";
 import { base64, digestSha256Hex } from "./crypto";
 import { queuedSaveStep } from "./drain";
 import { floorOf, raiseFloorIn } from "./floors";
@@ -49,8 +49,7 @@ async function floorNow(containerID: string): Promise<KeyFloor | undefined> {
  * - something sealed with the key (content, names, comments, uploads), and the key itself in an invitation,
  *   is at this tab's current write generation under the floor (queuedSaveStep "send");
  *   and the page isn't signing out (PageGoneError; an edit then stays sealed in this browser);
- * - envelopes for members (sendKeys) go to a server that isn't behind the floor, for a generation not retired;
- * - this person's own copies (sendOwnCopies) go while the page is still theirs: nobody else can open them.
+ * - envelopes for members (sendKeys) go to a server that isn't behind the floor, for a generation not retired.
  */
 export async function sendCiphertext(sealed: Sealed): Promise<void> {
   const floor = await floorNow(sealed.container.id);
@@ -88,16 +87,6 @@ export async function sendEnvelopes(container: KeyedContainer, envelopes: Envelo
   for (let from = 0; from < envelopes.length; from += ENVELOPE_BATCH)
     await putEnvelopes(() => sendKeys(container, container.keyGeneration, superseded), container.id, envelopes.slice(from, from + ENVELOPE_BATCH));
 }
-/**
- * Keys this browser accepted, sealed again by and for this same person. They tell nobody anything new, so a
- * retired generation doesn't hold them up: nobody may be left to share its key again.
- */
-export const sendOwnCopies = (container: KeyedContainer, envelopes: Envelope[], superseded: () => boolean = () => false) =>
-  putOwnEnvelopes(async () => {
-    if (superseded()) throw new SupersededError();
-    if (!current) throw new KeysWaitingError();
-    if (pageSessionLeaving()) throw new PageGoneError();
-  }, container.id, envelopes);
 /** The container's first key, or the next one. */
 export const sendNextKey = (container: KeyedContainer, envelopes: Envelope[], superseded: () => boolean = () => false) =>
   rotateKeys(() => sendKeys(container, container.keyGeneration + 1, superseded), container.id, container.keyGeneration, envelopes);

@@ -5,6 +5,7 @@ package keyprotocol
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"regexp"
@@ -25,6 +26,8 @@ const (
 	pqLabel = "kynotes/envelope/v4"
 	// PQSignLabel is the HybridSig label of an envelope's sender.
 	PQSignLabel = pqLabel + "/sender"
+	// SenderNoteLabel is the HybridSig label of a person's note about who sealed an envelope for them.
+	SenderNoteLabel = "kynotes/sender-note/v1"
 )
 
 var idPattern = regexp.MustCompile(`^(cnt|dev|usr)_[0-9a-hjkmnp-tv-z]{26}$`)
@@ -103,4 +106,49 @@ func VerifyEnvelope(envelope []byte, orgID, containerID string, generation uint3
 	}
 	unsigned := envelope[:len(envelope)-hybridsig.SignatureBytes]
 	return s.Verify(PQSignLabel, append(bytes.Clone(ctx), unsigned...), envelope[len(unsigned):])
+}
+
+// SenderNoteMessage is what a sender note signs: the envelope's binding | SHA-256(envelope) | senderPublic.
+// The sender ID is the one the envelope names, in the same place in every version.
+func SenderNoteMessage(envelope []byte, orgID, containerID string, generation uint32, recipientID string, senderPublic []byte) ([]byte, error) {
+	if len(envelope) < 31 {
+		return nil, errors.New("keyprotocol: invalid envelope")
+	}
+	ctx, err := PQContext(orgID, containerID, generation, recipientID, string(envelope[1:31]))
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(envelope)
+	return append(append(ctx, sum[:]...), senderPublic...), nil
+}
+
+// VerifySenderNote checks note = signature | senderPublic: that recipientPublic's holder signed it for
+// exactly this envelope and, for a v4 one, that senderPublic sealed it. Whether that person may hand out
+// keys it doesn't say.
+func VerifySenderNote(note, envelope []byte, orgID, containerID string, generation uint32, recipientID string, recipientPublic []byte) error {
+	if len(note) <= hybridsig.SignatureBytes || len(recipientPublic) != PQPublicBytes {
+		return errors.New("keyprotocol: invalid sender note")
+	}
+	signature, senderPublic := note[:hybridsig.SignatureBytes], note[hybridsig.SignatureBytes:]
+	if err := ValidatePublicIdentity(senderPublic); err != nil {
+		return err
+	}
+	if err := ValidatePublicIdentity(recipientPublic); err != nil {
+		return err
+	}
+	message, err := SenderNoteMessage(envelope, orgID, containerID, generation, recipientID, senderPublic)
+	if err != nil {
+		return err
+	}
+	signer, err := hybridsig.ParsePublicKey(recipientPublic[33+xwing.PublicKeyBytes:])
+	if err != nil {
+		return err
+	}
+	if err := signer.Verify(SenderNoteLabel, message, signature); err != nil {
+		return err
+	}
+	if envelope[0] != 4 {
+		return nil // a classical envelope proves its sender to the recipient alone
+	}
+	return VerifyEnvelope(envelope, orgID, containerID, generation, recipientID, senderPublic)
 }

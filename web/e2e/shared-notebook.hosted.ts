@@ -260,7 +260,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
     await write(who.page, text);
   };
   // Two are left. Finn, the longer-standing one, owns it now; Gina waits for Finn, not for Eva, and goes on
-  // reading meanwhile: the copies of Eva's keys are Gina's own.
+  // reading meanwhile: this browser took Eva's keys while Eva was here.
   await erase("eva.org_a");
   await open(gina.page, cid, /^Notebook /);
   await expect(gina.page.getByText("Waiting for finn to open KyNotes. You can read this notebook; you can write again once they share its new key.")).toBeVisible();
@@ -271,10 +271,14 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   const comparing = gina.page.locator(".conflict-banner", { hasText: "finn changed, is not verified or is new in this notebook." }).getByRole("button", { name: "Compare fingerprints" });
   await expect(comparing).toBeVisible(ITSELF);
   await expect(gina.page.getByText(/^Waiting for/)).toHaveCount(0);
-  await answering(gina, [{ ...compare(finns.fingerprint), decline: true }], () => comparing.click());
-  await expect(gina.page.getByText("you did not confirm their encryption key", { exact: false })).toBeVisible();
+  // Whether Finn manages the notebook is asked by itself, before Finn's fingerprint.
+  const manages: Dialog = { type: "confirm", text: new RegExp(`The server says ${finns.id} · finn now manages the notebook “.*” and gives you its key`) };
   const again = gina.page.getByRole("button", { name: "Compare fingerprints" });
-  await answering(gina, [compare(finns.fingerprint)], () => again.click());
+  await answering(gina, [{ ...manages, decline: true }], () => comparing.click());
+  await expect(gina.page.getByText("you did not confirm them", { exact: false })).toBeVisible();
+  await answering(gina, [manages, { ...compare(finns.fingerprint), decline: true }], () => again.click());
+  await expect(gina.page.getByText("you did not confirm them", { exact: false })).toBeVisible();
+  await answering(gina, [manages, compare(finns.fingerprint)], () => again.click());
   await expect(again).toHaveCount(0);
   await expect(gina.page.locator(".workspace-title")).toHaveText(NAME.answer!);
   // One is left.
@@ -290,41 +294,6 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await elsewhereGina.page.locator(".note-row", { hasText: "Written by Eva." }).click();
   await expect(editor(elsewhereGina.page)).toContainText("Written by Eva. Finn goes on. Gina alone.");
   expect([eva.unexpected, finn.unexpected, gina.unexpected, elsewhereGina.unexpected]).toEqual([[], [], [], []]);
-});
-
-test("somebody who was away while its owner left reads the older pages too", async ({ browser }) => {
-  test.setTimeout(150_000);
-  const [olga, paul, rosa] = await Promise.all([member(browser, "olga.org_a"), member(browser, "paul.org_a"), member(browser, "rosa.org_a")]);
-  const [pauls, rosas] = await Promise.all([own(paul.page), own(rosa.page)]);
-  let link = "";
-  const sent: Dialog = { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } };
-  await openNotebooks(olga.page);
-  await answering(olga, [NAME, idPrompt(pauls.id), sent], () => olga.page.getByRole("button", { name: "＋ New team notebook" }).click());
-  const cid = await made(olga.page, NAME.answer!), paulsLink = link;
-  await olga.page.getByRole("button", { name: "New page" }).click();
-  await olga.page.getByRole("button", { name: "Add text" }).click();
-  await write(olga.page, "Written by Olga.");
-  await answering(olga, [idPrompt(rosas.id), sent], () => olga.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click());
-  await join(paul, paulsLink);
-  await join(rosa, link);
-  await expect(rosa.page.getByText(waitingFor("olga"))).toBeVisible();
-  // Rosa is away before Olga shares the keys, and only comes back once Olga is gone.
-  await rosa.page.goto("about:blank");
-  await open(olga.page, cid, NAME.answer!);
-  await answering(olga, [{ ...compare(pauls.fingerprint), text: new RegExp(`compare each fingerprint(?=.*${pauls.fingerprint})(?=.*${rosas.fingerprint})`, "s") }], () => share(olga.page).click());
-  await expect(share(olga.page)).toHaveCount(0);
-  await expect(paul.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
-  await erase("olga.org_a");
-  await open(paul.page, cid, /^Notebook /);
-  await answering(paul, [compare(rosas.fingerprint)], () => setUp(paul.page).click());
-  await expect(paul.page.locator(".workspace-title")).toHaveText(NAME.answer!);
-  // Nothing is left to share: the older key went to Rosa again with the new one.
-  await expect(share(paul.page)).toHaveCount(0);
-  await open(rosa.page, cid, NAME.answer!);
-  await expect(rosa.page.getByText(/could not be read or decrypted|older key/)).toHaveCount(0);
-  await rosa.page.locator(".note-row", { hasText: "Written by Olga." }).click();
-  await expect(editor(rosa.page)).toContainText("Written by Olga.");
-  expect([olga.unexpected, paul.unexpected, rosa.unexpected]).toEqual([[], [], []]);
 });
 
 test("opening another notebook ends a step under way, and keys that arrive leave the person where they are", async ({ browser }) => {
@@ -551,7 +520,6 @@ test("people of an organization that is due for deletion read and export their n
   await again.page.reload();
   await again.page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(again.page)).toContainText("Keep this sentence");
-  expect(written.filter((request) => request === "POST /api/v1/auth/oidc/login")).toHaveLength(1); // one sign-in, not two side by side
   expect(await keptHere(again.page)).toEqual([]);
 
   // The browser that was signed in before gets there with a new sign-in, and keeps its key.

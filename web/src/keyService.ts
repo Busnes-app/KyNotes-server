@@ -1,14 +1,16 @@
 import { bytesToHex } from "@noble/ciphers/utils.js";
-import { base64, sha256, type KeyRef } from "./crypto";
+import { base64, fromBase64, sha256, type KeyRef } from "./crypto";
 import type { HeldIdentity, PublicIdentity } from "./identity";
 import type { Invitation } from "./api";
 import { KeysWaitingError } from "./outbound";
 import { PageGoneError } from "./whileThere";
-import { guardContainer, keysAllowed, memberKeyStatus, mergeFloor, newContainerKey, openKeyring, ownEnvelopes, planSweep, provenFloor, sealedBy, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
+import { guardContainer, keysAllowed, memberKeyStatus, mergeFloor, newContainerKey, openKeyring, ownEnvelopes, planSweep, provenFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
 import { comparePins, confirmFingerprintChange, displayName, publicKeyBytes, sameKey, type PinChange, type PinConfirmation, type Pins } from "./pins";
 import type { PinsStored } from "./storage";
-import { ENVELOPE_ALG } from "./teamKeys";
+import { isPQPublic } from "./pqIdentity";
+import { signSenderNote } from "./teamKeys";
 
+export type SenderNote = { keyGeneration: number; note: string };
 export type KeyAPI = {
   /** The container's current generations; read at the start of every pass, never trusted from a tab's memory. */
   container: (containerID: string) => Promise<KeyedContainer>;
@@ -20,8 +22,8 @@ export type KeyAPI = {
   /** These two are asked at the outbound gate: KeysWaitingError when the server went back, or a key was retired, since the pass read them. */
   wrap: (container: KeyedContainer, envelopes: Envelope[]) => Promise<void>;
   rotate: (container: KeyedContainer, envelopes: Envelope[]) => Promise<{ keyGeneration: number }>;
-  /** Replaces this person's own envelopes with ones their identity sealed; asks for no confirmation. */
-  keepOwn: (container: KeyedContainer, envelopes: Envelope[]) => Promise<void>;
+  /** Keeps this person's signed notes beside their own envelopes (signSenderNote); asks for no confirmation. */
+  noteSenders: (containerID: string, notes: SenderNote[]) => Promise<void>;
 };
 /** This device's pins and per-container key memory. Writes return false when nothing was kept. */
 export type PinStore = {
@@ -89,16 +91,14 @@ export type KeySync = {
   deferred: boolean;
   /** The colleagues the mint or wrap this pass did not write would give keys to, also when it stopped. */
   waiting: MemberKey[];
-  /** Those of waiting who only get keys again that somebody gave them who is no owner or admin any more. */
-  again: string[];
   /** Those of waiting whose key changed or was never compared: sharing asks about them first. */
   toCompare: PinChange[];
 };
 type Pass = Omit<KeySync, "keyStateSaved">;
 type Latest = { saved?: { containerID: string; known: KeyState } };
 
-/** The most the server takes in one request (maxOwnCopies). */
-const OWN_COPIES = 64;
+/** The most the server takes in one request (maxSenderNotes). */
+const SENDER_NOTES = 64;
 const code = (error: unknown) => (error as { code?: string }).code;
 const untrusted = (members: MemberKey[]): KeySync["plan"] => ({ kind: "untrusted", members: members.map((member) => displayName(member.username, member.userId)), userIds: members.map((member) => member.userId) });
 const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item, i) => items.findIndex((other) => id(other) === id(item)) === i);
@@ -112,7 +112,8 @@ const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item,
  * key was accepted (400 invalid_request), and keys that changed before the upload (KeysWaitingError), are retried once from fresh server state. Key memory is written after every attempt, even one that throws.
  * onFloor receives the stored floor before any envelope fetch, again after a mint, and what an attempt
  * accepted when it ends, also where it throws or the key memory can't be written, so the caller's floor
- * (merged with mergeFloor) is at least as high; it returns that floor.
+ * (merged with mergeFloor) is at least as high; it returns that floor. It hears of a new key only once that is
+ * written: other tabs store the number they are told, and without the key's digest and holders it says nothing.
  */
 export async function syncContainerKeys(api: KeyAPI, containerID: string, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>, held?: Keyring, onFloor?: (containerID: string, floor: KeyFloor) => KeyFloor): Promise<KeySync> {
   const identity = caller.identity;
@@ -144,6 +145,11 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       latest.saved = { containerID: container.id, known: opened.known };
       return opened;
     };
+    /** A pass that stops puts nobody on the notebook's list of key holders, and starts none. */
+    const unlisted = (opened: OpenedKeyring): OpenedKeyring => {
+      const { holders: _, ...rest } = opened.known;
+      return { ...opened, known: known.holders ? { ...rest, holders: known.holders } : rest };
+    };
     /**
      * After a pin write failed or was refused: re-open against the pins actually stored. If that
      * still needs a first-contact pin, nothing new is adopted: only held keys matching the stored
@@ -152,7 +158,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     const persistedOnly = async (): Promise<OpenedKeyring> => {
       const stored = await store.load();
       const again = await open(stored, envelopes);
-      if (!again.fresh.length) return trusted(again);
+      if (!again.fresh.length) return trusted(unlisted(again));
       latest.saved = { containerID: container.id, known };
       return { ...(await open(stored, [])), known };
     };
@@ -164,7 +170,6 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     };
     let deferred = false;
     let waiting: MemberKey[] = [];
-    let again: string[] = [];
     let toCompare: PinChange[] = [];
     // planSweep itself is idle for a caller who is not a steward with an identity.
     const plan = (opened: OpenedKeyring, rows: Envelope[] = envelopes): SweepPlan => {
@@ -174,7 +179,6 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       const work: SweepPlan = next.kind !== "wrap" ? next : grants.length ? { kind: "wrap", grants } : { kind: "idle" };
       // A caller that may not wrap only reports the work; a refused first key writes nothing, so it is still explained.
       waiting = uniqueBy(targets(work), (member) => member.userId);
-      again = work.kind === "wrap" ? waiting.map((member) => member.userId).filter((id) => work.grants.every((grant) => grant.again || grant.member.userId !== id)) : [];
       const may = caller.canWrap && !(caller.only && waiting.some((member) => !caller.only!.has(member.userId)));
       deferred = !may && (work.kind === "mint" || work.kind === "wrap");
       return may || (work.kind === "unrecoverable" || work.kind === "pq-upgrade") ? work : { kind: "idle" };
@@ -185,13 +189,13 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     let opened = await open(pins, envelopes);
     // Reads only: nothing is pinned, wrapped or minted against a rolled-back server.
     if (rollback) {
-      const safe = opened.fresh.length ? await persistedOnly() : trusted(opened);
-      return { container, changed: [], conflicts: safe.conflicts, known: safe.known, fresh: [], ring: safe.ring, plan: { kind: "rollback" }, minted: false, members, envelopes, deferred: false, waiting: [], again: [], toCompare: [] };
+      const safe = opened.fresh.length ? await persistedOnly() : trusted(unlisted(opened));
+      return { container, changed: [], conflicts: safe.conflicts, known: safe.known, fresh: [], ring: safe.ring, plan: { kind: "rollback" }, minted: false, members, envelopes, deferred: false, waiting: [], toCompare: [] };
     }
     let sweep = plan(opened);
     const changed: PinChange[] = [];
-    const result = (rest: Omit<Pass, "container" | "changed" | "conflicts" | "known" | "fresh" | "members" | "envelopes" | "deferred" | "waiting" | "again" | "toCompare">, fresh: MemberKey[], last = opened): Pass =>
-      ({ container, changed, conflicts: last.conflicts, known: last.known, fresh: uniqueBy([...carried, ...fresh], (member) => member.userId), members, envelopes: seen, deferred, waiting, again, toCompare, ...rest });
+    const result = (rest: Omit<Pass, "container" | "changed" | "conflicts" | "known" | "fresh" | "members" | "envelopes" | "deferred" | "waiting" | "toCompare">, fresh: MemberKey[], last = opened): Pass =>
+      ({ container, changed, conflicts: last.conflicts, known: last.known, fresh: uniqueBy([...carried, ...fresh], (member) => member.userId), members, envelopes: seen, deferred, waiting, toCompare, ...rest });
     /** A pass that stops on a pin it could not keep returns only what the stored pins vouch for. */
     const stopped = async (plan: KeySync["plan"], fresh: MemberKey[]): Promise<Pass> => {
       deferred = false; // nothing is offered while the pass stopped
@@ -202,14 +206,20 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       uniqueBy([...comparePins(pins, members).changed, ...(await unvouched(checked, members)).map((member): PinChange => ({ member, pinned: pins[member.userId] }))], (change) => change.member.userId);
     // Each confirmation pins the member's current key, so a re-opened ring or re-planned sweep can only add new members.
     for (;;) {
-      const holders = opened.changed;
-      const pending = uniqueBy([...holders, ...(await asking(targets(sweep)))], (change) => change.member.userId);
+      const compare = new Set((await unvouched(checked, opened.changed.map((change) => change.member))).map((member) => member.userId));
+      const senders = opened.changed.map((change): PinChange => change.holder && change.pinned !== undefined && sameKey(change.pinned, change.member.identity!.publicKey) && !compare.has(change.member.userId) ? { ...change, keyKnown: true } : change);
+      const pending = uniqueBy([...senders, ...(await asking(targets(sweep)))], (change) => change.member.userId);
       if (!pending.length) break;
       changed.push(...pending);
-      if ((await confirmChanged(pending)) !== true) return stopped(untrusted(pending.map((change) => change.member)), []);
-      // The yes was for this notebook too: a recipient is only given keys, whoever sent some now counts as a holder.
-      for (const { member } of holders) accepted.add(member.userId);
+      if ((await confirmChanged(pending)) !== true) {
+        // A no to one of them leaves open what the others sent: whom this pass met first is pinned all the same.
+        const met = opened.fresh.length > 0 && (await store.addFresh(opened.pins)).ok;
+        return stopped(untrusted(pending.map((change) => change.member)), met ? opened.fresh : []);
+      }
+      // Only a yes to that question makes a holder, never one to a key or to a recipient.
+      for (const change of senders) if (change.holder) accepted.add(change.member.userId);
       for (const change of pending) {
+        if (change.keyKnown) continue;
         const confirmation = confirmFingerprintChange(pins, change.member);
         if (!(await store.confirm(confirmation, change.pinned))) return stopped({ kind: "pins-unsaved" }, []);
         pins = confirmation.pins;
@@ -224,15 +234,14 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // A refused first pin: the keys its sender sealed are never returned, adopted or remembered.
     if (firstContact) return stopped(firstContact, []);
     trusted(opened);
-    // A copy this person sealed opens in any browser of theirs, whoever shared the key and whether they are
-    // still here. Classical rows stay as they are: sealing one again would hide that nobody signed for it.
-    const borrowed = me ? envelopes.filter((row) => row.deviceId === me.deviceId && row.alg === ENVELOPE_ALG && opened.ring.has(row.keyGeneration) && !opened.conflicts.includes(row.keyGeneration) && sealedBy(row) !== me.deviceId) : [];
-    for (let from = 0; from < borrowed.length; from += OWN_COPIES) {
+    // Whoever sealed an envelope may leave, and a new browser of this person's then has nobody to ask for their
+    // public key. The envelope stays as it came; this only adds who opened it, once.
+    const notes = me && isPQPublic(me.publicKey) ? [...opened.senders].filter(([row]) => !row.senderNote) : [];
+    for (let from = 0; from < notes.length; from += SENDER_NOTES) {
       try {
-        const copies = await Promise.all(borrowed.slice(from, from + OWN_COPIES).map(async ({ keyGeneration }) =>
-          (await sealFor({ userId: caller.userId, username: "", role: "", identity: own! }, container.id, keyGeneration, opened.ring.get(keyGeneration)!, me!, pins)).envelope));
-        await api.keepOwn(container, copies);
-        seen = seen.map((row) => copies.find((copy) => copy.deviceId === row.deviceId && copy.keyGeneration === row.keyGeneration) ?? row);
+        const signed = await Promise.all(notes.slice(from, from + SENDER_NOTES).map(async ([row, sender]) =>
+          ({ keyGeneration: row.keyGeneration, note: base64(await signSenderNote(row.alg, fromBase64(row.envelope), container.id, row.keyGeneration, me!, sender, me!.orgId ?? "")) })));
+        await api.noteSenders(container.id, signed);
       } catch (error) {
         if (error instanceof PageGoneError) throw error;
         break; // the keys are open here; the next pass tries again
@@ -285,9 +294,9 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // The rows just accepted include this browser's own envelope for the new key: no re-fetch to fail.
     seen = [...seen, ...rows];
     waiting = [];
-    again = [];
     if (sweep.kind === "wrap") return result({ ring: opened.ring, plan: sweep, minted: false }, fresh);
     const after = trusted(await open(pins, seen, opened));
+    await store.saveKeyState(container.id, after.known).catch(() => false);
     onFloor?.(container.id, provenFloor(after.known));
     // One more plan in the same pass, never more: a steward who mints also wraps the older
     // generations members are missing (a reset member's team history). Its recipients were all
@@ -305,7 +314,6 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
           await api.wrap(container, wrapped);
           seen = [...seen, ...wrapped];
           waiting = [];
-          again = [];
           deferred = false;
         } catch (error) {
           if (error instanceof PageGoneError) throw error;
@@ -323,9 +331,9 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     try {
       outcome = await pass(attempt, latest);
     } finally {
-      if (latest.saved) onFloor?.(latest.saved.containerID, provenFloor(latest.saved.known));
       // A failing save never hides the pass's own error; it reads as keyStateSaved false.
       if (latest.saved) keyStateSaved = await store.saveKeyState(latest.saved.containerID, latest.saved.known).catch(() => false);
+      if (latest.saved) onFloor?.(latest.saved.containerID, provenFloor(latest.saved.known));
     }
     if (outcome !== "retry") return { ...outcome, keyStateSaved };
   }

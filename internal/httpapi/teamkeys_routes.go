@@ -177,8 +177,7 @@ func checkPage(q rowQuerier, oid, userID string, may func(role string) bool) (ci
 // approved member; non-stewards may write only for their own. Insert-only: an existing
 // (container, recipient, generation) row is errEnvelopeExists, except the
 // caller's own identity, which may be re-wrapped but never first-written by a
-// non-steward (a steward or an invitation supplies the first one), and one nobody
-// vouches for any more (replaceOrphanTx).
+// non-steward (a steward or an invitation supplies the first one).
 func insertEnvelopeTx(tx *sql.Tx, cid string, generation int64, caller, role string, v envelopeIn, now string) error {
 	env, ok := v.bytes()
 	if !ok {
@@ -199,7 +198,7 @@ func insertEnvelopeTx(tx *sql.Tx, cid string, generation int64, caller, role str
 		return errInsufficientRole
 	}
 	if owner == caller && platform == "identity" {
-		res, err := tx.Exec(`UPDATE key_envelopes SET alg=?,envelope=?,created_at=? WHERE container_id=? AND device_id=? AND key_generation=?`, v.Alg, env, now, cid, v.DeviceID, generation)
+		res, err := tx.Exec(`UPDATE key_envelopes SET alg=?,envelope=?,sender_note=NULL,created_at=? WHERE container_id=? AND device_id=? AND key_generation=?`, v.Alg, env, now, cid, v.DeviceID, generation)
 		if err != nil {
 			return err
 		}
@@ -219,59 +218,24 @@ func insertEnvelopeTx(tx *sql.Tx, cid string, generation int64, caller, role str
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if owner != caller && platform == "identity" { // caller is a steward here
-			return replaceOrphanTx(tx, cid, caller, v, env, now)
-		}
 		return errEnvelopeExists
 	}
 	return nil
 }
 
-// replaceOrphanTx lets the steward caller share a key again with a member whose envelope came from
-// somebody who is no longer an owner or admin: a browser of theirs that never took keys from that person
-// doesn't open it. The member's own copy, and one from a present owner or admin, stays. The new one must
-// name caller's own identity as its sender, so it is not an orphan itself; whether it opens, only the
-// member can tell.
-func replaceOrphanTx(tx *sql.Tx, cid, caller string, v envelopeIn, env []byte, now string) error {
-	var stored []byte
-	if err := tx.QueryRow(`SELECT envelope FROM key_envelopes WHERE container_id=? AND device_id=? AND key_generation=?`, cid, v.DeviceID, v.KeyGeneration).Scan(&stored); err != nil {
-		return err
-	}
-	const steward = `SELECT EXISTS(SELECT 1 FROM devices d JOIN users u ON u.id=d.user_id AND u.status='active' JOIN memberships m ON m.user_id=d.user_id AND m.container_id=?1 AND m.revoked_at='' AND m.approved=1 AND m.role IN ('owner','admin') WHERE d.id=?2 AND d.platform='identity' AND d.revoked_at='' AND (?3='' OR d.user_id=?3))`
-	// Every envelope version names its sender in the same place.
-	if len(stored) > 31 && ids.Validate("dev", string(stored[1:31])) == nil {
-		var vouched bool
-		if err := tx.QueryRow(steward, cid, string(stored[1:31]), "").Scan(&vouched); err != nil {
-			return err
-		}
-		if vouched || string(stored[1:31]) == v.DeviceID {
-			return errEnvelopeExists
-		}
-	}
-	sender, err := keyprotocol.EnvelopeSender(v.Alg, env)
-	if err != nil {
-		return errEnvelopeInvalid
-	}
-	var own bool
-	if err := tx.QueryRow(steward, cid, sender, caller).Scan(&own); err != nil {
-		return err
-	}
-	if !own {
-		return errEnvelopeExists
-	}
-	_, err = tx.Exec(`UPDATE key_envelopes SET alg=?,envelope=?,created_at=? WHERE container_id=? AND device_id=? AND key_generation=?`, v.Alg, env, now, cid, v.DeviceID, v.KeyGeneration)
-	return err
+// maxSenderNotes is how many envelopes one PUT sender-notes speaks of: each costs up to two signature checks.
+const maxSenderNotes = 64
+
+type senderNoteIn struct {
+	KeyGeneration int64  `json:"keyGeneration"`
+	Note          string `json:"note"`
 }
 
-// maxOwnCopies is how many generations one PUT own-envelopes replaces: each costs a signature check.
-const maxOwnCopies = 64
-
-// putOwnCopies replaces the caller's own identity envelopes with ones that identity sealed itself, so
-// their keys still open in a new browser once whoever shared them is gone. It asks for no confirmation:
-// a session alone can't make them, because each must carry the identity key's own signature for this
-// notebook, generation and recipient. It gives nobody a key, and a generation the caller holds no
-// envelope for is refused as in insertEnvelopeTx.
-func putOwnCopies(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+// putSenderNotes keeps the caller's notes about their own identity's envelopes: which public key sealed
+// each, signed by the caller's identity (keyprotocol.VerifySenderNote). A new browser of theirs then still
+// opens an envelope whose sender has left. It asks for no confirmation: a note gives nobody a key, and a
+// session alone can't make one. An envelope gets one note and keeps it; the envelope itself never changes here.
+func putSenderNotes(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	if auth.CheckCSRF(r) != nil {
 		WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 		return
@@ -279,9 +243,9 @@ func putOwnCopies(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	s, _ := auth.SessionFromContext(r)
 	cid := r.PathValue("id")
 	var in struct {
-		Envelopes []envelopeIn `json:"envelopes"`
+		Notes []senderNoteIn `json:"notes"`
 	}
-	if ids.Validate("cnt", cid) != nil || json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Envelopes) == 0 || len(in.Envelopes) > maxOwnCopies {
+	if ids.Validate("cnt", cid) != nil || json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Notes) == 0 || len(in.Notes) > maxSenderNotes {
 		WriteError(w, r, 400, "invalid_request", "invalid request")
 		return
 	}
@@ -290,16 +254,16 @@ func putOwnCopies(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 		writeTeamKeyError(w, r, err)
 		return
 	}
-	copies := make([][]byte, len(in.Envelopes))
-	for i, v := range in.Envelopes {
-		if copies[i], err = ownCopy(own, cid, v); err != nil { // before the transaction, which others wait for
+	type noted struct{ envelope, note []byte }
+	checked := make([]noted, len(in.Notes))
+	for i, v := range in.Notes { // before the transaction, which others wait for
+		if checked[i].envelope, checked[i].note, err = checkSenderNote(db, own, cid, v); err != nil {
 			writeTeamKeyError(w, r, err)
 			return
 		}
 	}
 	err = requestOrgTx(db, r, func(tx *sql.Tx) error {
-		now := time.Now().UTC()
-		if _, err := auth.RecheckSessionTx(tx, s, now); err != nil {
+		if _, err := auth.RecheckSessionTx(tx, s, time.Now().UTC()); err != nil {
 			return err
 		}
 		if _, _, err := memberTx(tx, cid, s.UserID); err != nil {
@@ -313,15 +277,10 @@ func putOwnCopies(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 		if live != 1 {
 			return errEnvelopeInvalid
 		}
-		for i, v := range in.Envelopes {
-			res, err := tx.Exec(`UPDATE key_envelopes SET alg=?,envelope=?,created_at=? WHERE container_id=? AND device_id=? AND key_generation=?`, v.Alg, copies[i], now.Format(time.RFC3339), cid, v.DeviceID, v.KeyGeneration)
-			if err != nil {
+		for i, v := range in.Notes {
+			// Already noted, or another envelope by now: nothing to keep, and nothing is replaced.
+			if _, err := tx.Exec(`UPDATE key_envelopes SET sender_note=? WHERE container_id=? AND device_id=? AND key_generation=? AND envelope=? AND sender_note IS NULL`, checked[i].note, cid, own["deviceId"], v.KeyGeneration, checked[i].envelope); err != nil {
 				return err
-			}
-			if n, err := res.RowsAffected(); err != nil {
-				return err
-			} else if n != 1 {
-				return errInsufficientRole
 			}
 		}
 		return nil
@@ -332,21 +291,29 @@ func putOwnCopies(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ownCopy is v's envelope when the identity own sealed it for itself.
-func ownCopy(own map[string]string, cid string, v envelopeIn) ([]byte, error) {
-	env, ok := v.bytes()
-	if !ok || own == nil || v.DeviceID != own["deviceId"] || v.KeyGeneration < 1 || v.KeyGeneration > math.MaxUint32 {
-		return nil, errEnvelopeInvalid
+// checkSenderNote returns the stored envelope v speaks of, and the note when own signed it for that envelope.
+func checkSenderNote(db *sql.DB, own map[string]string, cid string, v senderNoteIn) (envelope, note []byte, err error) {
+	if own == nil || v.KeyGeneration < 1 || v.KeyGeneration > math.MaxUint32 {
+		return nil, nil, errEnvelopeInvalid
 	}
-	sender, err := keyprotocol.EnvelopeSender(v.Alg, env)
-	if err != nil || sender != v.DeviceID {
-		return nil, errEnvelopeInvalid
+	if note, err = base64.StdEncoding.DecodeString(v.Note); err != nil {
+		return nil, nil, errEnvelopeInvalid
 	}
 	public, err := base64.StdEncoding.DecodeString(own["publicKey"])
-	if err != nil || keyprotocol.VerifyEnvelope(env, own["orgId"], cid, uint32(v.KeyGeneration), v.DeviceID, public) != nil {
-		return nil, errEnvelopeInvalid
+	if err != nil {
+		return nil, nil, errEnvelopeInvalid
 	}
-	return env, nil
+	err = db.QueryRow(`SELECT envelope FROM key_envelopes WHERE container_id=? AND device_id=? AND key_generation=?`, cid, own["deviceId"], v.KeyGeneration).Scan(&envelope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, errEnvelopeInvalid
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if keyprotocol.VerifySenderNote(note, envelope, own["orgId"], cid, uint32(v.KeyGeneration), own["deviceId"], public) != nil {
+		return nil, nil, errEnvelopeInvalid
+	}
+	return envelope, note, nil
 }
 
 // putGenerationTx is the generation a PUT envelope targets: any generation from shared_generation

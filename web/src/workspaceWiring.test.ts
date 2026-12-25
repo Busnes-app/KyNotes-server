@@ -245,10 +245,11 @@ describe("sharing keys after somebody joined", () => {
     expect(said).not.toContain("await");
     expect(pass).toContain("await keyNoticeFor(result, fresh, !background, share)");
     expect(click).toContain("if (!(superseded() || err instanceof SupersededError || err instanceof PageGoneError)) setIdentityRefusal(");
-    // Asked again right before each of the two dialogs, after the fingerprints were computed; both name the notebook.
+    // Asked again right before each dialog, after the fingerprints were computed; all name the notebook.
     const ask = block("  function confirmChangedKeys(");
     expect(ask.match(/if \(left\(\)\) return false;\n\s*const \w+ = confirm\(`[^`]*\$\{notebook\}/g)).toHaveLength(2);
-    expect(ask.match(/confirm\(/g)).toHaveLength(2);
+    expect(ask).toMatch(/if \(left\(\)\) return false;\n\s*if \(confirm\(newHolderQuestion\(change\.member, notebook\)\)\) continue;/);
+    expect(ask.match(/confirm\(/g)).toHaveLength(3);
     // Comparing shares only where the button says so.
     expect(main).toContain("onClick={() => void shareKeysNow(compareShares)}>{compareLabel(Boolean(auth.sso), compareShares)}</button>");
   });

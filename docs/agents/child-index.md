@@ -1160,15 +1160,14 @@
   `*ForVector` exports out of non-test sources).
 - Team keys P2: `internal/httpapi/teamkeys_routes.go` owns the shared-key rules. `insertEnvelopeTx`
   makes envelopes insert-only per container/generation/recipient; a member's own identity envelope
-  is re-wrap only (stewards or an accepted invitation write it first). A steward replaces another member's envelope
-  only when its sender is neither that member nor a present steward, and only with one naming the steward's own identity
-  (`replaceOrphanTx`; `TestOnlyAnOrphanedEnvelopeIsReplaced`). Members wrap for their own
+  is re-wrap only (stewards or an accepted invitation write it first). Members wrap for their own
   devices, stewards for any member; recipients must be live devices or identities of active members.
   `PUT .../envelopes` and `POST .../key-rotations` use `auth.RequireUserActionStepUp` plus
   `RecheckUserActionTx` (SSO stewards confirm each request with KySignOn; invitation envelopes stay local-password).
-  `PUT .../own-envelopes` (`putOwnCopies`, at most `maxOwnCopies`) is the one without a step-up: it only updates existing
-  rows of the caller's own live identity, each with that identity's verified signature; never widen it to another
-  recipient, sender or a first write. Verify `TestOwnCopiesNeedTheIdentityKeysSignature`. Rotation compares and increments `key_generation`, sets
+  `PUT .../sender-notes` (`putSenderNotes`, at most `maxSenderNotes`) needs no step-up: it keeps who sealed the caller's
+  own identity envelopes (`key_envelopes.sender_note`, migration 0048), each note signed by that identity for exactly that
+  envelope, once; it never changes an envelope or a note, and `GET .../envelopes` shows a note to its person only. A
+  re-wrap clears it. Verify `sender_notes_test.go`. Rotation compares and increments `key_generation`, sets
   `containers.shared_generation` (migration 0022) once, and requires the caller and every active
   member identity. `checkWriteGate` serves object saves, comment create and attachment
   finalize, before streaming and inside the transaction (object saves also recheck role there):
@@ -1325,11 +1324,12 @@
   owner/admin whose key matches its pin (first contact pins and is surfaced, mismatch refused), or,
   below this device's vault high-water mark (`getKeyState`/`storeKeyState`, never from the server), a pinned
   identity among this notebook's `KeyState.holders` (whose keys it took here; add-only, beside the key states in the vault so
-  an older version keeps them; `undefined` is seeded once from the present stewards, `[]` never) or one that brings a key
+  an older version keeps them; `undefined` is started once by `provenHolders`, from whose envelopes open to a stored key, never from roles; `[]` never; a refused or rolled-back pass stores none) or one that brings a key
   whose digest is stored; the first key per generation wins, across reloads via stored key
-  digests (`conflicts`); a pass whose pins were kept then seals every v4 key somebody else shared again for this same
-  identity (`KeyAPI.keepOwn`, `sendOwnCopies`; best effort, never a classical row or a conflicting generation, never
-  on a rollback), so a new browser opens it after the sender left; pins are only added (`storePins` merges) or replaced with a
+  digests (`conflicts`); a pass whose pins were kept then notes who sealed each key it accepted from somebody else
+  (`OpenedKeyring.senders`, `KeyAPI.noteSenders`; best effort, never on a rollback), so a new browser opens it after the
+  sender left. A note counts only in a browser without a mark here, or for a key whose digest is stored; never let one
+  raise what a browser that knows the notebook trusts; pins are only added (`storePins` merges) or replaced with a
   `PinConfirmation` (`storeConfirmedPin`);
   `sealFor` pins first-seen recipients and throws `FingerprintChangedError` until
   `confirmFingerprintChange`; `readKeys` opens rows at or above `sharedGeneration` only with their own
@@ -1532,7 +1532,7 @@
 - `cmd/kynotes-mcp` is the local stdio MCP bridge (`docs/MCP.md`, go-sdk `v1.8.0`, allowlisted for it
   only): one notebook (`--notebook`), signed in as the agent's own everyday account with its
   password-wrapped identity; no device pairing, no stored session, re-login once on 401. Key trust
-  ports `openKeyring` (own identity, or a current owner/admin matching its TOFU pin; history of the notebook's
+  ports `openKeyring` without sender notes (own identity, or a current owner/admin matching its TOFU pin; history of the notebook's
   `holders` below the mark; a new holder is logged with the fingerprint, older generations without a key once; first key per generation wins); a changed pin stops the bridge, a lower reported
   generation (`keyState.raise`) refuses every tool. State dir `0700`: `trust.json` (pins, floor,
   digests) and `audit.jsonl` (tool, page IDs, outcome, code; never titles or text), both `0600`.

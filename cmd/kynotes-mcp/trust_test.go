@@ -117,14 +117,37 @@ func TestTrustRules(t *testing.T) {
 			t.Fatalf("%+v %v", got, err)
 		}
 	})
-	t.Run("a file from before the list takes the present owners and admins, once", func(t *testing.T) {
-		pins := map[string]string{owner.userID: owner.pub(), editor.userID: editor.pub()}
-		got, err := openKeyring(cid, nil, me, members, pins, keyState{Mark: 2})
-		if err != nil || !slices.Equal(got.known.Holders, []string{owner.userID}) {
+	t.Run("a file from before the list starts it with whoever brought a key it knows", func(t *testing.T) {
+		admin, k0 := newPerson(t), randomKey()
+		pins := map[string]string{owner.userID: owner.pub(), editor.userID: editor.pub(), admin.userID: admin.pub()}
+		here := append(slices.Clone(members), admin.as("admin"))
+		sum := sha256Sum(k2)
+		known := keyState{Mark: 2, Generation: 2, Digests: map[string]string{"2": hex.EncodeToString(sum[:])}}
+		// The editor was an owner when they shared generation 2; the server says the others are now.
+		rows := []envelopeRow{seal(t, cid, 2, k2, editor, agent), seal(t, cid, 1, k1, editor, agent), seal(t, cid, 1, k0, admin, agent)}
+		got, err := openKeyring(cid, rows, me, here, pins, known)
+		if err != nil || !slices.Equal(got.known.Holders, []string{editor.userID, admin.userID}) || len(got.fresh) != 1 || got.fresh[0].UserID != admin.userID {
 			t.Fatalf("%+v %v", got, err)
 		}
-		if got, err = openKeyring(cid, nil, me, members, pins, keyState{Mark: 2, Holders: []string{}}); err != nil || got.known.Holders == nil || len(got.known.Holders) != 0 {
+		// Nobody proven is an empty list, and it stays one.
+		if got, err = openKeyring(cid, nil, me, here, pins, known); err != nil || got.known.Holders == nil || len(got.known.Holders) != 0 {
 			t.Fatalf("%+v %v", got, err)
+		}
+		if got, err = openKeyring(cid, rows[:1], me, here, pins, got.known); err != nil || len(got.known.Holders) != 0 {
+			t.Fatalf("%+v %v", got, err)
+		}
+	})
+	t.Run("the newest key opens after its sender left when it is known", func(t *testing.T) {
+		pins := map[string]string{stranger.userID: stranger.pub()}
+		rows := []envelopeRow{seal(t, cid, 2, k2, stranger, agent)}
+		sum := sha256Sum(k2)
+		known := keyState{Mark: 2, Generation: 2, Digests: map[string]string{"2": hex.EncodeToString(sum[:])}, Holders: []string{stranger.userID}}
+		if got, err := openKeyring(cid, rows, me, members, pins, known); err != nil || !bytes.Equal(got.ring[2], k2) {
+			t.Fatalf("%+v %v", got, err)
+		}
+		known.Digests = map[string]string{}
+		if got, err := openKeyring(cid, rows, me, members, pins, known); err != nil || len(got.ring) != 0 {
+			t.Fatalf("a key never seen: %+v %v", got, err)
 		}
 	})
 	t.Run("owner with a malformed user ID is never trusted", func(t *testing.T) {
