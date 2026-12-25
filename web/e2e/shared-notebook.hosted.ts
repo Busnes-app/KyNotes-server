@@ -514,8 +514,8 @@ test("people of an organization that is due for deletion read and export their n
 });
 
 test("signing out leaves no key in the browser, unless an edit that was not sent needs it", async ({ browser }) => {
-  const kim = await member(browser, "kim.org_b");
-  const { page } = kim;
+  const nora = await member(browser, "nora.org_b");
+  const { page } = nora;
   /** What this browser remembers of the account that signed in. */
   const vault = () => page.evaluate(() => new Promise<string[]>((resolve, reject) => {
     const open = indexedDB.open("kynotes-web");
@@ -527,7 +527,7 @@ test("signing out leaves no key in the browser, unless an edit that was not sent
   }));
   const signOut = () => page.getByRole("button", { name: "Sign out", exact: true }).click();
   const signedOut = () => expect(page.getByText("You signed out of", { exact: false })).toBeVisible();
-  await answering(kim, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await answering(nora, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
   await page.getByRole("button", { name: "New page" }).click();
   await page.getByRole("button", { name: "Add text" }).click();
   await write(page, "Keep this sentence.");
@@ -539,7 +539,7 @@ test("signing out leaves no key in the browser, unless an edit that was not sent
   await page.keyboard.press("ControlOrMeta+End");
   await page.keyboard.type(" And this one.");
   await expect.poll(() => unsent(page)).toBe(1);
-  await answering(kim, [{ type: "confirm", text: /^1 change hasn’t been saved .*Your encryption key stays in this browser too\./ }], signOut);
+  await answering(nora, [{ type: "confirm", text: /^1 change hasn’t been saved .*Your encryption key stays in this browser too\./ }], signOut);
   await signedOut();
   expect(await vault()).toContain("identity");
 
@@ -558,7 +558,7 @@ test("signing out leaves no key in the browser, unless an edit that was not sent
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(page)).toContainText("Keep this sentence. And this one.");
-  expect(kim.unexpected).toEqual([]);
+  expect(nora.unexpected).toEqual([]);
 });
 
 test("a section another browser changed first shows that version, and nothing stays unsent", async ({ browser }) => {
