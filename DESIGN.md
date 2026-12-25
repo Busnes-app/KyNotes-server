@@ -14,7 +14,8 @@ The public `GET /healthz` returns cached `ky.health/1` dependency health for
 startup readiness and SQLite connectivity: 200 when both pass, 503 otherwise.
 Responses contain fixed check names and statuses, without error details or
 user data. `GET /livez` retains the alive-only response; `GET /readyz` retains
-its existing startup-readiness response.
+its existing startup-readiness response, to which multi-tenant mode adds one word
+while no replica can read KyIdentity's organizations.
 
 ## 2. Initial scope
 

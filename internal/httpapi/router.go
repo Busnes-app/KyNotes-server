@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -63,6 +64,12 @@ func NewRouter(log *logging.Logger, max int64, ready func() bool, extras ...any)
 	next = refuseSingleModeRoutes(mux.ServeMux, limitBody(max, directoryDeadline(next)))
 	return SecurityHeaders(MiddlewareWithProxies(log, 0, proxies)(AccessLog(log, next)))
 }
+
+// orgFeedGrace is how long a server that just started, new or restored, waits before /readyz may call
+// the org list late. A rollout or a restart delays that word by at most this much, which costs nothing:
+// people can work for storage.OrgFeedMaxAge, and a server that keeps restarting has an alert of its own.
+// A variable for tests.
+var orgFeedGrace = storage.OrgFeedLateAfter
 
 // buildRoutes registers every network route; the returned mux lists each pattern registered.
 func buildRoutes(ready func() bool, extras ...any) (*recordingMux, config.Config, *sql.DB) {
@@ -139,17 +146,28 @@ func buildRoutes(ready func() bool, extras ...any) (*recordingMux, config.Config
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
-	replicaReady := ready
+	replicaReady := func() (bool, bool) { return ready(), false }
 	if db != nil && storage.IsPostgres(db) {
-		replicaReady = health.DatabaseReady(db, ready)
+		var late func(context.Context, *sql.DB) (bool, error)
+		if orgPoll != nil {
+			late = storage.OrgFeedLate
+		}
+		replicaReady = health.DatabaseReady(db, ready, late, orgFeedGrace)
 	}
+	// A hosted server whose org list is not kept in step any more stays ready, since everybody can
+	// still work until storage.OrgFeedMaxAge runs out, and says so for whoever watches it.
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		if !replicaReady() {
+		ok, late := replicaReady()
+		if !ok {
 			WriteError(w, r, 503, "unavailable", "service is not ready")
 			return
 		}
+		body := map[string]string{"status": "ready"}
+		if late {
+			body["tenancy_sync"] = "failing"
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+		_ = json.NewEncoder(w).Encode(body)
 	})
 	mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
