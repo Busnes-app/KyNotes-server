@@ -405,7 +405,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		var wrapErr errResetWrap
 		if errors.As(err, &wrapErr) {
 			if wrapErr.linked {
-				WriteError(w, r, 409, "device_only_required", "an account linked to KySignOn keeps no password copy of its key")
+				WriteError(w, r, 409, "device_only_required", "an account linked to "+identityBrandName(isHostedRequest(r.Context(), db))+" keeps no password copy of its key")
 			} else {
 				WriteError(w, r, 400, "invalid_request", "invalid request")
 			}

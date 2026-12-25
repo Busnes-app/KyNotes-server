@@ -419,7 +419,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 				return
 			}
 			if fenced && s.SSOIssuer == "" {
-				WriteError(w, r, 409, "sso_sign_in_required", "sign in with KySignOn to change a password an administrator set")
+				WriteError(w, r, 409, "sso_sign_in_required", "sign in with "+identityBrandName(isHostedRequest(r.Context(), db))+" to change a password an administrator set")
 				return
 			}
 			if fenced {
@@ -572,11 +572,11 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		if errors.Is(err, errIdentityRewrap) {
-			WriteError(w, r, 409, "identity_rewrap_required", "reload KyNotes and change the password again")
+			WriteError(w, r, 409, "identity_rewrap_required", "reload "+appBrandName(isHostedRequest(r.Context(), db))+" and change the password again")
 			return
 		}
 		if errors.Is(err, errSSOConfirmationRequired) {
-			WriteError(w, r, 409, "sso_sign_in_required", "sign in with KySignOn to change a password an administrator set")
+			WriteError(w, r, 409, "sso_sign_in_required", "sign in with "+identityBrandName(isHostedRequest(r.Context(), db))+" to change a password an administrator set")
 			return
 		}
 		if err != nil {
@@ -695,7 +695,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		case errors.Is(err, errUpgraded):
 			WriteError(w, r, 409, "already_exists", "the password is already stretched enough")
 		case errors.Is(err, errIdentityRewrap):
-			WriteError(w, r, 409, "identity_rewrap_required", "reload KyNotes and sign in again")
+			WriteError(w, r, 409, "identity_rewrap_required", "reload "+appBrandName(isHostedRequest(r.Context(), db))+" and sign in again")
 		case err != nil:
 			WriteError(w, r, 500, "internal", "internal server error")
 		default:
