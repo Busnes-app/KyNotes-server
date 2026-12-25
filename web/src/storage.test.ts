@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
+import { closeMemoryVault, openMemoryVault, clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
 import { generateIdentity } from "./teamKeys";
 import { confirmFingerprintChange, PinConfirmation } from "./pins";
 import type { KeyState } from "./keyring";
@@ -51,6 +51,37 @@ describe("keys vault identity", () => {
     await storeIdentityKey("bob", userID, held);
     await clearAllDeviceKeys();
     expect(await getIdentityKey("bob", userID)).toBeUndefined();
+  });
+});
+
+describe("a vault in memory, for a borrowed browser", () => {
+  beforeEach(clearAllDeviceKeys);
+
+  it("works like the kept one, writes nothing and is gone when it closes", async () => {
+    openMemoryVault("alice");
+    expect(await vaultReady("alice")).toBe(true);
+    expect(await storeIdentityKey("alice", userID, held, null)).toBe(true);
+    expect(await storeIdentityKey("alice", userID, held, null)).toBe(false);
+    expect(await getIdentityKey("alice", userID)).toEqual(held);
+    expect(await storePins("alice", userID, { usr_b: "key-b" })).toEqual({ ok: true });
+    expect(await storePins("alice", userID, { usr_b: "other", usr_c: "key-c" })).toEqual({ ok: false, conflicts: ["usr_b"] });
+    expect(await getPins("alice", userID)).toEqual({ usr_b: "key-b" });
+    expect(await storeKeyState("alice", userID, "ctr_a", { mark: 2, digests: { 2: "d" } })).toBe(true);
+    expect(await getKeyState("alice", userID, "ctr_a")).toMatchObject({ mark: 2 });
+    expect(await vaultRow("alice")).toBeUndefined();
+    closeMemoryVault();
+    expect(await vaultReady("alice")).toBe(false);
+    expect(await getIdentityKey("alice", userID)).toBeUndefined();
+  });
+
+  it("leaves another account's kept record alone", async () => {
+    await openVault("bob");
+    openMemoryVault("alice");
+    expect(await storeIdentityKey("bob", userID, held)).toBe(true);
+    expect((await vaultRow("bob"))?.identity).toBeDefined();
+    await clearDeviceKey("alice");
+    expect(await vaultReady("alice")).toBe(false);
+    expect(await getIdentityKey("bob", userID)).toEqual(held);
   });
 });
 

@@ -353,7 +353,10 @@ include a client-generated preview, stored as a separately encrypted blob.
 Attachment access inherits the permissions of the containing project. When a
 note is deleted, all current and historical versions are deleted and their
 attachment references are released; only attachments that note referenced and
-nothing else links are deleted. A blob is deleted when no note references
+nothing else links are deleted. An app that removes an attachment from a page names the version that no longer
+shows it; while that is the page's current version and no conflict of it is open, the attachment is deleted
+once nothing links it, otherwise nothing changes. Without a version only the link ends. Linking a deleted attachment again
+brings it back, within the quota, until its file is gone. A blob is deleted when no note references
 it and the garbage-collection retention period has elapsed. The sweep re-checks
 references in the transaction that deletes the blob, and a save that reuses a
 blob restarts its retention period. Garbage collection
@@ -953,7 +956,9 @@ marked session reaches only the routes the browser export needs (`auth.ExportRou
 session and sign-out, its identity, KyIdentity's key handoff and the recovery-code fetch, browser linking, and the notebook,
 page and attachment reads); every other route answers `403 export_only`. When an org moves to
 `deletion_scheduled` its export-only sessions go on; the others answer 403 `org_not_active`. The server
-produces no plaintext: the export runs in the browser, as before.
+produces no plaintext: the export runs in the browser, as before. A browser that holds no key of the account
+keeps none from such a sign-in: the subkey and the identity stay in the page's memory (`openMemoryVault`), so
+a reload signs in again. One that already held the account's key keeps its rules.
 
 ## Tenancy amendment, PR 4d (purging a deleted org)
 

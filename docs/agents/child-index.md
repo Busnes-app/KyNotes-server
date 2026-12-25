@@ -253,7 +253,8 @@
   before any kind or handler check. Adding a route the browser export needs means adding it there;
   `TestExportOnlyAdmitsOnlyTheExportRoutes` drives every served session route and fails on a stale or
   missing entry. Such a session claims KyIdentity's key handoff like any other, but never the first-key
-  allowance (`TestKeyringExportOnlySessionOnlyOpensItsKey`), so a new browser opens the key the account has;
+  allowance (`TestKeyringExportOnlySessionOnlyOpensItsKey`), so a new browser opens the key the account has,
+  in memory only unless it held the account's key before (`openVaultFor` in `web/src/main.tsx`);
   `Session.exportOnly` makes the whole page read-only (`writer`, `drainQueue`, `resumeUploads` in
   `web/src/main.tsx`; the browser check "people of an organization that is due for deletion …"). The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
   confirmation keeps the session's server-recorded `export_only` through verify and consume, so

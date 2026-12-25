@@ -332,10 +332,27 @@ func TestKeyringWrapRefusedInSingleMode(t *testing.T) {
 	}
 }
 
-// An export-only session opens the key its account has, in any browser, and never makes or changes one,
-// whatever KyIdentity says of the delivery.
+// An export-only session of an org that is due for deletion opens the key its account has, in any browser, and
+// never makes or changes one, whatever KyIdentity says of the delivery.
 func TestKeyringExportOnlySessionOnlyOpensItsKey(t *testing.T) {
 	f := keyringFixture(t)
+	first, everyday := f.keyringLogin(t, "gina", delivered(true), nil)
+	kept := keyringEnvelope()
+	if first.Code != 302 || f.claim(everyday).Code != 200 || f.putIdentity(everyday, keyringIdentityBody(kept, "")).Code != 200 {
+		t.Fatal("gina's key")
+	}
+	if _, err := f.db.Exec(`UPDATE orgs SET status='deletion_scheduled' WHERE id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	identity := func(cookies []*http.Cookie) *httptest.ResponseRecorder {
+		return f.send(withCookies(httptest.NewRequest(http.MethodGet, "/api/v1/me/identity", nil), cookies))
+	}
+	if got := identity(everyday); got.Code != 403 || errorCode(t, got.Body.String()) != "org_not_active" {
+		t.Fatalf("the sign-in from before: %d %s", got.Code, got.Body)
+	}
+	if again, _ := f.keyringLogin(t, "gina", delivered(true), nil); again.Code == 302 {
+		t.Fatal("an everyday sign-in to an org that is due for deletion")
+	}
 	res, cookies := f.keyringLogin(t, "gina", delivered(true), map[string]any{"export_only": true})
 	if res.Code != 302 {
 		t.Fatalf("export-only sign-in: %d %s", res.Code, res.Body)
@@ -353,6 +370,9 @@ func TestKeyringExportOnlySessionOnlyOpensItsKey(t *testing.T) {
 	}
 	if put := f.putIdentity(cookies, keyringIdentityBody(keyringEnvelope(), "")); put.Code != 403 || errorCode(t, put.Body.String()) != "export_only" {
 		t.Fatalf("export-only session writing a key: %d %s", put.Code, put.Body)
+	}
+	if own := identity(cookies); own.Code != 200 || !strings.Contains(own.Body.String(), base64.StdEncoding.EncodeToString(kept)) {
+		t.Fatalf("the account's key: %d %s", own.Code, own.Body)
 	}
 	got := f.send(withCookies(httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil), cookies))
 	var session struct {

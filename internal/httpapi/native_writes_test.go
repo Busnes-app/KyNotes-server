@@ -565,7 +565,7 @@ func TestAPhoneRequestIsThePhonesAlsoWithACookie(t *testing.T) {
 	// Admission charges the same person, and a cookie request with a dead credential stays its session's.
 	admitted := func(secret string) string {
 		req := withCookies(newContentRequest("POST", "/api/v1/containers", "", nil), bob.browser)
-		uid, _, _, _ := checkAdmissionCaller(f.db, nativeCreds{alice.ID, secret, ""}.sign(req), false)
+		uid, _, _, _, _ := checkAdmissionCaller(f.db, nativeCreds{alice.ID, secret, ""}.sign(req), false)
 		return uid
 	}
 	if live, dead := admitted(alice.Secret), admitted("wrong"); live != alice.UserID || dead != bob.UserID {

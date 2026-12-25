@@ -41,10 +41,11 @@ func eraseMemberTx(tx *sql.Tx, user string) error {
 		return err
 	}
 	for _, cid := range owned {
-		// The longest-standing approved admin, else editor, else any approved member; somebody who can't sign
-		// in now, being disabled or deleted, only if nobody else is left.
+		// The longest-standing approved owner (a notebook inside a team can have the team's already), else admin,
+		// else editor, else any approved member. Somebody who can sign in goes first, then somebody who waits for a
+		// paused organization; somebody disabled or deleted only if nobody else is left.
 		var successor string
-		err := tx.QueryRow(`SELECT m.user_id FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.container_id=? AND m.user_id<>? AND m.revoked_at='' AND m.approved=1 ORDER BY CASE u.status WHEN 'active' THEN 0 ELSE 1 END, CASE m.role WHEN 'admin' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, m.created_at, m.id LIMIT 1`, cid, user).Scan(&successor)
+		err := tx.QueryRow(`SELECT m.user_id FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.container_id=? AND m.user_id<>? AND m.revoked_at='' AND m.approved=1 ORDER BY CASE u.status WHEN 'active' THEN 0 WHEN '`+storage.AccountPaused+`' THEN 1 ELSE 2 END, CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'editor' THEN 2 ELSE 3 END, m.created_at, m.id LIMIT 1`, cid, user).Scan(&successor)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue // a notebook it alone holds: deleted with its data
 		}

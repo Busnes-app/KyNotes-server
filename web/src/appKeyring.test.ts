@@ -79,6 +79,16 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
     expect(await unlockKek(deps(fetcher, null))).toMatchObject({ kek: { key_version: 1 } });
     expect(fetcher).not.toHaveBeenCalled(); // reload: zero calls
   });
+  it("keeps a delivered subkey in memory only where the browser is a borrowed one, so a reload signs in again", async () => {
+    await ready();
+    const pk = await started();
+    const b = binding(pk);
+    expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), persistKek: false })).toMatchObject({ kek: { key_version: 1 } });
+    expect(await keyringStore.getKek()).toBeUndefined();
+    expect(await keyringStore.getSeed(pk)).toBeUndefined();
+    const restart = vi.fn(async () => undefined);
+    expect(await unlockKek({ ...deps(claims(null), null, restart), persistKek: false })).toEqual({ restarting: true });
+  });
   it.each([
     ["a client the app is not", (b: Binding) => ({ ...b, client_id: "other" }), "decrypt_failed"],
     ["a tampered nonce", (b: Binding) => ({ ...b, nonce: "nonce-2" }), "decrypt_failed"],

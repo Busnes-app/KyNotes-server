@@ -52,15 +52,22 @@ func RequireAccount(db *sql.DB, next http.Handler) http.Handler {
 // account another tab replaced, can then never act under the new sign-in. A request without the
 // header (other clients, older pages) is checked as before. Reads are not refused.
 func refuseChangedSession(w http.ResponseWriter, r *http.Request, s Session) bool {
-	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-		return false
-	}
-	mark := r.Header.Get(HeaderSessionMark)
-	if mark == "" || subtle.ConstantTimeCompare([]byte(mark), []byte(SessionMark(s.ID))) == 1 {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || !namesOtherSession(r, s) {
 		return false
 	}
 	WriteAuthError(w, "session_changed", "this page belongs to another sign-in; nothing was changed")
 	return true
+}
+
+func namesOtherSession(r *http.Request, s Session) bool {
+	mark := r.Header.Get(HeaderSessionMark)
+	return mark != "" && subtle.ConstantTimeCompare([]byte(mark), []byte(SessionMark(s.ID))) != 1
+}
+
+// MayWriteContent reports, before a write's body is read, what RequireSession and CheckCSRF decide about
+// a live session: they refuse the request again themselves.
+func MayWriteContent(r *http.Request, s Session) bool {
+	return s.AccountKind == KindEveryday && !s.PasswordChangeRequired && !s.ExportOnly && !namesOtherSession(r, s) && CheckCSRF(r) == nil
 }
 
 // RequireSession admits an everyday session on its own password: every content route.

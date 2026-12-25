@@ -109,6 +109,23 @@ const unsent = (page: Page) => page.evaluate(() => new Promise<number>((resolve,
   };
 }));
 
+/** Every table of every database of this browser that holds something. */
+const keptHere = (page: Page) => page.evaluate(async () => {
+  const kept: string[] = [];
+  for (const { name } of await indexedDB.databases()) await new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open(name!);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const stores = [...open.result.objectStoreNames];
+      if (!stores.length) { open.result.close(); return resolve(); }
+      const tx = open.result.transaction(stores);
+      for (const store of stores) { const rows = tx.objectStore(store).count(); rows.onsuccess = () => { if (rows.result) kept.push(`${name}/${store}`); }; }
+      tx.oncomplete = () => { open.result.close(); resolve(); };
+    };
+  });
+  return kept;
+});
+
 test.use({ actionTimeout: 12_000 });
 test("members of one organization share a notebook that one of them started", async ({ browser }) => {
   test.setTimeout(150_000);
@@ -479,12 +496,20 @@ test("people of an organization that is due for deletion read and export their n
   expect((await readFile(await (await download).path())).toString("latin1")).toContain("Keep this sentence");
   expect(written).toEqual([]);
 
-  // The browser that was signed in before gets there with a new sign-in.
+  // Nothing of it stays in a browser that may be borrowed; a reload signs in again by itself.
+  expect(await keptHere(again.page)).toEqual([]);
+  await again.page.reload();
+  await again.page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(again.page)).toContainText("Keep this sentence");
+  expect(await keptHere(again.page)).toEqual([]);
+
+  // The browser that was signed in before gets there with a new sign-in, and keeps its key.
   await ivy.page.reload();
   await ivy.page.getByRole("button", { name: "Sign in again" }).click();
   await expect(ivy.page.getByText("Your organization is due for deletion.", { exact: false })).toBeVisible();
   await ivy.page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(ivy.page)).toContainText("Keep this sentence");
+  expect(await keptHere(ivy.page)).toContain("kynotes-web/keys");
 });
 
 test("a section another browser changed first shows that version, and nothing stays unsent", async ({ browser }) => {
@@ -541,6 +566,39 @@ test("a section another browser changed first shows that version, and nothing st
     await expect(options(second.page, theirs)).toBeVisible({ timeout: AT_ONCE });
     await expect.poll(() => unsent(second.page)).toBe(0);
   }
+});
+
+test("a change to a section that another browser deleted says so and leaves nothing unsent", async ({ browser }) => {
+  const first = await member(browser, "lou.org_b"), second = await member(browser, "lou.org_b");
+  const options = (page: Page, title: string) => page.getByRole("button", { name: `Section options for ${title}` });
+  await answering(first, [NAME], () => first.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await first.page.getByRole("button", { name: "Notebook options" }).click();
+  await first.page.getByRole("button", { name: "New section", exact: true }).click();
+  await expect(options(first.page, "New section")).toBeVisible();
+  await expect.poll(() => unsent(first.page)).toBe(0);
+  await second.page.reload();
+  await expect(options(second.page, "New section")).toBeVisible();
+  // Refused once, as after a change of the first browser, and kept until the server's version can be read.
+  await second.page.context().setOffline(true);
+  await options(second.page, "New section").click();
+  await answering(second, [{ type: "prompt", text: "Section name", answer: "Travel" }], () => second.page.getByRole("button", { name: "Rename", exact: true }).click());
+  await expect.poll(() => unsent(second.page)).toBe(1);
+  await second.page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open("kynotes-web");
+    open.onsuccess = () => {
+      const tx = open.result.transaction("pending", "readwrite"), rows = tx.objectStore("pending").getAll();
+      rows.onsuccess = () => tx.objectStore("pending").put({ ...rows.result[0], conflicted: true });
+      tx.oncomplete = () => { open.result.close(); resolve(); };
+      tx.onerror = () => reject(tx.error);
+    };
+  }));
+  await options(first.page, "New section").click();
+  await answering(first, [{ type: "confirm", text: /^Delete section "New section"/ }], () => first.page.getByRole("button", { name: "Delete section" }).click());
+  await expect(options(first.page, "New section")).toBeHidden();
+  await second.page.context().setOffline(false);
+  await expect(second.page.getByText('The section "Travel" was deleted on another device', { exact: false })).toBeVisible({ timeout: 30_000 });
+  await expect(options(second.page, "Travel")).toBeHidden();
+  await expect.poll(() => unsent(second.page)).toBe(0);
 });
 
 test("a page deleted with a conflict leaves nothing unsent behind", async ({ browser }) => {

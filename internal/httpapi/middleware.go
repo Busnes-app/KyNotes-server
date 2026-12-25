@@ -65,8 +65,12 @@ func limitBody(max int64, next http.Handler) http.Handler {
 	})
 }
 
-// maxShareLinkBody is the largest body a sealed share link may send.
-const maxShareLinkBody = 16 << 20
+// maxShareLinkContent is the largest sealed content of a share link, and maxShareLinkBody the largest body that
+// carries it: in base64url, with room for the JSON around it.
+const (
+	maxShareLinkContent = 12 << 20
+	maxShareLinkBody    = maxShareLinkContent/3*4 + 1<<10
+)
 
 // controlBodyLimit is the usual limit, or more for the few control routes whose content grows with a team or a page: the
 // keys of every member (auth.MaxKeyBody) and a sealed share link. Both places that bound a body ask it.

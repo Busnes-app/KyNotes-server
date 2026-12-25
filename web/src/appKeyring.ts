@@ -78,6 +78,8 @@ export type UnlockDeps = {
   csrf: () => string;
   /** Restarts sign-in with a fresh keyring_pk. */
   restart: () => Promise<void>;
+  /** False: a delivered subkey stays in this page's memory; one this browser already held still opens it. */
+  persistKek?: boolean;
   origin?: string;
   fetcher?: typeof fetch;
   /** Tests inject the captured fragment; the app reads it once at startup (takeKeyringFragment). */
@@ -114,7 +116,7 @@ export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek }
   }
   try {
     const kek = await ky.consumeHandoff({
-      fragment, binding, adapter: xwingAdapter, store: keyringStore,
+      fragment, binding, adapter: xwingAdapter, store: keyringStore, persistKek: deps.persistKek,
       expected: { issuer: deps.scope[0], clientId: deps.scope[3], redirectUri: `${deps.origin ?? location.origin}${CALLBACK_PATH}` },
     });
     ky.restoreReturnHash();

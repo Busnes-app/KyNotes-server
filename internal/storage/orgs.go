@@ -169,9 +169,10 @@ func TenancyOf(q interface {
 func OrgServes(col string) string { return orgServes(col, "1", orgFeedCurrent()) }
 
 // OrgDeletes is SQL true when object GC may delete what no row of the org col names refers to any more:
-// OrgServes on a feed read within OrgDeleteFeedMaxAge, and also with this app switched off for the org,
-// which can last for ever while an erasure there has to finish. KyIdentity may have stopped a customer org
-// since an older read, and a stopped org keeps its objects. The list and the delete itself both check it.
+// OrgServes on a feed read within OrgDeleteFeedMaxAge, and also with this app switched off for the org, by
+// KyIdentity or by the move of its cell: that can last for ever while an erasure there has to finish.
+// KyIdentity may have stopped a customer org since an older read, and a stopped org keeps its objects. The
+// list and the delete itself both check it.
 func OrgDeletes(col string) string {
 	return orgServes(col, "0,1", orgFeedReadWithin(OrgDeleteFeedMaxAge))
 }

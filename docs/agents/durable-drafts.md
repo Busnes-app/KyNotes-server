@@ -23,7 +23,7 @@
   drains stop that exact encrypted entry, allowing newer edits for the same page;
   local-copy warnings reflect the pre-send write.
 - A conflicting change to a section or group keeps no copy: `takeServerStructure` (`web/src/main.tsx`) shows
-  the server's version, says so and settles the refused edit, also one an earlier version left queued. It
+  the server's version, or that it was deleted there, says so and settles the refused edit, also one an earlier version left queued. It
   stays queued while the server's version cannot be read. Deleting an object here deletes its copy and its
   queued edit together (`deleteNote`, `forgetDeleted`), after the saves under way. The browser checks "a
   section another browser changed first …" and "a page deleted with a conflict …" cover both.

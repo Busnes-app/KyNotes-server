@@ -2,13 +2,18 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
@@ -79,7 +84,7 @@ func TestLargeTeamsRotateAndOnlyTheirRoutesTakeLargeBodies(t *testing.T) {
 			}{
 				{rotations, bytes.Repeat([]byte(" "), 8<<20+1), http.StatusRequestEntityTooLarge},
 				{"/api/v1/share-links", link(2 << 20), http.StatusBadRequest},
-				{"/api/v1/share-links", link(16 << 20), http.StatusRequestEntityTooLarge},
+				{"/api/v1/share-links", link(maxShareLinkBody), http.StatusRequestEntityTooLarge},
 				{"/api/v1/containers", bytes.Repeat([]byte(" "), 1<<20+1), http.StatusRequestEntityTooLarge},
 				{"/api/v1/containers/" + tm.id + "/objects", bytes.Repeat([]byte(" "), 1<<20+1), http.StatusRequestEntityTooLarge},
 			} {
@@ -140,5 +145,171 @@ func TestAnAccountHoldsOneLargeBodyAtATime(t *testing.T) {
 	}
 	if code := answer(link(cookie, csrf, 2<<20)); code != http.StatusBadRequest {
 		t.Fatalf("after the first ended: %d", code)
+	}
+}
+
+// The largest content a share link may have fits its request, and one byte more is refused for its size.
+func TestTheLargestShareLinkFits(t *testing.T) {
+	p := newPairClient(t, strings.Repeat("p", 32))
+	send := func(size int) (int, string) {
+		body := `{"expiresAt":` + quote(time.Now().Add(time.Hour).UTC().Format(time.RFC3339)) + `,"ciphertext":` + quote(base64.RawURLEncoding.EncodeToString(make([]byte, size))) + `}`
+		return status(t, p.do(t, http.MethodPost, "/api/v1/share-links", []byte(body), true, false))
+	}
+	if code, out := send(maxShareLinkContent); code != http.StatusOK {
+		t.Fatalf("the largest link: %d %s", code, out)
+	}
+	if code, out := send(maxShareLinkContent + 1); code != http.StatusBadRequest {
+		t.Fatalf("a larger link: %d %s", code, out)
+	}
+}
+
+// The room for a large body is there only for somebody its route lets in: anybody else is refused at the
+// usual limit, before more of it is read.
+func TestLargeBodiesOnlyForCallersTheRouteLetsIn(t *testing.T) {
+	s, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	blobs, err := blobstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	h := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, s.DB(), blobs, cfg, DatabaseRequestSlots(8))
+	const container = "/api/v1/containers/ctr_01J00000000000000000000000"
+	routes := []struct{ method, path string }{
+		{http.MethodPost, container + "/key-rotations"}, {http.MethodPut, container + "/envelopes"}, {http.MethodPost, "/api/v1/share-links"},
+	}
+	for i, c := range []struct {
+		name, change, kind string // of the person's account or session
+		header             [2]string
+		large              bool
+	}{
+		{name: "somebody signed in", large: true},
+		{name: "a session that ended", change: `UPDATE sessions SET revoked_at='2020-01-01T00:00:00Z' WHERE user_id=?`},
+		{name: "an export sign-in", change: `UPDATE sessions SET export_only=1 WHERE user_id=?`},
+		{name: "an administrator's account", kind: auth.KindAdmin},
+		{name: "a password somebody else set", change: `UPDATE users SET password_admin_known=1 WHERE id=?`},
+		{name: "a request without its token", header: [2]string{"X-CSRF-Token", ""}},
+		{name: "a page of another sign-in", header: [2]string{auth.HeaderSessionMark, "another"}},
+	} {
+		id := fmt.Sprintf("usr_large_%d", i)
+		if c.kind == "" {
+			c.kind = auth.KindEveryday
+		}
+		if _, err := s.DB().Exec(`INSERT INTO users(id,username,account_kind,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,?,'h','s',1,'now','now')`, id, id, c.kind); err != nil {
+			t.Fatal(err)
+		}
+		cookie, csrf := mintAdmissionSession(t, s, id)
+		if c.change != "" {
+			if _, err := s.DB().Exec(c.change, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, route := range routes {
+			for _, sized := range []bool{true, false} { // with Content-Length, and chunked
+				r := newAuthedWriteRequest(route.path, cookie, csrf, strings.Repeat(" ", int(cfg.Server.MaxRequestBytes)+1))
+				r.Method = route.method
+				if c.header[0] != "" {
+					r.Header.Set(c.header[0], c.header[1])
+				}
+				if !sized {
+					r.ContentLength, r.TransferEncoding = -1, []string{"chunked"}
+				}
+				out := httptest.NewRecorder()
+				h.ServeHTTP(out, r)
+				if (out.Code != http.StatusRequestEntityTooLarge) != c.large {
+					t.Errorf("%s, %s %s, sized %v: %d %s", c.name, route.method, route.path, sized, out.Code, out.Body)
+				}
+			}
+		}
+	}
+}
+
+// slowBody is a request body of size bytes that waits, once somebody reads it.
+type slowBody struct {
+	reading, resume chan struct{}
+	once            sync.Once
+	left            int
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.reading) })
+	<-b.resume
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.left)
+	for i := range p[:n] {
+		p[i] = ' '
+	}
+	b.left -= n
+	return n, nil
+}
+
+// At most four large bodies are in memory, with and without a length named beforehand, and they never take
+// every place for bodies: small requests go on.
+func TestLargeBodiesLeaveRoomForSmallOnes(t *testing.T) {
+	for slots, most := range map[int]int{2: 2, 8: 4} {
+		t.Run(fmt.Sprint(slots), func(t *testing.T) {
+			s, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { s.Close() })
+			blobs, err := blobstore.New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Defaults()
+			h := NewRouter(logging.New(io.Discard, "info", "json"), cfg.Server.MaxRequestBytes, func() bool { return true }, s.DB(), blobs, cfg, DatabaseRequestSlots(slots))
+			resume, done := make(chan struct{}), make(chan int, most)
+			defer func() {
+				close(resume)
+				for range most {
+					if code := <-done; code != http.StatusBadRequest {
+						t.Errorf("a large body afterwards: %d", code)
+					}
+				}
+			}()
+			large := func(i int) (*slowBody, *http.Request) {
+				id := fmt.Sprintf("usr_slow_%d", i)
+				cookie, csrf := mintAdmissionUser(t, s, id, id)
+				body := &slowBody{reading: make(chan struct{}), resume: resume, left: 2 << 20}
+				r := newAuthedWriteRequest("/api/v1/share-links", cookie, csrf, "")
+				r.Body, r.ContentLength = io.NopCloser(body), int64(body.left)
+				if i%2 == 1 {
+					r.ContentLength, r.TransferEncoding = -1, []string{"chunked"}
+				}
+				return body, r
+			}
+			for i := range most {
+				body, r := large(i)
+				go func() {
+					out := httptest.NewRecorder()
+					h.ServeHTTP(out, r)
+					done <- out.Code
+				}()
+				<-body.reading
+			}
+			body, r := large(most)
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, r)
+			select {
+			case <-body.reading:
+				t.Errorf("large body %d was read", most+1)
+			default:
+			}
+			if out.Code != http.StatusServiceUnavailable {
+				t.Errorf("large body %d: %d %s", most+1, out.Code, out.Body)
+			}
+			cookie, csrf := mintAdmissionUser(t, s, "usr_small", "small")
+			out = httptest.NewRecorder()
+			h.ServeHTTP(out, newAuthedWriteRequest("/api/v1/share-links", cookie, csrf, `{}`))
+			if out.Code != http.StatusBadRequest {
+				t.Errorf("a small request meanwhile: %d %s", out.Code, out.Body)
+			}
+		})
 	}
 }

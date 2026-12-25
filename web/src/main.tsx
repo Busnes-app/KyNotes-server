@@ -160,6 +160,8 @@ import {
   replaceQueuedSave,
   noteResetSent,
   resetSentKey,
+  closeMemoryVault,
+  openMemoryVault,
   openVault,
   storeIdentityKey,
   storeConfirmedPin,
@@ -208,6 +210,7 @@ const EXPORT_ONLY = "Your organization is due for deletion. Until then you can r
 const ROLE_LOST = "You can no longer edit the page an unsent edit belongs to, so it cannot be saved. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const ROLE_UNKNOWN = "Your role in this notebook could not be loaded, so it is read-only for now. Reopen the notebook to try again.";
 const structureTaken = (kind: "section" | "group", title: string) => `Another device changed ${kind === "section" ? "the section" : "the group"} "${title}" first, so its version is shown here. Make your change again if you still want it.`;
+const structureDeleted = (kind: "section" | "group", title: string) => `${kind === "section" ? "The section" : "The group"} "${title}" was deleted on another device, so your change to it was not kept.${kind === "section" ? " Its pages are in Quick Notes." : ""}`;
 const PAGE_GONE = "A page you edited was deleted elsewhere, so the edit cannot be saved to it. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const FLUSH_ROUNDS = 5;
 const EXPORT_WARNING = "The export is not encrypted: anyone who gets the file can read these notes and attachments.";
@@ -360,15 +363,28 @@ const INVITE_WITHOUT_KEYS: Record<Exclude<InviteKeys, "sealed">, string> = {
 };
 
 /**
+ * Opens the vault, or for an export-only sign-in in a browser that holds no key of this account one in this page's
+ * memory: people export from any browser, also a borrowed one, and nothing may stay there. True for the latter.
+ */
+async function openVaultFor(username: string, userID: string, exportOnly?: boolean): Promise<boolean> {
+  if (exportOnly && !(await loadIdentityRecord(username, userID).catch(() => undefined))) {
+    openMemoryVault(username);
+    return true;
+  }
+  await openVault(username).catch(() => undefined); // no IndexedDB: the identity cannot be kept
+  return false;
+}
+
+/**
  * Unlocks a hosted member: the subkey (cached, or delivered by the handoff), then the account's keyring/1
  * identity, made silently on a first open and kept in this browser's vault. Null: unlocked. "restarting":
  * sign-in was restarted with a fresh keyring_pk. Else why every encrypted surface stays locked.
  */
 let hostedOpening: Promise<LockReason | "restarting" | null> | undefined;
 /** One run per page load: the handoff's binding and fragment are single-use, so a repeated effect must not claim them again. */
-const openHostedKeyring = (username: string, userID: string, scope: string[], readOnly = false) => (hostedOpening ??= unlockHosted(username, userID, scope, readOnly));
-async function unlockHosted(username: string, userID: string, scope: string[], readOnly: boolean): Promise<LockReason | "restarting" | null> {
-  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart: restartKeyringSignIn });
+const openHostedKeyring = (username: string, userID: string, scope: string[], readOnly = false, borrowed = false) => (hostedOpening ??= unlockHosted(username, userID, scope, readOnly, borrowed));
+async function unlockHosted(username: string, userID: string, scope: string[], readOnly: boolean, borrowed: boolean): Promise<LockReason | "restarting" | null> {
+  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart: restartKeyringSignIn, persistKek: !borrowed });
   if ("restarting" in unlocked) return "restarting";
   if ("locked" in unlocked) return unlocked.locked;
   if ("none" in unlocked) return "continued_without_key"; // a member whose handoff was not expected stays locked
@@ -472,14 +488,14 @@ function App() {
         // A single sign-on session never asks for a password: nothing it unlocks comes from one (I1).
         if (res.sso && res.keyringScope) {
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
-          await openVault(res.user.username).catch(() => undefined);
-          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly);
+          const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
+          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
           if (keyringLocked === "restarting") return;
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, keyringLocked: keyringLocked ?? undefined });
           return;
         }
         if (res.sso) {
-          await openVault(res.user.username).catch(() => undefined); // no IndexedDB: the identity cannot be kept
+          await openVaultFor(res.user.username, res.user.id, res.exportOnly);
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, exportOnly: res.exportOnly });
           return;
         }
@@ -587,6 +603,7 @@ function App() {
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
     const wipe = forgetKeyring();
+    closeMemoryVault();
     await within(wipe, KEY_WIPE_MS);
     clearFloors();
     setAuth(null);
@@ -2859,9 +2876,13 @@ function Workspace({
     await chained(async () => {
       await cacheChain.current;
       await deleteCachedNote(auth.user.id, id);
-      if (!(await pendingSaves()).filter((item) => item.owner === auth.user.id).length) setSyncStatus("saved");
+      await savedIfNothingWaits();
     }).catch(() => undefined); // left behind, it is listed under Unsent edits after the next drain
     unheldConflict(id);
+  }
+  /** Another edit may still wait for the server: only the last one ends "Needs attention" or "Saved locally". */
+  async function savedIfNothingWaits() {
+    if (!(await pendingSaves()).filter((item) => item.owner === auth.user.id).length) setSyncStatus("saved");
   }
   function unheldConflict(id: string) {
     heldConflicts.current.delete(id);
@@ -2891,7 +2912,7 @@ function Workspace({
         patchSections(taken);
         patchGroups(taken);
       }
-      setError(structureTaken(mine.type, mine.title));
+      setError((server ? structureTaken : structureDeleted)(mine.type, mine.title));
       return true;
     } catch {
       return false;
@@ -2940,7 +2961,7 @@ function Workspace({
         setError("This item changed on another device. Reopen the notebook before changing it again.");
         const held = { ...item, conflicted: true as const };
         await replaceQueuedSave(item, held).catch(() => undefined);
-        if (payload.type !== "page" && await takeServerStructure(held)) setSyncStatus("saved");
+        if (payload.type !== "page" && await takeServerStructure(held)) await savedIfNothingWaits().catch(() => undefined);
       } else {
         await queueSave(item).catch(notSaved);
         syncChannel.current?.postMessage({ type: "queued", id });

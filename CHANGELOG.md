@@ -2,16 +2,16 @@
 
 ## Unreleased
 
-- Multi-tenant: in an organization that is due for deletion, people can now read and export their notes in any browser. The sign-in KyIdentity allows for this opens the encryption key the account already has; it can never make or change one, and the page is read-only and says why. A browser that was signed in before offers **Sign in again**. `GET /api/v1/auth/session` has `exportOnly: true` for such a sign-in.
+- Multi-tenant: in an organization that is due for deletion, people can now read and export their notes in any browser. The sign-in KyIdentity allows for this opens the encryption key the account already has; it can never make or change one, and the page is read-only and says why. A browser that didn't have the key already keeps none of it: the key is gone with the page, and a reload signs in again. A browser that was signed in before offers **Sign in again**. `GET /api/v1/auth/session` has `exportOnly: true` for such a sign-in.
 
-- A section or group that another device changed first now shows that version and says so, and the change can be made again. Deleting a page, section or group also deletes its unsent edits in this browser.
+- A section or group that another device changed first now shows that version and says so, and the change can be made again; one that another device deleted says that. Deleting a page, section or group also deletes its unsent edits in this browser.
 
-- Keys for many members (8 MiB) and share links (16 MiB) now have their own request limits, also where `server.max_request_bytes` (1 MiB) is lower; four larger requests at a time, one per account, are held in memory. A reverse proxy in front of KyNotes needs the same room: nginx, for example, stops at 1 MiB unless `client_max_body_size` says otherwise.
+- Keys for many members (8 MiB) and share links (12 MiB of content, just over 16 MiB as a request) now have their own request limits, also where `server.max_request_bytes` (1 MiB) is lower. They count only for somebody the request's route lets in; four larger requests at a time at most, one per account, are held in memory. A reverse proxy in front of KyNotes needs room for 17 MiB: nginx, for example, stops at 1 MiB unless `client_max_body_size` says otherwise.
 
-- Removing an attachment from the last page that shows it frees its storage at once, and its file is deleted after the usual retention.
+- An app that removes an attachment from a page can now name the page's version that no longer shows it (`DELETE /api/v1/objects/{id}/attachments/{attachmentId}?objectVersion=N`). Gone from its last page, the attachment then frees its storage at once, and its file is deleted after the usual retention; until then, linking it to a page again brings it back. If the page has changed since or has an open conflict, the answer is 409 `version_conflict` and nothing changes. Without a version only the link ends, as before.
 
 - Multi-tenant: when KyIdentity erases a person for good, their shared notebooks pass to somebody who can sign in, if
-  there is anybody. A disabled person gets one only when nobody else is left.
+  there is anybody, then to somebody whose account is paused. A disabled person gets one only when nobody else is left.
 
 - The number of mentions covers the notebooks somebody is a member of now.
 

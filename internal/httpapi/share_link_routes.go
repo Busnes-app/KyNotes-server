@@ -62,7 +62,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			return
 		}
 		sealed, err := base64.RawURLEncoding.DecodeString(in.Ciphertext)
-		if err != nil || len(sealed) < 16 || len(sealed) > 12<<20 {
+		if err != nil || len(sealed) < 16 || len(sealed) > maxShareLinkContent {
 			WriteError(w, r, 400, "invalid_request", "invalid ciphertext")
 			return
 		}

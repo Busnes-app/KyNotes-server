@@ -127,7 +127,7 @@ describe("recovery code wiring (P5 Task 8)", () => {
 
   it("never asks a single sign-on session for a password; a refused password lets no one in (I1)", () => {
     expect(main).toContain("if (res.user.accountKind === \"admin\" || res.passwordChangeRequired) {");
-    expect(main).toContain("if (res.sso) {\n          await openVault(res.user.username).catch(() => undefined); // no IndexedDB: the identity cannot be kept\n          setAuth({ username: res.user.username, authSecret: \"\", user: res.user, sso: true, exportOnly: res.exportOnly });\n          return;\n        }\n        setSessionUser(res.user);");
+    expect(main).toContain("if (res.sso) {\n          await openVaultFor(res.user.username, res.user.id, res.exportOnly);\n          setAuth({ username: res.user.username, authSecret: \"\", user: res.user, sso: true, exportOnly: res.exportOnly });\n          return;\n        }\n        setSessionUser(res.user);");
     expect(main.indexOf("res.passwordChangeRequired) {")).toBeLessThan(main.indexOf("if (res.sso) {"));
     expect(main).not.toMatch(/master password|Master Password|note-encryption keys|storeDeviceKey|getDeviceKey/);
     const submit = block("  async function submit(");
@@ -321,6 +321,10 @@ describe("hostile-review pass 2 wiring", () => {
     expect(create.indexOf("(loadingContainerID.current ?? selectedRef.current?.id) !== selected.id")).toBeLessThan(create.indexOf("patchNotes("));
   });
 
+  it("says saved after a section's conflict only when nothing else waits", () => {
+    expect(block("  async function writeObject(")).toContain('if (payload.type !== "page" && await takeServerStructure(held)) await savedIfNothingWaits().catch(() => undefined);');
+    expect(block("  async function savedIfNothingWaits(")).toContain("if (!(await pendingSaves()).filter((item) => item.owner === auth.user.id).length) setSyncStatus(\"saved\");");
+  });
   it("queues nothing and sends nothing in an export-only session", () => {
     expect(main).toContain("const writer = (role: string) => !auth.exportOnly && (");
     expect(block("  function drainQueue(")).toContain("if (draining.current || auth.exportOnly) return;");
