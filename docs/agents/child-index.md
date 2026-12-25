@@ -1174,7 +1174,7 @@
   envelopes (`invitation_envelopes`, moved on accept only at their generation and only while the
   inviter is still a steward); creating one with envelopes needs `auth.HasUserStepUp` plus
   `RecheckUserStepUpTx`, while accept only moves envelopes authorized at insertion. `GET /users/{id}/identity`
-  answers self, live co-members and an inviting steward, else a uniform 404;
+  answers self, live co-members and an inviting steward (with the `orgId` all three share), else a uniform 404;
   `object_versions.author_user_id` is written, not yet read. Shared 409 `already_exists` covers
   moved generations, duplicates and incomplete rotations. The probe seals and opens a real envelope with `internal/teamkeys`
   (never linked into the server). Verify `TestEnvelope*`, `TestKeyRotation*`,

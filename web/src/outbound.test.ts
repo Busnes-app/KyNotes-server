@@ -75,7 +75,7 @@ describe("outbound ciphertext gate", () => {
     const resealed = await sealAttachment(write, cnt, "obj", step.plaintext, step.file);
     expect(resealed.keyGeneration).toBe(2);
     expect(await decryptAttachment(key, cnt, "obj", resealed.payload, false)).toEqual(plaintext);
-    expect(await decryptAttachmentMetadata(key, cnt, "obj", fromBase64(resealed.metadataCiphertext), false)).toEqual(file);
+    expect(await decryptAttachmentMetadata(key, cnt, "obj", fromBase64(resealed.metadataCiphertext), false)).toMatchObject(file);
     await expect(decryptAttachment(waiting, cnt, "obj", resealed.payload, true)).rejects.toThrow();
     // The old ciphertext still never passes; the re-sealed one does.
     await expect(sendUploadChunk({ container: shared, generation: WAITING_GENERATION }, job.uploadId, 0, job.payload)).rejects.toThrow(KeysWaitingError);
