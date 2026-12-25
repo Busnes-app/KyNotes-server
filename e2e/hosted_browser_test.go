@@ -302,6 +302,7 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := runtimeSetup(t)
+	identity := &browserIdentity{t: t, key: key, claims: map[string]map[string]any{}, resumed: map[string]int{}, remade: map[string]bool{}}
 	f.identity = identity
 	f.start(t)
 	identity.server = "http://" + f.c.Server.Bind

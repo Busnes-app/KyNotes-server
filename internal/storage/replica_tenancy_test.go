@@ -123,7 +123,7 @@ func TestReplicaOpenRefusesMismatchedTargetBeforePendingMigration(t *testing.T) 
 		DROP TABLE sso_key_setup, sso_keyring_bindings, ended_sessions;
 		DROP TABLE sso_device_key_setup, sso_device_keyring_bindings, sso_native_flows;
 		DROP INDEX devices_sso_scope;
-		DROP INDEX IF EXISTS idx_comments_container_seq, idx_conflicts_container_seq, idx_upload_sessions_container_status, idx_object_versions_org_digest, idx_containers_org;
+		DROP INDEX IF EXISTS idx_comments_container_seq, idx_conflicts_container_seq, idx_upload_sessions_container_status, idx_object_versions_org_digest, idx_containers_org, idx_sessions_hard_expiry;
 		ALTER TABLE devices DROP COLUMN sso_issuer, DROP COLUMN sso_client_id, DROP COLUMN sso_subject, DROP COLUMN sso_sid, DROP COLUMN sso_issued_at, DROP COLUMN expires_at, DROP COLUMN hard_expires_at;
 		DELETE FROM schema_migrations WHERE version >= 37;
 	`); err != nil {
