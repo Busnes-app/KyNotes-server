@@ -61,11 +61,16 @@ func SuiteRoutes(mux RouteMux, db *sql.DB, settings *sso.Store) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
+		retake := yieldAdmission(r.Context()) // KyIdentity is asked: no slot meanwhile
 		found, err := (&suitedir.Client{Issuer: cfg.IssuerURL, ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret}).People(ctx, s.SSOSubject, q, 0)
 		if err != nil {
 			// suitedir errors carry neither the query nor the credentials.
 			errorLog.Warn("suite people unavailable", "request_id", RequestID(r), "event", "suite.people", "error_kind", err.Error())
 			WriteError(w, r, 503, "unavailable", "names can't be looked up right now")
+			return
+		}
+		if !retake() {
+			writeAdmissionBusy(w, r)
 			return
 		}
 		people, err := peopleHere(ctx, db, s, found)

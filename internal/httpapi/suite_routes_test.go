@@ -284,6 +284,17 @@ func TestSuitePeople(t *testing.T) {
 	if res.Code != 200 || strings.TrimSpace(res.Body.String()) != want || res.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("%d %s\nwant %s", res.Code, res.Body, want)
 	}
+	// KyIdentity is asked without a database slot, and the accounts are looked up with one again.
+	slot, ctx := heldSlot(t)
+	answer := f.logoutFixture.suite
+	f.logoutFixture.suite = func(w http.ResponseWriter, r *http.Request) {
+		slotGivenBack(t, slot, 3*time.Second)
+		answer(w, r)
+	}
+	if res := f.send(withCookies(httptest.NewRequestWithContext(ctx, "GET", "/api/v1/suite/people?q=Be", nil), alice)); res.Code != 200 || !slotHeld(ctx) {
+		t.Fatalf("%d %s, slot held %v", res.Code, res.Body, slotHeld(ctx))
+	}
+	f.logoutFixture.suite = answer
 	for _, q := range []string{"", "B", "+B+", strings.Repeat("b", 65), "%ff%fe"} {
 		if res := ask(alice, q); res.Code != 400 {
 			t.Fatalf("q=%q: %d", q, res.Code)
