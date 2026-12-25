@@ -169,6 +169,31 @@ func TestObjectGCDeleteFailureLeavesNoRowPointingAtAMissingObject(t *testing.T) 
 	}
 }
 
+// With the app switched off for an org, what an erasure left without a row referring to it still goes, and
+// everything saved stays for the day the app is switched on again.
+func TestObjectGCFinishesAnErasureWhileTheAppIsOff(t *testing.T) {
+	db := runtimeDatabase(t)
+	_, client := newObjectFixture(t)
+	now := time.Now()
+	erased := putBlob(t, db, client, "org_a", []byte("somebody erased"), now)
+	saved := putBlob(t, db, client, "org_a", []byte("saved by a colleague"), now)
+	if _, err := db.Exec(`INSERT INTO object_versions(object_id,version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at,org_id) VALUES('obj_a',1,?,1,1,1,'t','org_a')`, saved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE orgs SET enabled=0 WHERE id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := storage.RunObjectGC(t.Context(), db, stores(t, db, client), now, time.Hour); err != nil || n != 1 {
+		t.Fatalf("deleted=%d err=%v", n, err)
+	}
+	if blobRow(t, db, "org_a", erased) || objectExists(t, client, "org_a", erased) {
+		t.Fatal("the erased content stayed")
+	}
+	if !blobRow(t, db, "org_a", saved) || !objectExists(t, client, "org_a", saved) {
+		t.Fatal("saved content went with it")
+	}
+}
+
 func TestObjectGCWaitsWhileTheOrgIsStoppedAndRefusesSingleMode(t *testing.T) {
 	db := runtimeDatabase(t)
 	_, client := newObjectFixture(t)
@@ -389,7 +414,11 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 		}
 		return id
 	}
-	abandoned, live := part(false), part(true)
+	abandoned, live, turned := part(false), part(true), part(false)
+	turn, err := storage.TakeUploadTurn(t.Context(), db, "org_a", turned) // its request is still at work
+	if err != nil || turn == nil {
+		t.Fatalf("turn %v: %v", turn, err)
+	}
 	n, err := storage.SweepOrphanObjects(t.Context(), db, stores(t, db, client))
 	if err != nil || n != 2 {
 		t.Fatalf("swept=%d err=%v", n, err)
@@ -405,7 +434,7 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 	if !objectExists(t, client, "org_b", stopped) {
 		t.Error("a stopped org's object was swept")
 	}
-	for id, want := range map[string]bool{abandoned: false, live: true} {
+	for id, want := range map[string]bool{abandoned: false, live: true, turned: true} {
 		key, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", id, 0)
 		fixture.mu.Lock()
 		_, ok := fixture.objects[key]
@@ -413,6 +442,12 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 		if ok != want {
 			t.Errorf("upload %s part present=%v, want %v", id, ok, want)
 		}
+	}
+	if err := turn.Release(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := storage.SweepOrphanObjects(t.Context(), db, stores(t, db, client)); err != nil || n != 1 {
+		t.Fatalf("after the turn: swept=%d err=%v", n, err)
 	}
 }
 

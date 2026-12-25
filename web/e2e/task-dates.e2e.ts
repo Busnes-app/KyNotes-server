@@ -194,8 +194,9 @@ test("push reminders send the server only an opaque id and a UTC minute", async 
       class Granted { static permission = "granted"; static async requestPermission() { return "granted"; } }
       Object.defineProperty(window, "Notification", { value: Granted });
       let current: unknown = null;
+      const keys = { p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", auth: "BTBZMqHH6r4Tts7J_aSIgg" };
       PushManager.prototype.subscribe = async function (options?: PushSubscriptionOptionsInit) {
-        current = { endpoint: "https://fcm.googleapis.com/fcm/send/e2e-stub", options: { applicationServerKey: options?.applicationServerKey }, unsubscribe: async () => { current = null; return true; } };
+        current = { endpoint: "https://fcm.googleapis.com/fcm/send/e2e-stub", toJSON: () => ({ keys }), options: { applicationServerKey: options?.applicationServerKey }, unsubscribe: async () => { current = null; return true; } };
         return current as PushSubscription;
       };
       PushManager.prototype.getSubscription = async () => current as PushSubscription | null;
@@ -222,7 +223,7 @@ test("push reminders send the server only an opaque id and a UTC minute", async 
     await expect(setting).not.toBeChecked();
     await setting.click(); // checked once the subscription is registered, so not check()
     await expect(setting).toBeChecked();
-    await expect.poll(() => sent.filter((request) => request.method === "PUT" && request.url === "/api/v1/push/web/subscriptions").map((request) => request.body)).toContainEqual('{"endpoint":"https://fcm.googleapis.com/fcm/send/e2e-stub"}');
+    await expect.poll(() => sent.filter((request) => request.method === "PUT" && request.url === "/api/v1/push/web/subscriptions").map((request) => request.body)).toContainEqual('{"endpoint":"https://fcm.googleapis.com/fcm/send/e2e-stub","keys":{"p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}}');
     expect(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration("/"))?.active?.scriptURL)).toMatch(/\/sw\.js$/);
     await shoot("task-dates", page, "settings", "push", page.locator("#reminders"));
     // Back to the work queue the task row lives in (the Notes tab would open a notebook).

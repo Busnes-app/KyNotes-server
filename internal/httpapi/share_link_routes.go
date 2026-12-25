@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
-	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/ids"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
@@ -42,10 +41,8 @@ func writeQuota(w http.ResponseWriter, r *http.Request, over bool, err error) bo
 // MaxShareLinkLifetime caps a sealed share link's expiry; GC deletes a link once it expires.
 const MaxShareLinkLifetime = 30 * 24 * time.Hour
 
-func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits config.Limits) {
+func ShareLinkRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 	mux.Handle("POST /api/v1/share-links", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		blobs, releaseBlobs := requestBlobs(r, blobs)
-		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -55,7 +52,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 			Ciphertext string `json:"ciphertext"`
 			ExpiresAt  string `json:"expiresAt"`
 		}
-		if json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&in) != nil {
+		if json.NewDecoder(io.LimitReader(r.Body, maxShareLinkBody)).Decode(&in) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
@@ -65,7 +62,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 			return
 		}
 		sealed, err := base64.RawURLEncoding.DecodeString(in.Ciphertext)
-		if err != nil || len(sealed) < 16 || len(sealed) > 12<<20 {
+		if err != nil || len(sealed) < 16 || len(sealed) > maxShareLinkContent {
 			WriteError(w, r, 400, "invalid_request", "invalid ciphertext")
 			return
 		}
@@ -78,7 +75,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 		token := base64.RawURLEncoding.EncodeToString(tokenBytes[:])
 		sum := sha256.Sum256([]byte(token))
 		now := time.Now().UTC().Format(time.RFC3339)
-		err = blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+		err = blobTransaction(r, db, func(tx *sql.Tx) error {
 			var quota int64
 			var org, status string
 			e := tx.QueryRow(`SELECT quota_bytes,org_id,status FROM users WHERE id=?`, s.UserID).Scan(&quota, &org, &status)
@@ -159,8 +156,6 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 	})))
 
 	mux.Handle("DELETE /api/v1/share-links/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		blobs, releaseBlobs := requestBlobs(r, blobs)
-		defer releaseBlobs()
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -171,7 +166,7 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, limits c
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
-		err := blobTransaction(r, db, blobs, func(tx *sql.Tx) error {
+		err := blobTransaction(r, db, func(tx *sql.Tx) error {
 			now := time.Now().UTC().Format(time.RFC3339)
 			cleanup := storage.CleanupFor(db)
 			changed, e := cleanup.RevokeSealedLink(tx, id, s.UserID, now)

@@ -15,6 +15,7 @@ import (
 )
 
 var errDeleteReauth = errors.New("re-authentication required")
+var errNotBlank = errors.New("the notebook is no longer blank")
 
 func ContainerRoutes(mux RouteMux, db *sql.DB) {
 	mux.Handle("GET /api/v1/containers", auth.RequireEither(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +183,8 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 		}
 		writeJSON(w, map[string]any{"metaVersion": in.BaseVersion + 1, "changeSeq": seq})
 	})))
-	mux.Handle("DELETE /api/v1/containers/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// onlyBlank: the clean-up after a creation that failed halfway, which must never take content along.
+	remove := func(w http.ResponseWriter, r *http.Request, onlyBlank bool) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
@@ -210,6 +212,9 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			}
 			if s.DeviceID != "" && kind == "team" {
 				return errNeedsBrowser
+			}
+			if onlyBlank && !blank {
+				return errNotBlank
 			}
 			if !blank && role != "owner" {
 				return errInsufficientRole
@@ -248,11 +253,18 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 403, "forbidden", "re-authentication required")
 			return
 		}
+		if errors.Is(e, errNotBlank) {
+			WriteError(w, r, 409, "not_blank", "this notebook is in use")
+			return
+		}
 		if writeTeamKeyError(w, r, e) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	})))
+	}
+	mux.Handle("DELETE /api/v1/containers/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { remove(w, r, false) })))
+	// A route of its own, not a parameter: a server without it answers 404 and deletes nothing.
+	mux.Handle("DELETE /api/v1/containers/{id}/blank", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { remove(w, r, true) })))
 	mux.Handle("POST /api/v1/containers/{id}/objects", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")

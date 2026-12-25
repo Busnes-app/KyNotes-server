@@ -113,6 +113,6 @@ describe("floors across tabs", () => {
     const code = source.replace(/\/\*[^]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     // Every floor field it destructures, builds or posts: the generations and the container ID.
     expect(code).not.toMatch(/\bclosed\b|\breopened\b|\.\.\.(?:floor|next|event\.data|data)\b/);
-    expect(code).toContain("const { containerID, shared, generation, retired = 0 } = (event.data ?? {}) as Record<string, unknown>;");
+    expect(code).toContain("const { containerID, shared, generation, retired = 0, alone: held = 0 } = (event.data ?? {}) as Record<string, unknown>;");
   });
 });

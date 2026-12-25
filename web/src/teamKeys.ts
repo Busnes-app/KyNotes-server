@@ -7,7 +7,7 @@ import { x25519 } from "@noble/curves/ed25519.js";
 import { Chacha20Poly1305 } from "@hpke/chacha20poly1305";
 import { CipherSuite, HkdfSha256 } from "@hpke/core";
 import { DhkemX25519HkdfSha256 } from "@hpke/dhkem-x25519";
-import { hkdfSha256 } from "./crypto";
+import { hkdfSha256, sha256 } from "./crypto";
 
 /** Envelope v3: RFC 9180 HPKE mode_auth, DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20Poly1305. Read-only for stored v3 rows; production writes use v4. */
 export const AUTH_ENVELOPE_ALG = "hpke-auth-x25519-hkdfsha256-chacha20poly1305";
@@ -140,6 +140,30 @@ export async function unwrapEnvelope(alg: string, envelope: Uint8Array, recipien
     info: envelopeInfo(containerID, keyGeneration, recipientDeviceID, sender),
   }, envelope.subarray(1 + ID_BYTES + 32));
   return new Uint8Array(opened);
+}
+
+const SENDER_NOTE_LABEL = "kynotes/sender-note/v1";
+/** What a sender note signs: the envelope's binding | SHA-256(envelope) | the sender's public key (keyprotocol.SenderNoteMessage). */
+const senderNoteMessage = (alg: string, envelope: Uint8Array, containerID: string, keyGeneration: number, me: Sender, orgID: string, senderPublicKey: Uint8Array) =>
+  concat(pqEnvelopeInfo(orgID, containerID, keyGeneration, me.deviceId, envelopeSender(alg, envelope)), sha256(envelope), senderPublicKey);
+
+/**
+ * This person's signed note that senderPublicKey opened the envelope for them: signature | senderPublicKey. It
+ * lets a new browser of theirs open it once the sender has left. It holds for that one envelope only.
+ */
+export async function signSenderNote(alg: string, envelope: Uint8Array, containerID: string, keyGeneration: number, me: Sender, senderPublicKey: Uint8Array, orgID = ""): Promise<Uint8Array> {
+  if (me.privateKey.length !== PQ_PRIVATE_BYTES) throw new Error("Post-quantum identity upgrade required");
+  const message = senderNoteMessage(alg, envelope, containerID, keyGeneration, me, orgID, senderPublicKey);
+  return concat(result((await loadPQ()).hybridsigSign(me.privateKey.subarray(65, 97), me.privateKey.subarray(97, 129), SENDER_NOTE_LABEL, message)), senderPublicKey);
+}
+
+/** The sender's public key from a note this same person signed for exactly this envelope; throws otherwise. */
+export async function readSenderNote(note: Uint8Array, alg: string, envelope: Uint8Array, containerID: string, keyGeneration: number, me: Sender & Identity, orgID = ""): Promise<Uint8Array> {
+  const signature = note.subarray(0, HYBRID_SIGNATURE_BYTES), senderPublicKey = note.slice(HYBRID_SIGNATURE_BYTES);
+  if (!isPQPublic(me.publicKey) || (senderPublicKey.length !== 32 && !isPQPublic(senderPublicKey))) throw new Error("invalid sender note");
+  const message = senderNoteMessage(alg, envelope, containerID, keyGeneration, me, orgID, senderPublicKey);
+  result((await loadPQ()).hybridsigVerify(me.publicKey.subarray(33 + XWING_PUBLIC_BYTES), SENDER_NOTE_LABEL, message, signature));
+  return senderPublicKey;
 }
 
 /**

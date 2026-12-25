@@ -2,18 +2,19 @@ import { generatePQIdentityReady as generateIdentity } from "./pqIdentity";
 import "fake-indexeddb/auto";
 import { bytesToHex } from "@noble/ciphers/utils.js";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import { base64, sha256, type KeyRef } from "./crypto";
+import { base64, fromBase64, sha256, type KeyRef } from "./crypto";
 import type { PublicIdentity } from "./identity";
-import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, provenFloor, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
-import { confirmedPins, inviteWithKeys, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
-import { clearFloors, floorOf, raiseFloorIn, reportedTo } from "./floors";
+import { memberKeyStatus, mergeFloor, newContainerKey, openKeyring, ownEnvelopes, provenFloor, readKeys, sealFor, writeKey, type Envelope, type InvitationEnvelope, type KeyFloor, type Keyring, type KeyState, type Member, type ReportedContainer } from "./keyring";
+import { confirmedPins, inviteWithKeys, leftWithout, openedOwn, passUnlessSame, syncContainerKeys, type Caller, type InviteAPI, type InviteKeys, type InviteTarget, type KeyAPI, type PinStore } from "./keyService";
+import { clearFloors, floorOf, floorState, raiseFloorIn, reportedTo } from "./floors";
 import { passNotices } from "./keyNotices";
 import { PageGoneError } from "./whileThere";
 import { sendEnvelopes, sendInvitation, sendNextKey, setWriteKeySource } from "./outbound";
 import { observeContainer } from "./observe";
 import { confirmFingerprintChange, displayName, isPinConfirmation, type PinChange, type PinConfirmation, type Pins } from "./pins";
 
-import { clearAllDeviceKeys, getKeyState, getPins, storeConfirmedPin, openVault, storeKeyState, storePins, type PinsStored } from "./storage";
+import { AUTH_ENVELOPE_ALG, readSenderNote, signSenderNote, wrapEnvelopeForVector } from "./teamKeys";
+import { clearAllDeviceKeys, getKeyState, getPins, storeConfirmedPin, openVault, storeKeyPass, storeKeyState, storePins, type KeysKept, type PinsStored } from "./storage";
 
 const cnt = `cnt_${"a".repeat(26)}`;
 const user = (name: string, c: string, role: string, withIdentity = true) => {
@@ -51,6 +52,14 @@ function server(users: User[], generation = 1, shared = 0) {
       accept(rows, (row) => row.keyGeneration === state.generation);
       return { keyGeneration: state.generation };
     }),
+    // Whose envelope a note is for is its signer's; every test here has one person who writes them.
+    noteSenders: vi.fn(async (_containerID, notes) => {
+      for (const { keyGeneration, note } of notes) for (const row of state.envelopes) {
+        const signer = state.members.find((entry) => entry.held?.deviceId === row.deviceId)?.held;
+        if (row.keyGeneration !== keyGeneration || row.senderNote || !signer) continue;
+        if (await readSenderNote(fromBase64(note), row.alg, fromBase64(row.envelope), cnt, keyGeneration, signer).then(() => true, () => false)) row.senderNote = note;
+      }
+    }),
   };
   return { state, api };
 }
@@ -72,6 +81,13 @@ const memoryStore = (initial: Pins = {}, known: KeyState = { mark: 0, digests: {
     verified: async () => verified,
     loadKeyState: async () => state,
     saveKeyState: vi.fn(async (_cid: string, next: KeyState) => { state = { ...state, ...next, mark: Math.max(state.mark, next.mark), digests: { ...next.digests, ...state.digests } }; return true; }),
+    /** As storeKeyPass, over whatever this store's other two do. */
+    async keepPass(this: Pick<PinStore, "addFresh" | "saveKeyState">, cid: string, next: KeyState, from: KeyState, met?: Pins): Promise<KeysKept> {
+      if (state.mark !== from.mark || JSON.stringify(state.digests) !== JSON.stringify(from.digests)) return { ok: false, conflicts: [], moved: true };
+      const stored: PinsStored = met ? await this.addFresh(met) : { ok: true };
+      if (!stored.ok) return stored;
+      return (await this.saveKeyState(cid, next)) ? stored : { ok: false, conflicts: [] };
+    },
     get: () => pins,
     known: () => state,
   } satisfies PinStore & Record<string, unknown>;
@@ -385,6 +401,7 @@ const vault = (u: User): PinStore => ({
   confirm: (confirmation, expected) => storeConfirmedPin("me", u.member.userId, confirmation, expected),
   loadKeyState: (id) => getKeyState("me", u.member.userId, id),
   saveKeyState: (id, state) => storeKeyState("me", u.member.userId, id, state),
+  keepPass: (id, state, from, pins) => storeKeyPass("me", u.member.userId, id, state, from, pins),
 });
 
 describe("sharing-state rollback", () => {
@@ -479,7 +496,8 @@ describe("conflicting first pins", () => {
     const losers = results.filter((result) => !result.minted);
     expect(results.filter((result) => result.minted)).toHaveLength(1);
     expect(losers).toHaveLength(1);
-    expect(losers[0].plan).toEqual(untrusted(editor));
+    // It stopped at the pin, or began again and found the notebook keyed.
+    expect([untrusted(editor), { kind: "idle" }]).toContainEqual(losers[0].plan);
     expect(api.rotate).toHaveBeenCalledOnce();
     expect(api.wrap).not.toHaveBeenCalled();
     // What was uploaded is sealed for the pin that won.
@@ -523,7 +541,7 @@ describe("keys from a refused first-contact sender", () => {
         envelopes: async () => [envelope],
         members: async () => [owner.member, editor.member],
         userIdentity: async (id) => (id === owner.member.userId ? sender.public : editor.public),
-        stepUp: vi.fn(async () => {}), wrap: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 2 })),
+        stepUp: vi.fn(async () => {}), wrap: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 2 })), noteSenders: vi.fn(async () => {}),
       };
     };
     const real = newContainerKey(), substituted = newContainerKey();
@@ -589,11 +607,321 @@ describe("a pass that fails after raising the floor", () => {
       container: async () => ({ id: cnt, keyGeneration: 9, sharedGeneration: 9 }),
       envelopes: async () => { throw new Error("offline"); },
       members: async () => [editor.member], userIdentity: async () => editor.public,
-      stepUp: vi.fn(async () => {}), wrap: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 3 })),
+      stepUp: vi.fn(async () => {}), wrap: vi.fn(async () => {}), rotate: vi.fn(async () => ({ keyGeneration: 3 })), noteSenders: vi.fn(async () => {}),
     };
     let memory: KeyFloor = {};
     await expect(syncContainerKeys(api, cnt, as(editor), memoryStore({}, { mark: 3, digests: {} }), never, undefined, (id, floor) => { expect(id).toBe(cnt); return (memory = mergeFloor(memory, floor)); })).rejects.toThrow("offline");
     expect(memory).toEqual({ shared: 1, generation: 3 });
+  });
+});
+
+describe("a person's own notes about who sealed their envelopes", () => {
+  const setUp = async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), mallory = user("mallory", "d", "admin");
+    const s = server([owner, editor]);
+    const mine = () => s.state.envelopes.filter((row) => row.deviceId === editor.held!.deviceId);
+    const ownerStore = memoryStore();
+    await syncContainerKeys(s.api, cnt, as(owner), ownerStore, never);
+    s.state.generation += 1;
+    const { ring } = await syncContainerKeys(s.api, cnt, as(owner), ownerStore, never);
+    /** Somebody was removed: the owner is gone and nobody shared the next key yet. */
+    const ownerGone = () => { s.state.members = s.state.members.filter((entry) => entry !== owner); s.state.generation += 1; };
+    const hosted = (store: ReturnType<typeof memoryStore>) => ({ ...as(editor, false), verify: confirmedPins(store.verified) });
+    const pass = (store: ReturnType<typeof memoryStore>, confirm: (changes: PinChange[]) => boolean = never, held?: Keyring) => syncContainerKeys(s.api, cnt, hosted(store), store, confirm, held);
+    return { ...s, owner, editor, mallory, mine, ring, ownerGone, pass };
+  };
+
+  it("let a new browser open them once whoever shared the keys is gone, and change no envelope", async () => {
+    const { api, mine, ring, ownerGone, pass, editor } = await setUp();
+    const before = mine().map((row) => row.envelope), store = memoryStore();
+    const first = await pass(store);
+    expect(api.noteSenders).toHaveBeenCalledOnce();
+    expect(mine().map((row) => row.envelope)).toEqual(before);
+    expect(mine().every((row) => row.senderNote)).toBe(true);
+    expect(openedOwn(first, editor.held!.deviceId)).toBe(ownEnvelopes(await api.envelopes(cnt), editor.held!.deviceId));
+    await pass(store);
+    expect(api.noteSenders).toHaveBeenCalledOnce();
+    ownerGone();
+    const newer = memoryStore();
+    // The first time, and once it knows the notebook: then only because it has accepted the very same keys.
+    for (const look of [1, 2]) {
+      const elsewhere = await pass(newer);
+      expect([...elsewhere.ring], `look ${look}`).toEqual([...ring]);
+      expect(elsewhere).toMatchObject({ changed: [], conflicts: [], fresh: [] });
+      expect(newer.known()).toMatchObject({ mark: 4, holders: [] });
+    }
+    // Without them it has nobody to ask for the public key.
+    for (const row of mine()) delete row.senderNote;
+    expect((await pass(memoryStore())).ring.size).toBe(0);
+  });
+
+  it("a browser that knows the notebook asks about a false admin, whatever a deceived one of the same person noted", async () => {
+    const { state, api, owner, mallory, mine, pass } = await setUp();
+    const known = memoryStore();
+    await pass(known);
+    const before = known.known();
+    expect(before).toMatchObject({ mark: 4, holders: [owner.member.userId] });
+    state.members.push(mallory);
+    state.generation += 1;
+    await syncContainerKeys(api, cnt, as(mallory), memoryStore(), never);
+    const forged = state.generation;
+    // The new browser believes the server at first contact, as before. It goes on being used, again and again.
+    const fooled = memoryStore();
+    for (const _ of [1, 2, 3]) expect((await pass(fooled, () => true)).ring.has(forged)).toBe(true);
+    expect(mine().find((row) => row.keyGeneration === forged)?.senderNote).toBeDefined();
+    const asked = vi.fn((_changes: PinChange[]) => false);
+    const result = await pass(known, asked);
+    expect(asked.mock.calls[0][0]).toEqual([expect.objectContaining({ member: expect.objectContaining({ userId: mallory.member.userId }), holder: true })]);
+    expect(result.plan).toEqual(untrusted(mallory));
+    expect(result.ring.has(forged)).toBe(false);
+    expect(known.known()).toEqual(before);
+    // Nor once Mallory is no admin any more, or gone: nothing but the note speaks for that key.
+    for (const members of [state.members.map((entry) => entry === mallory ? { ...mallory, member: { ...mallory.member, role: "editor" } } : entry), state.members.filter((entry) => entry !== mallory)]) {
+      state.members = members;
+      expect((await pass(known, asked)).ring.has(forged)).toBe(false);
+      expect(known.known()).toEqual(before);
+    }
+    expect(asked).toHaveBeenCalledOnce();
+  });
+
+  it("make the notebook a known one: a new browser asks about an admin who sent a key none of the notes speaks of", async () => {
+    for (const ownerLeft of [false, true]) {
+      const { state, api, mallory, ownerGone, pass } = await setUp();
+      await pass(memoryStore());
+      if (ownerLeft) ownerGone();
+      state.members.push(mallory);
+      state.generation += 1;
+      await syncContainerKeys(api, cnt, as(mallory), memoryStore(), never);
+      const store = memoryStore(), asked = vi.fn((_changes: PinChange[]) => false);
+      const result = await pass(store, asked);
+      expect(asked.mock.calls[0][0]).toEqual([expect.objectContaining({ member: expect.objectContaining({ userId: mallory.member.userId }), pinned: undefined, holder: true })]);
+      expect([...result.ring.keys()].sort()).toEqual([2, 4]);
+    }
+  });
+
+  it("open nothing older in a browser that knows the notebook but never had that key", async () => {
+    const { editor, mallory, mine, ring, owner, pass } = await setUp();
+    const row = mine()[0];
+    row.envelope = (await sealFor({ ...editor.member, identity: editor.public }, cnt, row.keyGeneration, newContainerKey(), { ...mallory.held!, userId: mallory.member.userId }, {})).envelope.envelope;
+    row.senderNote = base64(await signSenderNote(row.alg, fromBase64(row.envelope), cnt, row.keyGeneration, { ...editor.held! }, mallory.held!.publicKey));
+    expect((await pass(memoryStore())).ring.has(row.keyGeneration)).toBe(true); // a new one believes it, as it would the server
+    const known = memoryStore({ [owner.member.userId]: owner.public!.publicKey }, { mark: 4, digests: { 4: bytesToHex(sha256(ring.get(4)!)) }, holders: [owner.member.userId] });
+    expect([...(await pass(known)).ring.keys()]).toEqual([4]);
+  });
+
+  it("open what an owner sealed before they reset their key, and say nothing for the new one", async () => {
+    const { state, owner, ring, pass } = await setUp();
+    await pass(memoryStore());
+    const reset = generateIdentity();
+    state.members = state.members.map((entry) => entry === owner ? { ...owner, public: { ...owner.public!, publicKey: base64(reset.publicKey) } } : entry);
+    const store = memoryStore(), result = await pass(store);
+    expect([...result.ring].sort()).toEqual([...ring].sort());
+    expect(result).toMatchObject({ changed: [], fresh: [] });
+    expect(store.known().holders).toEqual([]);
+  });
+
+  it("are never written about a mere member who sent a key this browser already has", async () => {
+    const { state, editor, mallory: member, mine, ring, pass } = await setUp();
+    const store = memoryStore({ [member.member.userId]: member.public!.publicKey }); // pinned through another notebook
+    await pass(store);
+    const row = mine()[1];
+    const theirs = await sealFor({ ...editor.member, identity: editor.public }, cnt, row.keyGeneration, ring.get(row.keyGeneration)!, { ...member.held!, userId: member.member.userId }, {});
+    delete row.senderNote;
+    row.envelope = theirs.envelope.envelope;
+    for (const role of ["editor", "admin"]) {
+      state.members = [...state.members.filter((entry) => entry.member.userId !== member.member.userId), { ...member, member: { ...member.member, role } }];
+      expect([...(await pass(store)).ring], role).toEqual([...ring]);
+      expect(row.senderNote, role).toBeUndefined();
+      expect(store.known().holders).not.toContain(member.member.userId);
+    }
+  });
+
+  it("open their one envelope and vouch for nobody once this person's own envelope made the notebook known", async () => {
+    const { state, api, editor, mallory, mine, ring, pass } = await setUp();
+    const [first, second] = mine(), me = { ...editor.held!, userId: editor.member.userId };
+    delete first.senderNote;
+    first.envelope = (await sealFor({ ...editor.member, identity: editor.public }, cnt, 2, ring.get(2)!, me, {})).envelope.envelope;
+    const false4 = newContainerKey();
+    second.envelope = (await sealFor({ ...editor.member, identity: editor.public }, cnt, 4, false4, { ...mallory.held!, userId: mallory.member.userId }, {})).envelope.envelope;
+    second.senderNote = base64(await signSenderNote(second.alg, fromBase64(second.envelope), cnt, 4, editor.held!, mallory.held!.publicKey));
+    state.members.push(mallory);
+    const store = memoryStore(), asked = vi.fn((_changes: PinChange[]) => false);
+    for (const look of [1, 2]) {
+      expect([...(await pass(store, asked)).ring.values()], `look ${look}`).toEqual([ring.get(2), false4]);
+      expect(store.get()).toEqual({});
+      expect(store.known().holders).toEqual([]);
+    }
+    expect(asked).not.toHaveBeenCalled();
+    // The next key from there is a stranger's.
+    state.generation += 1;
+    await syncContainerKeys(api, cnt, as(mallory), memoryStore({}, { mark: 4, digests: { 4: bytesToHex(sha256(false4)) } }), () => true);
+    expect((await pass(store, asked)).ring.size).toBe(2);
+    expect(asked.mock.calls[0][0]).toEqual([expect.objectContaining({ member: expect.objectContaining({ userId: mallory.member.userId }), holder: true })]);
+  });
+
+  it("hold for that one envelope and that one person", async () => {
+    const { owner, editor, mallory, mine, ownerGone, pass } = await setUp();
+    await pass(memoryStore());
+    ownerGone();
+    const row = mine()[0], good = { ...row };
+    const opens = async () => (await pass(memoryStore())).ring.has(good.keyGeneration);
+    expect(await opens()).toBe(true);
+    // The owner who left seals another key for the same generation.
+    row.envelope = (await sealFor({ ...editor.member, identity: editor.public }, cnt, row.keyGeneration, newContainerKey(), { ...owner.held!, userId: owner.member.userId }, {})).envelope.envelope;
+    expect(await opens()).toBe(false);
+    Object.assign(row, good);
+    const about = (me: User, sender: User, generation = row.keyGeneration) => signSenderNote(row.alg, fromBase64(row.envelope), cnt, generation, { ...me.held!, deviceId: editor.held!.deviceId }, sender.held!.publicKey);
+    for (const [name, note] of Object.entries({ "somebody else's": await about(mallory, owner), "about another sender": await about(editor, mallory), "for another generation": await about(editor, owner, 4), "cut off": fromBase64(good.senderNote!).slice(0, 100) })) {
+      row.senderNote = base64(note);
+      expect(await opens(), name).toBe(false);
+    }
+    row.senderNote = base64(await about(editor, owner));
+    expect(await opens()).toBe(true);
+  });
+
+  it("are written only about keys this browser accepted: none behind a rollback, a declined key, a conflict or a pin that wasn't kept", async () => {
+    const { api, owner, mine, pass } = await setUp();
+    await pass(memoryStore({}, { mark: 9, digests: {} }));
+    await pass(memoryStore({ [owner.member.userId]: base64(generateIdentity().publicKey) }));
+    await pass(memoryStore({}, undefined, false));
+    expect(api.noteSenders).not.toHaveBeenCalled();
+    // This tab holds another key for generation 2 than the row now brings.
+    await pass(memoryStore(), () => true, new Map([[2, newContainerKey()]]));
+    expect(mine().map((row) => [row.keyGeneration, row.senderNote !== undefined])).toEqual([[2, false], [4, true]]);
+  });
+
+  it("come from the browser that knew the owner also later, when an older server refused them", async () => {
+    const { api, ring, ownerGone, pass } = await setUp();
+    vi.mocked(api.noteSenders).mockRejectedValueOnce(Object.assign(new Error("older server"), { code: "not_found" }));
+    const store = memoryStore();
+    expect([...(await pass(store)).ring]).toEqual([...ring]);
+    ownerGone();
+    await pass(store);
+    expect([...(await pass(memoryStore())).ring]).toEqual([...ring]);
+  });
+
+  it("open a classical envelope too, which stays as it is, and say when the page is gone", async () => {
+    const { api, state, owner, editor, mine, ring, ownerGone, pass } = await setUp();
+    const at = state.envelopes.findIndex((row) => row.deviceId === editor.held!.deviceId && row.keyGeneration === 2);
+    // Sealed the old way with the classical halves of both identities, which is what a PQ identity still opens.
+    const legacy = { deviceId: editor.held!.deviceId, keyGeneration: 2, alg: AUTH_ENVELOPE_ALG, envelope: base64(await wrapEnvelopeForVector(ring.get(2)!, editor.held!.publicKey.subarray(1, 33), cnt, 2, editor.held!.deviceId, { ...owner.held!, privateKey: owner.held!.privateKey.subarray(1, 33) })) };
+    state.envelopes[at] = legacy;
+    vi.mocked(api.noteSenders).mockRejectedValueOnce(new PageGoneError());
+    await expect(pass(memoryStore())).rejects.toThrow(PageGoneError);
+    await pass(memoryStore());
+    ownerGone();
+    expect([...(await pass(memoryStore())).ring].sort()).toEqual([...ring].sort());
+    expect(mine()[0]).toEqual({ ...legacy, senderNote: expect.any(String) });
+  });
+});
+
+describe("what this browser learned while a pass ran, or couldn't store", () => {
+  beforeEach(async () => { await clearAllDeviceKeys(); await openVault("me"); });
+  const falseAdmin = async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), mallory = user("mallory", "d", "admin");
+    const s = server([owner, editor]);
+    const { ring } = await syncContainerKeys(s.api, cnt, as(owner), memoryStore(), never);
+    /** What a dishonest server shows instead: Mallory as the admin, with a key of her own for the same generation. */
+    const forged = { ...(await sealFor({ ...editor.member, identity: editor.public }, cnt, 2, newContainerKey(), { ...mallory.held!, userId: mallory.member.userId }, {})).envelope };
+    const lying: KeyAPI = { ...s.api, envelopes: async () => [forged], members: async () => [mallory.member, editor.member], userIdentity: async (id) => (id === mallory.member.userId ? mallory.public : editor.public) };
+    return { ...s, owner, editor, mallory, ring, lying };
+  };
+
+  it.each([["hosted", true], ["self-hosted", false]])("is no first contact any more for a tab whose server answered late (%s)", async (_name, strict) => {
+    const { api, owner, editor, ring, lying } = await falseAdmin();
+    const store = vault(editor), me = { ...as(editor, false), ...(strict ? { verify: confirmedPins(async () => ({})) } : {}) };
+    let answer!: () => void, asked!: () => void;
+    const late = new Promise<void>((resolve) => { answer = resolve; }), reading = new Promise<void>((resolve) => { asked = resolve; });
+    // The second tab has read its empty memory and waits for the envelopes. Meanwhile the first one learns the notebook.
+    const noteSenders = vi.fn(async () => {});
+    const second = syncContainerKeys({ ...lying, noteSenders, envelopes: async (id) => { asked(); await late; return lying.envelopes(id); } }, cnt, me, store, never);
+    await reading;
+    expect([...(await syncContainerKeys(api, cnt, me, store, never)).ring]).toEqual([...ring]);
+    const learned = await store.loadKeyState(cnt), pins = await store.load();
+    answer();
+    const result = await second;
+    expect(result.ring.size).toBe(0);
+    expect(noteSenders).not.toHaveBeenCalled();
+    expect(await store.load()).toEqual(pins);
+    expect(pins).toEqual({ [owner.member.userId]: owner.public!.publicKey });
+    expect(await store.loadKeyState(cnt)).toEqual(learned);
+    expect(learned).toMatchObject({ mark: 2, holders: [owner.member.userId] });
+  });
+
+  it("still makes the notebook known here, is told to no other tab, and is stored by the next pass with its digest", async () => {
+    const { state, api, owner, editor, mallory, ring } = await falseAdmin();
+    await storePins("me", editor.member.userId, { [owner.member.userId]: owner.public!.publicKey, [mallory.member.userId]: mallory.public!.publicKey });
+    const store = vault(editor), keepPass = vi.fn(store.keepPass);
+    keepPass.mockResolvedValueOnce({ ok: false, conflicts: [] });
+    let floor: KeyFloor = {};
+    const heard: Array<[number | undefined, boolean]> = [];
+    const onFloor = (_id: string, next: KeyFloor, saved: boolean) => { heard.push([next.generation, saved]); return floor = mergeFloor(floor, next); };
+    const me = { ...as(editor, false), verify: confirmedPins(async () => ({})) };
+    const first = await syncContainerKeys(api, cnt, me, { ...store, keepPass }, never, undefined, onFloor);
+    expect(first.keyStateSaved).toBe(false);
+    expect([...first.ring]).toEqual([...ring]);
+    expect(heard).toEqual([[undefined, true], [2, false]]);
+    expect(api.noteSenders).not.toHaveBeenCalled();
+    expect(await store.loadKeyState(cnt)).toEqual({ mark: 0, digests: {} });
+    // A false admin's next key: storage knows nothing, this tab does.
+    state.members.push(mallory);
+    state.generation += 1;
+    await syncContainerKeys(api, cnt, as(mallory), memoryStore({}, { mark: 2, digests: { 2: bytesToHex(sha256(ring.get(2)!)) } }), () => true);
+    for (const held of [first.ring, undefined]) { // undefined: another tab's number alone says so
+      const asked = vi.fn((_changes: PinChange[]) => false);
+      const next = await syncContainerKeys(api, cnt, me, held ? { ...store, keepPass: async () => ({ ok: false, conflicts: [] }) } : store, asked, held, onFloor);
+      // Without the keys, nobody is proven: the owner is asked about too.
+      expect(asked.mock.calls[0][0].map((change) => [change.member.userId, change.holder])).toEqual([...(held ? [] : [[owner.member.userId, true]]), [mallory.member.userId, true]]);
+      expect(next.ring.has(state.generation)).toBe(false);
+    }
+    await syncContainerKeys(api, cnt, me, store, never, first.ring, onFloor);
+    expect(await store.loadKeyState(cnt)).toMatchObject({ mark: 2, digests: { 2: bytesToHex(sha256(ring.get(2)!)) } });
+  });
+});
+
+describe("the list of whose keys a browser took in a notebook", () => {
+  const joined = async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), next = user("next", "d", "admin");
+    const s = server([owner, editor]);
+    await syncContainerKeys(s.api, cnt, as(owner), memoryStore(), never);
+    return { ...s, owner, editor, next };
+  };
+
+  it("is stored before another tab hears of the key", async () => {
+    const { api, owner, editor } = await joined();
+    const store = memoryStore();
+    const heard: Array<string[] | undefined> = [];
+    // What floors.ts does in the other tab: it stores the number it hears, and nothing else.
+    const tab = (id: string, floor: KeyFloor) => { if (floor.generation) { heard.push(store.known().holders); void store.saveKeyState(id, floorState(floor)); } return floor; };
+    await syncContainerKeys(api, cnt, as(editor, false), store, never, undefined, tab);
+    expect(heard).toEqual([[owner.member.userId]]);
+    expect(store.known()).toMatchObject({ mark: 2, holders: [owner.member.userId] });
+    // The same where a key is minted: that is told before the pass ends.
+    const own = memoryStore();
+    heard.length = 0;
+    const minting = (id: string, floor: KeyFloor) => { if (floor.generation) heard.push(own.known().holders); return floor; };
+    await syncContainerKeys(server([owner, editor]).api, cnt, as(owner), own, never, undefined, minting);
+    expect(heard).toEqual([[]]);
+  });
+
+  it("isn't started or added to by a pass that ends in a rollback or a refusal", async () => {
+    const { api, state, owner, editor, next } = await joined();
+    const store = memoryStore();
+    await syncContainerKeys(api, cnt, as(editor, false), store, never);
+    const { holders: _, ...older } = store.known();
+    const behind = memoryStore(store.get(), { ...older, mark: 2, retired: 9 });
+    expect((await syncContainerKeys(api, cnt, as(editor, false), behind, never)).plan.kind).toBe("rollback");
+    expect(behind.known().holders).toBeUndefined();
+    state.members.push(next);
+    state.generation += 1;
+    await syncContainerKeys(api, cnt, as(next), memoryStore(), never);
+    const before = memoryStore(store.get(), older);
+    const caller = { ...as(editor, false), verify: confirmedPins(before.verified) };
+    expect((await syncContainerKeys(api, cnt, caller, before, never)).plan).toEqual(untrusted(next));
+    expect(before.known().holders).toBeUndefined();
+    // Once nobody is refused it starts with whoever proves it, and the one the person agreed to.
+    expect((await syncContainerKeys(api, cnt, caller, before, () => true)).plan.kind).toBe("idle");
+    expect(before.known().holders).toEqual([owner.member.userId, next.member.userId]);
   });
 });
 
@@ -886,6 +1214,36 @@ describe("a steward who shares only on request (single sign-on)", () => {
     expect(api.rotate).not.toHaveBeenCalled();
   });
 
+  it("names the people anew when somebody joined or left while the new key was being confirmed", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), ben = user("ben", "d", "editor");
+    const only = new Set([editor.member.userId, ben.member.userId]);
+    /** The server's answer to a new key whose envelopes are not exactly those of the people there now. */
+    const racing = (meanwhile: User[]) => {
+      const { state, api } = server([owner, editor]);
+      const rotate = api.rotate;
+      api.stepUp = vi.fn(async () => { state.members = meanwhile; });
+      api.rotate = vi.fn(async (at, rows) => {
+        if (rows.length !== state.members.length) throw Object.assign(new Error("invalid request"), { code: "invalid_request" });
+        return rotate(at, rows);
+      });
+      return { state, api };
+    };
+    const joined = racing([owner, editor, ben]);
+    const held = await syncContainerKeys(joined.api, cnt, { ...as(owner), only: new Set([editor.member.userId]) }, memoryStore(), never);
+    expect(held.deferred).toBe(true);
+    expect(held.waiting.map((member) => member.userId)).toEqual([...only]);
+    expect(joined.api.rotate).toHaveBeenCalledOnce();
+    expect(joined.state.envelopes).toEqual([]);
+    // Fewer than agreed, or a session that shares with everybody: the key goes to whoever is there.
+    expect((await syncContainerKeys(racing([owner]).api, cnt, { ...as(owner), only }, memoryStore(), never)).minted).toBe(true);
+    expect((await syncContainerKeys(racing([owner, editor, ben]).api, cnt, as(owner), memoryStore(), never)).minted).toBe(true);
+    // Refused for any other reason, it is tried once more and then said.
+    const { api } = server([owner, editor]);
+    api.rotate = vi.fn(async () => { throw Object.assign(new Error("invalid request"), { code: "invalid_request" }); });
+    await expect(syncContainerKeys(api, cnt, as(owner), memoryStore(), never)).rejects.toThrow("invalid request");
+    expect(api.rotate).toHaveBeenCalledTimes(2);
+  });
+
   it("says which of those waiting have a key to compare first, also while it asks nothing", async () => {
     const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), ben = user("ben", "d", "editor");
     const { api } = server([owner, editor, ben]);
@@ -960,6 +1318,99 @@ describe("a steward who shares only on request (single sign-on)", () => {
 });
 
 // Owner D8, Daybreak DB-H1 and DB-H3: hosted keys move only with colleagues whose fingerprint the user compared.
+describe("what is queued while a key is missing", () => {
+  /** A member's browser that drains its queue: runs counts the full passes. */
+  const drain = (api: KeyAPI, member: User, store: ReturnType<typeof memoryStore>, confirm: () => boolean = never) => {
+    let opened: string | undefined;
+    const seen = { runs: 0, ring: new Map() as Keyring };
+    const pass = async () => {
+      seen.runs += 1;
+      const result = await syncContainerKeys(api, cnt, { ...as(member, false), verify: confirmedPins(store.verified) }, store, confirm);
+      opened = openedOwn(result, member.held!.deviceId);
+      seen.ring = result.ring;
+      return "passed";
+    };
+    return { seen, pass, send: (held: () => Promise<{ deviceId: string } | undefined> = async () => member.held) => passUnlessSame("same", opened, held, () => api.envelopes(cnt), pass) };
+  };
+  const team = async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor");
+    const { api } = server([owner, editor]);
+    return { owner, editor, api, share: () => syncContainerKeys(api, cnt, as(owner), memoryStore(), never) };
+  };
+
+  it("runs one full pass, then only looks until another key is there for this browser", async () => {
+    const { editor, api, share } = await team();
+    const store = memoryStore();
+    const { seen, send } = drain(api, editor, store, () => true);
+    expect(await send()).toBe("passed");
+    expect(await send()).toBe("same");
+    expect(seen.runs).toBe(1);
+    await share();
+    expect(await send()).toBe("passed");
+    expect(seen.ring.has(2)).toBe(true);
+    expect(await send()).toBe("same");
+  });
+
+  it("goes on with full passes while its key stays closed, so a verified sender lets it out", async () => {
+    const { owner, editor, api, share } = await team();
+    await share();
+    const store = memoryStore({}, { mark: 1, digests: {} });
+    // A newer key from a steward this browser never compared: the pass stops there.
+    let agreed = false;
+    const { seen, send } = drain(api, editor, store, () => agreed);
+    await send();
+    expect(seen.ring.size).toBe(0);
+    await send();
+    expect(seen.runs).toBe(2);
+    agreed = true; // compared elsewhere: the same envelopes open now
+    await send();
+    expect(seen.ring.has(2)).toBe(true);
+    expect(await store.verified()).toEqual({ [owner.member.userId]: owner.public!.publicKey });
+    expect(await send()).toBe("same");
+  });
+
+  it("counts a pass that stopped, or left the current key closed, as one that must run again", () => {
+    const row = { deviceId: "dev_me", keyGeneration: 2 } as Envelope;
+    const done = { plan: { kind: "idle" } as const, ring: new Map([[2, newContainerKey()]]), envelopes: [row], container: { id: cnt, keyGeneration: 2, sharedGeneration: 2 } };
+    expect(openedOwn(done, "dev_me")).toBeDefined();
+    expect(openedOwn({ ...done, ring: new Map() }, "dev_me")).toBeUndefined();
+    expect(openedOwn({ ...done, ring: new Map() }, "dev_other")).toBeDefined(); // nothing there for this browser
+    const stops: Array<Parameters<typeof openedOwn>[0]["plan"]> = [{ kind: "untrusted", members: [], userIds: [] }, { kind: "pins-unsaved" }, { kind: "rollback" }];
+    for (const plan of stops) expect(openedOwn({ ...done, plan }, "dev_me")).toBeUndefined();
+  });
+
+  it("asks for this browser's own key where it isn't at hand yet, and runs no pass without one", async () => {
+    const { editor, api } = await team();
+    const { seen, send } = drain(api, editor, memoryStore());
+    expect(await send(async () => undefined)).toBe("same");
+    expect(seen.runs).toBe(0);
+    expect(await send(async () => { await Promise.resolve(); return editor.held; })).toBe("passed");
+  });
+});
+
+describe("somebody who was approved", () => {
+  it("is without a key where the pass stopped, held back or gave none, and not where it was shared", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), other = user("other", "d", "editor"), keyless = user("keyless", "f", "editor", false);
+    const { api, state } = server([owner, keyless]);
+    const store = memoryStore();
+    const hosted = { ...as(owner), verify: confirmedPins(store.verified) };
+    await syncContainerKeys(api, cnt, hosted, store, () => true);
+    state.members = [owner, editor, other, keyless];
+    const only = new Set([editor.member.userId]);
+    const id = editor.member.userId;
+    expect(leftWithout(await syncContainerKeys(api, cnt, { ...hosted, only }, store, () => true), id)).toBe("key"); // somebody else waits too
+    state.members = [owner, editor, keyless];
+    expect(leftWithout(await syncContainerKeys(api, cnt, { ...hosted, only }, store, never), id)).toBe("key"); // declined: the pass stopped
+    const shared = await syncContainerKeys(api, cnt, { ...hosted, only }, store, () => true);
+    expect(leftWithout(shared, id)).toBeUndefined();
+    expect(leftWithout(shared, keyless.member.userId)).toBe("identity");
+    expect(leftWithout(shared, other.member.userId)).toBeUndefined(); // not in this notebook
+    // Has the current key and waits for older ones; or a pass that could plan nothing, so nobody waits.
+    expect(leftWithout({ ...shared, waiting: [editor.member] }, id)).toBe("key");
+    expect(leftWithout({ ...shared, envelopes: [] }, id)).toBe("key");
+  });
+});
+
 describe("hosted verification", () => {
   const hosted = (u: User, store: ReturnType<typeof memoryStore>, canWrap = true) => ({ ...as(u, canWrap), verify: confirmedPins(store.verified) });
 
@@ -1010,6 +1461,40 @@ describe("hosted verification", () => {
     expect((await syncContainerKeys(api, cnt, as(editor, false), memoryStore(store.get(), store.known()), never)).ring.has(minted)).toBe(true);
     const verified = await syncContainerKeys(api, cnt, hosted(editor, store, false), store, () => true);
     expect(verified.ring.has(minted)).toBe(true);
+  });
+
+  it("asks once when a colleague known from another notebook first hands out a key here", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), mallory = user("mallory", "d", "admin");
+    const { api, state } = server([owner, editor]);
+    await syncContainerKeys(api, cnt, as(owner), memoryStore(), never);
+    const store = memoryStore();
+    await store.confirm(confirmFingerprintChange({}, { ...mallory.member, identity: mallory.public }), undefined); // compared elsewhere
+    await syncContainerKeys(api, cnt, hosted(editor, store, false), store, never);
+    expect(store.known().holders).toEqual([owner.member.userId]);
+    state.members = [owner, editor, mallory];
+    state.generation += 1;
+    await syncContainerKeys(api, cnt, as(mallory), memoryStore(), never);
+    const minted = state.generation;
+    const before = state.envelopes;
+    const no = vi.fn((_changes: PinChange[]) => false);
+    const refused = await syncContainerKeys(api, cnt, hosted(editor, store, false), store, no);
+    expect(no.mock.calls[0][0]).toEqual([expect.objectContaining({ pinned: mallory.public!.publicKey, holder: true })]);
+    expect(refused.plan).toEqual(untrusted(mallory));
+    expect([...refused.ring.keys()]).toEqual([2]);
+    expect(store.known()).toMatchObject({ mark: 2, holders: [owner.member.userId] });
+    expect(state.envelopes).toEqual(before); // and no copy of that key was signed
+    expect((await syncContainerKeys(api, cnt, hosted(editor, store, false), store, () => true)).ring.has(minted)).toBe(true);
+    expect(store.known()).toMatchObject({ mark: minted, holders: [owner.member.userId, mallory.member.userId] });
+    expect((await syncContainerKeys(api, cnt, hosted(editor, store, false), store, no)).ring.has(minted)).toBe(true);
+    expect(no).toHaveBeenCalledOnce();
+  });
+
+  it("accepts nobody's keys by giving them some", async () => {
+    const owner = user("owner", "b", "owner"), admin = user("admin", "c", "admin");
+    const { api } = server([owner, admin]);
+    const store = memoryStore();
+    await syncContainerKeys(api, cnt, hosted(owner, store), store, () => true);
+    expect(store.known().holders).toEqual([]);
   });
 });
 
@@ -1104,8 +1589,7 @@ describe("keys that changed since the pass or the dialog began", () => {
     const { state, store, pass } = await workspace();
     await pass();
     clearFloors();
-    store.saveKeyState.mockResolvedValue(false);
-    store.loadKeyState = async () => ({ mark: 0, digests: {} });
+    store.keepPass = async () => ({ ok: false, conflicts: [] });
     state.members.push(invitee); // misses key 2
     await expect(pass({ stepUp: async () => { throw new Error("cancelled"); } })).rejects.toThrow("cancelled");
     expect(floorOf(cnt)).toEqual({ shared: 1, generation: 2 });

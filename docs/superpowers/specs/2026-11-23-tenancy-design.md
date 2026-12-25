@@ -1379,7 +1379,9 @@ Branch `feat/tenancy-build-4d-erase`, stacked on PR 4d. "A member erases", built
   transaction after deactivation: status `erased` and the username set to `removed:` and the ID, so that the name
   is free (a `user.deleted` does the same); pending invitations sent or received deleted;
   each owned notebook with another approved member passes to the successor (approved admin, else
-  editor, else any approved member, longest-standing first), the erased owner becoming a viewer
+  editor, else any approved member, longest-standing first; another owner comes before the admins, and first
+  of all count active accounts, then paused ones, then the others: `TestEraseSuccessorIsActiveIfAnybodyIs`,
+  `TestEraseSuccessorOrder`), the erased owner becoming a viewer
   so it can leave; then `removeMemberTx` for every notebook it does not own (top-level ones; it
   covers their child notebooks), which revokes its envelopes and bumps the key generation.
 - **Steps 4 to 6** (`storage.EraseMembers`, `eraseSteps`, `eraseMember`), to owner decision 12
@@ -1710,7 +1712,7 @@ size/hash before PUT/download publication and are removed on Close/error. Existi
 keys/parts are checked and reused. Explicit key/org cleanup covers physical versions/markers
 (delete markers only under `KYNOTES_BLOB_S3_ERASURE=markers`, the hosted default);
 no kept logical version is pruned. Parts survive final assembly until explicit post-commit
-cleanup; a rolled-back counter explicitly trims its uncommitted tail. Assembly verifies ordered
+cleanup; a part is written once, and one a rolled-back counter left is confirmed by the same bytes sent again. Assembly verifies ordered
 sizes and the final digest. Independent single-connection PG pools hold a key lock across I/O
 and a short claim, while a separate writer can still acquire N3.
 

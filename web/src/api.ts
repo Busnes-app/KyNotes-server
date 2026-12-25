@@ -2,12 +2,13 @@ import { confirmSSOAction } from "./reauth";
 import { PageGoneError } from "./whileThere";
 import type { IdentityAPI, IdentityRecord, IdentityUpload, PublicIdentity } from "./identity";
 import type { Envelope, InvitationEnvelope, Member } from "./keyring";
+import type { SenderNote } from "./keyService";
 import type { RecoveryAPI, RecoveryCopy } from "./recovery";
 import type { LoginUpgrade } from "./loginUpgrade";
 import type { Legacy } from "./pages";
 export type AccountKind = "user" | "admin";
 export type User = { id: string; role: string; username?: string; accountKind: AccountKind } & ({ tenancy: "multi" } | { tenancy?: never });
-export type Session = { version?: string; sso?: boolean; /** The server's mark of this session (auth.SessionMark): stable for its life, another for every sign-in. */ sessionMark?: string; /** Hosted member: [issuer, org_id, user_id, client_id], the scope of a cached app key. */ keyringScope?: string[]; user: User; passwordChangeRequired?: boolean; expiresAt: string; hardExpiresAt: string };
+export type Session = { version?: string; sso?: boolean; /** The server's mark of this session (auth.SessionMark): stable for its life, another for every sign-in. */ sessionMark?: string; /** Signed in only to export, as the organization is due for deletion: nothing can be written. */ exportOnly?: boolean; /** Hosted member: [issuer, org_id, user_id, client_id], the scope of a cached app key. */ keyringScope?: string[]; user: User; passwordChangeRequired?: boolean; expiresAt: string; hardExpiresAt: string };
 export type Container = { id: string; kind: string; teamId?: string; metaCiphertext: string; metaVersion: number; changeSeq: number; keyGeneration: number; sharedGeneration: number };
 export type Comment = { id: string; authorUserId: string; username: string; bodyCiphertext: string; keyGeneration?: number; createdAt: string };
 export type Invitation = { id: string; token: string; expiresAt: string };
@@ -113,6 +114,13 @@ export async function actionFetch(path: string, init: RequestInit = {}, gate?: G
  return fetch(path, { ...init, headers });
 }
 
+/** What a refused response says, with its code; message replaces the server's own. */
+async function refusal(response: Response, message?: string): Promise<APIRequestError> {
+  let detail: APIError = {};
+  try { detail = await response.json() as APIError; } catch { /* opaque server error */ }
+  return new APIRequestError(message ?? detail.error?.message ?? `Request failed (${response.status})`, detail, response.status);
+}
+
 export async function request<T>(path: string, init: RequestInit = {}, gate?: Gate): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -125,11 +133,7 @@ export async function request<T>(path: string, init: RequestInit = {}, gate?: Ga
     if (pageSession.mark && !headers.has(HEADER_SESSION_MARK)) headers.set(HEADER_SESSION_MARK, pageSession.mark);
   }
   const response = await actionFetch(path, { ...init, headers, credentials: "include" }, gate);
-  if (!response.ok) {
-    let detail: APIError = {};
-    try { detail = await response.json() as APIError; } catch { /* opaque server error */ }
-    throw new APIRequestError(detail.error?.message ?? `Request failed (${response.status})`, detail, response.status);
-  }
+  if (!response.ok) throw await refusal(response);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
@@ -271,9 +275,11 @@ export function createContainer(kind = "workbook", teamId = "") {
   });
 }
 
-/** keyGeneration is the generation the name was sealed with; a shared container refuses any but the current one. */
-/** Owner only, and only within five minutes of sign-in (server rule); createKeyed's best-effort cleanup. */
+/** Owner only, and only within five minutes of sign-in (server rule). */
 export const deleteContainer = (id: string) => request<void>(`/api/v1/containers/${encodeURIComponent(id)}`, { method: "DELETE" });
+/** createKeyed's clean-up: deletes only what is still blank (409 not_blank); an older server knows no such route and deletes nothing. */
+export const deleteBlankContainer = (id: string) => request<void>(`/api/v1/containers/${encodeURIComponent(id)}/blank`, { method: "DELETE" });
+/** keyGeneration is the generation the name was sealed with; a shared container refuses any but the current one. */
 export function updateContainer(gate: Gate, id: string, metaCiphertext: string, baseVersion: number, keyGeneration: number) {
   return request<{ metaVersion: number; changeSeq: number }>(`/api/v1/containers/${encodeURIComponent(id)}`, {
     method: "PATCH", body: JSON.stringify({ metaCiphertext, baseVersion, keyGeneration }),
@@ -357,6 +363,8 @@ export const cancelSSOStepUp = (challenge: string) => request<void>(`/api/v1/aut
 export const identityAPI: IdentityAPI = { myIdentity, putMyIdentity, stepUp: async (authSecret) => (await stepUp(authSecret))?.identity };
 export const containerEnvelopes = (containerID: string) => request<Envelope[]>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`);
 export const putEnvelopes = (gate: Gate, containerID: string, envelopes: Envelope[]) => request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`, { method: "PUT", body: JSON.stringify({ envelopes }) }, gate);
+/** This account's signed notes about who sealed its own envelopes: public keys, nothing sealed and no key. */
+export const putSenderNotes = (containerID: string, notes: SenderNote[]) => request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/sender-notes`, { method: "PUT", body: JSON.stringify({ notes }) });
 export const rotateKeys = (gate: Gate, containerID: string, expectedGeneration: number, envelopes: Envelope[]) => request<{ keyGeneration: number }>(`/api/v1/containers/${encodeURIComponent(containerID)}/key-rotations`, { method: "POST", body: JSON.stringify({ expectedGeneration, envelopes }) }, gate);
 /** A colleague's public identity; undefined when they have none or the server will not show it. */
 export async function userIdentity(userID: string): Promise<PublicIdentity | undefined> {
@@ -396,7 +404,7 @@ export async function readObject(objectID: string, version?: number) {
   const response = await fetch(`/api/v1/objects/${encodeURIComponent(objectID)}${version ? `?version=${version}` : ""}`, {
     credentials: "include", headers: { Accept: "application/octet-stream" },
   });
-  if (!response.ok) throw new Error(`Unable to read note (${response.status})`);
+  if (!response.ok) throw await refusal(response, `Unable to read note (${response.status})`);
   // A missing or malformed generation stays undefined so readKeys finds no key.
   const keyGeneration = serverGeneration(response.headers.get("X-Kynotes-Key-Generation"));
   // When the server stored this version: the page list's date ("" from a server that does not say).
@@ -448,7 +456,11 @@ export async function fetchShareCiphertext(token: string) {
 export const deleteObject = (objectID: string) => request<void>(`/api/v1/objects/${encodeURIComponent(objectID)}`, { method: "DELETE" });
 // Reminder push (opt-in): an empty push at a UTC minute; the server never sees which task.
 export const pushKey = () => request<{ publicKey: string }>("/api/v1/push/web/key");
-export const putPushSubscription = (endpoint: string) => request<void>("/api/v1/push/web/subscriptions", { method: "PUT", body: JSON.stringify({ endpoint }) });
+/** False when another account registered this subscription and the server can't tell that it is this browser's: the browser needs a new one. */
+export async function putPushSubscription(endpoint: string, keys?: Record<string, string>): Promise<boolean> {
+  try { await request<void>("/api/v1/push/web/subscriptions", { method: "PUT", body: JSON.stringify({ endpoint, keys }) }); return true; }
+  catch (error) { if (error instanceof APIRequestError && error.code === "subscription_in_use") return false; throw error; }
+}
 export const deletePushSubscription = (endpoint: string) => request<void>("/api/v1/push/web/subscriptions", { method: "DELETE", body: JSON.stringify({ endpoint }) });
 export const serverReminders = () => request<Array<{ id: string; at: string }>>("/api/v1/reminders");
 export const putReminder = (id: string, at: string) => request<void>(`/api/v1/reminders/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ at }) });

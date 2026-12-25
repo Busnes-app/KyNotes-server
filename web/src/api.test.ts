@@ -26,6 +26,13 @@ describe("readObject key generation", () => {
       expect((await readObject(obj)).keyGeneration).toBeUndefined();
     }
   });
+
+  it("says why the server refused it", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { code: "not_found", message: "not found" } }), { status: 404 })));
+    const refused = await readObject(obj).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(APIRequestError);
+    expect(refused).toMatchObject({ code: "not_found", status: 404, message: "Unable to read note (404)" });
+  });
 });
 
 describe("serverGeneration", () => {

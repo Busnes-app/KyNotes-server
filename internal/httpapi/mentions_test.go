@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -35,5 +36,29 @@ func TestCommentMentionsOnlyMembers(t *testing.T) {
 	_ = tm.owner.db.QueryRow(`SELECT COUNT(*) FROM mentions`).Scan(&mentions)
 	if comments != 1 || mentions != 1 {
 		t.Fatalf("comments=%d mentions=%d, want only the member's", comments, mentions)
+	}
+}
+
+// Mentions count only in notebooks the person is still in.
+func TestMentionsEndWithTheMembership(t *testing.T) {
+	tm := newTeam(t)
+	tm.rotate(t, tm.id, 1)
+	oid, _ := tm.owner.save(t, tm.id, "", 2)
+	if code, out := status(t, tm.owner.do(t, http.MethodPost, "/api/v1/objects/"+oid+"/comments", []byte(`{"bodyCiphertext":"Y3Q=","keyGeneration":2,"mentions":[`+quote(tm.editor.id)+`]}`), true, false)); code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("comment=%d %s", code, out)
+	}
+	seen := func() string {
+		t.Helper()
+		_, out := status(t, tm.editor.do(t, http.MethodGet, "/api/v1/notifications", nil, true, false))
+		return strings.TrimSpace(out)
+	}
+	if out := seen(); !strings.Contains(out, oid) {
+		t.Fatalf("a member's mention: %s", out)
+	}
+	if code, out := status(t, tm.owner.do(t, http.MethodDelete, "/api/v1/containers/"+tm.id+"/members/"+tm.editor.id, nil, true, false)); code != http.StatusNoContent {
+		t.Fatalf("removal=%d %s", code, out)
+	}
+	if out := seen(); out != "[]" {
+		t.Fatalf("a former member's mentions: %s", out)
 	}
 }

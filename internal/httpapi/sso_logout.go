@@ -58,7 +58,12 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 			return
 		}
 		settings := store.Load()
+		retake := yieldAdmission(r.Context()) // it may read KyIdentity's keys: no slot meanwhile
 		c, err := store.VerifyLogout(r.Context(), settings, values[0])
+		if !retake() {
+			writeAdmissionBusy(w, r)
+			return
+		}
 		if err != nil {
 			reject(w, r, 400, "invalid logout token")
 			return

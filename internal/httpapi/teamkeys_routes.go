@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 
@@ -82,7 +83,7 @@ func teamKeyError(err error) (status int, code, message string) {
 		return 403, auth.CodeOrgNotActive, "this organisation is not active here"
 	case errors.Is(err, auth.ErrSessionInvalid):
 		return 401, "unauthenticated", "authentication required"
-	case errors.Is(err, auth.ErrOrgUnknown):
+	case errors.Is(err, auth.ErrOrgUnknown), errors.Is(err, storage.ErrUploadTurnLost), errors.Is(err, storage.ErrBlobPublishLeaseExpired):
 		return 503, "unavailable", "temporarily unavailable, try again shortly"
 	case errors.Is(err, auth.ErrStepUpInvalid):
 		return 403, "step_up_required", "re-enter your password to continue"
@@ -197,7 +198,7 @@ func insertEnvelopeTx(tx *sql.Tx, cid string, generation int64, caller, role str
 		return errInsufficientRole
 	}
 	if owner == caller && platform == "identity" {
-		res, err := tx.Exec(`UPDATE key_envelopes SET alg=?,envelope=?,created_at=? WHERE container_id=? AND device_id=? AND key_generation=?`, v.Alg, env, now, cid, v.DeviceID, generation)
+		res, err := tx.Exec(`UPDATE key_envelopes SET alg=?,envelope=?,sender_note=NULL,created_at=? WHERE container_id=? AND device_id=? AND key_generation=?`, v.Alg, env, now, cid, v.DeviceID, generation)
 		if err != nil {
 			return err
 		}
@@ -220,6 +221,113 @@ func insertEnvelopeTx(tx *sql.Tx, cid string, generation int64, caller, role str
 		return errEnvelopeExists
 	}
 	return nil
+}
+
+// maxSenderNotes is how many envelopes one PUT sender-notes speaks of: each costs up to two signature checks.
+const maxSenderNotes = 64
+
+type senderNoteIn struct {
+	KeyGeneration int64  `json:"keyGeneration"`
+	Note          string `json:"note"`
+}
+
+// putSenderNotes keeps the caller's notes about their own identity's envelopes: which public key sealed
+// each, signed by the caller's identity (keyprotocol.VerifySenderNote). A new browser of theirs then still
+// opens an envelope whose sender has left. It asks for no confirmation: a note gives nobody a key, and a
+// session alone can't make one. An envelope gets one note and keeps it; the envelope itself never changes here.
+func putSenderNotes(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+	if auth.CheckCSRF(r) != nil {
+		WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
+		return
+	}
+	s, _ := auth.SessionFromContext(r)
+	cid := r.PathValue("id")
+	var in struct {
+		Notes []senderNoteIn `json:"notes"`
+	}
+	if ids.Validate("cnt", cid) != nil || json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Notes) == 0 || len(in.Notes) > maxSenderNotes {
+		WriteError(w, r, 400, "invalid_request", "invalid request")
+		return
+	}
+	own, err := loadIdentity(db, s.UserID, false)
+	if err != nil {
+		writeTeamKeyError(w, r, err)
+		return
+	}
+	type noted struct{ envelope, note []byte }
+	checked := make([]noted, len(in.Notes))
+	seen := map[int64]bool{}
+	for i, v := range in.Notes { // before the transaction, which others wait for
+		if seen[v.KeyGeneration] {
+			WriteError(w, r, 400, "invalid_request", "invalid request")
+			return
+		}
+		seen[v.KeyGeneration] = true
+		if checked[i].envelope, checked[i].note, err = checkSenderNote(db, own, cid, v); err != nil {
+			writeTeamKeyError(w, r, err)
+			return
+		}
+	}
+	err = requestOrgTx(db, r, func(tx *sql.Tx) error {
+		if _, err := auth.RecheckSessionTx(tx, s, time.Now().UTC()); err != nil {
+			return err
+		}
+		if _, _, err := memberTx(tx, cid, s.UserID); err != nil {
+			return err
+		}
+		// Reset, upgraded or revoked since the signatures were checked: no longer this person's identity.
+		var live int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM user_identities i JOIN devices d ON d.id=i.device_id WHERE i.user_id=? AND d.id=? AND d.public_key=? AND d.revoked_at=''`, s.UserID, own["deviceId"], own["publicKey"]).Scan(&live); err != nil {
+			return err
+		}
+		if live != 1 {
+			return errEnvelopeInvalid
+		}
+		for i, v := range in.Notes {
+			if checked[i].note == nil {
+				continue
+			}
+			// Already noted, or another envelope by now: nothing to keep, and nothing is replaced.
+			if _, err := tx.Exec(`UPDATE key_envelopes SET sender_note=? WHERE container_id=? AND device_id=? AND key_generation=? AND envelope=? AND sender_note IS NULL`, checked[i].note, cid, own["deviceId"], v.KeyGeneration, checked[i].envelope); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if writeTeamKeyError(w, r, err) {
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// checkSenderNote returns the stored envelope v speaks of, and the note when own signed it for that envelope.
+// An envelope that has its note already keeps it: v is neither checked nor returned.
+func checkSenderNote(db *sql.DB, own map[string]string, cid string, v senderNoteIn) (envelope, note []byte, err error) {
+	if own == nil || v.KeyGeneration < 1 || v.KeyGeneration > math.MaxUint32 {
+		return nil, nil, errEnvelopeInvalid
+	}
+	if note, err = base64.StdEncoding.DecodeString(v.Note); err != nil {
+		return nil, nil, errEnvelopeInvalid
+	}
+	public, err := base64.StdEncoding.DecodeString(own["publicKey"])
+	if err != nil {
+		return nil, nil, errEnvelopeInvalid
+	}
+	var has bool
+	err = db.QueryRow(`SELECT envelope,sender_note IS NOT NULL FROM key_envelopes WHERE container_id=? AND device_id=? AND key_generation=?`, cid, own["deviceId"], v.KeyGeneration).Scan(&envelope, &has)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, errEnvelopeInvalid
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if has {
+		return envelope, nil, nil
+	}
+	if keyprotocol.VerifySenderNote(note, envelope, own["orgId"], cid, uint32(v.KeyGeneration), own["deviceId"], public) != nil {
+		return nil, nil, errEnvelopeInvalid
+	}
+	return envelope, note, nil
 }
 
 // putGenerationTx is the generation a PUT envelope targets: any generation from shared_generation
@@ -378,10 +486,10 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		var deviceID, publicKey, fingerprint string
-		err := db.QueryRow(`SELECT d.id,d.public_key,d.fingerprint FROM devices d JOIN users u ON u.id=d.user_id AND u.status='active' JOIN users caller ON caller.id=?2 AND caller.org_id=u.org_id WHERE d.user_id=?1 AND d.platform='identity' AND d.revoked_at='' AND (?1=?2
+		var orgID, deviceID, publicKey, fingerprint string
+		err := db.QueryRow(`SELECT u.org_id,d.id,d.public_key,d.fingerprint FROM devices d JOIN users u ON u.id=d.user_id AND u.status='active' JOIN users caller ON caller.id=?2 AND caller.org_id=u.org_id WHERE d.user_id=?1 AND d.platform='identity' AND d.revoked_at='' AND (?1=?2
  OR EXISTS(SELECT 1 FROM memberships a JOIN memberships b ON b.container_id=a.container_id AND b.user_id=?1 AND b.revoked_at='' JOIN containers c ON c.id=a.container_id AND c.deleted_at='' AND c.org_id=u.org_id WHERE a.user_id=?2 AND a.revoked_at='')
- OR EXISTS(SELECT 1 FROM invitations i JOIN containers c ON c.id=i.container_id AND c.deleted_at='' AND c.kind IN ('team','project') AND c.org_id=u.org_id JOIN memberships a ON a.container_id=i.container_id AND a.user_id=?2 AND a.revoked_at='' AND a.role IN ('owner','admin') WHERE i.invitee_id=?1 AND i.inviter_id=?2 AND i.status='pending' AND i.expires_at>?3))`, target, s.UserID, time.Now().UTC().Format(time.RFC3339)).Scan(&deviceID, &publicKey, &fingerprint)
+ OR EXISTS(SELECT 1 FROM invitations i JOIN containers c ON c.id=i.container_id AND c.deleted_at='' AND c.kind IN ('team','project') AND c.org_id=u.org_id JOIN memberships a ON a.container_id=i.container_id AND a.user_id=?2 AND a.revoked_at='' AND a.role IN ('owner','admin') WHERE i.invitee_id=?1 AND i.inviter_id=?2 AND i.status='pending' AND i.expires_at>?3))`, target, s.UserID, time.Now().UTC().Format(time.RFC3339)).Scan(&orgID, &deviceID, &publicKey, &fingerprint)
 		if errors.Is(err, sql.ErrNoRows) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
@@ -390,7 +498,7 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		writeJSON(w, map[string]string{"userId": target, "deviceId": deviceID, "publicKey": publicKey, "fingerprint": fingerprint})
+		writeJSON(w, map[string]string{"orgId": orgID, "userId": target, "deviceId": deviceID, "publicKey": publicKey, "fingerprint": fingerprint})
 	})))
 }
 

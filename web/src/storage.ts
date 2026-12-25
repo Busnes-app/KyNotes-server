@@ -96,8 +96,15 @@ async function getRow(key: string[]): Promise<CachedNote | undefined> {
 
 export const getNote = (owner: string, id: string) => getRow([owner, id]);
 
+/** Everything this browser keeps of an object that was deleted: its copy and its queued edit, together. */
 export async function deleteNote(owner: string, id: string): Promise<void> {
-  await write(storeName, (store) => store.delete([owner, id]));
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction([storeName, "pending"], "readwrite");
+    const done = committed(tx, () => undefined);
+    for (const name of [storeName, "pending"]) tx.objectStore(name).delete([owner, id]);
+    await done;
+  } finally { db.close(); }
 }
 
 export async function queueSave(note: PendingSave): Promise<void> {
@@ -278,6 +285,17 @@ export async function openVault(username: string): Promise<void> {
   });
 }
 
+/** The record of a browser that keeps nothing: see openMemoryVault. */
+let memoryVault: VaultRecord | undefined;
+/**
+ * Keeps username's vault record in this page alone, for a browser that is only borrowed: nothing of it is
+ * written, and it is gone with the page.
+ */
+export function openMemoryVault(username: string): void {
+  memoryVault = { username, updatedAt: new Date().toISOString() };
+}
+export function closeMemoryVault(): void { memoryVault = undefined; }
+
 /** Runs the server call, then opens the vault and keeps the identity best-effort: the vault is a convenience and never fails a sign-in. */
 export async function rememberAfter<T>(call: () => Promise<T>, username: string, held?: { userID: string; identity: HeldIdentity }): Promise<T> {
   const result = await call();
@@ -310,10 +328,10 @@ type StoredKeyState = KeyState & { generation?: number };
 /**
  * What this device holds retired, beside the key states because an older version rewrites a whole state and
  * leaves the rest of the record alone. used: the reported numbers of older versions that have retired a mark;
- * the same number never retires a later one.
+ * the same number never retires a later one. holders (KeyState) are beside them for the same reason.
  */
 type Retirement = { retired: number; used?: number[] };
-type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; retirements?: { userID: string; byContainer: Record<string, Retirement> }; resetSent?: { userID: string; publicKey: Uint8Array } };
+type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; retirements?: { userID: string; byContainer: Record<string, Retirement> }; holders?: { userID: string; byContainer: Record<string, string[]> }; resetSent?: { userID: string; publicKey: Uint8Array } };
 
 /**
  * How the vault stores the private key, not how well it is protected. "wrapped": sealed under a
@@ -370,7 +388,7 @@ export async function storeIdentityKey(username: string, userID: string, identit
     // Keeping the key a reset sent finishes that reset here.
     return resetSent && resetSent.userID === userID && sameBytes(resetSent.publicKey, identity.publicKey) ? { ...rest, identity: stored } : { ...record, identity: stored };
   }) : false;
-  if (kept) void keepStorage();
+  if (kept && !memoryVault) void keepStorage();
   return kept;
 }
 
@@ -410,6 +428,7 @@ export async function vaultReady(username: string): Promise<boolean> {
 }
 
 async function readRecord(username: string): Promise<VaultRecord | undefined> {
+  if (memoryVault?.username === username) return memoryVault;
   const db = await openDatabase();
   const record = await new Promise<VaultRecord | undefined>((resolve, reject) => {
     const request = db.transaction("keys").objectStore("keys").get(username);
@@ -425,6 +444,11 @@ async function readRecord(username: string): Promise<VaultRecord | undefined> {
 async function updateRecord(username: string, change: (record: VaultRecord) => VaultRecord | undefined): Promise<boolean> {
   let found = false;
   try {
+    if (memoryVault?.username === username) {
+      const next = change(memoryVault);
+      if (next) memoryVault = next;
+      return next !== undefined;
+    }
     await write("keys", (store) => {
       const read = store.get(username);
       read.onsuccess = guarded(store.transaction, () => {
@@ -453,27 +477,25 @@ export async function getPins(username: string, userID: string): Promise<Pins> {
  * pass won; the caller must not wrap for them), and is empty when pins are not kept at all.
  */
 export type PinsStored = { ok: true } | { ok: false; conflicts: string[] };
+/** moved: another tab learned a key of the notebook since the pass read this device's memory (storeKeyPass). */
+export type KeysKept = { ok: true } | { ok: false; conflicts: string[]; moved?: true };
 
 /** Adds first-contact pins, compared with the stored pins in the same transaction; never overwrites. */
 export async function storePins(username: string, userID: string, keys: Pins): Promise<PinsStored> {
-  let outcome: PinsStored = { ok: false, conflicts: [] };
-  try {
-    await write("keys", (store) => {
-      const read = store.get(username);
-      read.onsuccess = guarded(store.transaction, () => {
-        const record = read.result as VaultRecord | undefined;
-        if (!record) return;
-        const stored = pinsOf(record, userID);
-        const conflicts = Object.keys(keys).filter((member) => stored[member] !== undefined && stored[member] !== keys[member] && !sameKey(stored[member], keys[member]));
-        if (conflicts.length) { outcome = { ok: false, conflicts }; return; }
-        store.put({ ...record, pins: { userID, keys: { ...keys, ...stored } } });
-        outcome = { ok: true };
-      });
-    });
-    return outcome;
-  } catch {
-    return { ok: false, conflicts: [] };
-  }
+  let conflicts: string[] = [];
+  const kept = await updateRecord(username, (record) => {
+    const next = withPins(record, userID, keys);
+    if (!Array.isArray(next)) return next;
+    conflicts = next;
+    return undefined;
+  });
+  return kept ? { ok: true } : { ok: false, conflicts };
+}
+/** The record with these pins added, or the members pinned to another key. */
+function withPins(record: VaultRecord, userID: string, keys: Pins): VaultRecord | string[] {
+  const stored = pinsOf(record, userID);
+  const conflicts = Object.keys(keys).filter((member) => stored[member] !== undefined && stored[member] !== keys[member] && !sameKey(stored[member], keys[member]));
+  return conflicts.length ? conflicts : { ...record, pins: { userID, keys: { ...keys, ...stored } } };
 }
 
 /**
@@ -507,6 +529,7 @@ const retirementOf = (record: VaultRecord, userID: string, containerID: string):
   const past = retirementsOf(record, userID)[containerID];
   return { ...past, retired: Math.max(past?.retired ?? 0, statesOf(record, userID)[containerID]?.retired ?? 0) };
 };
+const holdersOf = (record: VaultRecord, userID: string): Record<string, string[]> => (record.holders?.userID === userID ? record.holders.byContainer : {});
 /** Numbers kept in used: an older version can only write one of the last few back. */
 const usedClaims = 32;
 /** The number in state an older version was told that hasn't retired anything yet. Without a key it waits for the first one. */
@@ -522,36 +545,64 @@ export async function getKeyState(username: string, userID: string, containerID:
   const retired = Math.max(past.retired, claim ? state.mark : 0);
   // Used up now, at this mark: the next key is not retired by it.
   if (claim) await storeKeyState(username, userID, containerID, { mark: 0, digests: {}, retired });
+  const holders = holdersOf(record, userID)[containerID];
   // Only the current fields: what else an older build stored (a closure) is ignored.
-  return { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}) };
+  return { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}), ...(holders ? { holders } : {}) };
 }
 
-/** Merges key memory: the mark and the retired generation only rise and a stored digest is never replaced. False means it is not kept. */
-export async function storeKeyState(username: string, userID: string, containerID: string, state: KeyState): Promise<boolean> {
-  return updateRecord(username, (record) => {
-    const byContainer = statesOf(record, userID);
-    const prior: StoredKeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
-    const past = retirementOf(record, userID, containerID);
-    const claim = claimOf(prior, past);
-    const retired = Math.max(past.retired, claim ? prior.mark : 0, state.retired ?? 0);
-    const waiting = prior.mark ? 0 : prior.generation ?? 0;
-    const used = [...(past.used ?? []), ...(claim ? [claim] : [])].slice(-usedClaims);
-    const next: StoredKeyState = {
-      mark: Math.max(prior.mark, state.mark),
-      ...(retired || waiting ? { generation: Math.max(retired && retired + 1, waiting) } : {}),
-      digests: { ...state.digests, ...prior.digests },
-      // The migration marker, once seen, stays.
-      ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),
-    };
-    const retirements = retired ? { retirements: { userID, byContainer: { ...retirementsOf(record, userID), [containerID]: { retired, ...(used.length ? { used } : {}) } } } } : {};
-    return { ...record, ...retirements, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
+/** Merges key memory: the mark and the retired generation only rise, holders are only added and a stored digest is never replaced. False means it is not kept. */
+export const storeKeyState = (username: string, userID: string, containerID: string, state: KeyState): Promise<boolean> =>
+  updateRecord(username, (record) => withKeyState(record, userID, containerID, state));
+
+/**
+ * What a key pass learned, with the keys of whom it met first, in one write: only while the mark and the digests
+ * are still those it started from. Otherwise (moved) another tab learned more meanwhile, and nothing is kept.
+ */
+export async function storeKeyPass(username: string, userID: string, containerID: string, state: KeyState, from: KeyState, keys: Pins = {}): Promise<KeysKept> {
+  let refused: { conflicts: string[]; moved?: true } = { conflicts: [] };
+  const kept = await updateRecord(username, (record) => {
+    const now = statesOf(record, userID)[containerID] ?? { mark: 0, digests: {} };
+    if (!sameKeys(now, from)) { refused = { conflicts: [], moved: true }; return undefined; }
+    const next = withPins(record, userID, keys);
+    if (Array.isArray(next)) { refused = { conflicts: next }; return undefined; }
+    return withKeyState(next, userID, containerID, state);
   });
+  return kept ? { ok: true } : { ok: false, ...refused };
+}
+
+/** The same mark and the same accepted keys. */
+const sameKeys = (a: Pick<KeyState, "mark" | "digests">, b: Pick<KeyState, "mark" | "digests">): boolean => {
+  const kept = Object.entries(a.digests);
+  return a.mark === b.mark && kept.length === Object.keys(b.digests).length && kept.every(([generation, digest]) => b.digests[Number(generation)] === digest);
+};
+
+function withKeyState(record: VaultRecord, userID: string, containerID: string, state: KeyState): VaultRecord {
+  const byContainer = statesOf(record, userID);
+  const prior: StoredKeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
+  const past = retirementOf(record, userID, containerID);
+  const claim = claimOf(prior, past);
+  const retired = Math.max(past.retired, claim ? prior.mark : 0, state.retired ?? 0);
+  const waiting = prior.mark ? 0 : prior.generation ?? 0;
+  const used = [...(past.used ?? []), ...(claim ? [claim] : [])].slice(-usedClaims);
+  const next: StoredKeyState = {
+    mark: Math.max(prior.mark, state.mark),
+    ...(retired || waiting ? { generation: Math.max(retired && retired + 1, waiting) } : {}),
+    digests: { ...state.digests, ...prior.digests },
+    // The migration marker, once seen, stays.
+    ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),
+  };
+  const retirements = retired ? { retirements: { userID, byContainer: { ...retirementsOf(record, userID), [containerID]: { retired, ...(used.length ? { used } : {}) } } } } : {};
+  const known = holdersOf(record, userID);
+  const holders = state.holders ? { holders: { userID, byContainer: { ...known, [containerID]: [...new Set([...(known[containerID] ?? []), ...state.holders])] } } } : {};
+  return { ...record, ...retirements, ...holders, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
 }
 
 export async function clearDeviceKey(username: string): Promise<void> {
+  if (memoryVault?.username === username) closeMemoryVault();
   await write("keys", (store) => store.delete(username));
 }
 
 export async function clearAllDeviceKeys(): Promise<void> {
+  closeMemoryVault();
   await write("keys", (store) => store.clear());
 }

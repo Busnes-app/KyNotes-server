@@ -52,15 +52,22 @@ func RequireAccount(db *sql.DB, next http.Handler) http.Handler {
 // account another tab replaced, can then never act under the new sign-in. A request without the
 // header (other clients, older pages) is checked as before. Reads are not refused.
 func refuseChangedSession(w http.ResponseWriter, r *http.Request, s Session) bool {
-	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-		return false
-	}
-	mark := r.Header.Get(HeaderSessionMark)
-	if mark == "" || subtle.ConstantTimeCompare([]byte(mark), []byte(SessionMark(s.ID))) == 1 {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || !namesOtherSession(r, s) {
 		return false
 	}
 	WriteAuthError(w, "session_changed", "this page belongs to another sign-in; nothing was changed")
 	return true
+}
+
+func namesOtherSession(r *http.Request, s Session) bool {
+	mark := r.Header.Get(HeaderSessionMark)
+	return mark != "" && subtle.ConstantTimeCompare([]byte(mark), []byte(SessionMark(s.ID))) != 1
+}
+
+// MayWriteContent reports, before a write's body is read, what RequireSession and CheckCSRF decide about
+// a live session: they refuse the request again themselves.
+func MayWriteContent(r *http.Request, s Session) bool {
+	return s.AccountKind == KindEveryday && !s.PasswordChangeRequired && !s.ExportOnly && !namesOtherSession(r, s) && CheckCSRF(r) == nil
 }
 
 // RequireSession admits an everyday session on its own password: every content route.
@@ -85,12 +92,14 @@ func RequireEveryday(db *sql.DB, next http.Handler) http.Handler {
 }
 
 // ExportRoutes are the routes an export_only session reaches (tenancy N11): its own session and
-// sign-out, its identity and recovery-code fetch and the browser-linking steps (so a fresh browser
-// can open its key), the KySignOn confirmation those steps ask an SSO session for, and the reads
-// the browser export makes. Everything else answers 403.
+// sign-out, its identity, KyIdentity's key handoff, the recovery-code fetch and the browser-linking
+// steps (so a fresh browser can open its key; it can never make or change one), the KySignOn
+// confirmation those steps ask an SSO session for, and the reads the browser export makes.
+// Everything else answers 403.
 var ExportRoutes = map[string]bool{
 	"GET /api/v1/auth/session": true, "GET /api/auth/session": true, "POST /api/v1/auth/logout": true, "POST /api/auth/logout": true,
 	"POST /api/v1/auth/oidc/step-up": true, "GET /api/v1/auth/oidc/step-up/{id}": true, "DELETE /api/v1/auth/oidc/step-up/{id}": true,
+	"POST /api/v1/auth/sso/keyring-binding": true, "POST /api/auth/sso/keyring-binding": true,
 	"GET /api/v1/me/identity": true, "POST /api/v1/me/identity/recovery/fetch": true,
 	"POST /api/v1/me/link-requests": true, "GET /api/v1/me/link-requests": true, "DELETE /api/v1/me/link-requests/{id}": true,
 	"POST /api/v1/me/link-requests/{id}/claim": true, "POST /api/v1/me/link-requests/{id}/reveal": true,
@@ -434,7 +443,6 @@ const (
 // lookupDevice answers the live device, or a code. With a code the device is set only when nothing but
 // its org's state or its person's pause stands in the way, for RequireDeviceSignOut.
 func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Device, string) {
-	lockout := deviceLockout.For(db, "device")
 	id := r.Header.Get("X-Kynotes-Device-Id")
 	secret := r.Header.Get("X-Kynotes-Device-Secret")
 	if len(id) == 0 || len(id) > 128 || len(secret) > 512 {
@@ -469,25 +477,18 @@ func lookupDevice(db *sql.DB, r *http.Request, now time.Time, mutate bool) (Devi
 	// Whatever its state, a device that exists is judged only after the lockout and its secret: nobody else
 	// learns that state, from the answer or from its time. An unknown ID takes no lockout entry, or
 	// anybody could fill that table.
-	key := id + "\x00" + ClientIP(r)
+	lockout, key := deviceLockout.ForDevice(db, d.OrgID, id, ClientIP(r))
+	right := subtle.ConstantTimeCompare([]byte(hash), []byte(stored)) == 1
 	if mutate {
-		if !lockout.Try(key, now) {
-			if lockout.Err() != nil { // the database could not answer: not a lock
-				return Device{}, codeUnavailable
-			}
-			return Device{}, codeUnauthenticated
+		right = lockout.Attempt(key, right, now)
+		if lockout.Err() != nil { // the database could not answer: not a lock
+			return Device{}, codeUnavailable
 		}
-	} else if lockout.Locked(key, now) {
-		return Device{}, codeUnauthenticated
+	} else {
+		right = right && !lockout.Locked(key, now)
 	}
-	if subtle.ConstantTimeCompare([]byte(hash), []byte(stored)) != 1 {
-		if mutate {
-			lockout.Fail(key, now)
-		}
+	if !right {
 		return Device{}, codeUnauthenticated
-	}
-	if mutate {
-		lockout.Success(key)
 	}
 	if native {
 		if code := nativeDeviceState(status, revoked, orgState, expires, hard, ssoIssuedAt, now); code != "" {

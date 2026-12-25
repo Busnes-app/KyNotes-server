@@ -14,7 +14,8 @@ The public `GET /healthz` returns cached `ky.health/1` dependency health for
 startup readiness and SQLite connectivity: 200 when both pass, 503 otherwise.
 Responses contain fixed check names and statuses, without error details or
 user data. `GET /livez` retains the alive-only response; `GET /readyz` retains
-its existing startup-readiness response.
+its existing startup-readiness response, to which multi-tenant mode adds one word
+while no replica can read KyIdentity's organizations.
 
 ## 2. Initial scope
 
@@ -265,10 +266,38 @@ copy's `keyGeneration`. Owners and admins mint keys only through rotation;
 envelope `PUT` may add a member to any shared generation that already has
 envelopes (history for newcomers) and never mints one. Envelopes are sender-authenticated:
 a browser accepts a key only from its own identity, from a current owner or
-admin whose identity matches its pin, or from a pinned identity for a
-generation below the device's high-water mark. The first key per generation
+admin whose identity matches its pin, or, for a generation below the device's high-water mark, from a pinned
+identity it took keys from in this notebook before. The first key per generation
 wins, its SHA-256 is stored add-only on the device, and a different key for
-that generation is a refused conflict. Pins are trust-on-first-use and
+that generation is a refused conflict. A key whose SHA-256 is stored may come from anybody pinned, at the mark too.
+
+A pin says which key a person has, in every notebook. Whose word counts in one is a list of its own there
+(`KeyState.holders`), because the role is only the server's word. Once a browser holds a key of a notebook, an owner
+or admin who isn't on the list is treated as somebody it never saw: hosted asks whether that person manages the
+notebook now, and separately for the fingerprint to be compared; a single-tenant browser names them with it. A
+browser from before the list starts it with whoever's envelope opens to a key it already holds. Nobody proven is an
+empty list, and the next owner or admin is asked about once. A pass that was rolled back or refused starts no list.
+
+A browser also leaves a **sender note** for each envelope it accepted from somebody on that list, never about
+anybody else: which public key sealed it, signed by its person's identity for exactly this container, generation, recipient, sender and envelope
+(`PUT /containers/{id}/sender-notes`, `docs/PQC.md`). The server checks that signature, keeps the first note beside the
+envelope (`key_envelopes.sender_note`) and shows it to that person alone. It needs no confirmation: a note gives nobody
+a key. A browser that knows nothing of the notebook opens the noted envelopes with it, so it reads the notebook also
+after whoever shared the keys has left; from the first envelope that opens this way, or from its own, it counts as
+knowing the notebook, and other owners and admins are asked about. From then on a note opens its one envelope and
+does nothing else: it pins nobody and puts nobody on the list. A browser that knows the notebook uses a note only
+where the key inside is one it already accepted. The MCP bridge doesn't read notes yet.
+
+Known limits. First contact still believes the server, so a browser that was deceived then may leave a note about a
+false admin, which another new browser believes as it would have believed the server; one that knows the notebook never
+does. Someone who hasn't opened the notebook since before whoever shared a key left has no note, and that key stays
+closed for their next new browser. A key a browser never saw, from somebody who has left and isn't on its list, stays
+closed there and isn't asked about. A list made from memory older than the list believes a pinned member who holds an
+old key, if that member works together with a dishonest server. Whoever is on the list stays on it after losing the role, so a server that calls
+them admin again is believed. An older generation without an accepted key stays closed; the notebook says how many pages
+that concerns and whom to ask.
+
+Pins are trust-on-first-use and
 add-only: replacing one needs an explicit confirmation showing both
 fingerprints, and a decline is remembered for the session, per member and key.
 A pin write that conflicts with a pin another pass stored meanwhile writes
@@ -277,8 +306,15 @@ is also the floor for what the server reports: a `keyGeneration` below it, or no
 key at all once the device accepted one, pauses writes ("The server reported an
 older key state for this notebook than this device has a key for"), so a server cannot
 roll a notebook back to a generation older than a key the device holds. A generation the
-server only reports is never remembered. A browser's open tabs tell each other what they accepted or retired, and
-a tab stores what it hears at once: the tab that accepted it may not have been able to. But a report above the high-water mark retires the
+server only reports is never remembered.
+
+What a pass accepted is stored before anything of it is used: before a note leaves, a key is sealed for somebody or
+the notebook opens. New pins, digests, mark and list are one write, which compares the stored mark and digests with
+what the pass started from. If another tab learned more meanwhile, nothing is stored and the pass runs again from the
+memory as it is now. Where storage takes nothing, the keys work in that tab alone, count there as known, and no note
+is left; people met for the first time are then not accepted at all. A browser's open tabs tell each other a
+generation only once its key is stored. Of a key a tab couldn't store the others learn only that the generations
+before it are retired, and store that at once. A report above the high-water mark retires the
 device's own generation: no new content, no invitation and no first key is sealed with it or an older
 one again, also if the server goes back to it. What was written with them stays readable, so they are
 still wrapped for current members. An owner's or admin's browser that holds it retired makes the
@@ -322,7 +358,7 @@ and unpinned v1 children, and pins that fact in its per-user, per-notebook key m
 is refused like a key rollback: the browser hides the name and says so, the bridge refuses every
 tool. Viewers never migrate; they follow the marker. Residual risks: a server can still roll an
 object back to an older v2 revision of the same object (no revision tracking), swap one page's own
-children among themselves (they are bound to the page, not to their own IDs), and show a pre-marker
+comments, or attachments older than the digest below, among themselves (they are bound to the page, not to their own IDs), and show a pre-marker
 copy of the name to a browser that never saw the marker; the migrating client pins whatever v1
 children the server serves at migration time (trust on first use). An older client writing v1 after
 the marker produces content every migrated client refuses.
@@ -334,7 +370,9 @@ the security model.
 
 Attachments accept arbitrary binary bytes. Clients encrypt the content and all
 attachment metadata, including filenames, MIME types, dimensions, and
-plaintext sizes, before upload. The server sees only routing data and
+plaintext sizes, before upload. The metadata also holds `ciphertextDigest`, the SHA-256 (lowercase
+hex) of the sealed content, and a client that finds one refuses other bytes than those. Attachments
+made before it have none and stay readable. The server sees only routing data and
 ciphertext properties required for transport and storage.
 
 Attachments are immutable and content-addressed by their encrypted digest.
@@ -350,7 +388,10 @@ include a client-generated preview, stored as a separately encrypted blob.
 Attachment access inherits the permissions of the containing project. When a
 note is deleted, all current and historical versions are deleted and their
 attachment references are released; only attachments that note referenced and
-nothing else links are deleted. A blob is deleted when no note references
+nothing else links are deleted. An app that removes an attachment from a page names the version that no longer
+shows it; while that is the page's current version and no conflict of it is open, the attachment is deleted
+once nothing links it, otherwise nothing changes. Without a version only the link ends. Linking a deleted attachment again
+brings it back, within the quota, until its file is gone. A blob is deleted when no note references
 it and the garbage-collection retention period has elapsed. The sweep re-checks
 references in the transaction that deletes the blob, and a save that reuses a
 blob restarts its retention period. Garbage collection
@@ -921,7 +962,8 @@ every replica and read on the database clock, so a replica's clock step changes 
 it once, so an upgrade does not lock anyone out before the first poll, but with a time just past the
 hour below: orgs serve for the other 23 hours, and nothing is deleted before KyIdentity has answered. The jobs
 that clean up or purge content for good, object GC and the purge of a deleted organisation, need a read within
-the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects, and a later
+the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects (one that only switched this app off does not keep what
+nothing refers to any more: an erasure finishes there too), and a later
 listing can take a deletion back. The purge checks both in every transaction and before each stored file, and a
 stopped one goes on after the next complete read. GC checks in the transaction that removes a file's record;
 the file itself then goes without another check, since nothing can reach it any more and keeping it would only
@@ -946,10 +988,12 @@ staff org and single mode never age.
 Migration 0034 adds `sessions.export_only`. In multi mode a sign-in whose ID token carries
 `export_only` is admitted while its org is `deletion_scheduled`, and its session is marked. A
 marked session reaches only the routes the browser export needs (`auth.ExportRoutes`: its own
-session and sign-out, its identity and recovery-code fetch, browser linking, and the notebook,
+session and sign-out, its identity, KyIdentity's key handoff and the recovery-code fetch, browser linking, and the notebook,
 page and attachment reads); every other route answers `403 export_only`. When an org moves to
 `deletion_scheduled` its export-only sessions go on; the others answer 403 `org_not_active`. The server
-produces no plaintext: the export runs in the browser, as before.
+produces no plaintext: the export runs in the browser, as before. A browser that holds no key of the account
+keeps none from such a sign-in: the subkey and the identity stay in the page's memory (`openMemoryVault`), so
+a reload signs in again. One that already held the account's key keeps its rules.
 
 ## Tenancy amendment, PR 4d (purging a deleted org)
 
@@ -986,7 +1030,8 @@ devices answer `session_expired` then, and the app keeps its copy and asks for a
 In multi mode a `user.erased` event for the account's own org runs, in its transaction, the
 account's erasure: access ends, the account is marked `erased`, its pending invitations go, each
 notebook it owns that has another approved member passes to the longest-standing approved
-admin, else editor, else any approved member, and it leaves every other notebook with the same
+admin, else editor, else any approved member (somebody disabled or deleted only if nobody else is
+left), and it leaves every other notebook with the same
 key rotation a removal makes. `storage.EraseMembers` then deletes, in resumable batches, the
 notebooks it still owned alone, its comments, reminders, push subscriptions, sealed links and
 pending uploads, and the account. Pages it wrote in notebooks others keep stay.
@@ -1014,8 +1059,9 @@ access denies admission (503, not a limit reached) and never creates a fresh mem
 settings by hash without copying the issuer client or directory secret.
 
 `worker.Run` elects through one pinned PostgreSQL session lock and cancels jobs when its
-one-second connection probe fails. Request/upload leases keep short SQL transactions on the
-same pinned connection as their session lock; they do not run worker heartbeat probes.
+one-second connection probe fails. Requests pin no connection: uploads and saves use
+leases in rows. A device's failed secrets are counted under a lock of that device and address alone, so a paired
+phone's requests wait for nobody else's save.
 Reminder sends additionally claim due rows for two minutes, with token-bound completion and
 claim reset on reschedule. A crash after delivery can cause one duplicate after expiry.
 
@@ -1109,10 +1155,11 @@ private file. Literal org keys own listing and explicit all-version key/org dele
 is no persistent cache, volume fallback or automatic pruning.
 
 Numbered upload parts use the selected org/upload/index namespace. Identical retries reuse
-bytes; counter rollback explicitly removes the uncommitted tail. Final assembly enforces part
+bytes; a part is written once and goes only with its upload. Final assembly enforces part
 sizes/order and the optional final digest, and retains live parts until the caller commits and
-explicitly cleans them. Callers hold the upload or org/digest session lock through each short
-counter/claim transaction on the same connection; I/O occurs before N3. The prepared module
+explicitly cleans them. A request holds the upload's turn and the digest's publish lease,
+both rows that end by themselves, and no connection during its I/O; each short counter/claim transaction checks
+them, and only a wrong size or digest or a lost part ends an upload. The sweeps hold the session locks. I/O occurs before N3. The prepared module
 is not the full Backend/Temporary or route/worker adapter. Shared create-exclusive control PUT
 and provider-age metadata, GC/orphan policy binding, provider proof and multi startup remain
 unbuilt. It consumes the published shared library, never a private S3 implementation.

@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
-	"strings"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/ky-primitives/xwing"
@@ -20,8 +18,6 @@ const (
 	PQPrivateBytes         = keyprotocol.PQPrivateBytes
 	PQWrappedIdentityBytes = keyprotocol.PQWrappedIdentityBytes
 	PQRecoveryBytes        = keyprotocol.PQRecoveryBytes
-	pqLabel                = "kynotes/envelope/v4"
-	pqSignLabel            = "kynotes/envelope/v4/sender"
 )
 
 // PQ identity encodings retain the classical key solely to read stored v2/v3 rows.
@@ -96,19 +92,9 @@ func IdentityPublic(private []byte) ([]byte, error) {
 	return pub, nil
 }
 
-// PQContext is length-delimited for the optional org and fixed-width elsewhere.
-// It binds the version in info, AAD and the signed message; no JSON canonicalization.
+// PQContext is what a v4 envelope is bound to.
 func PQContext(orgID, containerID string, generation uint32, recipientID, senderID string) ([]byte, error) {
-	if len(orgID) > 255 || strings.IndexByte(orgID, 0) >= 0 {
-		return nil, errors.New("teamkeys: invalid org")
-	}
-	ctx, err := envelopeContext(pqLabel+"\x00", containerID, generation, recipientID, senderID)
-	if err != nil {
-		return nil, err
-	}
-	org := binary.BigEndian.AppendUint16(nil, uint16(len(orgID)))
-	org = append(org, orgID...)
-	return append(ctx, org...), nil
+	return keyprotocol.PQContext(orgID, containerID, generation, recipientID, senderID)
 }
 
 func SealPQEnvelope(contentKey, recipientPublic []byte, orgID, containerID string, generation uint32, recipientID string, senderPrivate []byte, senderID string) ([]byte, error) {
@@ -139,7 +125,7 @@ func SealPQEnvelope(contentKey, recipientPublic []byte, orgID, containerID strin
 	if err != nil {
 		return nil, err
 	}
-	sig, err := s.Sign(pqSignLabel, append(bytes.Clone(ctx), out...))
+	sig, err := s.Sign(keyprotocol.PQSignLabel, append(bytes.Clone(ctx), out...))
 	if err != nil {
 		return nil, err
 	}
@@ -172,17 +158,10 @@ func OpenIdentityEnvelope(alg string, envelope, recipientPrivate []byte, orgID, 
 	if len(recipientPrivate) != PQPrivateBytes || len(senderPublic) != PQPublicBytes {
 		return nil, errors.New("teamkeys: PQ identity required")
 	}
-	if err := ValidatePublicIdentity(senderPublic); err != nil {
+	if err := keyprotocol.VerifyEnvelope(envelope, orgID, containerID, generation, recipientID, senderPublic); err != nil {
 		return nil, err
 	}
 	unsigned := envelope[:len(envelope)-hybridsig.SignatureBytes]
-	s, err := hybridsig.ParsePublicKey(senderPublic[33+xwing.PublicKeyBytes:])
-	if err != nil {
-		return nil, err
-	}
-	if err := s.Verify(pqSignLabel, append(bytes.Clone(ctx), unsigned...), envelope[len(unsigned):]); err != nil {
-		return nil, err
-	}
 	x, err := xwing.FromSeed(recipientPrivate[33:65])
 	if err != nil {
 		return nil, err

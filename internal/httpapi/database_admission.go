@@ -293,10 +293,10 @@ func yieldAdmission(ctx context.Context) func() bool {
 	return func() bool { return a.reacquire(ctx) }
 }
 
-type blobTransferLimiterKey struct{}
+type blobTransferLimiterKey struct{ upload bool }
 
 // blobTransferLimiter bounds concurrent blob downloads (and therefore active scratch temp copies
-// created by Objects.Open) per authenticated user and across the replica, independently of
+// created by Objects.Open), or, in one of their own, the storage calls of uploads, per authenticated user and across the replica, independently of
 // database admission slots.
 type blobTransferLimiter struct {
 	global  databaseAdmission
@@ -314,9 +314,12 @@ func newBlobTransferLimiter(slots DatabaseRequestSlots) *blobTransferLimiter {
 	}
 }
 
-func withBlobTransferLimiter(limiter *blobTransferLimiter, next http.Handler) http.Handler {
+// withBlobTransferLimiter gives uploads a limiter of their own: slow ones never use up the downloads' places.
+func withBlobTransferLimiter(slots DatabaseRequestSlots, next http.Handler) http.Handler {
+	downloads, uploads := newBlobTransferLimiter(slots), newBlobTransferLimiter(slots)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), blobTransferLimiterKey{}, limiter)))
+		ctx := context.WithValue(r.Context(), blobTransferLimiterKey{}, downloads)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, blobTransferLimiterKey{upload: true}, uploads)))
 	})
 }
 
@@ -327,10 +330,30 @@ func withBlobTransferLimiter(limiter *blobTransferLimiter, next http.Handler) ht
 // without staging scratch copies, so they only yield database admission and apply no transfer cap.
 func acquireBlobTransfer(w http.ResponseWriter, r *http.Request, backend blobstore.Backend, userID string) (func(), bool) {
 	yieldAdmission(r.Context())
+	return blobTransferPermit(w, r, backend, userID, false)
+}
+
+// acquireUploadTransfer is the same for an upload's storage calls, each of which has a chunk in memory or
+// the whole file in scratch. The request has its database slots again afterwards.
+func acquireUploadTransfer(w http.ResponseWriter, r *http.Request, backend blobstore.Backend, userID string) (func(), bool) {
 	if _, isReplica := backend.(*requestObjects); !isReplica {
 		return func() {}, true
 	}
-	limiter, ok := r.Context().Value(blobTransferLimiterKey{}).(*blobTransferLimiter)
+	retake := yieldAdmission(r.Context())
+	release, ok := blobTransferPermit(w, r, backend, userID, true)
+	if ok && !retake() {
+		release()
+		writeAdmissionBusy(w, r)
+		return nil, false
+	}
+	return release, ok
+}
+
+func blobTransferPermit(w http.ResponseWriter, r *http.Request, backend blobstore.Backend, userID string, upload bool) (func(), bool) {
+	if _, isReplica := backend.(*requestObjects); !isReplica {
+		return func() {}, true
+	}
+	limiter, ok := r.Context().Value(blobTransferLimiterKey{upload: upload}).(*blobTransferLimiter)
 	if !ok || limiter == nil {
 		return func() {}, true
 	}
@@ -492,15 +515,16 @@ func isSafeReadMethod(method string) bool {
 
 // checkAdmissionCaller verifies the caller for intake priority. failure is why an admin caller's
 // session or role could not be read, nil when it was read and found signed out or no administrator.
-func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified bool, nextCtx context.Context, failure error) {
+// large says that a route with a higher body limit (controlBodyLimit) lets this caller in.
+func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID string, verified, large bool, nextCtx context.Context, failure error) {
 	if db == nil {
-		return "", false, r.Context(), nil
+		return "", false, false, r.Context(), nil
 	}
 	now := time.Now().UTC()
 	// As on its route (auth.RequireEither), a request with a live device credential is the device's.
 	if !admin && auth.HasDeviceHeaders(r) {
 		if d, ok := auth.CheckDevice(db, r, now); ok {
-			return d.UserID, true, r.Context(), nil
+			return d.UserID, true, d.Native && strings.HasSuffix(r.URL.Path, "/key-rotations"), r.Context(), nil
 		}
 	}
 	if auth.HasSessionCookie(r) {
@@ -512,15 +536,15 @@ func checkAdmissionCaller(db *sql.DB, r *http.Request, admin bool) (userID strin
 				if errors.Is(err, sql.ErrNoRows) {
 					err = nil
 				}
-				return session.UserID, err == nil && role == "admin", r.Context(), err
+				return session.UserID, err == nil && role == "admin", false, r.Context(), err
 			}
-			return session.UserID, true, ctx, nil
+			return session.UserID, true, auth.MayWriteContent(r, session), ctx, nil
 		}
 		if admin && !auth.SignedOut(err) {
-			return "", false, r.Context(), err
+			return "", false, false, r.Context(), err
 		}
 	}
-	return "", false, r.Context(), nil
+	return "", false, false, r.Context(), nil
 }
 
 func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxControlBytes int64, server config.Server, db *sql.DB, next http.Handler) http.Handler {
@@ -534,6 +558,9 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 	apiWait, bodySlots, userWait := admissionQueueSizes(n)
 	api, probe := newDatabaseAdmissionWithWait(n, apiWait), newDatabaseAdmission(1)
 	verifiedBodies := newDatabaseAdmissionWithWait(bodySlots, apiWait)
+	// A body over the usual limit stays in memory until its request ends: four at once, one per account, and
+	// never more than half of the places for bodies.
+	largeBodies, largeUser := newDatabaseAdmissionWithWait(min(4, bodySlots/2), apiWait), newUserAdmissionPool(1, userWait)
 	publicBodies := newDatabaseAdmission(n)
 	perUser := perUserAdmissionCap(n)
 	userBodies := newUserAdmissionPool(perUser, userWait)
@@ -561,7 +588,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 			waitedAfterCheck := false
 			reqCtx := r.Context()
 			if r.Body != nil && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !ciphertextRequest(r) {
-				var verified bool
+				var verified, large bool
 				var failure error
 				admin := strings.HasPrefix(canonicalAPIPath(path), "/api/v1/admin/")
 				if db != nil && hasAdmissionCredential(r) {
@@ -573,7 +600,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 						defer api.release()
 						checkedCaller = true
 						var sessionCtx context.Context
-						userID, verified, sessionCtx, failure = checkAdmissionCaller(db, checkReq, admin)
+						userID, verified, large, sessionCtx, failure = checkAdmissionCaller(db, checkReq, admin)
 						if verified && !admin {
 							reqCtx = sessionCtx
 						}
@@ -607,6 +634,25 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 						return
 					}
 				} else {
+					limit := maxControlBytes
+					if large {
+						limit = controlBodyLimit(r, maxControlBytes)
+					}
+					if limit > maxControlBytes && (r.ContentLength < 0 || r.ContentLength > maxControlBytes) {
+						releaseLarge, ok, waitedUser := largeUser.admitWithWait(r.Context(), userID)
+						if !ok {
+							writeAdmissionBusy(w, r)
+							return
+						}
+						defer releaseLarge()
+						ok, waited := largeBodies.admitWithWait(r.Context())
+						if !ok {
+							writeAdmissionBusy(w, r)
+							return
+						}
+						defer largeBodies.release()
+						waitedAfterCheck = waitedUser || waited
+					}
 					ok := func() bool {
 						releaseUser, ok, waitedUserBody := userBodies.admitWithWait(r.Context(), userID)
 						if !ok {
@@ -624,7 +670,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 							waitedAfterCheck = true
 						}
 						guard := startBodyDeadline(w, readTimeout, verifiedBodyIdleTimeout, verifiedBodyProgressBytes)
-						return bufferControlBody(w, r, maxControlBytes, guard)
+						return bufferControlBody(w, r, limit, guard)
 					}()
 					if !ok {
 						return
@@ -654,7 +700,7 @@ func limitDatabaseRequests(log *logging.Logger, slots DatabaseRequestSlots, maxC
 					return
 				}
 				if !checkedCaller && db != nil && hasAdmissionCredential(r) {
-					if id, ok, sessionCtx, _ := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
+					if id, ok, _, sessionCtx, _ := checkAdmissionCaller(db, checkReq, false); ok && id != "" {
 						userID = id
 						reqCtx = sessionCtx
 						var admitted bool

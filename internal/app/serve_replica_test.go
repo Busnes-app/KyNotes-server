@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	shareds3 "github.com/Busnes-app/ky-primitives/s3"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 	"io"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Busnes-app/kynotes-server/internal/config"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
+	"github.com/Busnes-app/kynotes-server/internal/storage/pgdialect"
 )
 
 func TestReplicaServeRejectsInputsBeforeCreatingLocalState(t *testing.T) {
@@ -39,6 +41,28 @@ func TestReplicaServeRejectsInputsBeforeCreatingLocalState(t *testing.T) {
 	entries, err := os.ReadDir(c.DataDir)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("local fallback artifacts: %v %v", entries, err)
+	}
+}
+
+// A database behind a pooler that drops the session's settings says what to change.
+func TestReplicaServeNamesAPoolerThatDropsSettings(t *testing.T) {
+	dsn := os.Getenv("KYNOTES_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set KYNOTES_TEST_DATABASE_URL")
+	}
+	replicaEnvironment(t)
+	t.Setenv("KYNOTES_DB_DSN", dsn+"&lock_timeout=soon") // a setting the session doesn't take
+	t.Setenv("KYNOTES_BLOB_S3_ACCESS_KEY", "serving-key")
+	t.Setenv("KYNOTES_BLOB_S3_SECRET", "serving-secret")
+	c := config.Defaults()
+	c.DataDir = t.TempDir()
+	c.Server.Bind = "127.0.0.1:0"
+	c.Server.DevInsecureCookies = true
+	c.Backup.DepositInterval = "0"
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := serveReplica(ctx, c, logging.New(io.Discard, "info", "json")); !errors.Is(err, pgdialect.ErrSession) || !strings.Contains(err.Error(), "session pooling") {
+		t.Fatal(err)
 	}
 }
 

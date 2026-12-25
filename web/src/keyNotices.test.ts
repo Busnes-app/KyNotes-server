@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { names } from "./brand";
-import { alsoWaiting, awaitsKeys, compareLabel, compareNotice, NOTEBOOK_GONE, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, UNRECOVERABLE, waitingNotice } from "./keyNotices";
+import { alsoWaiting, approvedWithout, awaitsKeys, compareLabel, compareNotice, newHolderQuestion, newTeamNotebook, NOTEBOOK_GONE, olderKeyNotice, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, unkeyed, UNRECOVERABLE, waitingNotice } from "./keyNotices";
 
 const me = "usr_me";
 const base = { held: true, recoverable: true, shared: false, deferred: false, stewards: ["anna"], locked: false };
@@ -44,10 +44,15 @@ describe("key waiting copy", () => {
     // About to be trusted with keys: the ID first, so nobody is let in under a colleague's name.
     const [anna, , cleo] = members.slice(1);
     expect(shareNotice([anna, cleo])).toBe("usr_a · a nna and usr_c · cleo can't read this notebook yet. Share its keys with them.");
+    // No promise that an old browser or an owner brings the key: neither has to be true.
+    expect(olderKeyNotice(3, ["anna", "ben"])).toBe(`3 item(s) in this notebook are sealed with an older key that this browser doesn't have, and are not shown. A browser you read them in before still shows them. If you never read them, ask anna or ben to open this notebook in ${names.notes}, or to show them to you.`);
+    expect(olderKeyNotice(1, [])).toMatch(/A browser you read them in before still shows them\.$/);
+    expect(newHolderQuestion(cleo, "“Plans”")).toBe("The server says usr_c · cleo now manages the notebook “Plans” and gives you its key. Is that right?\n\nIf you didn't expect it, choose Cancel and ask somebody in the notebook.");
     expect(shareNotice([])).toBe("This notebook's keys are not set up or shared yet.");
     expect(shareElsewhere("Plans", [cleo])).toBe("usr_c · cleo can't read “Plans” until you share its keys.");
     expect(waitingNotice({ ...base, steward: true, shared: true, deferred: true, people: [cleo] })).toEqual({ text: `${STEWARD_DEFERRED} The key also goes to usr_c · cleo.`, action: "setup" });
-    expect(compareNotice([cleo])).toMatch(/^The encryption key of usr_c · cleo changed or is not verified\./);
+    expect(compareNotice([cleo])).toMatch(/^The encryption key of usr_c · cleo changed, is not verified or is new in this notebook\./);
+    expect(newTeamNotebook([anna, cleo])).toBe("The keys of the new notebook go to everybody in this team: usr_a · a nna and usr_c · cleo. Create it?");
     expect(alsoWaiting([anna])).toBe("usr_a · a nna can't read this notebook until then either.");
     // Comparing shares nothing unless the button says so.
     expect([compareLabel(true, false), compareLabel(false, false)]).toEqual(["Compare fingerprints", "Compare fingerprints"]);
@@ -77,6 +82,42 @@ describe("passNotices", () => {
     expect(passNotices(pass, [], true, false)).toEqual([]);
     expect(passNotices({ ...pass, minted: true }, [], true, true)).toEqual([]);
     expect(passNotices({ ...pass, waiting: [ben, cleo] }, [ben], true, true)).toEqual([compareNotice([ben]), alsoWaiting([cleo])]);
+  });
+});
+
+describe("after an approval", () => {
+  const cleo = { userId: "usr_c", username: "cleo" };
+  it("names every notebook the person can't read yet, once, and what to do", () => {
+    expect(approvedWithout(cleo, ["Plans"], false)).toBe("usr_c · cleo is approved, but can't read “Plans” yet. Open it: its keys are shared there, or the page says what is missing.");
+    expect(approvedWithout(cleo, ["Plans", "Budget"], false, "offline")).toBe("usr_c · cleo is approved, but can't read “Plans” and “Budget” yet (offline). Open each of them: its keys are shared there, or the page says what is missing.");
+  });
+  it("says that there is no key to give one to, instead of naming notebooks to open", () => {
+    const keyless = "usr_c · cleo is approved, but has no encryption key yet. Once they have set it up, open the team's notebooks to share the keys.";
+    expect(approvedWithout(cleo, [], true)).toBe(keyless);
+    expect(approvedWithout(cleo, ["Plans"], true, "offline")).toBe(keyless);
+    expect(approvedWithout(cleo, [], false)).toBeUndefined();
+  });
+  it("always says when the list of notebooks couldn't be read, whatever else there is to say", () => {
+    const reload = "This browser couldn't read the team's list of notebooks (offline), so some may be missing here. Reload the page and open the team's notebooks to share their keys.";
+    expect(approvedWithout(cleo, [], false, "", "offline")).toBe(`usr_c · cleo is approved. ${reload}`);
+    for (const [notebooks, keyless] of [[["Plans"], false], [[], true]] as const)
+      expect(approvedWithout(cleo, notebooks, keyless, "", "offline")).toBe(`${approvedWithout(cleo, notebooks, keyless)} ${reload}`);
+  });
+});
+
+describe("a new notebook without a key", () => {
+  const anna = { userId: "usr_a", username: "anna", role: "editor" } as const, ben = { userId: "usr_b", username: "ben", role: "editor" } as const;
+  const pass = { plan: { kind: "idle" } as const, members: [anna, ben], waiting: [anna, ben], deferred: true };
+  it("is told apart: somebody joined, or somebody must upgrade first", () => {
+    expect(unkeyed(pass, new Set(["usr_a"]))).toEqual({ why: expect.stringContaining("changed meanwhile"), joined: true });
+    expect(unkeyed(pass, new Set(["usr_a", "usr_b"]))).toEqual({});
+    expect(unkeyed({ ...pass, deferred: false }, new Set(["usr_a"]))).toEqual({}); // it stopped for another reason
+    const old = unkeyed({ ...pass, plan: { kind: "pq-upgrade", members: ["usr_b"] }, waiting: [], deferred: false }, new Set(["usr_a", "usr_b"]));
+    expect(old.why).toBe("The notebook was not created: usr_b · ben must upgrade encryption in Settings → Account first.");
+    expect(old.joined).toBeUndefined();
+  });
+  it("asks again with the new names", () => {
+    expect(newTeamNotebook([anna, ben], true)).toBe(`Nothing was created: the people in this team changed meanwhile. ${newTeamNotebook([anna, ben])}`);
   });
 });
 

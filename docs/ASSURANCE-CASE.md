@@ -49,9 +49,11 @@ writer (owner decision D8):
   colleague whose fingerprint this user compared (a confirmed pin). A first-seen key is asked
   about first, and nothing is sent if the user declines (`KeyVerifier` and `confirmedPins` in
   `web/src/keyService.ts`, `keyService.test.ts` "hosted verification").
-- **No new key from a steward this browser never saw.** Once a browser holds a notebook's keys,
-  a new owner or admin's key is confirmed the same way before it is used (`strict` in
-  `openKeyring`).
+- **No new key from a steward this browser took none from in that notebook.** Once a browser holds a
+  notebook's keys, a new owner or admin's key is confirmed the same way before it is used, also when they are
+  known from another notebook (`strict` and `KeyState.holders` in
+  `openKeyring`). What another browser of the same person signed about a sender counts only where this one knows
+  nothing of the notebook, or already accepted that very key.
 - **The PQ runtime is pinned.** The bundle carries the SHA-384 of `pq.wasm` and `wasm_exec.js`
   and loads no other bytes (`web/src/pq.ts`, `pq.test.ts`). Each build writes
   `kyverify-hashes.json`, the hashes of every served document, script, style, font and wasm
