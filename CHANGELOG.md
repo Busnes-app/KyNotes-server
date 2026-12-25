@@ -10,6 +10,9 @@
 
 - Removing an attachment from the last page that shows it frees its storage at once, and its file is deleted after the usual retention.
 
+- Multi-tenant: when KyIdentity erases a person for good, their shared notebooks pass to somebody who can sign in, if
+  there is anybody. A disabled person gets one only when nobody else is left.
+
 - The number of mentions covers the notebooks somebody is a member of now.
 
 - Multi-tenant: the clean-up of the object storage also runs for an organization that has KyNotes switched off, and deletes only what nothing refers to any more. Everything saved stays for the day it is switched on again.

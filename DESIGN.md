@@ -987,7 +987,8 @@ devices answer `session_expired` then, and the app keeps its copy and asks for a
 In multi mode a `user.erased` event for the account's own org runs, in its transaction, the
 account's erasure: access ends, the account is marked `erased`, its pending invitations go, each
 notebook it owns that has another approved member passes to the longest-standing approved
-admin, else editor, else any approved member, and it leaves every other notebook with the same
+admin, else editor, else any approved member (somebody disabled or deleted only if nobody else is
+left), and it leaves every other notebook with the same
 key rotation a removal makes. `storage.EraseMembers` then deletes, in resumable batches, the
 notebooks it still owned alone, its comments, reminders, push subscriptions, sealed links and
 pending uploads, and the account. Pages it wrote in notebooks others keep stay.

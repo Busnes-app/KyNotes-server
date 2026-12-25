@@ -117,6 +117,28 @@ func TestEraseKeepsSharedNotebookAndDeletesSoleOnes(t *testing.T) {
 	}
 }
 
+// A notebook passes to somebody who can sign in, whatever their role; to a disabled person only if nobody
+// else is left.
+func TestEraseSuccessorIsActiveIfAnybodyIs(t *testing.T) {
+	p := newPairClient(t, "pppppppppppppppppppppppppppppppp")
+	admin, editor, viewer := p.addUser(t, "admin"), p.addUser(t, "editor"), p.addUser(t, "viewer")
+	want := map[string]string{
+		seedContainer(t, p, "team", "", map[string]string{pairUser: "owner", admin.id: "admin", editor.id: "editor", viewer.id: "viewer"}): viewer.id,
+		seedContainer(t, p, "team", "", map[string]string{pairUser: "owner", admin.id: "admin", editor.id: "editor"}):                      admin.id,
+	}
+	if _, err := p.db.Exec(`UPDATE users SET status='disabled' WHERE id IN (?,?)`, admin.id, editor.id); err != nil {
+		t.Fatal(err)
+	}
+	toMultiMode(t, p.db, "org_staff")
+	erase(t, p.db, pairUser)
+	for cid, successor := range want {
+		var owner, role string
+		if err := p.db.QueryRow(`SELECT c.owner_user_id,m.role FROM containers c JOIN memberships m ON m.container_id=c.id AND m.user_id=c.owner_user_id WHERE c.id=?`, cid).Scan(&owner, &role); err != nil || owner != successor || role != "owner" {
+			t.Errorf("passed to %q as %q, want %q (%v)", owner, role, successor, err)
+		}
+	}
+}
+
 // A notebook whose only other approved member is a viewer passes to that viewer; one whose only
 // other member is unapproved is the erased member's alone, and is deleted.
 func TestEraseSuccessorIsAnyApprovedMember(t *testing.T) {
