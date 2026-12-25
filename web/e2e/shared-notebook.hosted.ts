@@ -520,8 +520,19 @@ test("people of an organization that is due for deletion read and export their n
   await again.page.reload();
   await again.page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(again.page)).toContainText("Keep this sentence");
-  expect(written.filter((request) => request === "POST /api/v1/auth/oidc/login")).toHaveLength(1);
+  const logins = () => written.filter((request) => request === "POST /api/v1/auth/oidc/login");
+  expect(logins()).toHaveLength(1);
   expect(await keptHere(again.page)).toEqual([]);
+  // One that came back by itself as an ordinary sign-in opens nothing here, as that would keep the key.
+  await again.page.route("**/api/v1/auth/session", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), exportOnly: undefined } });
+  });
+  await again.page.reload();
+  await expect(again.page.getByText("This browser has kept none of your notes and no key.", { exact: false })).toBeVisible();
+  expect(logins()).toHaveLength(1);
+  expect(await keptHere(again.page)).toEqual([]);
+  await again.page.unroute("**/api/v1/auth/session");
 
   // The browser that was signed in before gets there with a new sign-in, and keeps its key.
   await ivy.page.reload();
@@ -609,12 +620,60 @@ test("a paused organization's people save a shared notebook with its files in a 
   await again.page.unroute("**/api/v1/auth/session");
   expect(await keptHere(again.page)).toEqual([]);
 
-  // The plan is paid while the page is open: it signs in again by itself, without a click, and can write.
+  // Three browsers are open when the plan is paid: this one, which held no key, and two that hold theirs, one of
+  // them after an export.
+  const [veras, walts2] = [signInsOf(vera.page), signInsOf(walt.page)];
+  for (const { page } of [vera, walt]) {
+    await page.reload();
+    await page.getByRole("button", { name: "Sign in again" }).click();
+    await expect(page.getByText("Your organization's plan is paused.", { exact: false })).toBeVisible();
+    await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
+  }
+  walt.expected.push({ type: "confirm", text: /^The export is not encrypted/ });
+  const kept = walt.page.waitForEvent("download");
+  await walt.page.getByRole("button", { name: "Export all notebooks" }).click();
+  await kept;
   const signIns = signInsOf(again.page);
   const paid = await fetch(`${authorize}/resume?org=org_d`);
   if (!paid.ok) throw new Error(await paid.text());
-  await expect(again.page.getByRole("button", { name: "New page" })).toBeEnabled({ timeout: 100_000 });
-  await expect(again.page.locator(".conflict-banner")).toBeHidden();
+  // The browser with the key signs in again by itself, without a click.
+  await expect(vera.page.getByRole("button", { name: "New page" })).toBeEnabled({ timeout: 100_000 });
+  await expect(vera.page.getByText("Your organization's plan is paused.", { exact: false })).toBeHidden();
+  expect(veras).toEqual(["POST", "POST"]);
+  // After an export its result stays, until a click.
+  const goOn = (page: Page) => page.getByRole("button", { name: "Sign in", exact: true });
+  await expect(goOn(walt.page)).toBeVisible(ITSELF);
+  await expect(walt.page.getByText(/Exported 1 of 2 notebooks.*you never got its key/)).toBeVisible();
+  await expect(walt.page.getByText("This browser has kept none", { exact: false })).toBeHidden();
+  expect(walts2).toEqual(["POST"]);
+  await goOn(walt.page).click();
+  await expect(walt.page.getByRole("button", { name: "New page" })).toBeEnabled({ timeout: 30_000 });
+  // An ordinary sign-in's export only reads too: a key without a note of who gave it gets that note when its notebook
+  // is opened, not from an export.
+  await walt.page.route("**/api/v1/containers/*/envelopes", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: (await response.json()).map((row: object) => ({ ...row, senderNote: undefined })) });
+  });
+  const notes: string[] = [];
+  await walt.page.route("**/api/v1/containers/*/sender-notes", async (route) => { notes.push(route.request().method()); await route.fulfill({ status: 204 }); });
+  walt.expected.push({ type: "confirm", text: /^The export is not encrypted/ });
+  await walt.page.getByRole("button", { name: "Export all notebooks" }).click();
+  await expect(walt.page.getByText("Exported 1 of 2 notebooks", { exact: false })).toBeVisible();
+  expect(notes).toEqual([]);
+  await walt.page.reload();
+  await expect.poll(() => notes.length, { timeout: 15_000 }).toBeGreaterThan(0);
+  // The borrowed one keeps nothing and starts nothing by itself, after a reload either.
+  await expect(goOn(again.page)).toBeVisible(ITSELF);
+  await expect(again.page.getByText("Exported", { exact: false })).toBeVisible();
+  for (const reload of [false, true]) {
+    if (reload) await again.page.reload();
+    await expect(again.page.getByText("This browser has kept none of your notes and no key.", { exact: false })).toBeVisible();
+    await expect(again.page.locator("#notebook-navigation")).toHaveCount(0);
+    expect(await keptHere(again.page)).toEqual([]);
+    expect(signIns).toEqual([]);
+  }
+  await goOn(again.page).click();
+  await expect(again.page.getByRole("button", { name: "New page" })).toBeEnabled({ timeout: 30_000 });
   expect(signIns).toEqual(["POST"]);
   await openNotebooks(again.page);
   await again.page.getByRole("button", { name: /^Team plans/ }).first().click();

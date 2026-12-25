@@ -57,6 +57,24 @@ describe("zip", () => {
     expect(unzip(new Uint8Array(await file.finish().arrayBuffer())).map((entry) => entry.path)).toEqual(["one/a.md", "one/b.md", "four/a.md"]);
   });
 
+  it("keeps room for the list of what is missing, and stays below the marks of zip64", async () => {
+    const at = (path: string, size: number) => ({ path, data: new Uint8Array(size) });
+    // One entry "a" of n bytes takes 78 + n, and the end 22.
+    const full = zipFile({ maxBytes: 1100 });
+    full.add([at("a", 1000)]);
+    expect((await full.finish().arrayBuffer()).byteLength).toBe(1100);
+    expect(() => zipFile({ maxBytes: 1100 }).add([at("a", 1001)])).toThrow("4 GiB");
+    const file = zipFile({ maxBytes: 1100, reserve: 200 });
+    expect(() => file.add([at("a", 801)])).toThrow("4 GiB");
+    file.add([at("a", 800)]);
+    expect(unzip(new Uint8Array(await file.finish([at("b", 122)]).arrayBuffer())).map((entry) => entry.path)).toEqual(["a", "b"]);
+    const many = zipFile({ maxEntries: 3, reserve: 1 });
+    expect(() => many.add([at("a", 0), at("b", 0), at("c", 0)])).toThrow("Too many files");
+    many.add([at("a", 0), at("b", 0)]);
+    expect(unzip(new Uint8Array(await many.finish([at("c", 0)]).arrayBuffer()))).toHaveLength(3);
+    expect(() => zipFile().add(Array.from({ length: 0xffff }, () => at("a", 0)))).toThrow("Too many files");
+  });
+
   it("writes an empty archive", async () => {
     expect(unzip(new Uint8Array(await zip([]).arrayBuffer()))).toEqual([]);
   });

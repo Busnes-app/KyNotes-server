@@ -200,7 +200,9 @@ export const encryptComment = (key: KeyRef, containerID: string, pageID: string,
   sealContent(key, containerID, pageID, "comment", encoder.encode(JSON.stringify({ body, section })));
 
 export async function decryptComment(key: KeyRef, containerID: string, pageID: string, bytes: Uint8Array, v1: boolean): Promise<{ body: string; section?: string }> {
-  return openJSON(key, containerID, pageID, "comment", "kynotes/comment/v1", bytes, v1) as Promise<{ body: string; section?: string }>;
+  const { body, section } = (await openJSON(key, containerID, pageID, "comment", "kynotes/comment/v1", bytes, v1) ?? {}) as { body?: unknown; section?: unknown };
+  if (typeof body !== "string" || (section != null && typeof section !== "string")) throw new Error("Invalid comment");
+  return { body, section: section ?? undefined };
 }
 
 /** What a share link shares, kept only in the browser that made it, bound to the link's ID (Settings → Share links). */
@@ -218,7 +220,10 @@ export const encryptAttachmentMetadata = (key: KeyRef, containerID: string, page
   sealContent(key, containerID, pageID, "attachment-meta", encoder.encode(JSON.stringify(metadata)));
 
 export async function decryptAttachmentMetadata(key: KeyRef, containerID: string, pageID: string, bytes: Uint8Array, v1: boolean): Promise<AttachmentMetadata> {
-  return openJSON(key, containerID, pageID, "attachment-meta", "kynotes/attachment-meta/v1", bytes, v1) as Promise<AttachmentMetadata>;
+  const meta = (await openJSON(key, containerID, pageID, "attachment-meta", "kynotes/attachment-meta/v1", bytes, v1) ?? {}) as Record<string, unknown>;
+  const { name, type = "", size = 0, ciphertextDigest } = meta;
+  if (typeof name !== "string" || typeof type !== "string" || typeof size !== "number" || (ciphertextDigest != null && typeof ciphertextDigest !== "string")) throw new Error("Invalid attachment metadata");
+  return { name, type, size, ...(ciphertextDigest != null ? { ciphertextDigest } : {}) };
 }
 
 export const encryptAttachment = (key: KeyRef, containerID: string, pageID: string, plaintext: Uint8Array) =>

@@ -168,7 +168,13 @@ func (f *logoutFixture) sign(typ string, claims map[string]any) string {
 }
 func (f *logoutFixture) beginLogin(subject, sid string, issued time.Time) *http.Request {
 	f.t.Helper()
-	res := f.send(httptest.NewRequest("GET", "/api/v1/auth/oidc/login", nil))
+	return f.beginLoginAt("/api/v1/auth/oidc/login", subject, sid, issued)
+}
+
+// beginLoginAt starts at path: with a return_to as the hosted page does.
+func (f *logoutFixture) beginLoginAt(path, subject, sid string, issued time.Time) *http.Request {
+	f.t.Helper()
+	res := f.send(httptest.NewRequest("GET", path, nil))
 	if res.Code != 302 {
 		f.t.Fatalf("login: %d %s", res.Code, res.Body.String())
 	}

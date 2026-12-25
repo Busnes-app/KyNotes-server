@@ -74,7 +74,9 @@ func MintSSOSession(ctx context.Context, db *sql.DB, w http.ResponseWriter, user
 	c.applyLimits(now, multi, identity.ExportOnly)
 	if multi && identity.ExportOnly && !identity.Started.IsZero() {
 		// The org was listed as serving since this sign-in began: the token is from before that. The session is
-		// made as expired, as the listing ended the others (orgsync.endExportSignIns), and the page signs in again.
+		// made as expired, as the listing ended the others (orgsync.endExportSignIns), and the person signs in again.
+		// Both times are of this server's clocks, which are taken to agree: replicas a few seconds apart cost one more
+		// sign-in, or leave an export_only session for its hour at most.
 		var resumed bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM users u JOIN orgs o ON o.id=u.org_id WHERE u.id=? AND `+storage.OrgServes("u.org_id")+` AND o.seen_at>=?)`, userID, identity.Started.UTC().Format(time.RFC3339)).Scan(&resumed); err != nil {
 			return Session{}, err

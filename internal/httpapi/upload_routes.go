@@ -739,6 +739,16 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			}
 			out = append(out, map[string]any{"id": id, "bytes": bytes, "metadataCiphertext": base64.StdEncoding.EncodeToString(meta), "keyGeneration": generation})
 		}
+		if e := rows.Err(); e != nil {
+			writeInternal(w, r, "attachments.list", e)
+			return
+		}
+		if len(out) == 0 {
+			_ = rows.Close()
+			if !objectListed(w, r, db, s.UserID, r.PathValue("id")) {
+				return
+			}
+		}
 		writeJSON(w, out)
 	})))
 	mux.Handle("POST /api/v1/objects/{id}/attachments", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

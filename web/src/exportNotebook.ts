@@ -46,11 +46,17 @@ export function safeName(name: string, fallback: string): string {
   return RESERVED.test(cleaned) ? `_${cleaned}` : cleaned;
 }
 
-/** The list of what an export leaves out, as a text file of its own. */
+/** Text of a person's own choosing on one line, without characters that steer or hide what is shown. */
+const oneLine = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, " ").replace(/\s+/g, " ").trim();
+const cut = (value: string, most: number) => { const line = oneLine(value); return line.length > most ? `${line.slice(0, most)}…` : line; };
+
+/** The list of what an export leaves out, as a text file of its own: one line each, long names cut short. */
 export const notExported = (missing: Missing[], dir = ""): ZipEntry => ({
   path: join(dir, `${NOT_EXPORTED}.txt`),
-  data: new TextEncoder().encode(`Not in this export:\n\n${missing.map((item) => `- ${item.what}${item.id ? ` (${item.id})` : ""}: ${item.reason}`).join("\n")}\n`),
+  data: new TextEncoder().encode(`Not in this export:\n\n${missing.map((item) => `- ${cut(item.what, 400)}${item.id ? ` (${cut(item.id, 100)})` : ""}: ${cut(item.reason, 400)}`).join("\n")}\n`),
 });
+/** What such a list, with its zip headers, takes at most: at most 3 bytes for each of a line's 900 characters. */
+export const notExportedRoom = (items: number) => 3072 * (items + 1);
 
 /** Hands out names unique per directory, case-insensitively, as "Name (2)". */
 export function namer() {
@@ -74,7 +80,7 @@ function linkTo(from: string, to: string): string {
   const dir = from.split("/").slice(0, -1), target = to.split("/");
   let shared = 0;
   while (shared < dir.length && shared < target.length - 1 && dir[shared] === target[shared]) shared += 1;
-  return "../".repeat(dir.length - shared) + target.slice(shared).map(encodeURIComponent).join("/");
+  return "../".repeat(dir.length - shared) + target.slice(shared).map((part) => encodeURIComponent(part).replace(/[()]/g, (c) => (c === "(" ? "%28" : "%29"))).join("/");
 }
 
 function isCanvas(body: string): boolean {
@@ -104,11 +110,16 @@ function pageMarkdown(blocks: PartialBlock[], toMarkdown: (blocks: PartialBlock[
   return toMarkdown(hide(blocks)).replace(new RegExp(`${PLACEHOLDER}(\\d+)`, "g"), (_, index: string) => urls[Number(index)] ?? "");
 }
 
-/** Text of a person's own choosing on one line of Markdown, never as markup. */
-const plain = (value: string) => value.replace(/\s+/g, " ").trim().replace(/[\\`*_[\]<>#]/g, "\\$&");
+/** Text of a person's own choosing on one line of Markdown, never as markup, nor as an address that a viewer makes a link. */
+const plain = (value: string) => oneLine(value).replace(/[\\`*_[\]<>#&~|@]|:(?=\/\/)|(?<=\bwww)\./gi, "\\$&");
+/** Text of several lines as it was typed, in a code block, where nothing is markup or a link. */
+const verbatim = (value: string) => {
+  const fence = "`".repeat((value.match(/`+/g) ?? []).reduce((most, run) => Math.max(most, run.length), 2) + 1);
+  return `${fence}\n${value.replace(/\r\n?/g, "\n")}\n${fence}`;
+};
 
 const commentMarkdown = (comment: ExportedComment) =>
-  `**${plain(comment.author)}**${comment.section ? ` · § ${plain(comment.section)}` : ""} · ${comment.createdAt}\n\n${legacyMarkdown(comment.text).split("\n").map((line) => `> ${line}`.trimEnd()).join("\n")}`;
+  `**${plain(comment.author)}**${comment.section ? ` · § ${plain(comment.section)}` : ""} · ${plain(comment.createdAt)}\n\n${verbatim(comment.text).split("\n").map((line) => `> ${line}`.trimEnd()).join("\n")}`;
 
 /**
  * Builds the plaintext export of one decrypted notebook: Markdown per page, canvas pages also as
@@ -217,11 +228,11 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
       } catch {
         converted = false;
         missing.push({ what: `The page “${title}” as Markdown`, id: page.id, reason: "it could not be converted; its content is in the export as saved" });
-        text = `_This page could not be converted to Markdown. Its content is kept as saved in [${base}${canvas ? ".canvas" : ""}.json](${linkTo(path, raw)})._`;
+        text = `_This page could not be converted to Markdown. Its content is kept as saved in [${plain(base)}${canvas ? ".canvas" : ""}.json](${linkTo(path, raw)})._`;
       }
-      let markdown = `# ${title.replace(/\s+/g, " ")}\n\n${text}\n`;
-      if (canvas && converted) markdown += `\n_Canvas page: positions and ink are in [${base}.canvas.json](${linkTo(path, raw)})._\n`;
-      if (attachments.length) markdown += `\n## Attachments\n\n${attachments.map((entry) => `- [${entry.name.replace(/[[\]\\]/g, "\\$&")}](${linkTo(path, entry.path)})`).join("\n")}\n`;
+      let markdown = `# ${plain(title)}\n\n${text}\n`;
+      if (canvas && converted) markdown += `\n_Canvas page: positions and ink are in [${plain(base)}.canvas.json](${linkTo(path, raw)})._\n`;
+      if (attachments.length) markdown += `\n## Attachments\n\n${attachments.map((entry) => `- [${plain(entry.name)}](${linkTo(path, entry.path)})`).join("\n")}\n`;
       if (comments.length) markdown += `\n## Comments\n\n${comments.map(commentMarkdown).join("\n\n")}\n`;
       entries.push({ path, data: encoder.encode(markdown) });
       if (canvas || !converted) entries.push({ path: raw, data: encoder.encode(page.body) });

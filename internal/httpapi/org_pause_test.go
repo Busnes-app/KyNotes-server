@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -340,13 +341,14 @@ func TestAnActiveOrgEndsItsExportSignIns(t *testing.T) {
 	p := newPauseFixture(t)
 	p.export = true
 	begin := func(sid string, export bool) *http.Request {
-		req := p.beginLogin("ann", sid, time.Now())
+		req := p.beginLoginAt("/api/v1/auth/oidc/login?return_to=%2F", "ann", sid, time.Now())
 		p.mu.Lock()
 		proof := p.proofs[req.URL.Query().Get("state")]
 		proof["org_id"], proof["export_only"] = "org_a", export
 		p.mu.Unlock()
 		return req
 	}
+	markerCleared := false // the loop marker, by the last sign-in: only then the next one starts by itself
 	signIn := func(req *http.Request) func(string) int {
 		t.Helper()
 		res := p.send(req)
@@ -354,6 +356,7 @@ func TestAnActiveOrgEndsItsExportSignIns(t *testing.T) {
 			t.Fatalf("sign-in: %d %s", res.Code, res.Body)
 		}
 		cookies := res.Result().Cookies()
+		markerCleared = slices.ContainsFunc(cookies, func(c *http.Cookie) bool { return c.Name == ssoLoopCookie && c.MaxAge < 0 })
 		return func(path string) int { return p.send(withCookies(httptest.NewRequest("GET", path, nil), cookies)).Code }
 	}
 	poll := func(status string) {
@@ -367,6 +370,9 @@ func TestAnActiveOrgEndsItsExportSignIns(t *testing.T) {
 	poll("suspended")
 	exporting := signIn(begin("sid-export", true))
 	late := begin("sid-late", true)
+	if !markerCleared {
+		t.Error("a good sign-in keeps the loop marker")
+	}
 	if code := exporting(session); code != 200 {
 		t.Fatalf("the export sign-in: %d", code)
 	}
@@ -376,6 +382,9 @@ func TestAnActiveOrgEndsItsExportSignIns(t *testing.T) {
 	}
 	if code := signIn(late)(session); code != 401 {
 		t.Errorf("an export sign-in begun before the org was active: %d", code)
+	}
+	if markerCleared {
+		t.Error("a sign-in made as expired clears the loop marker")
 	}
 	if code := signIn(begin("sid-next", false))("/protected"); code != 204 {
 		t.Errorf("the next sign-in: %d", code)

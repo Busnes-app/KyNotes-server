@@ -18,6 +18,9 @@ the other. As when a notebook is opened, it may ask you to compare a colleague's
 - a whole notebook, such as one whose key you never got: on the page and in `Not exported.txt` at the
   top of the zip. So is one with which the zip would go past its limits; "Export notebook" saves it alone.
 
+The export writes nothing to the server, in an ordinary sign-in either, and doesn't start for a notebook of which the
+server reports an older state than this browser knows. A page or file whose access this person lost on the way counts as missing.
+
 If the sign-in or its access ends while the export runs (the server answers 401 or 403), the page says so and saves
 no file. That holds for "Export all notebooks" too.
 
@@ -50,14 +53,14 @@ no file. That holds for "Export all notebooks" too.
   under `## Attachments` at the end of its page. An attachment shared by several pages is
   stored once.
 - **Comments** are listed under `## Comments` at the end of their page, oldest first, with who wrote
-  each, its section and the time. HTML tags in them are exported as visible text.
+  each, its section and the time. Their text is in a code block, as it was typed, so nothing in it is a link, an image or HTML.
 - **File and folder names:** characters invalid on Windows, macOS or Linux become `_`,
   as do control and bidirectional-override characters. Leading and trailing dots and spaces
   are removed. Names are capped at 100 characters. A name reserved on Windows gets a `_`
   prefix. A name that clashes with another in the same folder gets ` (2)`, ` (3)` and so on.
   No path can lead outside the notebook folder.
 - **Zip format:** entries are stored uncompressed, with UTF-8 names. One zip holds at most
-  65 535 files and 4 GiB.
+  65 534 files and just under 4 GiB.
 
 ## `kynotes.canvas.v1`
 

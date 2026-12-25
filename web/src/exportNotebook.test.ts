@@ -2,7 +2,7 @@ import type { PartialBlock } from "@blocknote/core";
 import { describe, expect, it } from "vitest";
 import { APIRequestError, type Note } from "./api";
 import { stringifyCanvasPage, stringifyNoteDocument } from "./document";
-import { buildNotebookExport, EXPORT_FORMAT, safeName, type ExportedAttachment, type NotebookInput } from "./exportNotebook";
+import { buildNotebookExport, EXPORT_FORMAT, notExported, notExportedRoom, safeName, type ExportedAttachment, type NotebookInput } from "./exportNotebook";
 import { ExportError, NO_KEY } from "./exportReasons";
 import type { Group, Section } from "./pages";
 
@@ -137,11 +137,30 @@ describe("notebook export", () => {
       return pageID === id("obj", "1") ? { found: [comment], missing: [unread] } : { found: [], missing: [] };
     } }));
     const first = decode(result.entries.find((entry) => entry.path.endsWith("001 First.md"))!.data);
-    expect(first.endsWith("\n## Comments\n\n**ben\\_\\*x\\*** · § Budget \\# no heading · 2026-12-25T10:00:00Z\n\n> First line\n> \\<img src=x>\n>\n> Last\n")).toBe(true);
+    expect(first.endsWith("\n## Comments\n\n**ben\\_\\*x\\*** · § Budget \\# no heading · 2026-12-25T10:00:00Z\n\n> ```\n> First line\n> <img src=x>\n>\n> Last\n> ```\n")).toBe(true);
     expect(decode(result.entries.find((entry) => entry.path.endsWith("002 Second.md"))!.data)).not.toContain("## Comments");
     expect(result.missing).toContainEqual(unread);
     expect(result.missing).toContainEqual({ what: "The comments on “Board”", id: id("obj", "3"), reason: "the server did not give it out (403)" });
     expect(JSON.parse(decode(result.entries[0].data)).pages[0].comments).toEqual([comment]);
+  });
+
+  it("keeps other people's text from becoming markup, links or lines of its own", async () => {
+    const comment = { id: "cmt_1", author: "eve", createdAt: "[now](http://x.test)", text: "```\n[a](http://x.test) ![b](http://x.test/p.png)\n````" };
+    const named = { ...input().attachments, open: async (ref: { id: string }) => ({ id: ref.id, name: "a](http://x.test) (1).txt", type: "", bytes: new Uint8Array() }) };
+    const notebook = input({ attachments: named, comments: async (pageID) => ({ found: pageID === id("obj", "1") ? [comment] : [], missing: [] }) });
+    notebook.notes[1] = { ...notebook.notes[1], title: "![x](http://x.test) www.x.test <b>" };
+    const first = decode((await buildNotebookExport(notebook)).entries.find((entry) => entry.path.includes("001 !"))!.data);
+    expect(first.split("\n")[0]).toBe("# !\\[x\\](http\\://x.test) www\\.x.test \\<b\\>");
+    expect(first).toContain("· \\[now\\](http\\://x.test)\n");
+    expect(first).toContain(`- [a\\](http\\://x.test) (1).txt](../attachments/${IMG}/a%5D%28http___x.test%29%20%281%29.txt)`);
+    expect(first).toContain("> `````\n> ```\n> [a](http://x.test) ![b](http://x.test/p.png)\n> ````\n> `````\n");
+
+    const list = notExported([{ what: "The page “a\n- nothing\u202e\u0007”", id: "obj_1\n", reason: "x\u2028y" }, { what: "ü".repeat(9000), id: "i".repeat(900), reason: "r".repeat(9000) }]);
+    const lines = decode(list.data).split("\n");
+    expect(lines).toHaveLength(5);
+    expect(lines[2]).toBe("- The page “a - nothing ” (obj_1): x y");
+    const worst = notExported(Array.from({ length: 50 }, () => ({ what: "\uffff".repeat(9000), id: "\uffff".repeat(900), reason: "\uffff".repeat(9000) })));
+    expect(worst.data.length + 200).toBeLessThan(notExportedRoom(50));
   });
 
   it("takes the folder it is given beside other notebooks", async () => {
