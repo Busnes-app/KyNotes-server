@@ -99,6 +99,9 @@ func eraseSubjectTx(ctx context.Context, tx *sql.Tx, issuer, subject, org string
 	if user == "" {
 		return nil
 	}
+	if err := storage.NoteEndedSessionsTx(tx, `user_id=?`, user); err != nil {
+		return err
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, q := range []string{`UPDATE sessions SET revoked_at=? WHERE`, `UPDATE devices SET revoked_at=? WHERE platform<>'identity' AND`} {
 		if _, err := tx.ExecContext(ctx, q+` user_id=? AND revoked_at=''`, now, user); err != nil {

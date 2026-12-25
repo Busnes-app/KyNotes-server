@@ -454,11 +454,13 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 	}
 	// None of these touch an org's charge, so they need no org key.
 	atomicCtx := AtomicWrite(ctx)
+	if err := deleteOldSessions(now, func(q string, args ...any) (sql.Result, error) { return db.ExecContext(atomicCtx, q, args...) }); err != nil {
+		return err
+	}
 	for _, stmt := range []struct {
 		q    string
 		args []any
 	}{
-		{`DELETE FROM sessions WHERE (revoked_at!='' AND revoked_at<?) OR hard_expires_at<?`, []any{cut, at}},
 		{`DELETE FROM idempotency_keys WHERE created_at<?`, []any{cut}},
 		{`DELETE FROM invitation_envelopes WHERE invitation_id IN (SELECT id FROM invitations WHERE status='pending' AND expires_at<=?)`, []any{at}},
 		{`DELETE FROM link_requests WHERE expires_at<=?`, []any{at}},

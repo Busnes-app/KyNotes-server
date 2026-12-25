@@ -382,8 +382,9 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		writeJSON(w, out)
 	}))
-	mux.Handle("GET /api/v1/auth/session", handleSession)
-	mux.Handle("GET /api/auth/session", handleSession)
+	sessionCheck := auth.SayEnded(db, cfg.Server.DevInsecureCookies, handleSession)
+	mux.Handle("GET /api/v1/auth/session", sessionCheck)
+	mux.Handle("GET /api/auth/session", sessionCheck)
 
 	handleLogout := auth.RequireAccount(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
@@ -405,6 +406,7 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		secure := !cfg.Server.DevInsecureCookies
 		clearCookie(w, "kynotes_session", true, secure)
 		clearCookie(w, "csrf_token", false, secure)
+		auth.ForgetLastSession(w, r, secure)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	mux.Handle("POST /api/v1/auth/logout", handleLogout)
@@ -720,6 +722,9 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 			return
 		}
 		if e := dbTxContext(storage.OrgWrite(context.Background(), s.OrgID), db, func(tx *sql.Tx) error {
+			if e := storage.NoteEndedSessionsTx(tx, `user_id=?`, s.UserID); e != nil {
+				return e
+			}
 			if _, e := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=?`, time.Now().UTC().Format(time.RFC3339), s.UserID); e != nil {
 				return e
 			}

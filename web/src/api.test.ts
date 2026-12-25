@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, pageSessionMark, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
+import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, sessionWasEnded, pageSessionMark, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
 
 const obj = `obj_${"a".repeat(26)}`;
 const allow = async () => {};
@@ -125,6 +125,45 @@ describe("device-only identities and device links", () => {
       expect(new Headers(init?.headers).get("X-CSRF-Token")).toBe("t");
     }
     expect(fetches.mock.calls.map(([, init]) => init?.keepalive)).toEqual([false, true]);
+  });
+
+  it("knows the session the server says was ended, and no other 401", async () => {
+    const mark = "a".repeat(32);
+    for (const [status, error, ended] of [
+      [401, { code: "unauthenticated", reason: "ended", sessionMark: mark }, mark],
+      [401, { code: "unauthenticated" }, undefined],
+      [401, { code: "unauthenticated", sessionMark: mark }, undefined],
+      [401, { code: "unauthenticated", reason: "ended", sessionMark: 1 }, undefined],
+      [503, { code: "unavailable", reason: "ended", sessionMark: mark }, undefined],
+    ] as const) {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error }), { status })));
+      const refusal = await openSession().catch((refused: unknown) => refused);
+      expect(refusal).toBeInstanceOf(APIRequestError);
+      expect((refusal as APIRequestError).endedSession).toBe(ended);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("asks as a starting page only where it acts on the answer", async () => {
+    const mark = "a".repeat(32), own = { user: { id: "usr_a" }, sessionMark: "b".repeat(32) };
+    const fetches = vi.fn(async (_path: string, _init?: RequestInit) => new Response(JSON.stringify(own), { status: 200 }));
+    vi.stubGlobal("fetch", fetches);
+    const starting = () => new Headers(fetches.mock.calls.at(-1)![1]?.headers).get("X-Kynotes-Start");
+    await openSession();
+    expect(starting()).toBe("1");
+    await session();
+    expect(starting()).toBeNull();
+    fetches.mockImplementation(async () => new Response(JSON.stringify({ ...own, sessionMark: mark }), { status: 200 }));
+    expect(await sessionWasEnded()).toBe("");
+    expect(starting()).toBe("1");
+    expect(pageSessionMark()).toBe(own.sessionMark); // a page that is done takes no other session
+    for (const [status, error, ended] of [[401, { reason: "ended", sessionMark: mark }, mark], [401, {}, ""], [503, {}, ""]] as const) {
+      fetches.mockImplementation(async () => new Response(JSON.stringify({ error }), { status }));
+      expect(await sessionWasEnded()).toBe(ended);
+    }
+    fetches.mockRejectedValue(new TypeError("offline"));
+    expect(await sessionWasEnded()).toBe("");
+    vi.unstubAllGlobals();
   });
 
   it("keeps the open challenge of a step_up_pending refusal, so it can be cancelled", async () => {

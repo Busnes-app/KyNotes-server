@@ -311,8 +311,11 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 				}
 				// Whoever held the old identity keeps nothing: other sessions and device credentials end here,
 				// as on a password change.
-				sessions, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=? AND id<>? AND revoked_at=''`, now, s.UserID, s.ID)
+				ns, err := storage.LiveSessionsTx(tx, `user_id=? AND id<>?`, s.UserID, s.ID)
 				if err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`UPDATE sessions SET revoked_at=? WHERE user_id=? AND id<>? AND revoked_at=''`, now, s.UserID, s.ID); err != nil {
 					return err
 				}
 				if err := storage.EndPushTx(tx, s.UserID, s.ID); err != nil {
@@ -331,7 +334,6 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 				if err != nil {
 					return err
 				}
-				ns, _ := sessions.RowsAffected()
 				nd, _ := devices.RowsAffected()
 				revoked := fmt.Sprintf("sessions_revoked=%d,devices_revoked=%d,containers_retired=%d", ns, nd, retired)
 				oldFingerprint, err := deleteIdentityTx(tx, s.UserID, s.UserID, RequestID(r), revoked)

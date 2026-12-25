@@ -330,7 +330,9 @@ func directoryRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			// While the account is disabled its status tells its phones to erase; once enabled again,
 			// one that was offline keeps its copy (EndDevicesTx).
 			const theirs = `user_id IN (SELECT id FROM users WHERE sso_issuer=? AND sso_subject=?)`
-			_, err = tx.Exec(`UPDATE sessions SET revoked_at=? WHERE revoked_at='' AND `+theirs, now, settings.IssuerURL, u.ID)
+			if err = storage.NoteEndedSessionsTx(tx, theirs, settings.IssuerURL, u.ID); err == nil {
+				_, err = tx.Exec(`UPDATE sessions SET revoked_at=? WHERE revoked_at='' AND `+theirs, now, settings.IssuerURL, u.ID)
+			}
 			if err == nil {
 				err = storage.EndDevicesTx(r.Context(), tx, theirs, settings.IssuerURL, u.ID)
 			}

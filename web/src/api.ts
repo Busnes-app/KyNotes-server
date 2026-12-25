@@ -24,15 +24,20 @@ export type AdminTeam = { id: string; ownerUserId: string; ownerUsername: string
 export type Change = { id: string; kind: string; changeSeq: number; deleted: boolean };
 export type Note = { id: string; title: string; body: string; version: number; updatedAt: string; section?: string; order?: string; level?: 0 | 1 | 2; legacy?: Legacy };
 
-type APIError = { error?: { code?: string; message?: string; challenge?: string }; conflictId?: string; currentVersion?: number };
-/** challenge: the open KySignOn confirmation a 409 step_up_pending names, so the caller can cancel it. */
-export class APIRequestError extends Error { code?: string; challenge?: string; conflictId?: string; currentVersion?: number; status?: number; constructor(message: string, detail: APIError, status?: number) { super(message); this.name = "APIRequestError"; this.code = detail.error?.code; this.challenge = typeof detail.error?.challenge === "string" ? detail.error.challenge : undefined; this.conflictId = detail.conflictId; this.currentVersion = detail.currentVersion; this.status = status; } }
+type APIError = { error?: { code?: string; message?: string; challenge?: string; reason?: string; sessionMark?: string }; conflictId?: string; currentVersion?: number };
+/**
+ * challenge: the open KySignOn confirmation a 409 step_up_pending names, so the caller can cancel it. endedSession: the
+ * mark of this browser's last session when the server says it was ended on purpose, not that it ran out (said once).
+ */
+export class APIRequestError extends Error { code?: string; challenge?: string; endedSession?: string; conflictId?: string; currentVersion?: number; status?: number; constructor(message: string, detail: APIError, status?: number) { super(message); this.name = "APIRequestError"; this.code = detail.error?.code; this.challenge = typeof detail.error?.challenge === "string" ? detail.error.challenge : undefined; this.endedSession = status === 401 && detail.error?.reason === "ended" && typeof detail.error.sessionMark === "string" ? detail.error.sessionMark : undefined; this.conflictId = detail.conflictId; this.currentVersion = detail.currentVersion; this.status = status; } }
 
 /** Marks writes from a bundle that seals shared containers with their container key; the server refuses shared-container writes without it. */
 export const KEY_SCHEME = "shared-v2";
 
 /** Names the session a page belongs to on every write; the server refuses a mismatch with 409 session_changed and changes nothing. */
 export const HEADER_SESSION_MARK = "X-Kynotes-Session";
+/** Marks the session check of a page that acts on the answer "ended" (startUp). */
+const HEADER_START = "X-Kynotes-Start";
 /**
  * The session this page opened: set by the start-up session check, a sign-in and setup, and never
  * cleared by a sign-out, so a page left open can't act under a later sign-in. A later read never
@@ -196,8 +201,12 @@ export const adminExemptNetworks = () => request<ExemptNetworks>("/api/v1/admin/
 export const saveAdminExemptNetworks = (networks: string) => request<ExemptNetworks>("/api/v1/admin/rate-limit-networks", { method: "PUT", body: JSON.stringify({ networks }) });
 
 export const session = () => request<Session>("/api/v1/auth/session");
+/** Asks as a starting page: only then does the server say that the session was ended (endedSession), once, so whoever asks must act on it. */
+const startUp = () => request<Session>("/api/v1/auth/session", { headers: { [HEADER_START]: "1" } });
 /** The start-up session check: the session it finds is the one this page belongs to from then on. */
-export const openSession = () => session().then(belongsTo);
+export const openSession = () => startUp().then(belongsTo);
+/** For a page that is done with its session and won't load again: the mark of the one the server ended, or "". */
+export const sessionWasEnded = (): Promise<string> => startUp().then(() => "", (error: unknown) => (error instanceof APIRequestError && error.endedSession) || "");
 export type SuiteApp = { id: string; name: string; url: string };
 export const suiteApps = () => request<{ apps: SuiteApp[] }>("/api/v1/suite/apps");
 /** Somebody KyIdentity lets this person find; userId is "" while they have no account here. */

@@ -15,8 +15,10 @@ var ErrSSOLogoutRejected = errors.New("invalid or repeated SSO logout")
 
 // ApplySSOLogout records replay admission, a fence for callbacks already in flight,
 // scoped session/device revocation and audit in one writer transaction. expire ends them as expired
-// instead (KyIdentity's ky_reason sign_in_again): an app keeps its data and asks for a new sign-in.
-func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, clientID, requestID string, fixedConfiguration, expire bool) error {
+// instead (KyIdentity's ky_reason sign_in_again): an app keeps its data and asks for a new sign-in. A browser
+// removes its copy of the key either way (storage.NoteEndedSessionsTx), unless stopped: the organization was
+// stopped, not the person signed out.
+func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, clientID, requestID string, fixedConfiguration, expire, stopped bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -35,16 +37,20 @@ func ApplySSOLogout(ctx context.Context, db *sql.DB, c oidcverify.LogoutClaims, 
 	if expire {
 		at, end = now.Add(-time.Hour), `expires_at=?` // past on every replica's clock, so none renews it
 	}
+	sessions, err := storage.LiveSessionsTx(tx, scope, named...)
+	if err != nil {
+		return err
+	}
+	if !stopped {
+		if err = storage.NoteEndedSessionsTx(tx, scope, named...); err != nil {
+			return err
+		}
+	}
 	args := append([]any{at.Format(time.RFC3339)}, named...)
-	result, err := tx.Exec(`UPDATE sessions SET `+end+` WHERE revoked_at='' AND `+scope, args...)
-	if err != nil {
+	if _, err = tx.Exec(`UPDATE sessions SET `+end+` WHERE revoked_at='' AND `+scope, args...); err != nil {
 		return err
 	}
-	sessions, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	result, err = tx.Exec(`UPDATE devices SET revoked_at=? WHERE revoked_at='' AND sso_session_id<>'' AND EXISTS(SELECT 1 FROM sessions WHERE sessions.id=devices.sso_session_id AND sessions.user_id=devices.user_id AND sessions.revoked_at<>'' AND `+scope+`)`, args...)
+	result, err := tx.Exec(`UPDATE devices SET revoked_at=? WHERE revoked_at='' AND sso_session_id<>'' AND EXISTS(SELECT 1 FROM sessions WHERE sessions.id=devices.sso_session_id AND sessions.user_id=devices.user_id AND sessions.revoked_at<>'' AND `+scope+`)`, args...)
 	if err != nil {
 		return err
 	}

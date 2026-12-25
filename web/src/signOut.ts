@@ -1,4 +1,4 @@
-import { pendingSaves, pendingUploads, type KeyFate } from "./storage";
+import { pendingSaves, pendingUploads, releaseEndedKey, type KeyFate } from "./storage";
 
 /**
  * This account's changes still waiting in this browser: queued saves the next sign-in here sends
@@ -109,21 +109,61 @@ export async function removed(remove: () => Promise<unknown>, ms = KEY_WIPE_MS):
 }
 
 /**
+ * The marks of sessions the server ended (api.ts endedSession) whose key this browser still has to remove. The server
+ * says it once, so it is noted before the removal, and every start tries again until one finished.
+ */
+const KEYS_OWED = "kynotes-keys-owed";
+export function keysOwed(): string[] {
+  try {
+    const marks: unknown = JSON.parse(localStorage.getItem(KEYS_OWED) ?? "[]");
+    return Array.isArray(marks) ? marks.filter((mark) => typeof mark === "string" && isMark(mark)) : [];
+  } catch { return []; }
+}
+const oweKeys = (marks: string[]) => {
+  try {
+    if (marks.length) localStorage.setItem(KEYS_OWED, JSON.stringify(marks.slice(-16)));
+    else localStorage.removeItem(KEYS_OWED);
+  } catch { /* storage blocked: only this page knows */ }
+};
+/** Removes those keys, with that of ended ("" for none). What came of it: why one stays, or undefined when a removal didn't finish. */
+export async function settleOwedKeys(ended = "", ms = KEY_WIPE_MS): Promise<KeyFate | undefined> {
+  const owed = [...new Set([...keysOwed(), ...(isMark(ended) ? [ended] : [])])];
+  if (!owed.length) return "removed";
+  oweKeys(owed);
+  const fates = await Promise.all(owed.map((mark) => within(releaseEndedKey(mark), ms)));
+  oweKeys(keysOwed().filter((mark) => !fates[owed.indexOf(mark)]));
+  return fates.includes(undefined) ? undefined : fates.find((fate) => fate !== "removed") ?? "removed";
+}
+
+/**
  * A key that is still here after a sign-out. This tab could not remove it: an everyday account's device key
  * ("Sign out anyway" after Forget this device failed), the identity a hosted sign-out removes, or the hosted app
- * key the signed-out page could not wipe. Or it stays on purpose ("stays"). Kept in this tab's
+ * key the signed-out page could not wipe (why: once that is gone, the identity still stays for this reason).
+ * Or it stays on purpose ("stays"). Kept in this tab's
  * sessionStorage, so the signed-out page it loads keeps saying the key is still here until a
  * removal succeeds or someone signs in, and starts no sign-in by itself. Storage blocked: only this page knows.
  */
-export type KeyKept = { kind: "device"; username: string } | { kind: "identity"; username: string; userID: string } | { kind: "stays"; why: KeyStays } | { kind: "hosted" };
+export type KeyKept = { kind: "device"; username: string } | { kind: "identity"; username: string; userID: string } | { kind: "stays"; why: KeyStays } | { kind: "hosted"; why?: KeyStays };
 const KEY_KEPT = "kynotes-key-kept";
+const isStay = (why: unknown): why is KeyStays => why === "unsent" || why === "only-copy";
 export function keyKept(): KeyKept | null {
   try {
     const kept = JSON.parse(sessionStorage.getItem(KEY_KEPT) ?? "null") as KeyKept | null;
-    if (kept?.kind === "hosted" || (kept?.kind === "stays" && (kept.why === "unsent" || kept.why === "only-copy"))
+    if ((kept?.kind === "hosted" && (kept.why === undefined || isStay(kept.why))) || (kept?.kind === "stays" && isStay(kept.why))
       || ((kept?.kind === "device" || (kept?.kind === "identity" && typeof kept.userID === "string")) && typeof kept.username === "string")) return kept;
   } catch { /* unreadable: nothing was kept */ }
   return null;
+}
+/**
+ * What is left to say after a try to remove the hosted keys. wiped: the app key is gone. fate: what became of the
+ * identities still owed (settleOwedKeys). Why one stays is found out once, so a reason said before is carried on, also
+ * through a wipe that failed. A key this tab's own sign-out could not remove goes by its own Try again.
+ */
+export function keptAfter(wiped: boolean, fate: KeyFate | undefined, before = keyKept()): KeyKept | null {
+  if (before?.kind === "device" || before?.kind === "identity") return before;
+  const why = isStay(fate) ? fate : before?.why;
+  if (!wiped || !fate) return why ? { kind: "hosted", why } : { kind: "hosted" };
+  return why ? { kind: "stays", why } : null;
 }
 export function rememberKeyKept(kept: KeyKept | null): void {
   try {

@@ -48,9 +48,19 @@ type browserIdentity struct {
 	mu      sync.Mutex
 	claims  map[string]map[string]any // by code, each spent once
 	server  string                    // KyNotes, for the events KyIdentity sends it
+	client  string                    // KyNotes' client ID, from the last sign-in
 	stopped []map[string]any          // the listing of each organization whose people sign in only to export
+	remade  map[string]bool           // by subject: KyIdentity lost this person's subkey and made another
 	resumed map[string]int            // the revision of each organization that was stopped and is active again
 	changes int
+}
+
+// remake gives the person in the "as" parameter another subkey, as after a restore of KyIdentity to a time before
+// it had theirs; with "back" the first one again.
+func (b *browserIdentity) remake(_ http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.remade[r.URL.Query().Get("as")] = !r.URL.Query().Has("back")
 }
 
 // stop pauses the plan of the organization in the "org" parameter, or schedules its deletion.
@@ -107,6 +117,40 @@ func (b *browserIdentity) erase(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, res.Body)
 }
 
+// end signs the person in the "as" parameter out of KyNotes, as when they sign out of KyIdentity.
+func (b *browserIdentity) end(w http.ResponseWriter, r *http.Request) {
+	subject := r.URL.Query().Get("as")
+	_, org, _ := strings.Cut(subject, ".")
+	b.mu.Lock()
+	client := b.client
+	b.mu.Unlock()
+	now := time.Now().Unix()
+	token := b.sign("logout+jwt", map[string]any{"iss": browserIssuer, "aud": client, "sub": subject, "org_id": org, "iat": now, "exp": now + 120, "jti": rand.Text(), "ky_reason": "sign_in_again",
+		"events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}}})
+	res, err := http.PostForm(b.server+"/api/v1/auth/oidc/backchannel-logout", url.Values{"logout_token": {token}})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer res.Body.Close()
+	time.Sleep(time.Until(time.Unix(now+1, 0))) // KyNotes refuses a sign-in of the logout's own second
+	w.WriteHeader(res.StatusCode)
+	_, _ = io.Copy(w, res.Body)
+}
+
+func (b *browserIdentity) sign(typ string, claims map[string]any) string {
+	encode := base64.RawURLEncoding.EncodeToString
+	head, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": "one", "typ": typ})
+	body, _ := json.Marshal(claims)
+	signed := encode(head) + "." + encode(body)
+	sum := sha256.Sum256([]byte(signed))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, b.key, crypto.SHA256, sum[:])
+	if err != nil {
+		b.t.Error(err)
+	}
+	return signed + "." + encode(sig)
+}
+
 func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	answer := func(v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -127,15 +171,7 @@ func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
 			return
 		}
-		head, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": "one", "typ": "JWT"})
-		body, _ := json.Marshal(claims)
-		signed := encode(head) + "." + encode(body)
-		sum := sha256.Sum256([]byte(signed))
-		sig, err := rsa.SignPKCS1v15(rand.Reader, b.key, crypto.SHA256, sum[:])
-		if err != nil {
-			b.t.Error(err)
-		}
-		answer(map[string]string{"id_token": signed + "." + encode(sig)})
+		answer(map[string]string{"id_token": b.sign("JWT", claims)})
 	case "/api/suite/orgs":
 		since, _ := strconv.Atoi(r.URL.Query().Get("since"))
 		orgs := []any{}
@@ -207,13 +243,18 @@ func (b *browserIdentity) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown person or address", http.StatusBadRequest)
 		return
 	}
-	fragment := ""
+	fragment, secret := "", "e2e subkey of "+subject
+	b.mu.Lock()
+	if b.remade[subject] {
+		secret = "another " + secret
+	}
+	b.mu.Unlock()
 	code, now := rand.Text(), time.Now().Unix()
 	claims := map[string]any{"iss": browserIssuer, "aud": q.Get("client_id"), "sub": subject, "sid": "sid-" + subject, "preferred_username": name, "org_id": org,
 		"iat": now, "exp": now + 3600, "nonce": q.Get("nonce"), "auth_time": now, "acr": "urn:kysignon:acr:password", "amr": []string{"pwd"}}
 	if pk := q.Get("keyring_pk"); pk != "" {
 		claims["keyring_handoff"] = map[string]any{"org_id": org, "keyring_version": keyringVersion, "key_version": 1, "delivered": true}
-		sealed, err := sealSubkey(keyringhandoff.Binding{Issuer: browserIssuer, OrgID: org, UserID: subject, ClientID: q.Get("client_id"), RedirectURI: q.Get("redirect_uri"), Code: code, Nonce: q.Get("nonce"), KeyringPK: pk})
+		sealed, err := sealSubkey(keyringhandoff.Binding{Issuer: browserIssuer, OrgID: org, UserID: subject, ClientID: q.Get("client_id"), RedirectURI: q.Get("redirect_uri"), Code: code, Nonce: q.Get("nonce"), KeyringPK: pk}, secret)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -221,6 +262,7 @@ func (b *browserIdentity) authorize(w http.ResponseWriter, r *http.Request) {
 		fragment = "#" + url.Values{"kh": {sealed}, "kh_pk": {"xwing:1"}, "kh_kv": {"1"}, "kh_rv": {keyringVersion}}.Encode()
 	}
 	b.mu.Lock()
+	b.client = q.Get("client_id")
 	if b.exporting(org) {
 		claims["export_only"] = true
 	}
@@ -230,8 +272,8 @@ func (b *browserIdentity) authorize(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(back.String() + fragment))
 }
 
-// sealSubkey is the person's KyNotes subkey, always the same one, for the browser that holds binding's key.
-func sealSubkey(binding keyringhandoff.Binding) (string, error) {
+// sealSubkey is the KyNotes subkey made from secret, always the same one, for the browser that holds binding's key.
+func sealSubkey(binding keyringhandoff.Binding, secret string) (string, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(binding.KeyringPK)
 	if err != nil {
 		return "", err
@@ -244,7 +286,7 @@ func sealSubkey(binding keyringhandoff.Binding) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	subkey := sha256.Sum256([]byte("e2e subkey of " + binding.UserID))
+	subkey := sha256.Sum256([]byte(secret))
 	sealed, err := xwing.Seal(pub, info, aad, subkey[:])
 	return base64.RawURLEncoding.EncodeToString(sealed), err
 }
@@ -260,13 +302,15 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := runtimeSetup(t)
-	identity := &browserIdentity{t: t, key: key, claims: map[string]map[string]any{}, resumed: map[string]int{}}
+	identity := &browserIdentity{t: t, key: key, claims: map[string]map[string]any{}, resumed: map[string]int{}, remade: map[string]bool{}}
 	f.identity = identity
 	f.start(t)
 	identity.server = "http://" + f.c.Server.Bind
 	mux := http.NewServeMux()
 	mux.HandleFunc("/authorize", identity.authorize)
 	mux.HandleFunc("/erase", identity.erase)
+	mux.HandleFunc("/end", identity.end)
+	mux.HandleFunc("/remake", identity.remake)
 	mux.HandleFunc("/leave", identity.stop("deletion_scheduled"))
 	mux.HandleFunc("/pause", identity.stop("suspended"))
 	mux.HandleFunc("/resume", identity.resume)

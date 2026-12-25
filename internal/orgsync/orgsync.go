@@ -193,11 +193,17 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM web_push_subscriptions WHERE `+members, o.ID); err != nil {
 				return false, err
 			}
-			res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE `+members, o.ID)
+			if err := storage.NoteEndedSessionsTx(tx, members, o.ID); err != nil {
+				return false, err
+			}
+			n, err := storage.LiveSessionsTx(tx, members, o.ID)
 			if err != nil {
 				return false, err
 			}
-			if n, _ := res.RowsAffected(); n > 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE `+members, o.ID); err != nil {
+				return false, err
+			}
+			if n > 0 {
 				if err = storage.RecordAuditOutcomeTx(tx, "", "org.sessions_ended", "", o.ID, "success", "status="+o.Status+",sessions="+strconv.FormatInt(n, 10), "org-poll"); err != nil {
 					return false, err
 				}
