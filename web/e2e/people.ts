@@ -256,7 +256,8 @@ export function vaultOf(page: Page) {
       all.onsuccess = async () => {
         db.close();
         type Stored = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; privateKey?: Uint8Array; sealed?: Uint8Array; deviceKey?: CryptoKey };
-        const row = (all.result as Array<{ identity?: Stored }>)[0];
+        // The row without a name lists ended sessions (storage.ts, ENDED); it is no one's vault.
+        const row = (all.result as Array<{ username: string; identity?: Stored }>).find((each) => each.username !== "");
         if (!row) { resolve(null); return; }
         const fields = Object.keys(row).sort();
         const stored = row.identity;
