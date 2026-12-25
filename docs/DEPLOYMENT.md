@@ -347,7 +347,10 @@ reacquires it before locking or writing metadata. Control bodies use `server.max
 (16 MiB if it is zero); ciphertext keeps its object and chunk limits. Bodyless requests bypass
 intake.
 
-Use PgBouncer **session** mode: KyNotes relies on PostgreSQL session advisory locks. Size the
+Use PgBouncer **session** mode: KyNotes relies on PostgreSQL session advisory locks and on the time
+limits it sets on each connection (a lock 5 s, an idle transaction 30 s, a statement 60 s; a
+`lock_timeout`, `idle_in_transaction_session_timeout` or `statement_timeout` parameter in
+`KYNOTES_DB_DSN` replaces one). Size the
 per-database pool so **replicas × `KYNOTES_DB_MAX_OPEN_CONNS` ≤ PgBouncer pool size**. For example,
 two replicas capped at 5 can occupy 10 sessions. Count overlapping replicas during rollouts
 and leave room for any maintenance commands or other clients sharing that pool.

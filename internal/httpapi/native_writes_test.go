@@ -24,12 +24,17 @@ import (
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
-// memoryS3 is the least of S3 the object store needs.
-func memoryS3(t *testing.T, scratch string) storage.ObjectStores {
+// memoryS3 is the least of S3 the object store needs. A hook sees each request first, and answers it if it says so.
+func memoryS3(t *testing.T, scratch string, hooks ...func(http.ResponseWriter, *http.Request) bool) storage.ObjectStores {
 	t.Helper()
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, hook := range hooks {
+			if hook(w, r) {
+				return
+			}
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		if q := r.URL.Query(); q.Has("list-type") || q.Has("versions") {
@@ -47,6 +52,8 @@ func memoryS3(t *testing.T, scratch string) storage.ObjectStores {
 			return
 		}
 		switch raw, ok := objects[r.URL.Path]; {
+		case r.Method == "PUT" && ok && r.Header.Get("If-None-Match") == "*":
+			w.WriteHeader(http.StatusPreconditionFailed)
 		case r.Method == "PUT":
 			objects[r.URL.Path], _ = io.ReadAll(r.Body)
 			w.Header().Set("ETag", `"object"`)

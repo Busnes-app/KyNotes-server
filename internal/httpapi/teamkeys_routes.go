@@ -82,7 +82,7 @@ func teamKeyError(err error) (status int, code, message string) {
 		return 403, auth.CodeOrgNotActive, "this organisation is not active here"
 	case errors.Is(err, auth.ErrSessionInvalid):
 		return 401, "unauthenticated", "authentication required"
-	case errors.Is(err, auth.ErrOrgUnknown):
+	case errors.Is(err, auth.ErrOrgUnknown), errors.Is(err, storage.ErrUploadTurnLost), errors.Is(err, storage.ErrBlobPublishLeaseExpired):
 		return 503, "unavailable", "temporarily unavailable, try again shortly"
 	case errors.Is(err, auth.ErrStepUpInvalid):
 		return 403, "step_up_required", "re-enter your password to continue"

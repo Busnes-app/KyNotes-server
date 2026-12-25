@@ -106,9 +106,6 @@ func TestMarkerErasureHostedPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := hosted.DeletePartsFrom(ctx, upload, 1); err != nil {
-		t.Fatal("part tail:", err)
-	}
 	if err := hosted.DeleteParts(ctx, upload); err != nil {
 		t.Fatal("parts:", err)
 	}

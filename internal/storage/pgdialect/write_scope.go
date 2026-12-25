@@ -20,6 +20,7 @@ type orgWriteKey struct{}
 type atomicWriteKey struct{}
 type orgTryKey struct{}
 type orgWaitKey struct{}
+type keyWriteKey struct{}
 
 // Held names the orgs whose write keys a transaction begun under OrgTryWrite holds. It starts as
 // every org asked for, which is what a store without org keys (SQLite) holds.
@@ -58,6 +59,13 @@ func OrgWrite(ctx context.Context, orgs ...string) context.Context {
 // It does not change the lock for an explicit transaction.
 func AtomicWrite(ctx context.Context) context.Context {
 	return context.WithValue(ctx, atomicWriteKey{}, true)
+}
+
+// KeyWrite scopes a transaction to one key of its own: it takes neither the install gate nor an org's
+// key, so it waits only for the same key, in the order they came. Only for rows nothing else decides by
+// and that a transaction under the gate never needs to stand still.
+func KeyWrite(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, keyWriteKey{}, key)
 }
 
 func orgLockKeys(schemaKey int64, orgs []string) []int64 {
@@ -104,6 +112,12 @@ func (c *conn) setLockTimeout(ctx context.Context, wait time.Duration) error {
 }
 
 func (c *conn) lock(ctx context.Context) error {
+	if name, ok := ctx.Value(keyWriteKey{}).(string); ok {
+		hash := sha256.Sum256([]byte("kynotes/key-write/" + strconv.FormatInt(c.lockKey, 10) + "/" + name))
+		_, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1,$2)", []driver.NamedValue{
+			{Ordinal: 1, Value: int32(binary.BigEndian.Uint32(hash[:4]))}, {Ordinal: 2, Value: int32(binary.BigEndian.Uint32(hash[4:8]))}})
+		return err
+	}
 	orgs, _ := ctx.Value(orgWriteKey{}).([]string)
 	if held, ok := ctx.Value(orgTryKey{}).(*Held); ok {
 		return c.tryLock(ctx, held, orgs)

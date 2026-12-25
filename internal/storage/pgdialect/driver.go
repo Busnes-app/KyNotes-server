@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,9 +49,8 @@ func (Driver) OpenConnector(name string) (driver.Connector, error) {
 var ErrBadURL = errors.New("the database URL cannot be parsed (check KYNOTES_DB_DSN)")
 
 // Config parses a postgres:// URL and applies the store's connection rules: a 5 s connect
-// timeout, a writable primary (target_session_attrs=read-write unless the URL sets it),
-// lock_timeout 5 s (SQLite's busy timeout) and idle_in_transaction_session_timeout 30 s
-// unless the URL sets them, and timestamps read back in UTC.
+// timeout and a writable primary (target_session_attrs=read-write unless the URL sets it).
+// NewConnector adds the session's settings.
 func Config(rawURL string) (*pgx.ConnConfig, error) {
 	cfg, err := pgx.ParseConfig(rawURL)
 	if err != nil {
@@ -66,12 +67,48 @@ func Config(rawURL string) (*pgx.ConnConfig, error) {
 	if !q.Has("target_session_attrs") {
 		cfg.ValidateConnect = pgconn.ValidateConnectTargetSessionAttrsReadWrite
 	}
-	for k, v := range map[string]string{"lock_timeout": "5s", "idle_in_transaction_session_timeout": "30s"} {
-		if _, set := cfg.RuntimeParams[k]; !set {
-			cfg.RuntimeParams[k] = v
+	return cfg, nil
+}
+
+// ErrSession is a new connection that was closed because it did not keep the session's settings.
+var ErrSession = errors.New("the database or its pooler does not keep the session's settings (PgBouncer must use session pooling)")
+
+// sessionSettings takes the settings every session must hold out of the startup parameters, which
+// PgBouncer drops, and returns them for setSession: lock_timeout 5 s (SQLite's busy timeout) and
+// idle_in_transaction_session_timeout 30 s unless the URL sets them, statement_timeout if it does,
+// and default_transaction_read_only for a readOnly pool.
+func sessionSettings(cfg *pgx.ConnConfig, readOnly bool) map[string]string {
+	settings := map[string]string{"lock_timeout": "5s", "idle_in_transaction_session_timeout": "30s"}
+	for _, k := range []string{"lock_timeout", "idle_in_transaction_session_timeout", "statement_timeout"} {
+		if v, ok := cfg.RuntimeParams[k]; ok {
+			settings[k] = v
+			delete(cfg.RuntimeParams, k)
 		}
 	}
-	return cfg, nil
+	if readOnly {
+		settings["default_transaction_read_only"] = "on"
+	}
+	return settings
+}
+
+// setSession sets the settings on a new connection and reads them back with a second statement, which
+// a pooler that doesn't keep a session together may send elsewhere.
+func setSession(ctx context.Context, c *pgx.Conn, settings map[string]string) error {
+	names, values := make([]string, 0, len(settings)), make([]string, 0, len(settings))
+	for k, v := range settings {
+		names, values = append(names, k), append(values, v)
+	}
+	var set, held []string
+	if err := c.QueryRow(ctx, `SELECT array_agg(set_config(k,v,false) ORDER BY k) FROM unnest($1::text[],$2::text[]) AS s(k,v)`, names, values).Scan(&set); err != nil {
+		return fmt.Errorf("%w: %w", ErrSession, err)
+	}
+	if err := c.QueryRow(ctx, `SELECT array_agg(current_setting(k) ORDER BY k) FROM unnest($1::text[]) AS s(k)`, names).Scan(&held); err != nil {
+		return fmt.Errorf("%w: %w", ErrSession, err)
+	}
+	if !slices.Equal(set, held) {
+		return ErrSession
+	}
+	return nil
 }
 
 // Describe names the server and database of a URL for logs: host and database only.
@@ -91,18 +128,23 @@ func NewConnector(rawURL string, readOnly bool) (driver.Connector, error) {
 	if err != nil {
 		return nil, err
 	}
+	settings := sessionSettings(cfg, readOnly)
 	if readOnly {
-		cfg.RuntimeParams["default_transaction_read_only"] = "on"
-		// Its own sessions are read-only by the line above; what matters is that it reads
+		// Its own sessions are read-only by sessionSettings; what matters is that it reads
 		// the primary the writes go to, never a lagging standby.
 		if cfg.ValidateConnect != nil {
 			cfg.ValidateConnect = pgconn.ValidateConnectTargetSessionAttrsPrimary
 		}
 	}
 	writer, _ := LockKeys(cfg.RuntimeParams["search_path"])
-	base := stdlib.GetConnector(*cfg, stdlib.OptionAfterConnect(func(_ context.Context, c *pgx.Conn) error {
+	base := stdlib.GetConnector(*cfg, stdlib.OptionAfterConnect(func(ctx context.Context, c *pgx.Conn) error {
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
-		return nil
+		if cfg.ConnectTimeout > 0 { // it bounds only the dial itself
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, cfg.ConnectTimeout)
+			defer cancel()
+		}
+		return setSession(ctx, c, settings) // pgx closes a connection that fails here
 	}))
 	return &connector{base: base, readOnly: readOnly, lockKey: writer}, nil
 }

@@ -1017,8 +1017,9 @@ access denies admission (503, not a limit reached) and never creates a fresh mem
 settings by hash without copying the issuer client or directory secret.
 
 `worker.Run` elects through one pinned PostgreSQL session lock and cancels jobs when its
-one-second connection probe fails. Request/upload leases keep short SQL transactions on the
-same pinned connection as their session lock; they do not run worker heartbeat probes.
+one-second connection probe fails. Requests pin no connection: uploads and saves use
+leases in rows. A device's failed secrets are counted under a lock of that device and address alone, so a paired
+phone's requests wait for nobody else's save.
 Reminder sends additionally claim due rows for two minutes, with token-bound completion and
 claim reset on reschedule. A crash after delivery can cause one duplicate after expiry.
 
@@ -1112,10 +1113,11 @@ private file. Literal org keys own listing and explicit all-version key/org dele
 is no persistent cache, volume fallback or automatic pruning.
 
 Numbered upload parts use the selected org/upload/index namespace. Identical retries reuse
-bytes; counter rollback explicitly removes the uncommitted tail. Final assembly enforces part
+bytes; a part is written once and goes only with its upload. Final assembly enforces part
 sizes/order and the optional final digest, and retains live parts until the caller commits and
-explicitly cleans them. Callers hold the upload or org/digest session lock through each short
-counter/claim transaction on the same connection; I/O occurs before N3. The prepared module
+explicitly cleans them. A request holds the upload's turn and the digest's publish lease,
+both rows that end by themselves, and no connection during its I/O; each short counter/claim transaction checks
+them, and only a wrong size or digest or a lost part ends an upload. The sweeps hold the session locks. I/O occurs before N3. The prepared module
 is not the full Backend/Temporary or route/worker adapter. Shared create-exclusive control PUT
 and provider-age metadata, GC/orphan policy binding, provider proof and multi startup remain
 unbuilt. It consumes the published shared library, never a private S3 implementation.
