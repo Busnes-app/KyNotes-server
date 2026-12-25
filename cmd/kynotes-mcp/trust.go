@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 
 	"github.com/Busnes-app/kynotes-server/internal/teamkeys"
@@ -49,6 +50,7 @@ type keyState struct {
 	Generation int64             `json:"generation"`        // highest keyGeneration seen
 	Digests    map[string]string `json:"digests"`           // generation → SHA-256 of the key accepted for it
 	Objects    int64             `json:"objects,omitempty"` // 2 once the migration marker was seen
+	Holders    []string          `json:"holders"`           // user IDs whose keys were accepted for this notebook; null in a file from before it
 }
 
 // trustState is state-dir/trust.json: TOFU pins (user ID → identity public key, base64) and key
@@ -142,25 +144,39 @@ type self struct {
 
 type openedRing struct {
 	ring  map[int64][]byte
-	fresh []member // stewards pinned on first contact
+	fresh []member // stewards whose key was taken in this notebook for the first time
 	known keyState
 }
 
 // openKeyring ports web/src/keyring.ts openKeyring: a key is accepted only from this identity, a
 // current owner or admin whose identity key matches its pin (first contact pins it), or, below
-// this bridge's own mark, any identity pinned before this call. The first key per generation
+// this bridge's own mark, a holder of this notebook pinned before this call. The first key per generation
 // wins, across runs through the stored digest. A changed steward key is an error, never trusted.
+// A pin may come from another notebook: a steward who isn't among this one's holders is surfaced as fresh.
 func openKeyring(containerID string, rows []envelopeRow, me self, members []member, pins map[string]string, known keyState) (openedRing, error) {
 	out := openedRing{ring: map[int64][]byte{}, known: known}
 	out.known.Digests = map[string]string{}
 	for g, d := range known.Digests {
 		out.known.Digests[g] = d
 	}
-	var pinnedKeys [][]byte
-	for _, k := range pins {
+	pinnedKeys := map[string][]byte{}
+	for id, k := range pins {
 		if raw, err := base64.StdEncoding.DecodeString(k); err == nil && teamkeys.ValidatePublicIdentity(raw) == nil {
-			pinnedKeys = append(pinnedKeys, raw)
+			pinnedKeys[id] = raw
 		}
+	}
+	established := known.Mark > 0
+	holders := append([]string{}, known.Holders...)
+	if known.Holders == nil && established { // a file from before the list: whoever is an owner or admin now, once
+		for _, m := range members {
+			if m.identity != nil && isSteward(m.Role) && sameKey(pins[m.UserID], m.identity.PublicKey) {
+				holders = append(holders, m.UserID)
+			}
+		}
+	}
+	digested := func(generation int64) bool {
+		_, ok := out.known.Digests[strconv.FormatInt(generation, 10)]
+		return ok
 	}
 	accept := func(generation int64, key []byte) bool {
 		sum := sha256.Sum256(key)
@@ -247,16 +263,23 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 			deferred = append(deferred, row{r.Alg, envelope, r.KeyGeneration})
 			continue
 		}
+		newHolder := steward != nil && !slices.Contains(holders, steward.UserID) && (!established || !digested(r.KeyGeneration))
 		if !accept(r.KeyGeneration, key) {
 			continue
 		}
 		out.known.Mark = max(out.known.Mark, r.KeyGeneration)
-		if steward != nil {
-			if _, ok := pins[steward.UserID]; !ok {
-				if _, ok := newPins[steward.UserID]; !ok {
-					newPins[steward.UserID] = steward.identity.PublicKey
-					out.fresh = append(out.fresh, *steward)
-				}
+		if steward == nil {
+			continue
+		}
+		_, pinned := pins[steward.UserID]
+		_, met := newPins[steward.UserID]
+		if !pinned && !met {
+			newPins[steward.UserID] = steward.identity.PublicKey
+		}
+		if !pinned && !met || newHolder {
+			out.fresh = append(out.fresh, *steward)
+			if !slices.Contains(holders, steward.UserID) {
+				holders = append(holders, steward.UserID)
 			}
 		}
 	}
@@ -265,13 +288,17 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 		if d.generation >= out.known.Mark {
 			continue
 		}
-		for _, sender := range pinnedKeys {
+		for id, sender := range pinnedKeys {
+			if !slices.Contains(holders, id) && !digested(d.generation) {
+				continue
+			}
 			if key := open(d.alg, d.envelope, d.generation, sender); key != nil {
 				accept(d.generation, key)
 				break
 			}
 		}
 	}
+	out.known.Holders = holders
 	return out, nil
 }
 

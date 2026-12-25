@@ -89,7 +89,7 @@ import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./
 import { names, profile } from "./brand";
 import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
-import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newTeamNotebook, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
+import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
   decryptComment,
   decryptAttachment,
@@ -1280,9 +1280,12 @@ function Workspace({
   // Who waits for this steward in which notebook, so that it is seen whichever one is open.
   const [sharesDue, setSharesDue] = useState<Array<{ containerID: string; people: MemberKey[] }>>([]);
   /** Those waiting whose key this person said no to: they are offered for comparison again, never as an ordinary "Share keys". */
-  const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declinedKeys.current.has(declineID(change))).map((change) => change.member) : [];
-  const shareDue = (id: string, result: KeySync) =>
-    result.deferred && result.waiting.length && !declinedBy(result).length ? [{ containerID: id, people: result.waiting }] : [];
+  const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declinedKeys.current.has(declineID(change, result.container.id))).map((change) => change.member) : [];
+  /** Whoever only gets older keys again can read the notebook: that is offered in the notebook itself, not beside others. */
+  const shareDue = (id: string, result: KeySync) => {
+    const people = result.waiting.filter((member) => !result.again.includes(member.userId));
+    return result.deferred && people.length && !declinedBy(result).length ? [{ containerID: id, people }] : [];
+  };
   // The open notebook, once the server said it is gone or no longer this person's; a key pass that works says otherwise.
   const [goneNotebook, setGoneNotebook] = useState("");
   /** The notebook is gone, or no longer this person's: nobody waits for keys there, nor for it. */
@@ -1302,7 +1305,7 @@ function Workspace({
   /** The login secret this tab asked for (keyAPI.stepUp), shared by every caller; dropped when cancelled or refused. */
   const asked = useRef<Promise<string> | undefined>(undefined);
   // The open notebook's members as its last key pass saw them, and what each holds (informational only).
-  const [keyMembers, setKeyMembers] = useState<{ containerID: string; members: MemberKey[]; status: Record<string, MemberKeyStatus>; waiting: MemberKey[] } | undefined>(undefined);
+  const [keyMembers, setKeyMembers] = useState<{ containerID: string; members: MemberKey[]; status: Record<string, MemberKeyStatus>; waiting: MemberKey[]; again: string[] } | undefined>(undefined);
   /** The compare button also shares: this browser holds keys that people named beside it wait for. */
   const compareShares = Boolean(selected && keyMembers?.containerID === selected.id && keyMembers.waiting.length);
   // A key pass also sees who joined, left or became owner since the notebook was opened, this person included.
@@ -1435,7 +1438,8 @@ function Workspace({
   const floorSink: FloorSink = { load: pinStore.loadKeyState, save: pinStore.saveKeyState };
   const fingerprintOf = (publicKey: string) => fingerprint(publicKey).catch(() => "unreadable key");
   // Pins are per user, so a decline covers every notebook; a different new key asks again.
-  const declineID = (change: PinChange) => `${change.member.userId}:${change.member.identity?.publicKey ?? ""}`;
+  /** A no to somebody as a key holder is for that notebook alone. */
+  const declineID = (change: PinChange, containerID: string) => `${change.member.userId}:${change.member.identity?.publicKey ?? ""}${change.holder ? `:${containerID}` : ""}`;
   /**
    * The only path to a pin replacement: an explicit yes in a dialog that shows the fingerprints and names the
    * notebook. left: the person opened another notebook or signed out meanwhile, so nothing is asked any more.
@@ -1443,22 +1447,22 @@ function Workspace({
    */
   function confirmChangedKeys(containerID: string, left: () => boolean = over, again = false) {
     return async (changes: PinChange[]) => {
-      if (left() || (!again && changes.some((change) => declinedKeys.current.has(declineID(change))))) return false;
+      if (left() || (!again && changes.some((change) => declinedKeys.current.has(declineID(change, containerID))))) return false;
       const notebook = `“${shortName(namesRef.current[containerID] ?? "", `Notebook ${containerID.slice(-6)}`)}”`;
       // Hosted: a key this browser never verified is checked before any key is exchanged with it (owner D8).
       const unseen = changes.filter((change) => change.pinned === undefined || sameKey(change.pinned, change.member.identity!.publicKey));
       if (unseen.length) {
-        const prints = await Promise.all(unseen.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)}`));
+        const prints = await Promise.all(unseen.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)}${change.holder ? " (gives you keys of this notebook for the first time)" : ""}`));
         if (left()) return false;
         const verified = confirm(`Notebook ${notebook}\n\n${VERIFY_KEYS}\n\n${prints.join("\n")}\n\nDo these match what each person's Settings shows?`);
-        if (!verified) for (const change of unseen) declinedKeys.current.add(declineID(change));
+        if (!verified) for (const change of unseen) declinedKeys.current.add(declineID(change, containerID));
         if (!verified || unseen.length === changes.length) return verified;
       }
       const moved = changes.filter((change) => !unseen.includes(change));
       const lines = await Promise.all(moved.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)} (was ${await fingerprintOf(change.pinned!)})`));
       if (left()) return false;
       const accepted = confirm(`The encryption key of ${moved.map((change) => displayName(change.member.username, change.member.userId)).join(", ")} changed since this browser last saw it. A password reset or account recovery does this; so would a server substituting its own key. Compare these fingerprints with the person (Settings shows theirs) before continuing:\n\n${lines.join("\n")}\n\nTrust the new key and exchange the keys of the notebook ${notebook} with it?`);
-      if (!accepted) for (const change of moved) declinedKeys.current.add(declineID(change));
+      if (!accepted) for (const change of moved) declinedKeys.current.add(declineID(change, containerID));
       return accepted;
     };
   }
@@ -1517,7 +1521,7 @@ function Workspace({
       if (!superseded() && (loadingContainerID.current ?? selectedRef.current?.id) === container.id) {
         delete unannounced.current[container.id];
         // A rolled-back server's generations would mislabel every member; the rollback notice explains the pause.
-        setKeyMembers({ containerID: container.id, members: result.members, status: result.plan.kind === "rollback" ? {} : memberKeyStatus(result.container, result.members, result.envelopes), waiting: result.waiting });
+        setKeyMembers({ containerID: container.id, members: result.members, status: result.plan.kind === "rollback" ? {} : memberKeyStatus(result.container, result.members, result.envelopes), waiting: result.waiting, again: result.again });
         const declined = declinedBy(result).length > 0;
         setKeyDeferred(result.deferred && !declined);
         setKeyUnverified(result.plan.kind === "untrusted" || declined);
@@ -2209,7 +2213,8 @@ function Workspace({
     }
     try {
       // Keys first: an owner may mint or re-mint here, and reads need the current generation.
-      const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only).catch((error) => {
+      let people: readonly MemberKey[] | undefined = keyMembers?.containerID === container.id ? keyMembers.members : undefined;
+      const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only, (result) => { people = result.members; }).catch((error) => {
         if (!superseded()) setError(error instanceof Error ? `Unable to share this notebook's keys: ${error.message}` : "Unable to share this notebook's keys");
         return container;
       });
@@ -2220,8 +2225,9 @@ function Workspace({
       if (superseded()) return [];
       setUnread(objects.keyless);
       // While its keys are missing the read-only notice says so for what waits for them. What is damaged is reported all the same.
-      const reported = keyed.sharedGeneration === 0 || writeKeyFor(keyed) ? objects.unreadable : objects.unreadable - objects.keyless;
-      if (reported) setError(unreadableNotice(reported));
+      const damaged = objects.unreadable - (keyed.sharedGeneration === 0 ? 0 : objects.keyless);
+      const older = keyed.sharedGeneration > 0 && writeKeyFor(keyed) ? objects.keyless : 0;
+      if (damaged || older) setError([damaged ? unreadableNotice(damaged) : "", older ? olderKeyNotice(older, otherStewards(people, auth.user.id)) : ""].filter(Boolean).join(" "));
       const loaded = carryAll(objects.notes, loadCarried.current);
       const loadedSections = carryVersions(objects.sections, loadCarried.current);
       patchSections(() => loadedSections);
@@ -4027,7 +4033,7 @@ function Workspace({
                 return <>{notice.text}{reset && <> {reset}</>}{notice.action === "ask" && <> <button className="quiet" onClick={() => void askForKeys()}>Ask an owner</button></>}{notice.action === "setup" && <> <button className="secondary" onClick={() => void shareKeysNow()}>{keySetupLabel(Boolean(auth.sso))}</button></>}{notice.action === "settings" && <> <button className="quiet" onClick={() => openSettings(identityState === "held" ? "account" : "devices")}>Open Settings</button></>}</>;
               })()}</div>}
               {!queueMode && keyNotice && <div className={keyUnverified ? "conflict-banner" : "workspace-kind"} role="status">{keyNotice}{keyUnverified && <> <button className="secondary" onClick={() => void shareKeysNow(compareShares)}>{compareLabel(Boolean(auth.sso), compareShares)}</button></>}</div>}
-              {!queueMode && keyDeferred && !keyWait && <div className="conflict-banner" role="status">{shareNotice(keyMembers && keyMembers.containerID === selected?.id ? keyMembers.waiting : [])} <button className="secondary" onClick={() => void shareKeysNow()}>{keySetupLabel(Boolean(auth.sso), true)}</button></div>}
+              {!queueMode && keyDeferred && !keyWait && <div className="conflict-banner" role="status">{keyMembers && keyMembers.containerID === selected?.id ? shareNotice(keyMembers.waiting, keyMembers.again) : shareNotice([])} <button className="secondary" onClick={() => void shareKeysNow()}>{keySetupLabel(Boolean(auth.sso), true)}</button></div>}
               {/* One at a time: the next one shows once this one is done. */}
               {items.filter((item) => item.id !== selected?.id || queueMode).flatMap((item) => sharesDue.filter((due) => due.containerID === item.id).map((due) => (
                 <div className="conflict-banner" role="status" key={item.id}>{shareElsewhere(nameOf(item), due.people)} <button className="secondary" disabled={busy} onClick={() => void chooseNotebook(item)}>Open notebook</button></div>

@@ -93,10 +93,15 @@ The bridge follows the browser's rules (`web/src/keyring.ts`). It accepts a note
 one of these sealed it:
 
 - the agent's own identity;
-- a current owner or admin of this notebook whose identity key matches its pin.
+- a current owner or admin of this notebook whose identity key matches its pin;
+- for pages older than the newest key it has accepted, somebody it took keys of this notebook from before.
 
-On first contact it pins that person's key in `<state-dir>/trust.json` and prints their user ID and
+When it first takes a key of this notebook from a person, it pins that person's key in
+`<state-dir>/trust.json`, notes them under the notebook's `holders`, and prints their user ID and
 key fingerprint on standard error. Compare the fingerprint with the one in their Settings.
+
+Pages sealed with an older key that nobody it accepts has shared stay closed; standard error names the key
+generation. An owner or admin opens the notebook in KyNotes and shares its keys again.
 
 If a pinned person's key changes, the bridge stops with a message that names them. A password reset
 or account recovery changes it; so would a server substituting its own key. Check the new

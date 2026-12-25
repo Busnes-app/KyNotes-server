@@ -1155,7 +1155,9 @@
   `*ForVector` exports out of non-test sources).
 - Team keys P2: `internal/httpapi/teamkeys_routes.go` owns the shared-key rules. `insertEnvelopeTx`
   makes envelopes insert-only per container/generation/recipient; a member's own identity envelope
-  is re-wrap only (stewards or an accepted invitation write it first). Members wrap for their own
+  is re-wrap only (stewards or an accepted invitation write it first). A steward replaces another member's envelope
+  only when its sender is neither that member nor a present steward, and only with one naming the steward's own identity
+  (`replaceOrphanTx`; `TestOnlyAnOrphanedEnvelopeIsReplaced`). Members wrap for their own
   devices, stewards for any member; recipients must be live devices or identities of active members.
   `PUT .../envelopes` and `POST .../key-rotations` use `auth.RequireUserActionStepUp` plus
   `RecheckUserActionTx` (SSO stewards confirm each request with KySignOn; invitation envelopes stay local-password).
@@ -1192,8 +1194,10 @@
   record, local fingerprints; trust rules in the next bullet). Hosted (`tenancy` multi, owner D8): the
   caller's `KeyVerifier` (`confirmedPins` over `storage.getVerified`, the keys the user confirmed) must
   vouch for every recipient before `sealAll`/`inviteWithKeys` seal (`UnverifiedRecipientError`), and
-  `openKeyring({strict})` refuses an unpinned steward once `known.mark > 0`; both go to the confirm
-  prompt (`PinChange.pinned` undefined for first contact). The D7 KT proof is a second verifier. Single
+  `openKeyring({strict})` refuses a steward once `known.mark > 0` who is unpinned or not among the notebook's
+  `KeyState.holders`; both go to the confirm
+  prompt (`PinChange.pinned` undefined for first contact, `PinChange.holder` for one pinned elsewhere). Only a yes to a
+  sender makes a holder, never one to a recipient. The D7 KT proof is a second verifier. Single
   mode passes no verifier (unchanged). The session's `tenancy: multi` comes from the process's
   `KYNOTES_TENANCY` or the recorded mode (`hostedClient`), so a database writer cannot drop the
   rules (`TestSessionReportsHostedFromTheProcessNotOnlyTheDatabase`). `web/src/pq.ts` loads `pq.wasm`/`wasm_exec.js` only at the
@@ -1314,8 +1318,10 @@
 - Team keys P3a client trust (`web/src/keyring.ts`, `web/src/pins.ts`): envelopes are sender-authenticated
   v4, or stored v2/v3 (`docs/PQC.md`); `openKeyring` and `sealFor` are async (PQ crypto runs on the shared WASM); `openKeyring` accepts a key only from this identity or a current
   owner/admin whose key matches its pin (first contact pins and is surfaced, mismatch refused), or,
-  below this device's vault high-water mark (`getKeyState`/`storeKeyState`, never from the server), an
-  identity already pinned here; the first key per generation wins, across reloads via stored key
+  below this device's vault high-water mark (`getKeyState`/`storeKeyState`, never from the server), a pinned
+  identity among this notebook's `KeyState.holders` (whose keys it took here; add-only, beside the key states in the vault so
+  an older version keeps them; `undefined` is seeded once from the present stewards, `[]` never) or one that brings a key
+  whose digest is stored; the first key per generation wins, across reloads via stored key
   digests (`conflicts`); a pass whose pins were kept then seals every v4 key somebody else shared again for this same
   identity (`KeyAPI.keepOwn`, `sendOwnCopies`; best effort, never a classical row or a conflicting generation, never
   on a rollback), so a new browser opens it after the sender left; pins are only added (`storePins` merges) or replaced with a
@@ -1521,8 +1527,8 @@
 - `cmd/kynotes-mcp` is the local stdio MCP bridge (`docs/MCP.md`, go-sdk `v1.8.0`, allowlisted for it
   only): one notebook (`--notebook`), signed in as the agent's own everyday account with its
   password-wrapped identity; no device pairing, no stored session, re-login once on 401. Key trust
-  ports `openKeyring` (own identity, or a current owner/admin matching its TOFU pin; pinned history
-  below the mark; first key per generation wins); a changed pin stops the bridge, a lower reported
+  ports `openKeyring` (own identity, or a current owner/admin matching its TOFU pin; history of the notebook's
+  `holders` below the mark; a new holder is logged with the fingerprint, older generations without a key once; first key per generation wins); a changed pin stops the bridge, a lower reported
   generation (`keyState.raise`) refuses every tool. State dir `0700`: `trust.json` (pins, floor,
   digests) and `audit.jsonl` (tool, page IDs, outcome, code; never titles or text), both `0600`.
   Tools: `list_pages`, `read_page`, `search`; `create_page`, `append_to_page` only for owner/admin/editor

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { names } from "./brand";
-import { alsoWaiting, approvedWithout, awaitsKeys, compareLabel, compareNotice, newTeamNotebook, NOTEBOOK_GONE, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, unkeyed, UNRECOVERABLE, waitingNotice } from "./keyNotices";
+import { alsoWaiting, approvedWithout, awaitsKeys, compareLabel, compareNotice, newTeamNotebook, NOTEBOOK_GONE, olderKeyNotice, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, unkeyed, UNRECOVERABLE, waitingNotice } from "./keyNotices";
 
 const me = "usr_me";
 const base = { held: true, recoverable: true, shared: false, deferred: false, stewards: ["anna"], locked: false };
@@ -44,10 +44,14 @@ describe("key waiting copy", () => {
     // About to be trusted with keys: the ID first, so nobody is let in under a colleague's name.
     const [anna, , cleo] = members.slice(1);
     expect(shareNotice([anna, cleo])).toBe("usr_a · a nna and usr_c · cleo can't read this notebook yet. Share its keys with them.");
+    expect(shareNotice([anna, cleo], ["usr_c"])).toBe("usr_a · a nna can't read this notebook yet. Share its keys with them. usr_c · cleo got some of this notebook's keys from somebody who is no longer an owner or admin. Share them again, so that older pages open for them in every browser.");
+    expect(shareNotice([cleo], ["usr_c"])).toMatch(/^usr_c · cleo got some/);
+    expect(olderKeyNotice(3, ["anna", "ben"])).toBe(`3 item(s) in this notebook are sealed with an older key that this browser doesn't have, and are not shown. Ask anna or ben to open this notebook in ${names.notes} and share its keys again.`);
+    expect(olderKeyNotice(1, [])).toMatch(/Open this notebook in the browser you last read them in/);
     expect(shareNotice([])).toBe("This notebook's keys are not set up or shared yet.");
     expect(shareElsewhere("Plans", [cleo])).toBe("usr_c · cleo can't read “Plans” until you share its keys.");
     expect(waitingNotice({ ...base, steward: true, shared: true, deferred: true, people: [cleo] })).toEqual({ text: `${STEWARD_DEFERRED} The key also goes to usr_c · cleo.`, action: "setup" });
-    expect(compareNotice([cleo])).toMatch(/^The encryption key of usr_c · cleo changed or is not verified\./);
+    expect(compareNotice([cleo])).toMatch(/^The encryption key of usr_c · cleo changed, is not verified or is new in this notebook\./);
     expect(newTeamNotebook([anna, cleo])).toBe("The keys of the new notebook go to everybody in this team: usr_a · a nna and usr_c · cleo. Create it?");
     expect(alsoWaiting([anna])).toBe("usr_a · a nna can't read this notebook until then either.");
     // Comparing shares nothing unless the button says so.

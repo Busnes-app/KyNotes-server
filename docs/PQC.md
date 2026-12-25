@@ -50,7 +50,7 @@ are big-endian. Standard base64 encodes public keys and opaque blobs in JSON.
   The org comes from the authenticated account's identity response; empty means absent.
   Context is both HPKE info and AAD. HybridSig label `kynotes/envelope/v4/sender` signs
   `context | unsignedEnvelope`, including the outer version and inner X-Wing frame.
-  The recipient resolves the sender through the existing steward/pin policy and verifies
+  The recipient resolves the sender through the steward, pin and key-holder policy (`DESIGN.md`) and verifies
   both signatures before decrypting. Alg, version and exact length must agree. Server
   writes accept only v4 framing; historical v2/v3 rows are returned unchanged. The server verifies
   the signature itself only where it stands in for a confirmation: a member's own copies

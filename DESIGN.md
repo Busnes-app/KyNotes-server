@@ -234,10 +234,11 @@ checksum; `testdata/protocol/recovery_vectors.json` pins the format.
 An owner or admin mints a container's content key for each key generation
 through `POST /containers/{id}/key-rotations`. In one transaction it advances
 the generation and installs envelopes for the caller and every active member
-identity. Envelopes are insert-only per container, generation and recipient.
-The one exception is a member's own identity envelope, which that member may
-re-wrap but never write first: a steward or an accepted invitation supplies
-it. Recipients must be live devices or identities of active members. Any member
+identity. Envelopes are insert-only per container, generation and recipient, with
+two exceptions. A member may re-wrap their own identity's envelope, but never write it
+first: a steward or an accepted invitation supplies it. And an owner or admin may replace a member's
+envelope whose sender is no longer an owner or admin with one from their own identity
+(`replaceOrphanTx`); the member's own copy, and one from a present owner or admin, stays. Recipients must be live devices or identities of active members. Any member
 may write envelopes for its own paired devices; owners and admins may write for
 any member. Envelope writes and rotations need a fresh step-up: a password re-proof for
 local sessions, a KySignOn confirmation of the exact request for SSO sessions. The one exception
@@ -272,8 +273,16 @@ copy's `keyGeneration`. Owners and admins mint keys only through rotation;
 envelope `PUT` may add a member to any shared generation that already has
 envelopes (history for newcomers) and never mints one. Envelopes are sender-authenticated:
 a browser accepts a key only from its own identity, from a current owner or
-admin whose identity matches its pin, or from a pinned identity for a
-generation below the device's high-water mark. The first key per generation
+admin whose identity matches its pin, or, for a
+generation below the device's high-water mark, from a pinned identity it took keys from in this notebook before.
+A pin says which key a person has, in every notebook; whose word counts in one is a list of its own there
+(`KeyState.holders`), because the role is only the server's word. Once a browser holds a key of a notebook, an owner
+or admin who isn't on that list is treated as somebody it never saw: hosted asks for the fingerprint to be compared, a
+single-tenant browser names them with it. A key whose SHA-256 the browser already has may come from anybody pinned.
+Two limits: a browser from before the list starts it with the owners and admins the server names at that moment, and
+whoever is on it stays on it after losing the role, so a server that calls them admin again is believed. An older
+generation without an accepted key stays closed, and the notebook says how many pages that concerns and whom to ask;
+an owner's or admin's browser offers to share such a key again when its sender lost the role. The first key per generation
 wins, its SHA-256 is stored add-only on the device, and a different key for
 that generation is a refused conflict. Pins are trust-on-first-use and
 add-only: replacing one needs an explicit confirmation showing both

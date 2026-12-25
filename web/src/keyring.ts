@@ -39,8 +39,10 @@ export type OpenedKeyring = { ring: Keyring; pins: Pins; fresh: MemberKey[]; cha
  * is reported later. What was written with them stays readable, so a steward still wraps them for current members.
  * All of it only rises. The generation a server merely reports is never kept: one that is too high would
  * close the notebook for good, while a retired one of our own only costs the notebook a new key (planSweep).
+ * holders: the user IDs whose keys this device accepted for this notebook. A pin says which key a person has, for
+ * all notebooks alike; only this list says whose word counts in this one. undefined in memory from before it.
  */
-export type KeyState = { mark: number; digests: Record<number, string>; objects?: 2; retired?: number };
+export type KeyState = { mark: number; digests: Record<number, string>; objects?: 2; retired?: number; holders?: string[] };
 /**
  * The lowest sharedGeneration and keyGeneration this device believes for a container, and the highest
  * generation it holds retired (provenFloor); absent is 0. Only rises.
@@ -95,10 +97,13 @@ export type OpenKeyringInput = {
   /** Keys accepted earlier in this session; they always win. */
   held?: Keyring;
   /**
-   * Hosted (Daybreak DB-H3): once this device holds keys (mark > 0), a steward it never pinned is
-   * not trusted on the server's word. It is reported in changed with no pin, for the user to verify.
+   * Hosted (Daybreak DB-H3): once this device holds keys (mark > 0), a steward it never pinned, or whose
+   * keys it never took in this notebook, is not trusted on the server's word. It is reported in changed,
+   * for the user to verify.
    */
   strict?: boolean;
+  /** Whom the user accepted as a key holder of this notebook during this pass. */
+  accepted?: ReadonlySet<string>;
 };
 
 export const isSteward = (role: string) => role === "owner" || role === "admin";
@@ -106,18 +111,23 @@ export const isSteward = (role: string) => role === "owner" || role === "admin";
 /**
  * Opens this identity's envelopes, accepting only keys a trusted sender sealed:
  * this identity itself, a current owner or admin whose identity key matches its
- * pin, or, below this device's own high-water mark, any identity already pinned
- * here (so a removed or demoted steward's history stays readable). The mark is
+ * pin, or, below this device's own high-water mark, a holder of this notebook
+ * pinned here (so a removed or demoted steward's history stays readable). The mark is
  * never taken from the server. A first-contact steward is pinned once its envelope
  * opens (TOFU); a changed steward key is surfaced and refused. The first key
  * accepted for a generation wins; a different one is reported, never used.
+ * The role is the server's word, and a pin may come from another notebook. So once this
+ * device holds a key here, an owner or admin who isn't a holder counts as never seen: strict asks,
+ * otherwise they are surfaced as fresh. Anybody pinned may bring a key this device already accepted.
+ * ponytail: memory from before the list takes the owners and admins the server names then, once; and
+ * a holder stays one after a removal. Both end with key transparency that covers roles (KeyVerifier).
  */
 export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyring> {
   const { containerID, envelopes, me, members, pins } = input;
   const ring = new Map<number, KeyRef>();
   const known = { ...input.known, mark: Math.max(0, input.known.mark), digests: { ...input.known.digests } };
   const out = { ring, pins: { ...pins }, fresh: [] as MemberKey[], changed: [] as PinChange[], conflicts: [] as number[], known };
-  const pinnedKeys = Object.values(pins).flatMap((key) => { try { return [publicKeyBytes(key)]; } catch { return []; } });
+  const pinnedKeys = Object.entries(pins).flatMap(([userId, key]) => { try { return [{ userId, key: publicKeyBytes(key) }]; } catch { return []; } });
   /** First key per generation wins, across reloads through the stored digest. */
   const accept = (generation: number, key: KeyRef): boolean => {
     const digest = bytesToHex(sha256(key));
@@ -134,6 +144,8 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
   // Held keys pass the same digest check as envelopes; a mismatch is dropped and reported.
   for (const [generation, key] of input.held ?? []) accept(generation, key);
   if (!me) return out;
+  const established = input.known.mark > 0;
+  const holders = new Set([...(known.holders ?? (established ? members.filter((member) => isSteward(member.role) && member.identity && pins[member.userId] !== undefined && sameKey(pins[member.userId], member.identity.publicKey)).map((member) => member.userId) : [])), ...(input.accepted ?? [])]);
   const open = async (alg: string, envelope: Uint8Array, generation: number, sender: Uint8Array) => {
     try { return asContentKey(await unwrapEnvelope(alg, envelope, me.privateKey, containerID, generation, me.deviceId, sender, me.orgId ?? "")); } catch { return undefined; }
   };
@@ -157,27 +169,34 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
       if (member?.userId === me.userId) continue;
       const steward = member && isSteward(member.role) ? member : undefined;
       const pinned = steward && out.pins[steward.userId];
-      const unvouched = pinned === undefined && input.strict === true && input.known.mark > 0;
+      const unvouched = pinned === undefined && input.strict === true && established;
       const trusted = self || (steward && !unvouched && (pinned === undefined || sameKey(pinned, steward.identity!.publicKey)));
       if (steward && !trusted && !out.changed.some((change) => change.member.userId === steward.userId)) out.changed.push({ member: steward, pinned });
       const key = trusted ? await open(row.alg, envelope, row.keyGeneration, self ? me.publicKey : publicKeyBytes(steward!.identity!.publicKey)) : undefined;
       if (!key) { deferred.push({ alg: row.alg, envelope, generation: row.keyGeneration }); continue; }
+      const newHolder = steward !== undefined && established && !holders.has(steward.userId) && known.digests[row.keyGeneration] === undefined;
+      if (newHolder && pinned !== undefined && input.strict) {
+        if (!out.changed.some((change) => change.member.userId === steward.userId)) out.changed.push({ member: steward, pinned, holder: true });
+        continue;
+      }
       if (!accept(row.keyGeneration, key)) continue;
       known.mark = Math.max(known.mark, row.keyGeneration);
-      if (steward && pinned === undefined) {
-        out.pins[steward.userId] = steward.identity!.publicKey;
-        out.fresh.push(steward);
-      }
+      if (!steward) continue;
+      if (pinned === undefined) out.pins[steward.userId] = steward.identity!.publicKey;
+      if (pinned === undefined || newHolder) out.fresh.push(steward);
+      if (pinned === undefined || newHolder || !established) holders.add(steward.userId);
     } catch { /* A row this identity cannot open is someone else's mistake, never a key. */ }
   }
   // Pass 2: history from identities pinned before this call, strictly below the device's mark.
   for (const { alg, envelope, generation } of deferred) {
     if (generation >= known.mark) continue;
     for (const sender of pinnedKeys) {
-      const key = await open(alg, envelope, generation, sender);
+      if (!holders.has(sender.userId) && known.digests[generation] === undefined) continue;
+      const key = await open(alg, envelope, generation, sender.key);
       if (key) { accept(generation, key); break; }
     }
   }
+  known.holders = [...holders];
   return out;
 }
 
@@ -257,7 +276,12 @@ export type SweepPlan =
   | { kind: "unrecoverable" }
   | { kind: "pq-upgrade"; members: string[] }
   | { kind: "mint"; recipients: MemberKey[] }
-  | { kind: "wrap"; grants: Array<{ member: MemberKey; generation: number }> };
+  | { kind: "wrap"; grants: Grant[] };
+/** again: the member has an envelope, but from somebody whose word may not count any more. */
+type Grant = { member: MemberKey; generation: number; again?: true };
+
+/** The device an envelope says it is from (a claim until it is opened); undefined when it is malformed. */
+export const sealedBy = (row: Envelope): string | undefined => { try { return envelopeSender(row.alg, fromBase64(row.envelope)); } catch { return undefined; } };
 
 /**
  * What an owner or admin's browser must do so every member holds the container keys.
@@ -265,7 +289,9 @@ export type SweepPlan =
  *   later sweep), but only once the caller's own identity is recoverable: a key only a browser holds
  *   would lose the notebook with the browser.
  * - Shared, current generation empty (after a removal), or retired on this device: mint the next key.
- * - Otherwise wrap every generation this browser holds for each member missing it.
+ * - Otherwise wrap every generation this browser holds for each member missing it, or holding it only from
+ *   somebody who is no owner or admin any more: a browser that never took keys from them can't open it. One
+ *   that could has replaced it with its own copy.
  * Only keys this browser unwrapped are ever wrapped (P2 rule 7).
  * Members an administrator added wait for a steward's approval (spec A §4).
  */
@@ -279,11 +305,16 @@ export function planSweep(input: { container: KeyedContainer; me: string; member
   if (container.sharedGeneration > 0 && envelopes.some((row) => row.keyGeneration === container.keyGeneration && row.alg !== ENVELOPE_ALG)) return { kind: "mint", recipients: keyed };
   if (container.sharedGeneration === 0) return input.recoverable ? { kind: "mint", recipients: keyed } : { kind: "unrecoverable" };
   if (container.keyGeneration <= retired || !envelopes.some((row) => row.keyGeneration === container.keyGeneration)) return { kind: "mint", recipients: keyed };
-  const held = new Set(envelopes.map((row) => `${row.deviceId}:${row.keyGeneration}`));
+  const held = new Map(envelopes.map((row) => [`${row.deviceId}:${row.keyGeneration}`, row]));
+  const vouching = new Set(members.filter((member) => isSteward(member.role)).map((member) => member.identity?.deviceId));
   const grants = keyed.flatMap((member) => [...ring.keys()]
     .filter((generation) => generation >= container.sharedGeneration && generation <= container.keyGeneration)
-    .filter((generation) => !held.has(`${member.identity!.deviceId}:${generation}`))
-    .map((generation) => ({ member, generation })));
+    .flatMap((generation): Grant[] => {
+      const row = held.get(`${member.identity!.deviceId}:${generation}`);
+      if (!row) return [{ member, generation }];
+      const sender = member === self ? row.deviceId : sealedBy(row);
+      return sender === row.deviceId || (sender !== undefined && vouching.has(sender)) ? [] : [{ member, generation, again: true }];
+    }));
   return grants.length ? { kind: "wrap", grants } : { kind: "idle" };
 }
 

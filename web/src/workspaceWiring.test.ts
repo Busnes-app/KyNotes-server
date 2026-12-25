@@ -209,7 +209,8 @@ describe("save queue wiring", () => {
     const load = block("  async function loadContainer(");
     // While a shared notebook's keys are missing the read-only notice explains what waits for them; what is damaged is reported all the same.
     expect(load).toContain("setUnread(objects.keyless);");
-    expect(load).toContain("const reported = keyed.sharedGeneration === 0 || writeKeyFor(keyed) ? objects.unreadable : objects.unreadable - objects.keyless;\n      if (reported) setError(unreadableNotice(reported));");
+    expect(load).toContain("const damaged = objects.unreadable - (keyed.sharedGeneration === 0 ? 0 : objects.keyless);");
+    expect(load).toContain("const older = keyed.sharedGeneration > 0 && writeKeyFor(keyed) ? objects.keyless : 0;");
     expect(read).toContain("noKey = keyMissing(container, ringsRef.current[container.id] ?? noKeys, object.keyGeneration, floorFor(container) ?? NO_FLOOR);");
     expect(read).toContain("if (noKey) keyless += 1;");
   });
@@ -256,7 +257,7 @@ describe("sharing keys after somebody joined", () => {
     const opened = block("  async function openUnlocked(");
     expect(opened).not.toContain("loadContainers(");
     expect(opened).toContain("await selectContainer(listed, { container: listed.id, section: sectionID, page: selectedNoteRef.current?.id }, false, true);");
-    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only)");
+    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only, (");
   });
 
   it("what is queued starts a full key pass only when one can bring the key", () => {

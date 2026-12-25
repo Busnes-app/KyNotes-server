@@ -1,0 +1,7 @@
+Changed
+
+- Everybody keeps their own copies of a shared notebook's keys. When a browser opens a key somebody else shared, it seals that key again for the same person, signed by their own encryption key, and the server puts it in place of the one it had. A new browser then reads the notebook also after whoever shared the keys has left, and members can go on reading while a new owner hasn't set up the next key yet. This happens by itself when a notebook is opened, asks for no confirmation and gives nobody else a key. The server takes such a copy (`PUT /api/v1/containers/{id}/own-envelopes`) only with that person's own signature for this notebook and key. Keys in the format from before the post-quantum upgrade stay as they are.
+- A browser remembers for each notebook whose keys it has taken there. When another owner or admin hands out a key of that notebook for the first time, a multi-tenant installation asks you to compare fingerprints, also when you know the person from another notebook; a self-hosted one names them and shows the fingerprint. The MCP bridge does the same in its log. Browsers that already use a notebook start with its present owners and admins.
+- Pages sealed with an older key that a browser doesn't have are no longer counted as damaged: the notebook says how many there are and whom to ask. A present owner or admin can share such a key again when it came from somebody who is no longer an owner or admin.
+
+  No configuration or schema change; phones and older browsers need no update.

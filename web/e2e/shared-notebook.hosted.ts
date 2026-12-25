@@ -22,9 +22,13 @@ async function member(browser: Browser, subject: string, viewport?: { width: num
     if (!answer.ok) throw new Error(location);
     await route.fulfill({ status: 302, headers: { location } });
   });
-  // KyIdentity confirms each step that sets up or shares keys, in a window of its own.
+  // KyIdentity confirms each step that sets up or shares keys, in a window of its own. The next step may follow at once.
   const confirmation = confirming(who.page);
-  await who.page.addLocatorHandler(confirmation, async () => { await confirmation.getByRole("button", { name: /^Continue to/ }).click(); await expect(confirmation).toBeHidden({ timeout: 30_000 }); });
+  await who.page.addLocatorHandler(confirmation, async () => {
+    const one = who.page.locator(`dialog[aria-labelledby="${await confirmation.getAttribute("aria-labelledby")}"]`);
+    await one.getByRole("button", { name: /^Continue to/ }).click();
+    await expect(one).toBeHidden({ timeout: 30_000 });
+  }, { noWaitAfter: true });
   await who.page.goto("/");
   await expect(who.page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
   return who;
@@ -222,7 +226,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
     await expect(who.page.locator(".workspace-title")).toHaveText(NAME.answer!);
     const page = who.page.locator(".note-row", { hasText: "Written by Eva." });
     await expect(who.page.locator(".note-row", { hasText: "Nobody edits this one." })).toBeVisible();
-    await expect(who.page.getByText(/could not be read or decrypted/)).toHaveCount(0);
+    await expect(who.page.getByText(/could not be read or decrypted|older key/)).toHaveCount(0);
     await page.click();
     await expect(editor(who.page)).toContainText("Written by Eva.");
     await write(who.page, text);
@@ -236,11 +240,11 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await expect(editor(gina.page)).toContainText("Nobody edits this one.");
   await takeOver(finn, [compare(ginas.fingerprint)], " Finn goes on.");
   // Finn hands out keys for the first time: Gina compares before accepting them, and may say no first.
-  const comparing = gina.page.locator(".conflict-banner", { hasText: "finn changed or is not verified." }).getByRole("button", { name: "Compare fingerprints" });
+  const comparing = gina.page.locator(".conflict-banner", { hasText: "finn changed, is not verified or is new in this notebook." }).getByRole("button", { name: "Compare fingerprints" });
   await expect(comparing).toBeVisible(ITSELF);
   await expect(gina.page.getByText(/^Waiting for/)).toHaveCount(0);
   await answering(gina, [{ ...compare(finns.fingerprint), decline: true }], () => comparing.click());
-  await expect(gina.page.getByText("you did not confirm their new encryption key", { exact: false })).toBeVisible();
+  await expect(gina.page.getByText("you did not confirm their encryption key", { exact: false })).toBeVisible();
   const again = gina.page.getByRole("button", { name: "Compare fingerprints" });
   await answering(gina, [compare(finns.fingerprint)], () => again.click());
   await expect(again).toHaveCount(0);
@@ -252,12 +256,47 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   // A browser of Gina's that never met Eva or Finn reads what both of them shared, and asks about nobody.
   const elsewhereGina = await member(browser, "gina.org_a");
   await open(elsewhereGina.page, cid, NAME.answer!);
-  await expect(elsewhereGina.page.getByText(/could not be read or decrypted/)).toHaveCount(0);
+  await expect(elsewhereGina.page.getByText(/could not be read or decrypted|older key/)).toHaveCount(0);
   await elsewhereGina.page.locator(".note-row", { hasText: "Nobody edits this one." }).click();
   await expect(editor(elsewhereGina.page)).toContainText("Nobody edits this one.");
   await elsewhereGina.page.locator(".note-row", { hasText: "Written by Eva." }).click();
   await expect(editor(elsewhereGina.page)).toContainText("Written by Eva. Finn goes on. Gina alone.");
   expect([eva.unexpected, finn.unexpected, gina.unexpected, elsewhereGina.unexpected]).toEqual([[], [], [], []]);
+});
+
+test("somebody who was away while its owner left reads the older pages too", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const [olga, paul, rosa] = await Promise.all([member(browser, "olga.org_a"), member(browser, "paul.org_a"), member(browser, "rosa.org_a")]);
+  const [pauls, rosas] = await Promise.all([own(paul.page), own(rosa.page)]);
+  let link = "";
+  const sent: Dialog = { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } };
+  await openNotebooks(olga.page);
+  await answering(olga, [NAME, idPrompt(pauls.id), sent], () => olga.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  const cid = await made(olga.page, NAME.answer!), paulsLink = link;
+  await olga.page.getByRole("button", { name: "New page" }).click();
+  await olga.page.getByRole("button", { name: "Add text" }).click();
+  await write(olga.page, "Written by Olga.");
+  await answering(olga, [idPrompt(rosas.id), sent], () => olga.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click());
+  await join(paul, paulsLink);
+  await join(rosa, link);
+  await expect(rosa.page.getByText(waitingFor("olga"))).toBeVisible();
+  // Rosa is away before Olga shares the keys, and only comes back once Olga is gone.
+  await rosa.page.goto("about:blank");
+  await open(olga.page, cid, NAME.answer!);
+  await answering(olga, [{ ...compare(pauls.fingerprint), text: new RegExp(`compare each fingerprint(?=.*${pauls.fingerprint})(?=.*${rosas.fingerprint})`, "s") }], () => share(olga.page).click());
+  await expect(share(olga.page)).toHaveCount(0);
+  await expect(paul.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
+  await erase("olga.org_a");
+  await open(paul.page, cid, /^Notebook /);
+  await answering(paul, [compare(rosas.fingerprint)], () => setUp(paul.page).click());
+  await expect(paul.page.locator(".workspace-title")).toHaveText(NAME.answer!);
+  // Nothing is left to share: the older key went to Rosa again with the new one.
+  await expect(share(paul.page)).toHaveCount(0);
+  await open(rosa.page, cid, NAME.answer!);
+  await expect(rosa.page.getByText(/could not be read or decrypted|older key/)).toHaveCount(0);
+  await rosa.page.locator(".note-row", { hasText: "Written by Olga." }).click();
+  await expect(editor(rosa.page)).toContainText("Written by Olga.");
+  expect([olga.unexpected, paul.unexpected, rosa.unexpected]).toEqual([[], [], []]);
 });
 
 test("opening another notebook ends a step under way, and keys that arrive leave the person where they are", async ({ browser }) => {

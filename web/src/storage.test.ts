@@ -159,6 +159,20 @@ describe("pin and key-mark writes never downgrade", () => {
     await clearDeviceKey("alice");
     expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 0, digests: {} });
   });
+  it("only adds key holders, and keeps them through a save of an older version", async () => {
+    await openVault("alice");
+    const holders = async () => (await getKeyState("alice", userID, cnt)).holders;
+    await storeKeyState("alice", userID, cnt, { mark: 2, digests: {} });
+    expect(await holders()).toBeUndefined(); // memory from before the list, not an empty list
+    await storeKeyState("alice", userID, cnt, { mark: 2, digests: {}, holders: [] });
+    expect(await holders()).toEqual([]);
+    for (const next of [["usr_b"], ["usr_c"], undefined]) await storeKeyState("alice", userID, cnt, { mark: 2, digests: {}, holders: next });
+    await olderSave({ mark: 2, digests: {}, shared: 2, generation: 2 });
+    expect(await holders()).toEqual(["usr_b", "usr_c"]);
+    await storeKeyState("alice", userID, "cnt_bbbbbbbbbbbbbbbbbbbbbbbbbb", { mark: 1, digests: {}, holders: ["usr_d"] });
+    expect(await holders()).toEqual(["usr_b", "usr_c"]);
+    expect((await getKeyState("alice", "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz", cnt)).holders).toBeUndefined();
+  });
   it("keeps the content migration marker once seen, so an older name the server serves later is refused", async () => {
     await openVault("alice");
     expect((await getKeyState("alice", userID, cnt)).objects).toBeUndefined();

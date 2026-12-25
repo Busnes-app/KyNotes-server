@@ -310,10 +310,10 @@ type StoredKeyState = KeyState & { generation?: number };
 /**
  * What this device holds retired, beside the key states because an older version rewrites a whole state and
  * leaves the rest of the record alone. used: the reported numbers of older versions that have retired a mark;
- * the same number never retires a later one.
+ * the same number never retires a later one. holders (KeyState) are beside them for the same reason.
  */
 type Retirement = { retired: number; used?: number[] };
-type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; retirements?: { userID: string; byContainer: Record<string, Retirement> }; resetSent?: { userID: string; publicKey: Uint8Array } };
+type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; retirements?: { userID: string; byContainer: Record<string, Retirement> }; holders?: { userID: string; byContainer: Record<string, string[]> }; resetSent?: { userID: string; publicKey: Uint8Array } };
 
 /**
  * How the vault stores the private key, not how well it is protected. "wrapped": sealed under a
@@ -507,6 +507,7 @@ const retirementOf = (record: VaultRecord, userID: string, containerID: string):
   const past = retirementsOf(record, userID)[containerID];
   return { ...past, retired: Math.max(past?.retired ?? 0, statesOf(record, userID)[containerID]?.retired ?? 0) };
 };
+const holdersOf = (record: VaultRecord, userID: string): Record<string, string[]> => (record.holders?.userID === userID ? record.holders.byContainer : {});
 /** Numbers kept in used: an older version can only write one of the last few back. */
 const usedClaims = 32;
 /** The number in state an older version was told that hasn't retired anything yet. Without a key it waits for the first one. */
@@ -522,11 +523,12 @@ export async function getKeyState(username: string, userID: string, containerID:
   const retired = Math.max(past.retired, claim ? state.mark : 0);
   // Used up now, at this mark: the next key is not retired by it.
   if (claim) await storeKeyState(username, userID, containerID, { mark: 0, digests: {}, retired });
+  const holders = holdersOf(record, userID)[containerID];
   // Only the current fields: what else an older build stored (a closure) is ignored.
-  return { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}) };
+  return { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}), ...(holders ? { holders } : {}) };
 }
 
-/** Merges key memory: the mark and the retired generation only rise and a stored digest is never replaced. False means it is not kept. */
+/** Merges key memory: the mark and the retired generation only rise, holders are only added and a stored digest is never replaced. False means it is not kept. */
 export async function storeKeyState(username: string, userID: string, containerID: string, state: KeyState): Promise<boolean> {
   return updateRecord(username, (record) => {
     const byContainer = statesOf(record, userID);
@@ -544,7 +546,9 @@ export async function storeKeyState(username: string, userID: string, containerI
       ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),
     };
     const retirements = retired ? { retirements: { userID, byContainer: { ...retirementsOf(record, userID), [containerID]: { retired, ...(used.length ? { used } : {}) } } } } : {};
-    return { ...record, ...retirements, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
+    const known = holdersOf(record, userID);
+    const holders = state.holders ? { holders: { userID, byContainer: { ...known, [containerID]: [...new Set([...(known[containerID] ?? []), ...state.holders])] } } } : {};
+    return { ...record, ...retirements, ...holders, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
   });
 }
 

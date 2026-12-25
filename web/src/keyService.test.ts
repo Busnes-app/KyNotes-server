@@ -32,11 +32,13 @@ const conflict = () => Object.assign(new Error("conflict"), { code: "already_exi
 /** In-memory server with the P2/P3a envelope rules that matter to the client. */
 function server(users: User[], generation = 1, shared = 0) {
   const state = { generation, shared, envelopes: [] as Envelope[], members: users };
+  const from = (row: Envelope) => envelopeSender(row.alg, fromBase64(row.envelope));
   const accept = (rows: Envelope[], at: (row: Envelope) => boolean) => {
-    for (const row of rows) {
-      if (!at(row) || state.envelopes.some((e) => e.deviceId === row.deviceId && e.keyGeneration === row.keyGeneration)) throw conflict();
-    }
-    state.envelopes.push(...rows);
+    const vouching = state.members.filter((entry) => ["owner", "admin"].includes(entry.member.role)).map((entry) => entry.held?.deviceId);
+    const stays = (old: Envelope) => from(old) === old.deviceId || vouching.includes(from(old));
+    const same = (row: Envelope) => (old: Envelope) => old.deviceId === row.deviceId && old.keyGeneration === row.keyGeneration;
+    if (rows.some((row) => !at(row) || state.envelopes.some((old) => same(row)(old) && stays(old)))) throw conflict();
+    state.envelopes = [...state.envelopes.filter((old) => !rows.some((row) => same(row)(old))), ...rows];
   };
   const api: KeyAPI = {
     container: async () => ({ id: cnt, keyGeneration: state.generation, sharedGeneration: state.shared }),
@@ -679,6 +681,42 @@ describe("a person's own copies of the keys", () => {
   });
 });
 
+describe("a key from somebody who is no owner or admin any more", () => {
+  it("stays closed in a browser that never took keys from them, until a present owner or admin shares it again", async () => {
+    const owner = user("owner", "b", "owner"), gone = user("gone", "c", "admin"), editor = user("editor", "d", "editor"), other = user("other", "e", "editor");
+    const { api, state } = server([owner, gone, other]);
+    const ownerStore = memoryStore();
+    await syncContainerKeys(api, cnt, as(owner), ownerStore, never);
+    state.members.push(editor);
+    const history = await syncContainerKeys(api, cnt, as(gone), memoryStore(), never);
+    expect(history.plan).toMatchObject({ kind: "wrap" });
+    await syncContainerKeys(api, cnt, as(other, false), memoryStore(), never); // has its own copy
+    state.members = [owner, editor, other];
+    state.generation += 1;
+    // The editor meets the new key first, from the owner alone.
+    const store = memoryStore({ [gone.member.userId]: gone.public!.publicKey });
+    const mint = async () => syncContainerKeys(api, cnt, as(owner, false), ownerStore, never);
+    expect(await mint()).toMatchObject({ deferred: true });
+    const steps = vi.mocked(api.stepUp).mock.calls.length;
+    const real = api.wrap;
+    api.wrap = vi.fn(async () => { throw new Error("offline"); });
+    await syncContainerKeys(api, cnt, as(owner), ownerStore, never);
+    api.wrap = real;
+    const closed = await syncContainerKeys(api, cnt, as(editor, false), store, never);
+    expect([...closed.ring.keys()]).toEqual([state.generation]);
+    const due = await mint();
+    expect(due.waiting.map((member) => member.userId)).toEqual([editor.member.userId]);
+    expect(due.again).toEqual([editor.member.userId]);
+    const shared = await syncContainerKeys(api, cnt, as(owner), ownerStore, never);
+    expect(shared).toMatchObject({ plan: { kind: "wrap" }, deferred: false, waiting: [], again: [] });
+    expect(vi.mocked(api.stepUp).mock.calls.length).toBeGreaterThan(steps);
+    const open = await syncContainerKeys(api, cnt, as(editor, false), store, never);
+    expect([...open.ring.keys()].sort()).toEqual([2, state.generation]);
+    expect(open.ring.get(2)).toEqual(history.ring.get(2));
+    expect(await mint()).toMatchObject({ plan: { kind: "idle" }, deferred: false, again: [] });
+  });
+});
+
 describe("a mint the server accepted", () => {
   const afterMint = (api: KeyAPI): KeyAPI => ({ ...api, envelopes: async (id) => { if (vi.mocked(api.rotate).mock.calls.length) throw new Error("offline"); return api.envelopes(id); } });
   const check = async (api: KeyAPI, store: ReturnType<typeof memoryStore>, owner: User, old: { id: string; keyGeneration: number; sharedGeneration: number }, generation: number) => {
@@ -1216,6 +1254,40 @@ describe("hosted verification", () => {
     expect((await syncContainerKeys(api, cnt, as(editor, false), memoryStore(store.get(), store.known()), never)).ring.has(minted)).toBe(true);
     const verified = await syncContainerKeys(api, cnt, hosted(editor, store, false), store, () => true);
     expect(verified.ring.has(minted)).toBe(true);
+  });
+
+  it("asks once when a colleague known from another notebook first hands out a key here", async () => {
+    const owner = user("owner", "b", "owner"), editor = user("editor", "c", "editor"), mallory = user("mallory", "d", "admin");
+    const { api, state } = server([owner, editor]);
+    await syncContainerKeys(api, cnt, as(owner), memoryStore(), never);
+    const store = memoryStore();
+    await store.confirm(confirmFingerprintChange({}, { ...mallory.member, identity: mallory.public }), undefined); // compared elsewhere
+    await syncContainerKeys(api, cnt, hosted(editor, store, false), store, never);
+    expect(store.known().holders).toEqual([owner.member.userId]);
+    state.members = [owner, editor, mallory];
+    state.generation += 1;
+    await syncContainerKeys(api, cnt, as(mallory), memoryStore(), never);
+    const minted = state.generation;
+    const before = state.envelopes;
+    const no = vi.fn((_changes: PinChange[]) => false);
+    const refused = await syncContainerKeys(api, cnt, hosted(editor, store, false), store, no);
+    expect(no.mock.calls[0][0]).toEqual([expect.objectContaining({ pinned: mallory.public!.publicKey, holder: true })]);
+    expect(refused.plan).toEqual(untrusted(mallory));
+    expect([...refused.ring.keys()]).toEqual([2]);
+    expect(store.known()).toMatchObject({ mark: 2, holders: [owner.member.userId] });
+    expect(state.envelopes).toEqual(before); // and no copy of that key was signed
+    expect((await syncContainerKeys(api, cnt, hosted(editor, store, false), store, () => true)).ring.has(minted)).toBe(true);
+    expect(store.known()).toMatchObject({ mark: minted, holders: [owner.member.userId, mallory.member.userId] });
+    expect((await syncContainerKeys(api, cnt, hosted(editor, store, false), store, no)).ring.has(minted)).toBe(true);
+    expect(no).toHaveBeenCalledOnce();
+  });
+
+  it("accepts nobody's keys by giving them some", async () => {
+    const owner = user("owner", "b", "owner"), admin = user("admin", "c", "admin");
+    const { api } = server([owner, admin]);
+    const store = memoryStore();
+    await syncContainerKeys(api, cnt, hosted(owner, store), store, () => true);
+    expect(store.known().holders).toEqual([]);
   });
 });
 

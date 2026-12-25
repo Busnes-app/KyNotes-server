@@ -177,7 +177,8 @@ func checkPage(q rowQuerier, oid, userID string, may func(role string) bool) (ci
 // approved member; non-stewards may write only for their own. Insert-only: an existing
 // (container, recipient, generation) row is errEnvelopeExists, except the
 // caller's own identity, which may be re-wrapped but never first-written by a
-// non-steward (a steward or an invitation supplies the first one).
+// non-steward (a steward or an invitation supplies the first one), and one nobody
+// vouches for any more (replaceOrphanTx).
 func insertEnvelopeTx(tx *sql.Tx, cid string, generation int64, caller, role string, v envelopeIn, now string) error {
 	env, ok := v.bytes()
 	if !ok {
@@ -218,9 +219,48 @@ func insertEnvelopeTx(tx *sql.Tx, cid string, generation int64, caller, role str
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if owner != caller && platform == "identity" { // caller is a steward here
+			return replaceOrphanTx(tx, cid, caller, v, env, now)
+		}
 		return errEnvelopeExists
 	}
 	return nil
+}
+
+// replaceOrphanTx lets the steward caller share a key again with a member whose envelope came from
+// somebody who is no longer an owner or admin: a browser of theirs that never took keys from that person
+// doesn't open it. The member's own copy, and one from a present owner or admin, stays. The new one must
+// name caller's own identity as its sender, so it is not an orphan itself; whether it opens, only the
+// member can tell.
+func replaceOrphanTx(tx *sql.Tx, cid, caller string, v envelopeIn, env []byte, now string) error {
+	var stored []byte
+	if err := tx.QueryRow(`SELECT envelope FROM key_envelopes WHERE container_id=? AND device_id=? AND key_generation=?`, cid, v.DeviceID, v.KeyGeneration).Scan(&stored); err != nil {
+		return err
+	}
+	const steward = `SELECT EXISTS(SELECT 1 FROM devices d JOIN users u ON u.id=d.user_id AND u.status='active' JOIN memberships m ON m.user_id=d.user_id AND m.container_id=?1 AND m.revoked_at='' AND m.approved=1 AND m.role IN ('owner','admin') WHERE d.id=?2 AND d.platform='identity' AND d.revoked_at='' AND (?3='' OR d.user_id=?3))`
+	// Every envelope version names its sender in the same place.
+	if len(stored) > 31 && ids.Validate("dev", string(stored[1:31])) == nil {
+		var vouched bool
+		if err := tx.QueryRow(steward, cid, string(stored[1:31]), "").Scan(&vouched); err != nil {
+			return err
+		}
+		if vouched || string(stored[1:31]) == v.DeviceID {
+			return errEnvelopeExists
+		}
+	}
+	sender, err := keyprotocol.EnvelopeSender(v.Alg, env)
+	if err != nil {
+		return errEnvelopeInvalid
+	}
+	var own bool
+	if err := tx.QueryRow(steward, cid, sender, caller).Scan(&own); err != nil {
+		return err
+	}
+	if !own {
+		return errEnvelopeExists
+	}
+	_, err = tx.Exec(`UPDATE key_envelopes SET alg=?,envelope=?,created_at=? WHERE container_id=? AND device_id=? AND key_generation=?`, v.Alg, env, now, cid, v.DeviceID, v.KeyGeneration)
+	return err
 }
 
 // maxOwnCopies is how many generations one PUT own-envelopes replaces: each costs a signature check.
