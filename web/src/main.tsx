@@ -1646,6 +1646,9 @@ function Workspace({
   const loadingContainerID = useRef<string | undefined>(undefined);
   // The address changed inside the notebook while it was loading: it is followed once the load is done.
   const lateHash = useRef(false);
+  // Every hashchange goes to the newest route follower through one listener that stays: a listener that a render
+  // takes out while the event is on its way is not called, nor is the one put in instead.
+  const followHash = useRef(() => {});
   // The address this app last read or wrote. Another notebook address is newer: its hashchange is still queued.
   const seenHash = useRef(location.hash);
   const loads = useMemo(loadGate, []);
@@ -1898,10 +1901,14 @@ function Workspace({
       if (page) { if (!(await selectNote(page))) stay(); }
       else if (!parseRoute(location.hash).page) setSelectedNote(null);
     })();
-    window.addEventListener("hashchange", follow);
+    followHash.current = follow;
     if (lateHash.current && !loadingContainer) { lateHash.current = false; follow(); }
-    return () => window.removeEventListener("hashchange", follow);
   }, [items, selected?.id, sectionID, selectedNote?.id, notes, sections, loadingContainer]);
+  useEffect(() => {
+    const follow = () => followHash.current();
+    window.addEventListener("hashchange", follow);
+    return () => window.removeEventListener("hashchange", follow);
+  }, []);
   useEffect(() => {
     if (!commitToastAt) return;
     const timer = window.setInterval(() => setCommitToastTick((value) => value + 1), 1000);
