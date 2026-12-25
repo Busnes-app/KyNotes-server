@@ -589,10 +589,8 @@ export type KeyFate = "removed" | "unsent" | "only-copy";
  * username is not touched, and is none of theirs.
  */
 export async function releaseIdentityKey(username: string, userID: string, remove: boolean): Promise<KeyFate> {
-  if (memoryVault?.username === username) {
-    if (remove) closeMemoryVault();
-    return "removed";
-  }
+  // An export-only sign-in works from memory, also where a key is stored that didn't open: the record below decides.
+  if (remove && memoryVault?.username === username) closeMemoryVault();
   const db = await openDatabase();
   try {
     const tx = db.transaction(["keys", storeName, "pending", "uploads"], remove ? "readwrite" : "readonly");

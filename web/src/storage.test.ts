@@ -623,6 +623,17 @@ describe("the identity at rest", () => {
       }
     });
 
+    it("looks at what is stored also where this sign-in works from memory", async () => {
+      for (const from of [fromKeyring, undefined]) {
+        await storeIdentityKey("me", me, held(), null, from);
+        openMemoryVault("me");
+        expect(await release()).toEqual(from ? ["removed", "removed", false] : ["only-copy", "only-copy", true]);
+      }
+      openMemoryVault("nobody");
+      expect(await releaseIdentityKey("nobody", me, true)).toBe("removed");
+      expect(await vaultRow("nobody")).toBeUndefined();
+    });
+
     it("leaves another person's key under the same username alone", async () => {
       const theirs = held();
       await storeIdentityKey("me", other, theirs, null, fromKeyring);
