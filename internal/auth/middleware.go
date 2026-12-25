@@ -107,7 +107,7 @@ var ExportRoutes = map[string]bool{
 	"GET /api/v1/containers": true, "GET /api/v1/containers/{id}/changes": true, "GET /api/v1/containers/{id}/envelopes": true,
 	// The key pass reads these before it opens a shared notebook's key (Daybreak DB-H6).
 	"GET /api/v1/containers/{id}/members": true, "GET /api/v1/users/{id}/identity": true,
-	"GET /api/v1/objects/{id}": true, "GET /api/v1/objects/{id}/attachments": true, "GET /api/v1/attachments/{id}": true,
+	"GET /api/v1/objects/{id}": true, "GET /api/v1/objects/{id}/comments": true, "GET /api/v1/objects/{id}/attachments": true, "GET /api/v1/attachments/{id}": true,
 }
 
 func refuseExportOnly(w http.ResponseWriter, r *http.Request, s Session) bool {

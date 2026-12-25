@@ -7,7 +7,8 @@ import { LegalFooter } from "./components/LegalFooter";
 import { setupProblem } from "./setup";
 import { PQUpgrade, IdentityReset, keySetupLabel, RECOVERY_MISSING, RECOVERY_RESTORED, RecoveryRestore, RecoverySetup, RESET_UNFINISHED } from "./components/RecoveryCode";
 import { downloadFile } from "./download";
-import { zip } from "./zip";
+import { ExportError, exportReason, NO_KEY, type Missing } from "./exportReasons";
+import { zip, zipFile } from "./zip";
 import { exportUnsent, retireWaiting } from "./stuckEdits";
 import React, { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -92,7 +93,7 @@ import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, Unn
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
 import { askForgetDevice } from "./forgetDevice";
-import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, forgetSignedOut, isBorrowed, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteBorrowed, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -136,7 +137,7 @@ import { readChoice, saveChoice } from "./ky-ui/theme";
 import { watchForUpdate } from "./ky-ui/update";
 import { stepUpAsking } from "./stepup";
 import { clearSignInPath, currentSignInPath, lastSignInPath, rememberSignInPath, signInFailed, signInFailure, startSignIn } from "./signIn";
-import { beginKeyringSignIn, forgetKeyring, keyringIdentity, restartAfterRefusal, takeKeyringFragment, unlockKek, wipeKeyring, type LockReason, type StartDeps } from "./appKeyring";
+import { beginKeyringSignIn, dropKeyring, forgetKeyring, keyringIdentity, restartAfterRefusal, takeKeyringFragment, unlockKek, wipeKeyring, type LockReason, type StartDeps } from "./appKeyring";
 import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
   clearDeviceKey,
@@ -219,11 +220,15 @@ const MIGRATION_CONFLICTS = `This notebook's upgrade to the current encryption f
 const VIEW_ONLY = "You can read this notebook but not change its pages: your role here is viewer or commenter.";
 /** Says why this sign-in only exports, from the organization's status (Session.organizationStatus). */
 const exportOnlyText = (status?: string) => {
-  const how = "you can read your notes here and save them with Export notebook in each notebook's menu; nothing can be changed.";
+  const how = "you can read your notes here and save them with Export all notebooks below the notebook list, or with Export notebook in a notebook's menu; nothing can be changed.";
   if (status === "suspended") return `Your organization's plan is paused. Until it is active again, ${how}`;
   if (status === "active") return `This sign-in is only for saving your notes: ${how} Sign out and in again to work on them.`;
   return `Your organization is due for deletion. Until then ${how}`;
 };
+/** An export is being built: the page must not reload under it. */
+let exportRunning = false;
+/** What the last export of this page said when it ended: a reload would take that away, and maybe the download. */
+let exportResult = "";
 const EXPORT_ENDED = "Your access to these notes ended before the export was complete, so no file was saved. Sign in again to find out whether you can still export them.";
 const ROLE_LOST = "You can no longer edit the page an unsent edit belongs to, so it cannot be saved. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const ROLE_UNKNOWN = "Your role in this notebook could not be loaded, so it is read-only for now. Reopen the notebook to try again.";
@@ -292,6 +297,8 @@ type AuthState = {
   exportOnly?: boolean;
   /** With exportOnly: Session.organizationStatus. */
   organizationStatus?: string;
+  /** With exportOnly: this browser held no key of the account and keeps none (openVaultFor). */
+  borrowed?: boolean;
 };
 
 const hostedStart: StartDeps = { config: () => ssoConfig(), post: retryHostedSignIn, go: (url) => location.replace(url) };
@@ -466,6 +473,7 @@ function App() {
   const [sessionUser, setSessionUser] = useState<Session["user"] | null>(null);
   const [checking, setChecking] = useState(true);
   const [signedOut, setSignedOut] = useState(false);
+  const [exportOver, setExportOver] = useState<{ borrowed: boolean; result: string } | null>(null);
   // The session check could not get an answer (503, offline): not a sign-out. Bumping attempt retries in place.
   // "paused": the server answered that the organization isn't active; the session is kept for its return.
   const [unreachable, setUnreachable] = useState<false | "outage" | "paused">(false);
@@ -516,6 +524,16 @@ function App() {
     setEnding("pending");
     followSignOut();
   };
+  /** An export-only sign-in is over, and signing in again waits for a click: what is open here goes first. */
+  const stopExport = (borrowed: boolean) => {
+    if (borrowed) void dropKeyring(); // also what a sign-in that came back by itself delivered
+    leavePageSession();
+    closeMemoryVault();
+    clearFloors();
+    setAuth(null);
+    setSessionUser(null);
+    setExportOver({ borrowed, result: exportResult });
+  };
   // A page the browser kept whole for Back shows what was open then, also after a sign-out.
   useEffect(() => {
     const shown = (event: PageTransitionEvent) => { if (event.persisted) location.reload(); };
@@ -564,21 +582,25 @@ function App() {
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: res.sso, passwordChangeRequired: res.passwordChangeRequired });
           return;
         }
+        // Opened in a borrowed browser, and an ordinary sign-in now: that one would keep the key here, so a click decides.
+        if (res.sso && isBorrowed() && !res.exportOnly) return stopExport(true);
         // A single sign-on session never asks for a password: nothing it unlocks comes from one (I1).
         if (res.sso && res.keyringScope) {
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
           const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
+          if (borrowed) noteBorrowed();
           const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
           // The browser is on its way to sign in again. Ending here at once would show the sign-in page, which starts a
           // second sign-in beside it and leaves the first one's temporary key in this browser.
           if (keyringLocked === "restarting") await new Promise((resolve) => setTimeout(resolve, RESTART_WAIT_MS));
           if (await signedOutMeanwhile()) return follow();
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, organizationStatus: res.organizationStatus, keyringLocked: keyringLocked === "restarting" ? "unavailable" : keyringLocked ?? undefined });
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, borrowed, organizationStatus: res.organizationStatus, keyringLocked: keyringLocked === "restarting" ? "unavailable" : keyringLocked ?? undefined });
           return;
         }
         if (res.sso) {
-          await openVaultFor(res.user.username, res.user.id, res.exportOnly);
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, exportOnly: res.exportOnly, organizationStatus: res.organizationStatus });
+          const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
+          if (borrowed) noteBorrowed();
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, exportOnly: res.exportOnly, borrowed, organizationStatus: res.organizationStatus });
           return;
         }
         setSessionUser(res.user);
@@ -593,6 +615,7 @@ function App() {
             setEnding(null);
           }
           if (pending.length || signedOutPage || staysSignedOut()) setSignedOut(true);
+          else if (isBorrowed()) stopExport(true);
           // Also what finishes a sign-out's wipe that its page left running. On the page a sign-out
           // loaded, a wipe that fails again is said: the key is still in this browser.
           if (!pending.length && !signedOutPage) return void forgetKeyring();
@@ -637,17 +660,26 @@ function App() {
     document.addEventListener("visibilitychange", onVisible);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [signedIn]);
-  // The organization's status may change under an export-only sign-in: its words are read again with the tab.
-  const exportOnly = auth?.exportOnly;
+  // The organization's status may change under an export-only sign-in: its words are read again with the tab and
+  // every 15 seconds. Once the organization is active the server ends this sign-in (401), or another tab has signed
+  // in again already: the page reloads and signs in by itself. An export under way says itself how it ended first.
+  // After an export, whose result a reload would take away, and in a borrowed browser it stops and a click signs in.
+  const exportOnly = auth?.exportOnly, borrowedHere = auth?.borrowed === true;
   useEffect(() => {
     if (!exportOnly) return;
+    let on = true;
+    const over = () => { if (!on || exportRunning) return; if (borrowedHere || exportResult) stopExport(borrowedHere); else location.reload(); };
     const onVisible = () => {
-      if (document.visibilityState !== "visible") return;
-      void session().then((now) => setAuth((value) => value?.exportOnly && now.exportOnly && now.user.id === value.user.id ? { ...value, organizationStatus: now.organizationStatus } : value), () => undefined);
+      if (document.visibilityState !== "visible" || exportRunning) return;
+      void session().then((now) => {
+        if (!now.exportOnly) return over();
+        setAuth((value) => value?.exportOnly && now.user.id === value.user.id && now.organizationStatus !== value.organizationStatus ? { ...value, organizationStatus: now.organizationStatus } : value);
+      }, (error) => { if (error instanceof APIRequestError && error.status === 401) over(); });
     };
+    const timer = setInterval(onVisible, 15_000);
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [exportOnly]);
+    return () => { on = false; clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
+  }, [exportOnly, borrowedHere]);
   // After a sign-out (finished or not), this page still listens: another tab's sign-in, or a session
   // found signed in when the tab comes back into view, reloads it as the account now signed in. A
   // waiting sign-out is left to Try again, and a page whose session is the one signing out stays put.
@@ -668,6 +700,7 @@ function App() {
   }, [afterSignOut]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (sharedLink) return <SharedNote />;
+  if (exportOver) return <ExportOver {...exportOver} />;
   // While a flag is set, Try again checks which session this is first; without one (a browser that
   // keeps no cookie) this page's session is the one. A sign-out without a mark names none: this click
   // signs out the session the browser holds, unless that is another account's.
@@ -877,6 +910,22 @@ function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void
         </button>
         {/* This sign-in began before the pause or the planned deletion; only a new one is let in, to export. */}
         {paused && <button type="button" className="ky-auth-link" disabled={busy} onClick={signIn}>Sign in again</button>}
+      </div>
+    </AuthScreen>
+  );
+}
+
+/** After an export-only sign-in, where a click has to start the next one (stopExport). */
+function ExportOver({ borrowed, result }: { borrowed: boolean; result: string }) {
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const signIn = () => { setBusy(true); setFailed(false); forgetSignedOut(); void restartKeyringSignIn().catch(() => { setFailed(true); setBusy(false); }); };
+  return (
+    <AuthScreen tagline="Your sign-in for saving your notes has ended.">
+      <div className="ky-auth-card">
+        {result && <p role="status">{result}</p>}
+        <p role="alert">{failed ? "Sign-in could not start. Try again." : `Sign in again to go on.${borrowed ? " This browser has kept none of your notes and no key. If you sign in now, it may keep your encryption key until you sign out. On a computer that isn’t yours, close this page instead." : ""}`}</p>
+        <button type="button" className="ky-auth-submit" disabled={busy} onClick={signIn}>Sign in</button>
       </div>
     </AuthScreen>
   );
@@ -1642,7 +1691,7 @@ function Workspace({
    * nobody else gets a key, a declined key is asked about again, and once superseded nothing is sent; without share
    * nobody does. saw: gets what the pass found.
    */
-  async function syncKeys(container: Container, background = false, superseded: () => boolean = () => false, share = false, only?: ReadonlySet<string>, saw?: (result: KeySync) => void): Promise<Container> {
+  async function syncKeys(container: Container, background = false, superseded: () => boolean = () => false, share = false, only?: ReadonlySet<string>, saw?: (result: KeySync) => void, readOnly = false): Promise<Container> {
     // Every notebook gets a pass: its floor first, then its keys. A never-shared notebook the user owns is minted here.
     await ensureFloor(container);
     if (liveRef.current === undefined) await refreshIdentity().catch(() => undefined);
@@ -1650,7 +1699,7 @@ function Workspace({
       if (over()) throw new PageGoneError();
       const left = () => over() || superseded();
       const confirmChanged = background ? () => false : confirmChangedKeys(container.id, left, only !== undefined);
-      const api: KeyAPI = only ? { ...keyAPI, wrap: (at, rows) => sendEnvelopes(at, rows, left), rotate: (at, rows) => sendNextKey(at, rows, left) } : keyAPI;
+      const api: KeyAPI = only ? { ...keyAPI, wrap: (at, rows) => sendEnvelopes(at, rows, left), rotate: (at, rows) => sendNextKey(at, rows, left), ...(readOnly ? { noteSenders: async () => {} } : {}) } : keyAPI;
       const identity = await heldIdentity();
       const result = await syncContainerKeys(api, container.id, { userId: auth.user.id, identity, canWrap: share || (!only && !auth.sso && (!background || auth.authSecret !== "")), recoverable: recoverable(liveRef.current), verify, only }, pinStore, confirmChanged, ringsRef.current[container.id], raiseHere).catch(notebookGone(container.id));
       if (over()) throw new PageGoneError();
@@ -1696,8 +1745,8 @@ function Workspace({
     if (!over()) void drainQueue();
   }
   /** The notebook as the server lists it now, with its name; the pages of the open one stay as they are. */
-  async function openName(container: Container): Promise<{ listed: Container; name: string | null | undefined }> {
-    const listed = await currentContainer(container.id).catch(() => container);
+  async function openName(container: Container, exporting = false): Promise<{ listed: Container; name: string | null | undefined }> {
+    const listed = await currentContainer(container.id).catch((error) => { if (exporting && accessEnded(error)) throw error; return container; });
     const name = listed.metaCiphertext ? await listedName(listed).catch(() => undefined) : undefined;
     if (!over()) {
       setItems((value) => value.map((entry) => (entry.id === listed.id ? listed : entry)));
@@ -2260,9 +2309,10 @@ function Workspace({
    * legacy: objects whose server copy is v1, or not proven v2 (a newer local copy was shown). keyless: those of
    * unreadable that only wait for a key; the rest is damaged, or did not arrive.
    */
-  async function readContainerObjects(container: Container, mode: "recover" | "read" = "recover"): Promise<{ notes: Note[]; sections: Section[]; groups: Group[]; unreadable: number; keyless: number; legacy: Set<string> }> {
+  async function readContainerObjects(container: Container, mode: "recover" | "read" = "recover"): Promise<{ notes: Note[]; sections: Section[]; groups: Group[]; unreadable: number; keyless: number; legacy: Set<string>; missing: Missing[] }> {
     let unreadable = 0;
     let keyless = 0;
+    const missing: Missing[] = [];
     const legacy = new Set<string>();
     // Server copies: v1 only before the notebook's migration marker. Local copies: this browser sealed them.
     const v1 = !migrated.current.has(container.id);
@@ -2270,12 +2320,13 @@ function Workspace({
     const found: Section[] = [];
     const foundGroups: Group[] = [];
     const add = (id: string, payload: ObjectPayload | undefined, version: number, updatedAt: string) => {
-      if (!payload) return;
+      // Opening the notebook says nothing of it, since another version may read it; an export leaves nothing out unsaid.
+      if (!payload) return void missing.push({ what: "A page, section or group", id, reason: "this version cannot read its content" });
       if (payload.type === "section") found.push({ ...payload, id, version });
       else if (payload.type === "group") foundGroups.push({ ...payload, id, version });
       else loaded.push({ id, title: payload.title, body: payload.body, section: payload.section, order: payload.order, level: payload.level, legacy: payload.legacy, version, updatedAt });
     };
-    let since = 0;
+    let since = 0, complete = false;
     for (let page = 0; page < MAX_CHANGE_PAGES; page += 1) {
       const result = await changes(container.id, since);
       for (const change of result.changes.filter((entry) => entry.kind === "object" && !entry.deleted)) {
@@ -2305,15 +2356,18 @@ function Workspace({
           } catch {
             unreadable += 1;
             if (noKey) keyless += 1;
+            missing.push({ what: "A page, section or group", id: change.id, reason: noKey ? NO_KEY : exportReason(error) });
           }
         }
       }
-      if (!result.hasMore) break;
+      complete = !result.hasMore;
+      if (complete) break;
       const next = Number(result.nextCursor);
       if (!Number.isSafeInteger(next) || next <= since) break;
       since = next;
     }
-    return { notes: loaded, sections: found, groups: foundGroups, unreadable, keyless, legacy };
+    if (!complete) missing.push({ what: "Whatever else the notebook holds", id: container.id, reason: "the list of its pages did not come to an end" });
+    return { notes: loaded, sections: found, groups: foundGroups, unreadable, keyless, legacy, missing };
   }
   /** only: as for selectContainer. */
   async function chooseNotebook(container: Container, only?: ReadonlySet<string>) {
@@ -2699,40 +2753,130 @@ function Workspace({
     }
     await reopen;
   }
-  /** Decrypts the notebook here and downloads it as a plaintext zip; nothing new is sent to the server. */
-  async function exportWorkspace() {
-    if (!selected) return;
-    const container = selected;
-    const name = nameOf(container);
-    if (!confirm(`${EXPORT_WARNING}\n\nExport "${name}"?`)) return;
-    setBusy(true);
-    try {
-      const { blockNoteMarkdown, buildNotebookExport, safeName } = await import("./exportNotebook");
-      const loaded = await readContainerObjects(container, "read");
-      const result = await buildNotebookExport({
-        name, ...loaded, toMarkdown: await blockNoteMarkdown(),
-        attachments: {
-          list: async (pageID) => (await objectAttachments(pageID)).map((item) => ({ ...item, pageID })),
-          open: async (item) => {
-            const keys = readKeysFor(container, item.keyGeneration);
-            const page = loaded.notes.find((note) => note.id === item.pageID);
-            const done = migrated.current.has(container.id);
-            const meta = fromBase64(item.metadataCiphertext);
-            const metaV1 = await legacyChildOpens(page, done, metaPin(item.id), meta);
-            const metadata = await openFirst(keys, (key) => decryptAttachmentMetadata(key, container.id, item.pageID, meta, metaV1));
+  /** One notebook's plaintext export, built here; nothing new is sent to the server. Its keys are open already. */
+  async function exportFiles(container: Container, name: string, toMarkdown: import("./exportNotebook").NotebookInput<{ id: string }>["toMarkdown"], folder?: string) {
+    const { buildNotebookExport } = await import("./exportNotebook");
+    const loaded = await readContainerObjects(container, "read");
+    const done = migrated.current.has(container.id);
+    const pageOf = (pageID: string) => loaded.notes.find((note) => note.id === pageID);
+    const keysOf = (generation: number | undefined) => {
+      const keys = readKeysFor(container, generation);
+      if (!keys.length) throw new ExportError(NO_KEY);
+      return keys;
+    };
+    return buildNotebookExport({
+      name, ...loaded, toMarkdown,
+      attachments: {
+        list: async (pageID) => (await objectAttachments(pageID)).map((item) => ({ ...item, pageID })),
+        open: async (item) => {
+          const keys = keysOf(item.keyGeneration);
+          const meta = fromBase64(item.metadataCiphertext);
+          const metaV1 = await legacyChildOpens(pageOf(item.pageID), done, metaPin(item.id), meta);
+          const metadata = await openFirst(keys, (key) => decryptAttachmentMetadata(key, container.id, item.pageID, meta, metaV1));
+          try {
             const encrypted = await downloadAttachment(item.id);
             await checkAttachment(metadata, encrypted);
-            const v1 = await legacyChildOpens(page, done, item.id, encrypted);
+            const v1 = await legacyChildOpens(pageOf(item.pageID), done, item.id, encrypted);
             return { id: item.id, ...metadata, bytes: await openFirst(keys, (key) => decryptAttachment(key, container.id, item.pageID, encrypted, v1)) };
-          },
+          } catch (error) {
+            if (accessEnded(error)) throw error;
+            throw new ExportError(exportReason(error), metadata.name);
+          }
         },
-      });
+      },
+      comments: async (pageID) => {
+        const found = [], missing: Missing[] = [];
+        for (const item of await comments(pageID)) {
+          try {
+            const keys = keysOf(item.keyGeneration);
+            const bytes = fromBase64(item.bodyCiphertext);
+            const v1 = await legacyChildOpens(pageOf(pageID), done, item.id, bytes);
+            const { body, section } = await openFirst(keys, (key) => decryptComment(key, container.id, pageID, bytes, v1));
+            found.push({ id: item.id, author: item.username, section: section || undefined, createdAt: item.createdAt, text: body });
+          } catch (error) {
+            missing.push({ what: `A comment by ${item.username} on “${pageOf(pageID)?.title.trim() || "Untitled page"}”`, id: item.id, reason: exportReason(error) });
+          }
+        }
+        return { found, missing };
+      },
+    }, undefined, folder);
+  }
+  /** How an export of this page ended; it stays on the page's next screen too (exportResult). */
+  const ended = (text: string) => { exportResult = text; setError(text); };
+  async function exportWorkspace() {
+    if (!selected) return;
+    const name = nameOf(selected);
+    if (rolledBack(selected)) { setError(`The notebook “${name}” can't be exported: ${lockedOut(selected, undefined)}.`); return; }
+    if (!confirm(`${EXPORT_WARNING}\n\nExport "${name}"?`)) return;
+    setBusy(true);
+    exportRunning = true;
+    try {
+      const { blockNoteMarkdown, safeName } = await import("./exportNotebook");
+      const result = await exportFiles(selected, name, await blockNoteMarkdown());
       downloadFile(`${safeName(name, "notebook")}.zip`, zip(result.entries), "application/zip");
-      setError(`Exported ${result.pages} pages.${result.unreadable ? ` ${result.unreadable} items could not be read and are not in the file.` : ""}`);
+      ended(`Exported ${result.pages} pages.${result.missing.length ? ` ${result.missing.length} items could not be read. “Not exported.txt” in the file names them and says why.` : ""}`);
     } catch (error) {
-      setError(accessEnded(error) ? EXPORT_ENDED : error instanceof Error ? error.message : "Unable to export notebook");
+      ended(accessEnded(error) ? EXPORT_ENDED : error instanceof Error ? error.message : "Unable to export notebook");
     } finally {
       setBusy(false);
+      exportRunning = false;
+    }
+  }
+  /** Why this browser can open nothing of a notebook whose key pass has just run, or "". */
+  function lockedOut(container: Container, pass: KeySync | undefined): string {
+    if (rolledBack(container)) return "the server reported an older state of its keys than this browser knows";
+    if (container.sharedGeneration === 0 || ringsRef.current[container.id]?.size) return "";
+    if (pass?.plan.kind === "untrusted" || (pass && declinedBy(pass).length)) return "its key comes from somebody whose encryption key you did not confirm";
+    return "you never got its key; ask one of its owners to share it with you";
+  }
+  /**
+   * Every notebook of the list in one zip, a folder each. Each gets the key pass that opening it runs, which may ask
+   * to compare a colleague's key, but gives nobody a key. One that can't be opened, or no longer fits, is named with
+   * the reason, on the page and in the file, and never stops the others.
+   */
+  async function exportAll() {
+    const all = [...personal, ...teams.flatMap((team) => [team, ...teamWorkspaces(team.id)])];
+    if (!confirm(`${EXPORT_WARNING}\n\nExport all ${all.length} notebooks?`)) return;
+    setBusy(true);
+    exportRunning = true;
+    try {
+      const { blockNoteMarkdown, namer, notExported, notExportedRoom, safeName } = await import("./exportNotebook");
+      const toMarkdown = await blockNoteMarkdown();
+      const file = zipFile({ reserve: notExportedRoom(all.length) }), folderName = namer(), left: Missing[] = [];
+      folderName("", "Not exported", ".txt");
+      let notebooks = 0, pages = 0, items = 0;
+      for (const [at, listed] of all.entries()) {
+        setError(`Exporting notebook ${at + 1} of ${all.length}. Keep this page open.`);
+        let container = listed, name = nameOf(listed);
+        try {
+          let pass: KeySync | undefined;
+          container = await syncKeys(listed, false, undefined, false, new Set(), (result) => { pass = result; }, true);
+          if ((await pinStore.loadKeyState(container.id)).objects === 2) migrated.current.add(container.id);
+          if (!notebookNames[container.id]) name = (await openName(container, true)).name || name;
+          const locked = lockedOut(container, pass);
+          if (locked) throw new ExportError(locked);
+          const result = await exportFiles(container, name, toMarkdown, folderName("", safeName(name, "Notebook")));
+          try { file.add(result.entries); } catch { throw new ExportError("the file would get too large with it; open it and use Export notebook"); }
+          notebooks += 1;
+          pages += result.pages;
+          items += result.missing.length;
+        } catch (error) {
+          if (over()) return;
+          if (accessEnded(error)) throw error;
+          left.push({ what: `The notebook “${name}”`, id: listed.id, reason: exportReason(error) });
+        }
+      }
+      if (notebooks) downloadFile(`${names.notes} export ${new Date().toISOString().slice(0, 10)}.zip`, file.finish(left.length ? [notExported(left)] : []), "application/zip");
+      ended([
+        `Exported ${notebooks} of ${all.length} notebooks, ${pages} pages.`,
+        ...left.map((item) => `${item.what} is not in the file: ${item.reason}.`),
+        items ? `${items} items could not be read. “Not exported.txt” in the notebook's folder names them and says why.` : "",
+      ].filter(Boolean).join(" "));
+    } catch (error) {
+      ended(accessEnded(error) ? EXPORT_ENDED : error instanceof Error ? error.message : "Unable to export the notebooks");
+    } finally {
+      setBusy(false);
+      exportRunning = false;
     }
   }
   async function newNote() {
@@ -4071,6 +4215,7 @@ function Workspace({
           {auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>
             <NavIcon name="plus" /> New team notebook
           </button>}
+          {items.length > 0 && <button className="new-workspace" disabled={busy} onClick={() => void exportAll()}><NavIcon name="backups" /> Export all notebooks</button>}
           {selected?.kind === "team" && membersForTeam.length > 0 && (
             <div className="member-list">
               <div className="section-label">People in {nameOf(selected)}</div>
@@ -4360,7 +4505,7 @@ function Workspace({
                     <div className="comment" key={comment.id}>
                       <div className="comment-head">
                         <strong>{comment.username}{comment.section ? ` · § ${comment.section}` : ""}</strong>
-                        {(comment.authorUserId === auth.user.id || openRole === "owner" || openRole === "admin") && <>
+                        {!auth.exportOnly && (comment.authorUserId === auth.user.id || openRole === "owner" || openRole === "admin") && <>
                           <button className="icon-button quiet menu-button" popoverTarget={`comment-menu-${comment.id}`} aria-label={`Comment options by ${comment.username}`} style={{ anchorName: `--comment-${comment.id}` }}><NavIcon name="more" /></button>
                           <div className="section-menu anchored-menu" id={`comment-menu-${comment.id}`} popover="auto" style={{ positionAnchor: `--comment-${comment.id}` } as React.CSSProperties}>
                             <button className="quiet danger" disabled={busy} onClick={() => { closeMenu(`comment-menu-${comment.id}`); void removeComment(comment); }}>Delete comment</button>
@@ -4373,7 +4518,7 @@ function Workspace({
                   <div className="comment-compose">
                     <input aria-label="Comment section (optional)" value={commentSection} onChange={(event) => setCommentSection(event.target.value)} placeholder="Section (optional)" />
                     <input aria-label="Comment" value={commentText} onChange={(event) => setCommentText(event.target.value)} placeholder="Add a comment…" />
-                    <button className="secondary" disabled={busy || keyWait} onClick={() => void addComment()}>
+                    <button className="secondary" disabled={busy || keyWait || auth.exportOnly} onClick={() => void addComment()}>
                       Comment
                     </button>
                   </div>

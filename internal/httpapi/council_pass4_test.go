@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kynotes-server/internal/config"
@@ -113,4 +114,42 @@ func TestCommentListStreamsTheSameArray(t *testing.T) {
 	if len(got) != 2 || got[0]["bodyCiphertext"] != "Y3Q=" || got[1]["bodyCiphertext"] != "ZHU=" || got[0]["username"] == "" {
 		t.Fatalf("listed %v", got)
 	}
+}
+
+// An empty list says "none" only to a member and of a page that exists. Everybody else gets 404, so an export
+// names what it could not read.
+func TestAnEmptyListOfAPageIsOnlyForItsMembers(t *testing.T) {
+	tm := newTeam(t)
+	tm.rotate(t, tm.id, 1)
+	oid, code := tm.editor.save(t, tm.id, "", 2)
+	if code != http.StatusOK {
+		t.Fatalf("save=%d", code)
+	}
+	want := func(when string, c interface {
+		do(*testing.T, string, string, []byte, bool, bool) *http.Response
+	}, object string, code int) {
+		t.Helper()
+		for _, list := range []string{"comments", "attachments"} {
+			got, out := status(t, c.do(t, http.MethodGet, "/api/v1/objects/"+object+"/"+list, nil, false, false))
+			if got != code || code == http.StatusOK && strings.TrimSpace(out) != "[]" {
+				t.Errorf("%s, %s: %d %q, want %d", when, list, got, out, code)
+			}
+		}
+	}
+	want("a member's page without any", tm.editor, oid, http.StatusOK)
+	want("no such page", tm.editor, "obj_00000000000000000000000000", http.StatusNotFound)
+	if code, out := status(t, tm.owner.do(t, http.MethodPost, "/api/v1/objects/"+oid+"/comments", []byte(`{"bodyCiphertext":"Y3Q=","keyGeneration":2}`), true, false)); code != http.StatusOK {
+		t.Fatalf("comment=%d %s", code, out)
+	}
+	if _, err := tm.owner.db.Exec(`UPDATE memberships SET revoked_at='t' WHERE container_id=? AND user_id=?`, tm.id, tm.editor.id); err != nil {
+		t.Fatal(err)
+	}
+	want("a removed member", tm.editor, oid, http.StatusNotFound)
+	if _, err := tm.owner.db.Exec(`UPDATE memberships SET revoked_at='' WHERE container_id=? AND user_id=?`, tm.id, tm.editor.id); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := status(t, tm.editor.do(t, http.MethodDelete, "/api/v1/objects/"+oid, nil, true, false)); code >= 300 {
+		t.Fatalf("delete=%d %s", code, out)
+	}
+	want("a deleted page", tm.editor, oid, http.StatusNotFound)
 }

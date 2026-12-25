@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -253,8 +254,15 @@ func TestALogoutForAStoppedOrgEndsItsExportSignIns(t *testing.T) {
 				p.mu.Unlock()
 				return req
 			}
-			p.at("suspended", true)
+			first := "suspended"
+			if c.status == "active" {
+				first = "active" // the pause isn't mirrored yet
+			}
+			p.at(first, true)
 			if err := p.orgPoll.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.db.Exec(`UPDATE orgs SET seen_at=? WHERE id='org_a'`, time.Now().UTC().Add(-10*time.Second).Format(time.RFC3339)); err != nil {
 				t.Fatal(err)
 			}
 			res := p.send(begin("sid-export", true))
@@ -265,7 +273,9 @@ func TestALogoutForAStoppedOrgEndsItsExportSignIns(t *testing.T) {
 			session := func() int {
 				return p.send(withCookies(httptest.NewRequest("GET", "/api/v1/auth/session", nil), exporting)).Code
 			}
-			p.at(c.status, true)
+			if c.status != first {
+				p.at(c.status, true)
+			}
 			if err := p.orgPoll.Poll(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -322,6 +332,80 @@ func TestALogoutForAStoppedOrgEndsItsExportSignIns(t *testing.T) {
 				t.Errorf("an ordinary sign-in under way, after the resume: %d %s", res.Code, res.Body)
 			}
 		})
+	}
+}
+
+// An org that is active again ends its export sign-ins, one under way too, and the next one is an ordinary one.
+// While a pause isn't mirrored yet, an export sign-in stays: ending it would only bring the next one like it.
+func TestAnActiveOrgEndsItsExportSignIns(t *testing.T) {
+	p := newPauseFixture(t)
+	p.export = true
+	begin := func(sid string, export bool) *http.Request {
+		req := p.beginLoginAt("/api/v1/auth/oidc/login?return_to=%2F", "ann", sid, time.Now())
+		p.mu.Lock()
+		proof := p.proofs[req.URL.Query().Get("state")]
+		proof["org_id"], proof["export_only"] = "org_a", export
+		p.mu.Unlock()
+		return req
+	}
+	markerCleared := false // the loop marker, by the last sign-in: only then the next one starts by itself
+	signIn := func(req *http.Request) func(string) int {
+		t.Helper()
+		res := p.send(req)
+		if res.Code != 302 {
+			t.Fatalf("sign-in: %d %s", res.Code, res.Body)
+		}
+		cookies := res.Result().Cookies()
+		markerCleared = slices.ContainsFunc(cookies, func(c *http.Cookie) bool { return c.Name == ssoLoopCookie && c.MaxAge < 0 })
+		return func(path string) int { return p.send(withCookies(httptest.NewRequest("GET", path, nil), cookies)).Code }
+	}
+	poll := func(status string) {
+		t.Helper()
+		p.at(status, true)
+		if err := p.orgPoll.Poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const session = "/api/v1/auth/session"
+	poll("suspended")
+	exporting := signIn(begin("sid-export", true))
+	late := begin("sid-late", true)
+	if !markerCleared {
+		t.Error("a good sign-in keeps the loop marker")
+	}
+	if code := exporting(session); code != 200 {
+		t.Fatalf("the export sign-in: %d", code)
+	}
+	poll("active")
+	if code := exporting(session); code != 401 {
+		t.Errorf("the export sign-in of an active org: %d", code)
+	}
+	if code := signIn(late)(session); code != 401 {
+		t.Errorf("an export sign-in begun before the org was active: %d", code)
+	}
+	if markerCleared {
+		t.Error("a sign-in made as expired clears the loop marker")
+	}
+	if code := signIn(begin("sid-next", false))("/protected"); code != 204 {
+		t.Errorf("the next sign-in: %d", code)
+	}
+	p.works("the ordinary sign-ins from before")
+	if n := count(t, p.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+		t.Errorf("%d sessions and devices revoked", n)
+	}
+	// KyIdentity paused the org a while after that listing, which this server doesn't know yet.
+	if _, err := p.db.Exec(`UPDATE orgs SET seen_at=? WHERE id='org_a'`, time.Now().UTC().Add(-10*time.Second).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	early := signIn(begin("sid-early", true))
+	if err := p.orgPoll.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if code := early(session); code != 200 {
+		t.Errorf("an export sign-in ahead of its pause: %d", code)
+	}
+	if code := early("/protected"); code != 403 {
+		t.Errorf("an export sign-in ahead of its pause, on another route: %d", code)
 	}
 }
 

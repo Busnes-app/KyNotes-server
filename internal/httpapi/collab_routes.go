@@ -445,12 +445,34 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 				return
 			}
 		}
-		if rows.Err() != nil {
+		if err := rows.Err(); err != nil {
+			if sep == "[" {
+				writeInternal(w, r, "comments.list", err)
+			}
 			return
 		}
 		if sep == "[" {
+			_ = rows.Close()
+			if !objectListed(w, r, db, s.UserID, oid) {
+				return
+			}
 			_, _ = io.WriteString(w, "[")
 		}
 		_, _ = io.WriteString(w, "]\n")
 	})))
+}
+
+// objectListed reports whether an empty list of an object's comments or attachments is the answer. Without the
+// object, or a membership of its notebook, it answers 404: a reader must not take "gone" for "none". It runs after
+// the list was read, so a membership that ended just before that read counts too.
+func objectListed(w http.ResponseWriter, r *http.Request, db *sql.DB, userID, objectID string) bool {
+	var listed int
+	if err := db.QueryRowContext(r.Context(), `SELECT count(*) FROM objects o JOIN memberships m ON m.container_id=o.container_id AND m.user_id=? AND m.revoked_at='' WHERE o.id=? AND o.deleted_at=''`, userID, objectID).Scan(&listed); err != nil {
+		writeInternal(w, r, "objects.listed", err)
+		return false
+	}
+	if listed == 0 {
+		WriteError(w, r, http.StatusNotFound, "not_found", "not found")
+	}
+	return listed > 0
 }

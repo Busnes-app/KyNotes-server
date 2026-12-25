@@ -49,6 +49,8 @@ type browserIdentity struct {
 	claims  map[string]map[string]any // by code, each spent once
 	server  string                    // KyNotes, for the events KyIdentity sends it
 	stopped []map[string]any          // the listing of each organization whose people sign in only to export
+	resumed map[string]int            // the revision of each organization that was stopped and is active again
+	changes int
 }
 
 // stop pauses the plan of the organization in the "org" parameter, or schedules its deletion.
@@ -56,8 +58,23 @@ func (b *browserIdentity) stop(status string) http.HandlerFunc {
 	return func(_ http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		b.stopped = append(b.stopped, map[string]any{"id": r.URL.Query().Get("org"), "status": status, "revision": len(browserOrgs) + 2 + len(b.stopped), "home_region": "test-region", "enabled": true, "export": true, "quotas": map[string]any{}})
+		b.stopped = append(b.stopped, map[string]any{"id": r.URL.Query().Get("org"), "status": status, "revision": b.revision(), "home_region": "test-region", "enabled": true, "export": true, "quotas": map[string]any{}})
 	}
+}
+
+// revision is the next one of the list of organizations. b.mu is held.
+func (b *browserIdentity) revision() int {
+	b.changes++
+	return len(browserOrgs) + 1 + b.changes
+}
+
+// resume makes the organization in the "org" parameter active again, as a paid plan does.
+func (b *browserIdentity) resume(_ http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	org := r.URL.Query().Get("org")
+	b.stopped = slices.DeleteFunc(b.stopped, func(o map[string]any) bool { return o["id"] == org })
+	b.resumed[org] = b.revision()
 }
 
 // exporting: org is stopped. b.mu is held.
@@ -124,8 +141,8 @@ func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		orgs := []any{}
 		b.mu.Lock()
 		for i, id := range append([]string{"org_staff"}, browserOrgs...) {
-			if i+1 > since && !b.exporting(id) {
-				orgs = append(orgs, map[string]any{"id": id, "status": "active", "revision": i + 1, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}})
+			if revision := max(i+1, b.resumed[id]); revision > since && !b.exporting(id) {
+				orgs = append(orgs, map[string]any{"id": id, "status": "active", "revision": revision, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}})
 			}
 		}
 		for _, org := range b.stopped {
@@ -243,7 +260,7 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := runtimeSetup(t)
-	identity := &browserIdentity{t: t, key: key, claims: map[string]map[string]any{}}
+	identity := &browserIdentity{t: t, key: key, claims: map[string]map[string]any{}, resumed: map[string]int{}}
 	f.identity = identity
 	f.start(t)
 	identity.server = "http://" + f.c.Server.Bind
@@ -252,6 +269,7 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 	mux.HandleFunc("/erase", identity.erase)
 	mux.HandleFunc("/leave", identity.stop("deletion_scheduled"))
 	mux.HandleFunc("/pause", identity.stop("suspended"))
+	mux.HandleFunc("/resume", identity.resume)
 	authorize := httptest.NewServer(mux)
 	t.Cleanup(authorize.Close)
 
