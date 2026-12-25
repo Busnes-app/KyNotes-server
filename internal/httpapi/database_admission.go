@@ -293,10 +293,10 @@ func yieldAdmission(ctx context.Context) func() bool {
 	return func() bool { return a.reacquire(ctx) }
 }
 
-type blobTransferLimiterKey struct{}
+type blobTransferLimiterKey struct{ upload bool }
 
 // blobTransferLimiter bounds concurrent blob downloads (and therefore active scratch temp copies
-// created by Objects.Open) per authenticated user and across the replica, independently of
+// created by Objects.Open), or, in one of their own, the storage calls of uploads, per authenticated user and across the replica, independently of
 // database admission slots.
 type blobTransferLimiter struct {
 	global  databaseAdmission
@@ -314,9 +314,12 @@ func newBlobTransferLimiter(slots DatabaseRequestSlots) *blobTransferLimiter {
 	}
 }
 
-func withBlobTransferLimiter(limiter *blobTransferLimiter, next http.Handler) http.Handler {
+// withBlobTransferLimiter gives uploads a limiter of their own: slow ones never use up the downloads' places.
+func withBlobTransferLimiter(slots DatabaseRequestSlots, next http.Handler) http.Handler {
+	downloads, uploads := newBlobTransferLimiter(slots), newBlobTransferLimiter(slots)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), blobTransferLimiterKey{}, limiter)))
+		ctx := context.WithValue(r.Context(), blobTransferLimiterKey{}, downloads)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, blobTransferLimiterKey{upload: true}, uploads)))
 	})
 }
 
@@ -327,10 +330,30 @@ func withBlobTransferLimiter(limiter *blobTransferLimiter, next http.Handler) ht
 // without staging scratch copies, so they only yield database admission and apply no transfer cap.
 func acquireBlobTransfer(w http.ResponseWriter, r *http.Request, backend blobstore.Backend, userID string) (func(), bool) {
 	yieldAdmission(r.Context())
+	return blobTransferPermit(w, r, backend, userID, false)
+}
+
+// acquireUploadTransfer is the same for an upload's storage calls, each of which has a chunk in memory or
+// the whole file in scratch. The request has its database slots again afterwards.
+func acquireUploadTransfer(w http.ResponseWriter, r *http.Request, backend blobstore.Backend, userID string) (func(), bool) {
 	if _, isReplica := backend.(*requestObjects); !isReplica {
 		return func() {}, true
 	}
-	limiter, ok := r.Context().Value(blobTransferLimiterKey{}).(*blobTransferLimiter)
+	retake := yieldAdmission(r.Context())
+	release, ok := blobTransferPermit(w, r, backend, userID, true)
+	if ok && !retake() {
+		release()
+		writeAdmissionBusy(w, r)
+		return nil, false
+	}
+	return release, ok
+}
+
+func blobTransferPermit(w http.ResponseWriter, r *http.Request, backend blobstore.Backend, userID string, upload bool) (func(), bool) {
+	if _, isReplica := backend.(*requestObjects); !isReplica {
+		return func() {}, true
+	}
+	limiter, ok := r.Context().Value(blobTransferLimiterKey{upload: upload}).(*blobTransferLimiter)
 	if !ok || limiter == nil {
 		return func() {}, true
 	}

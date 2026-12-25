@@ -74,10 +74,11 @@ const _ uint = uint(OrphanAge - blobstore.MaxProviderSkew - BlobPublishLeaseTTL 
 // live durable publish lease inside the claim transaction.
 var ErrBlobPublishLeaseExpired = errors.New("object publish lease expired")
 
-// ReserveBlobPublish atomically checks in one non-pinned PostgreSQL statement whether org serves,
-// whether (org, digest) already has a blobs row, and whether the digest session lock is free; if
-// all three hold, it inserts a durable replica_blob_publishes lease before releasing the xact
-// advisory lock so no concurrent orphan or GC deletion can run against (org, digest).
+// ReserveBlobPublish atomically checks in one non-pinned PostgreSQL statement whether org serves
+// and whether the digest session lock is free; if both hold, it inserts a durable
+// replica_blob_publishes lease before releasing the xact advisory lock so no concurrent orphan or
+// GC deletion can run against (org, digest). It also tells whether (org, digest) has a blobs row
+// already: then the caller checks the stored object instead of assuming a new one.
 func ReserveBlobPublish(ctx context.Context, db *sql.DB, org, digest string, ttl time.Duration) (leaseID string, serves, existsInDB, lockFree bool, err error) {
 	schema, err := schemaForDB(ctx, db)
 	if err != nil {
@@ -105,7 +106,7 @@ func ReserveBlobPublish(ctx context.Context, db *sql.DB, org, digest string, ttl
 			INSERT INTO replica_blob_publishes(org_id,digest,lease_id,expires_at)
 			SELECT ?1,?2,?4,floor(extract(epoch FROM clock_timestamp()))::bigint+?5
 			FROM gate
-			WHERE gate.serves=1 AND NOT gate.exists_in_db AND gate.locked
+			WHERE gate.serves=1 AND gate.locked
 			RETURNING 1
 		)
 		SELECT gate.serves=1, gate.exists_in_db, gate.locked, EXISTS(SELECT 1 FROM ins)
@@ -163,7 +164,76 @@ func ReleaseBlobPublish(ctx context.Context, db *sql.DB, org, digest, leaseID st
 	return err
 }
 
-// SessionLock pins a PostgreSQL connection for the lock's whole lifetime. It never holds N3's
+// An upload's requests take turns by a row in replica_blob_publishes too, under "upload/<id>" instead of a
+// digest: no connection is pinned and no request slot held while one of them talks to storage. The
+// holder stops its storage calls after UploadTurnWork; after a crash the row ends by itself.
+const (
+	UploadTurnWork = 5 * time.Minute
+	uploadTurnTTL  = UploadTurnWork + time.Minute
+)
+
+// uploadTurnLive is whether a request has the turn of upload id (an SQL expression) of org.
+func uploadTurnLive(org, id string) string {
+	return `EXISTS(SELECT 1 FROM replica_blob_publishes p WHERE p.org_id=` + org + ` AND p.digest='upload/'||` + id + ` AND p.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`
+}
+
+// ErrUploadTurnLost is a turn that ran out: another request may have the upload now.
+var ErrUploadTurnLost = errors.New("upload turn lost")
+
+type UploadTurn struct {
+	org, id, lease string
+	key            int64 // UploadLockName: the sweep, and a replica of an earlier version, hold it while they work
+}
+
+// TakeUploadTurn gives the caller upload id for itself, or answers nil while somebody else has it.
+func TakeUploadTurn(ctx context.Context, db *sql.DB, org, id string) (*UploadTurn, error) {
+	schema, err := schemaForDB(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	t := &UploadTurn{org: org, id: id, lease: rand.Text(), key: sessionKey(schema, UploadLockName(org, id))}
+	tx, err := db.BeginTx(KeyWrite(ctx, UploadLockName(org, id)), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	// Turns begin one at a time (KeyWrite), so what this reads stays true. Whoever finds the turn taken leaves
+	// its lock alone: held for a moment only, it would still refuse the holder's commit (Hold).
+	var taken, free bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+uploadTurnLive("?1", "?2::text"), org, id).Scan(&taken); err != nil || taken {
+		return nil, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(?)`, t.key).Scan(&free); err != nil || !free {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO replica_blob_publishes(org_id,digest,lease_id,expires_at) VALUES(?,?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+?)`, org, "upload/"+id, t.lease, int64(uploadTurnTTL/time.Second)); err != nil {
+		return nil, err
+	}
+	return t, tx.Commit()
+}
+
+// Hold makes sure, until tx ends, that the turn is still the caller's. It never waits.
+func (t *UploadTurn) Hold(ctx context.Context, tx *sql.Tx) error {
+	var ok bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(?)`, t.key).Scan(&ok); err != nil {
+		return err
+	}
+	if ok {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM replica_blob_publishes WHERE org_id=? AND digest=? AND lease_id=? AND expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint)`, t.org, "upload/"+t.id, t.lease).Scan(&ok); err != nil {
+			return err
+		}
+	}
+	if !ok {
+		return ErrUploadTurnLost
+	}
+	return nil
+}
+
+func (t *UploadTurn) Release(ctx context.Context, db *sql.DB) error {
+	return ReleaseBlobPublish(ctx, db, t.org, "upload/"+t.id, t.lease)
+}
+
+// SessionLock pins a PostgreSQL connection for the lock's whole lifetime: for workers, never for a request. It never holds N3's
 // write transaction while a worker or storage operation waits on the network. The owner context
 // follows the caller; the elected worker probes its otherwise idle connection.
 // Session pooling is required.
@@ -208,15 +278,14 @@ func SessionLock(parent context.Context, db *sql.DB, name string, wait bool) (*S
 		release()
 		return nil, false, errors.New("session lock cancelled during admission")
 	}
-	return &SessionLease{Context: owned, conn: conn, schema: schema, Release: release}, true, nil
+	return &SessionLease{Context: owned, conn: conn, Release: release}, true, nil
 }
 
-// SessionLease keeps the request's reads and short write transaction on the lock's connection.
+// SessionLease keeps its holder's reads and short write transaction on the lock's connection.
 // The writer lock is inside the lease. Never acquire a lease from a write transaction.
 type SessionLease struct {
 	Context context.Context
 	conn    *sql.Conn
-	schema  string
 	Release func()
 }
 
@@ -236,37 +305,10 @@ func (l *SessionLease) Begin(orgs ...string) (*sql.Tx, error) {
 	return l.conn.BeginTx(OrgWrite(l.Context, orgs...), nil)
 }
 
-// Ping is used by the elected worker only; request leases use this connection for their SQL.
+// Ping is used by the elected worker only; other leases use this connection for their SQL.
 func (l *SessionLease) Ping(ctx context.Context) error { return l.conn.PingContext(ctx) }
 
 func sessionKey(schema, name string) int64 {
 	hash := sha256.Sum256([]byte("kynotes/session/" + schema + "/" + name))
 	return int64(binary.BigEndian.Uint64(hash[:8]))
-}
-
-// Lock takes an additional session lock on the existing connection, so an upload can
-// hold its part lock and digest claim lock even with a one-connection pool. Release the
-// additional lock before releasing this lease. Network I/O remains outside N3.
-func (l *SessionLease) Lock(name string) (func(), error) {
-	schema := l.schema
-	if schema == "" {
-		if err := l.QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
-			return nil, err
-		}
-		l.schema = schema
-	}
-	key := sessionKey(schema, name)
-	if _, err := l.Exec(`SELECT pg_advisory_lock(?)`, key); err != nil {
-		_ = l.conn.Raw(func(any) error { return driver.ErrBadConn })
-		return nil, err
-	}
-	return sync.OnceFunc(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		var unlocked bool
-		err := l.conn.QueryRowContext(ctx, `SELECT pg_advisory_unlock(?)`, key).Scan(&unlocked)
-		if err != nil || !unlocked {
-			_ = l.conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-	}), nil
 }

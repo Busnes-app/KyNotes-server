@@ -14,6 +14,7 @@ type lockEntry struct {
 }
 type Lockout struct {
 	db         *sql.DB
+	device     storage.DeviceCount // of ForDevice
 	namespace  string
 	generation string
 	err        error
@@ -28,7 +29,7 @@ func NewLockout(limit int, cooldown time.Duration, max int) *Lockout {
 	return &Lockout{items: make(map[string]lockEntry), limit: limit, cooldown: cooldown, max: max}
 }
 
-// Err is why the last Try or Reserve of a lockout from For refused when the database could not
+// Err is why the last Try, Reserve or Attempt of a lockout from For refused when the database could not
 // answer: nothing was counted that the caller knows of, and it answers unavailable, not locked. Nil otherwise.
 func (l *Lockout) Err() error { return l.err }
 
@@ -60,6 +61,59 @@ func (l *Lockout) Try(key string, now time.Time) bool {
 		return true
 	}
 	return l.room(key, now)
+}
+
+// One org's devices have deviceLocksPerOrg places in the shared table, one device deviceLocksPerDevice.
+const deviceLocksPerOrg, deviceLocksPerDevice = 2000, 50
+
+// ForDevice is For the secret of one device sent from one address, with the key Attempt and Locked take.
+func (l *Lockout) ForDevice(db *sql.DB, org, device, address string) (bound *Lockout, key string) {
+	bound = l.For(db, "")
+	bound.device = storage.DeviceCount{Org: org, Device: device, Address: address, PerOrg: deviceLocksPerOrg, PerDevice: deviceLocksPerDevice}
+	return bound, device + "\x00" + address
+}
+
+// Attempt judges, in one step, an attempt whose secret the caller has already compared: true when it is
+// right and key isn't locked. A wrong one is counted, a right one clears the count. Attempts at the same
+// moment take their turn, so together they get no more guesses than the limit (storage.CountAttempt).
+func (l *Lockout) Attempt(key string, right bool, now time.Time) bool {
+	if l.fallback != nil {
+		shared, err := l.shared()
+		if err == nil && shared {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var ok bool
+			ok, err = storage.CountAttempt(ctx, l.db, l.device, l.limit, l.cooldown, right)
+			l.err = err
+			return err == nil && ok
+		}
+		if err != nil {
+			l.err = err
+			return false
+		}
+		return l.fallback.Attempt(key, right, now)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.items[key]
+	if now.Before(e.LockedUntil) {
+		return false
+	}
+	if right {
+		delete(l.items, key)
+		return true
+	}
+	if !e.LockedUntil.IsZero() { // that lock is over
+		e = lockEntry{}
+	}
+	if !l.room(key, now) {
+		return false
+	}
+	if e.Failures++; e.Failures >= l.limit {
+		e.LockedUntil = now.Add(l.cooldown)
+	}
+	l.items[key] = e
+	return false
 }
 func (l *Lockout) Fail(key string, now time.Time) {
 	if l.fallback != nil {
@@ -216,7 +270,7 @@ func (l *Lockout) Locked(key string, now time.Time) bool {
 		if shared {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			locked, err := storage.LockoutActive(ctx, l.db, l.namespace, key)
+			locked, err := storage.DeviceLocked(ctx, l.db, l.device)
 			return err != nil || locked
 		}
 		return l.fallback.Locked(key, now)

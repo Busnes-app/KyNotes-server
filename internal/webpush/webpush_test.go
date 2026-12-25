@@ -217,3 +217,25 @@ func TestSendTimesOut(t *testing.T) {
 		t.Fatalf("outcome %d", out)
 	}
 }
+
+func TestKeysHash(t *testing.T) {
+	const p256dh, auth = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", "BTBZMqHH6r4Tts7J_aSIgg" // RFC 8291
+	one, err := KeysHash(p256dh, auth)
+	if err != nil || len(one) != 64 {
+		t.Fatalf("%q %v", one, err)
+	}
+	if padded, err := KeysHash(p256dh+"=", auth+"=="); err != nil || padded != one {
+		t.Fatalf("padded: %q %v", padded, err)
+	}
+	if other, err := KeysHash(p256dh, "CTBZMqHH6r4Tts7J_aSIgg"); err != nil || other == one {
+		t.Fatalf("another secret: %q %v", other, err)
+	}
+	if none, err := KeysHash("", ""); err != nil || none != "" {
+		t.Fatalf("none: %q %v", none, err)
+	}
+	for _, bad := range [][2]string{{"x", "y"}, {p256dh, ""}, {"", auth}, {p256dh[:80], auth}, {p256dh, auth[:10]}, {"C" + p256dh[1:], auth}} {
+		if h, err := KeysHash(bad[0], bad[1]); err == nil || h != "" {
+			t.Errorf("accepted %v", bad)
+		}
+	}
+}

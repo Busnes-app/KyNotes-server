@@ -37,7 +37,8 @@ const sameBytes = (a: ArrayBuffer | null, b: Uint8Array) => a !== null && a.byte
 
 /**
  * Subscribes this browser for pushes and registers the endpoint (idempotent). A subscription made
- * under another server key (a replaced vapid.key) is replaced, so a restored server keeps working.
+ * under another server key (a replaced vapid.key) is replaced, so a restored server keeps working, and so
+ * is one an earlier account of this browser registered without its keys.
  */
 export async function ensurePushSubscription(): Promise<void> {
   await navigator.serviceWorker.register("/sw.js", { scope: "/" });
@@ -48,8 +49,12 @@ export async function ensurePushSubscription(): Promise<void> {
     await subscription.unsubscribe();
     subscription = null;
   }
-  subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
-  await putPushSubscription(subscription.endpoint);
+  const subscribe = () => registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  const register = (made: PushSubscription) => putPushSubscription(made.endpoint, made.toJSON().keys);
+  subscription ??= await subscribe();
+  if (await register(subscription)) return;
+  await subscription.unsubscribe();
+  if (!await register(await subscribe())) throw new Error("the push subscription belongs to another account");
 }
 
 /**

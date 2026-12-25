@@ -5,9 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
+	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Busnes-app/kynotes-server/internal/storage/pgdialect"
 )
 
 func archiveFixture(t *testing.T) (*Store, []byte) {
@@ -218,5 +223,31 @@ func TestArchiveTableOrderIgnoresCatalogOrder(t *testing.T) {
 	}
 	if _, err := orderTables([]string{"a", "b"}, byName, map[string][]string{"a": {"b"}, "b": {"a"}}); err == nil {
 		t.Fatal("a cycle was ordered")
+	}
+}
+
+// A table that takes longer than a serving replica lets a statement run is still saved.
+func TestBackupOutlastsTheStatementLimit(t *testing.T) {
+	src, _ := archiveFixture(t)
+	var schema string
+	if err := src.db.QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	serving, err := openPostgres(withParam(os.Getenv("KYNOTES_TEST_DATABASE_URL"), "statement_timeout", "300ms", true), schema, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serving.Close()
+	slow, err := src.db.BeginTx(pgdialect.KeyWrite(t.Context(), "slow"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Rollback()
+	if _, err := slow.Exec(`LOCK TABLE reminders IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(time.Second, func() { _ = slow.Rollback() })
+	if _, err := BackupPostgres(t.Context(), serving.db, io.Discard); err != nil {
+		t.Fatal(err)
 	}
 }

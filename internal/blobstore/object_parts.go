@@ -5,17 +5,40 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
-	"strconv"
+	"slices"
 	"strings"
 
 	shareds3 "github.com/Busnes-app/ky-primitives/s3"
 )
 
-// PutPart writes one complete chunk under the org/upload/index key. The caller holds the
-// upload session lock and owns DB counter admission. An identical retry reuses bytes; a
-// rolled-back counter explicitly drops its uncommitted tail before accepting another body.
+// ErrPartMissing is a part that the storage, which answers otherwise, does not have.
+var ErrPartMissing = errors.New("upload part missing")
+
+// partErr tells a part that is gone from a bucket that is: both are a 404.
+func (s *Objects) partErr(ctx context.Context, id, key string, err error) error {
+	if !errors.Is(err, shareds3.ErrNotFound) {
+		return err
+	}
+	prefix, prefixErr := s.partPrefix(id)
+	if prefixErr != nil {
+		return prefixErr
+	}
+	keys, listErr := s.listKeys(ctx, prefix)
+	if listErr != nil {
+		return listErr
+	}
+	if slices.Contains(keys, key) {
+		return shareds3.ErrFailure // it is there after all
+	}
+	return fmt.Errorf("%w: %w", ErrPartMissing, err)
+}
+
+// PutPart writes one complete chunk under the org/upload/index key, once: a part is never replaced, so
+// a write that arrives late, after its caller gave up, changes nothing. The same bytes again
+// succeed; other bytes are ErrDigestMismatch. Parts go only with their upload (DeleteParts).
 func (s *Objects) PutPart(ctx context.Context, id string, index int64, body io.Reader, size int64) error {
 	ctx, cancel := context.WithTimeout(ctx, putDeadline)
 	defer cancel()
@@ -31,27 +54,17 @@ func (s *Objects) PutPart(ctx context.Context, id string, index int64, body io.R
 		return err
 	}
 	defer file.Close()
-	existing, err := s.client.Head(ctx, key, "")
-	if err == nil {
-		if existing.Size != size {
-			return ErrCorruptBlob
-		}
-		old, _, err := s.openKey(ctx, key, "")
-		if err != nil {
-			return err
-		}
-		same := old.digest == file.digest
-		closeErr := old.Close()
-		if !same {
-			return ErrCorruptBlob
-		}
-		return closeErr
-	}
-	if !errors.Is(err, shareds3.ErrNotFound) {
+	if _, err = s.client.PutIfAbsent(ctx, key, file, size); !errors.Is(err, shareds3.ErrAlreadyExists) {
 		return err
 	}
-	_, err = s.client.Put(ctx, key, file, size)
-	return err
+	old, _, err := s.openKey(ctx, key, "")
+	if err != nil {
+		return err
+	}
+	if old.digest != file.digest {
+		return errors.Join(ErrDigestMismatch, old.Close())
+	}
+	return old.Close()
 }
 
 func (s *Objects) OpenPart(ctx context.Context, id string, index int64) (io.ReadSeekCloser, int64, error) {
@@ -59,7 +72,11 @@ func (s *Objects) OpenPart(ctx context.Context, id string, index int64) (io.Read
 	if err != nil {
 		return nil, 0, err
 	}
-	return s.openKey(ctx, key, "")
+	part, size, err := s.openKey(ctx, key, "")
+	if err != nil {
+		return nil, 0, s.partErr(ctx, id, key, err)
+	}
+	return part, size, nil
 }
 
 // AssembleParts verifies exact part sizes/order and the optional final ciphertext digest
@@ -94,7 +111,7 @@ func (s *Objects) AssembleParts(ctx context.Context, id string, totalBytes, chun
 		key, _ := UploadPartKey(s.app, s.cell, s.org, id, index) // org/id validated above; index is nonnegative
 		body, meta, err := s.client.Get(ctx, key, "")
 		if err != nil {
-			return nil, "", err
+			return nil, "", s.partErr(ctx, id, key, err)
 		}
 		if meta.Size != size {
 			body.Close()
@@ -134,39 +151,6 @@ func (s *Objects) partPrefix(id string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSuffix(key, "0"), nil
-}
-
-// DeletePartsFrom is explicit cleanup of a DB-uncommitted tail, under the upload lock.
-func (s *Objects) DeletePartsFrom(ctx context.Context, id string, first int64) error {
-	if first < 0 {
-		return os.ErrInvalid
-	}
-	prefix, err := s.partPrefix(id)
-	if err != nil {
-		return err
-	}
-	keys, err := s.listKeys(ctx, prefix)
-	if err != nil {
-		return err
-	}
-	var doomed []string
-	for _, key := range keys {
-		index, err := strconv.ParseInt(strings.TrimPrefix(key, prefix), 10, 64)
-		canonical, keyErr := UploadPartKey(s.app, s.cell, s.org, id, index)
-		if err != nil || keyErr != nil || key != canonical {
-			return ErrCorruptBlob
-		}
-		if index >= first {
-			doomed = append(doomed, key)
-		}
-	}
-	for _, key := range doomed {
-		if err := s.erase(ctx, key); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 // DeleteParts runs after finalize commit, cancellation or expiry, under the upload lock.

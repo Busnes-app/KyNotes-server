@@ -14,8 +14,7 @@ Elect one multi-tenant scheduler without an external coordination service.
 
 - Ownership lasts only while the pinned PostgreSQL session lives; session pooling is required.
 - Jobs honor the owned context and tolerate interruption/retry. Election is not exactly-once.
-- Heartbeats use the otherwise idle worker-lock connection. Request leases never run heartbeat
-  SQL concurrently with their own transactions.
+- Heartbeats use the otherwise idle worker-lock connection. Requests hold no session lock.
 - Release a worker lock only after its job and heartbeat have drained.
 
 ## Work Guidance

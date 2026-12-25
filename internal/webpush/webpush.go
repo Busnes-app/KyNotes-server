@@ -4,12 +4,14 @@ package webpush
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -42,6 +44,30 @@ const (
 var pushHosts = []string{"fcm.googleapis.com", "updates.push.services.mozilla.com", "push.services.mozilla.com", "web.push.apple.com", "notify.windows.com"}
 
 var ErrEndpoint = errors.New("not a browser push service endpoint")
+
+// ErrKeys is a subscription's keys no browser makes.
+var ErrKeys = errors.New("invalid push subscription keys")
+
+// KeysHash checks a subscription's keys as the browser gives them (p256dh a P-256 public key, auth 16
+// bytes, base64url) and returns their hash. It is "" when the browser sends neither.
+func KeysHash(p256dh, auth string) (string, error) {
+	if p256dh == "" && auth == "" {
+		return "", nil
+	}
+	pub, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(p256dh, "="))
+	if err != nil {
+		return "", ErrKeys
+	}
+	if _, err := ecdh.P256().NewPublicKey(pub); err != nil {
+		return "", ErrKeys
+	}
+	secret, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(auth, "="))
+	if err != nil || len(secret) != 16 {
+		return "", ErrKeys
+	}
+	sum := sha256.Sum256(append(pub, secret...))
+	return hex.EncodeToString(sum[:]), nil
+}
 
 // ParseEndpoint accepts only https to a known push service on its default port, with no userinfo,
 // so a subscription can never point the server's requests anywhere else.

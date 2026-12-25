@@ -13,9 +13,11 @@
   device-validated envelope writes are covered by the package integration
   tests; password/OIDC login, password change, step-up, recover, device, pairing, and upload
   endpoints use in-memory token buckets. Upload retries are byte-checked, and preview uploads remain
-  content-addressed without creating an attachment row. Chunks read their body before taking a
-  per-session lock (`lockUpload`; in multi mode the upload's `storage.SessionLock`), which finalize and
-  cancel take too; chunk and finalize re-check an editor-or-higher role (`checkUploader`), the 24-hour
+  content-addressed without creating an attachment row. Chunks read their body before taking the
+  upload's turn (`takeUploadTurn`: `lockUpload` in memory, in multi mode a `storage.UploadTurn` row, 6 minutes at most),
+  which finalize takes too; a request waits for it up to 10 seconds without a slot, then answers 503. Cancel takes it
+  only if it is free. Each transaction of a turn begins with `turn.hold`. Only a wrong size or digest ends an upload; any other storage
+  error is 503 with nothing changed (`writeUploadFault`, `TestAStorageFaultLeavesTheUploadPending`); chunk and finalize re-check an editor-or-higher role (`checkUploader`), the 24-hour
   session cap (`uploadLive`) and, in their transaction, that the upload is still pending
   (`checkPending`, 410; `TestAChunkOfAnEndedUploadIsNotCounted`, `TestCancelAndFinalizeTakeTurnsWithChunks`).
   Cancel and an over-quota finalize end only a pending upload and drop its file only when they did
@@ -124,7 +126,15 @@
   `storage.IsPostgres(db)`: `storage.CleanupFor(db)` for comment and sealed-link cleanup,
   `checkDatabaseBudget`. Opening PostgreSQL retries a refused or unroutable first connection for up to
   30 seconds (`pingUntilReachable`; a new pod's address can be refused until NetworkPolicy admits it) and
-  returns any other error at once. With `KYNOTES_TEST_DATABASE_URL` set (a UTF8, C-locale PostgreSQL),
+  returns any other error at once. Never send a setting as a startup parameter (`cfg.RuntimeParams`):
+  PgBouncer drops it. `setSession` sets the limits after connecting, reads them back and refuses the
+  connection otherwise (`ErrSession`); `openPostgresBound` adds `statement_timeout` for a serving replica
+  only, and `migratePostgres` lifts the limits for its own connection, which it then drops. `BackupPostgres`
+  lifts the statement limit for its transaction: a table's `COPY` is one statement. Every other scheduled job
+  works in batches or under a limit of its own (`gcSliceLimit`); a new one must too. Verify
+  `go test ./internal/storage/pgdialect`, `TestStartWaitsForAnotherMigration`,
+  `TestBackupOutlastsTheStatementLimit` and
+  `TestReplicaOpenVerifiesImmutableTenancy`. With `KYNOTES_TEST_DATABASE_URL` set (a UTF8, C-locale PostgreSQL),
   every `storage.Open(path)` in a test opens a schema named after the path; ci.yml `postgres` runs
   the store-using suites that way, without `internal/backup` and `cmd/kynotes-server` (capsules and
   offline commands work on the SQLite file) or `internal/mirror` (off in multi mode). A test about SQLite itself calls
@@ -147,7 +157,7 @@
   `10×slots` floored at `minAPIWaiters = 16`, per-user `2×slots` floored at `minPerUserWaiters = 8`,
   both capped) so 2-slot replicas queue a short burst instead of answering 503
   (`TestDatabaseAdmissionTwoSlotBurstWaitsAndFloodIsRefused`,
-  `TestDatabaseAdmissionTwoSlotPerUserQueueBounded`, `TestDatabaseAdmissionBurstOfCheapReadsWaits`, `TestDatabaseAdmissionSustainedOverloadStillRefuses`), and yield on streamed uploads before pinning a lease. SSO login, callback, blob/object reads (`GET /objects/{id}`, `/conflicts/{id}`, `/attachments/{id}`, `/attachments/{id}/preview`), and brand-new note saves (`PUT /objects/{id}`) give their slots back across external/S3 I/O and WAN streaming (`yieldAdmission`) and retake them through the bounded queue when further DB work remains; replica object-store (`*requestObjects`) blob downloads also hold a separate bounded per-user (`maxPerUserBlobTransfers = 4`) and replica-wide transfer permit (`acquireBlobTransfer`) from `blobs.Open` through response completion so staged scratch copies stay bounded per user, while local-volume backends apply no transfer cap (`TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`, `TestBlobReadYieldsDatabaseAdmission`, `TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit`, `TestLocalVolumeConcurrentDownloadsNoTransferCap`, `TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put`).
+  `TestDatabaseAdmissionTwoSlotPerUserQueueBounded`, `TestDatabaseAdmissionBurstOfCheapReadsWaits`, `TestDatabaseAdmissionSustainedOverloadStillRefuses`), and yield on streamed uploads. SSO login, the back-channel logout's token check, a sign-in's wait for the organization list, the app list (`suiteCache`: one question per person at a time, 3 seconds, a failure remembered for 10; `TestSuiteCacheAsksOnceAndRemembers`, `TestSuiteAppsHoldNoSlotAndGiveUp`), callback, blob/object reads (`GET /objects/{id}`, `/conflicts/{id}`, `/attachments/{id}`, `/attachments/{id}/preview`), note saves (`PUT /objects/{id}`) and every storage call of an upload (`requestObjects.remote`) give their slots back across external/S3 I/O and WAN streaming (`yieldAdmission`) and retake them through the bounded queue when further DB work remains; replica object-store (`*requestObjects`) blob downloads also hold a separate bounded per-user (`maxPerUserBlobTransfers = 4`) and replica-wide transfer permit (`acquireBlobTransfer`) from `blobs.Open` through response completion so staged scratch copies stay bounded per user, while uploads have permits of their own (`acquireUploadTransfer`), so slow ones take no download's place (`TestSlowUploadsLeaveRoomForEverybody`), and local-volume backends apply no transfer cap (`TestNoStorageCallHoldsASlotOrAConnection`, `TestDatabaseAdmissionYieldsSlotsAcrossExternalCall`, `TestDatabaseAdmissionRetakeShedsUnderOverload`, `TestBlobReadYieldsDatabaseAdmission`, `TestReplicaAttachmentDownloadsBoundedByPerUserTransferPermit`, `TestLocalVolumeConcurrentDownloadsNoTransferCap`, `TestReplicaObjectSaveYieldsPoolAndAdmissionDuringS3Put`).
   Intake session checks are cached on the request context with a verification timestamp (`maxSessionCacheAge = 100 ms`, enforced in `ResolveSessionCached` and `CachedSessionUserID`) for safe read methods (`GET`, `HEAD`, `OPTIONS`) on non-admin routes that do not wait in admission; any request that queues in admission, any non-safe/mutating HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`), and `RequireAdmin` always drop the pre-admission snapshot and re-query live revocation/user status after admission (`TestSingleSessionLookupPerHTTPRequest`, `TestDatabaseAdmissionRechecksRevokedAndDisabledSessions`, `TestResolveSessionCachedExpiresByAge`).
   Intake priority does not replace route authorization, and intake device checks read lockout
   state without reserving failures (`Lockout.Locked`). Verify `TestDatabaseAdmission*`,
@@ -432,11 +442,17 @@
   one-use and expiring; `PutLogin` is one atomic insert (no writer gate, no scan, no eviction, never an
   upsert; the shared-state sweep removes expired rows) and stores no client address or hash of one; their settings hash never copies
   environment secrets into the payload. Lockout wrappers are per request (`Lockout.For`),
-  with generation-bound success/refunds so a slow request cannot clear a newer window.
+  with generation-bound success/refunds so a slow request cannot clear a newer window. A device's secret is
+  compared first and judged by `Lockout.Attempt` (`storage.CountAttempt`): attempts of one device and address take
+  their turn at a lock of their own (`storage.KeyWrite`), right and wrong alike, so a burst gets no more guesses than the
+  limit; a right one writes nothing and nobody waits for another key or for the writer gate. An org has 2,000
+  places for such counts, one device 50 and two in any case (`storage.DeviceCount`). A full share gives up its ended
+  locks, else its smallest running count, never a live lock: nobody's guesses switch off another org's or device's count
+  (`TestCountAttempt*`, `TestLockoutAttempt`).
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
   Reminders claim for two minutes before sending and delete only their own token; rescheduling
-  clears the claim. `SessionLock` pins all request SQL/transactions to one connection;
-  worker heartbeats use their own idle lock connection, never a request lease. PostgreSQL
+  clears the claim. `SessionLock` pins a connection and is for
+  workers only, whose heartbeats use their own idle lock connection. PostgreSQL
   `/readyz` adds a one-second cached ping; `/livez` stays independent of the database. Hosted (a router with the
   `orgsync.Poller`), its 200 adds `"tenancy_sync":"failing"` once no replica has read the org feed to its end for
   `storage.OrgFeedLateAfter` (`OrgFeedLate`: the one stamp all replicas share, the DB clock, never before this
@@ -489,19 +505,21 @@
   It uses fixed SSO, staff-only bootstrap, per-request org object stores and elected schedules.
   Fixed SSO caches only the validated authorization endpoint for one minute; callback and logout
   keep their own discovery paths. Verify `TestLoginAuthorizationDiscovery`.
-  Upload and digest session locks cover chunked remote writes and existing/contended digests;
-  brand-new note saves (`PUT /objects/{id}`) reserve a durable `replica_blob_publishes` lease via
-  `storage.ReserveBlobPublish` (one non-pinned CTE under `pg_try_advisory_xact_lock`), yield
-  admission, and publish via conditional `PutVerified(..., assumeNew=true)` without pinning a
-  PostgreSQL connection across S3 I/O (falling back to the digest session lock whenever a deletion
-  lock, `blobs` row, or existing S3 key is present). Orphan/GC deletion checks
+  Note saves and finalizes reserve a durable `replica_blob_publishes` lease via
+  `storage.ReserveBlobPublish` (one non-pinned CTE under `pg_try_advisory_xact_lock`; while a deletion holds
+  the digest's session lock they wait, without a slot), yield admission, and publish via conditional
+  `PutVerified(..., assumeNew=true)`, or check the stored object when there is a `blobs` row or the key exists,
+  without pinning a PostgreSQL connection across S3 I/O. An upload's turn is a row there too, under
+  `upload/<id>` (`storage.TakeUploadTurn`, `TestReplicaUploadTurn`); both upload sweeps leave an upload alone while
+  a request has its turn. A part is written once (`Objects.PutPart`, `PutIfAbsent`) and deleted only when its upload is
+  over, so a storage call that arrives after its turn ran out changes nothing (`TestALateChunkChangesNothing`).
+  An upload that lost a part ends with 410 (`endLostUpload`), and `PutVerified` replaces a stored file whose bytes
+  are not what its key says. Orphan/GC deletion checks
   `replica_blob_publishes` under the digest session lock and skips leased keys, and `claimBlob`
   atomically consumes the lease (with `BlobPublishSafetyMargin` = 15m left) in the same per-org
   transaction that inserts `blobs` (`TestReplicaSameKeyPublishFencedAgainstConcurrentOrphanDeletion`,
   `TestReplicaPublishToClaimSurvivesConcurrentOrphanGC`).
-  Finalize replays committed results after waiting for ownership. Failure and preview SQL
-  also reuse the pinned connection, so a one-connection pool cannot deadlock;
-  `claimBlob` uses verified PUT evidence, and refused remote writes wait for the orphan sweep.
+  Finalize replays committed results after waiting for its turn; `claimBlob` uses verified PUT evidence, and refused remote writes wait for the orphan sweep.
   Object maintenance fences expired uploads before deleting parts outside N3; disabled blob GC
   still runs metadata maintenance. Native PG archives require the existing hex key-file format
   under `<app>/cells/<recorded cell>/platform/backups/` (`KYNOTES_PG_BACKUP_PREFIX` is refused); every
@@ -632,7 +650,8 @@
   `keyring.ts`, not a content key); `main.tsx` reconciles `{id, at}` only after a work-queue load that read
   every personal notebook and object (`planReconcile` does nothing on a partial load), deletes before puts.
   Sign-out drops the browser's subscription; an account with push off drops one another account left.
-  Server: `internal/httpapi/reminder_routes.go` (everyday session, CSRF, caps 10/500, `409 already_exists`),
+  Server: `internal/httpapi/reminder_routes.go` (everyday session, CSRF, caps 10/500, `409 already_exists`; an
+  endpoint moves to another account only with its keys, of which a hash is kept, else `409 subscription_in_use`),
   `internal/webpush` (endpoint allowlist `ParseEndpoint` checked at PUT and before every send; VAPID key
   `secrets/vapid.key`; `Fire` once a minute from `internal/app`, drained before SQLite closes). A
   subscription belongs to its sign-in (migration 0045): the PUT rechecks the session in its transaction and
@@ -972,7 +991,7 @@
   (`writeSignInBusy`, logged); the store keeps its 5 s budget, which now holds no lock wait. Every
   failure after the one-use state is spent (a failed take, which may have committed, or a
   provision/mint/keyring-binding write that hits `lock_timeout`, `storage.WriteBusy`) is terminal
-  (`writeSignInRestart`): clear the state cookie and answer 400 `invalid_state` "start sign-in
+  (`writeSignInRestart`; two first sign-ins of one person share the account, `TestSimultaneousFirstSignIns`): clear the state cookie and answer 400 `invalid_state` "start sign-in
   again", no-store, no `Retry-After`, never 500. Verify `TestPostgresPendingLoginIgnoresInstallWriter`,
   `TestPostgresPendingLoginInstallCap`, `TestPostgresWriteBusyClassifiesLockTimeout`,
   `TestReplicaSSOSignInWhileInstallWriterHeld`, `TestReplicaSSOPendingCapIsInstallWide` and

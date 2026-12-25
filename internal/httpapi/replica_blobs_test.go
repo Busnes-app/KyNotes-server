@@ -184,16 +184,10 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 			t.Fatalf("chunk %d: %d %s", chunk.index, res.StatusCode, body)
 		}
 	}
-	// Both the retry and a sweep that saw the pending row must wait for the first PUT's lease.
+	// While one finalize stores the file, another waits its turn and a sweep that saw the upload as expired
+	// leaves it alone.
 	maintenanceDB := replicaDB(t, u.db)
 	maintenanceDB.SetMaxOpenConns(1)
-	var standbyPID, maintenancePID int
-	if err := standbyDB.QueryRow(`SELECT pg_backend_pid()`).Scan(&standbyPID); err != nil {
-		t.Fatal(err)
-	}
-	if err := maintenanceDB.QueryRow(`SELECT pg_backend_pid()`).Scan(&maintenancePID); err != nil {
-		t.Fatal(err)
-	}
 	pauseFinalize.Store(true)
 	replies := make(chan *http.Response, 2)
 	finalizeBody := []byte(fmt.Sprintf(`{"metadataCiphertext":"","keyGeneration":%d}`, u.generation))
@@ -206,34 +200,20 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 	otherClient := *u
 	otherClient.url = standby.URL
 	go func() { replies <- otherClient.do(t, "POST", "/api/v1/uploads/"+id+"/finalize", finalizeBody, true) }()
-	maintenance := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	go func() {
-		maintenance <- storage.RunObjectMaintenance(ctx, maintenanceDB, stores, time.Now().Add(time.Hour))
-	}()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		var waiting int
-		if err := writer.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity WHERE pid IN (?,?) AND wait_event='advisory'`, standbyPID, maintenancePID).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting == 2 {
-			break
-		}
-		select {
-		case err := <-maintenance:
-			t.Fatalf("upload sweep ran before the finalizer released its lease: %v", err)
-		case <-ctx.Done():
-			t.Fatal("retry and sweep did not both wait on the upload lease")
-		case <-tick.C:
-		}
-	}
-	releaseFinalize()
-	if err := <-maintenance; err != nil {
+	if err := storage.RunObjectMaintenance(ctx, maintenanceDB, stores, time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("upload sweep: %v", err)
 	}
+	if status, _ := u.session(t, id); status != "pending" {
+		t.Fatalf("the sweep ended an upload that is being finalized: %s", status)
+	}
+	select {
+	case early := <-replies:
+		t.Fatalf("a second finalize answered %d before the first one stored the file", early.StatusCode)
+	default:
+	}
+	releaseFinalize()
 	res := <-replies
 	raw, _ := io.ReadAll(res.Body)
 	res.Body.Close()
@@ -582,13 +562,8 @@ func TestReplicaObjectSaveRefusesSuspendedCustomerOrgWhileStaffActive(t *testing
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	lease, _, err := storage.SessionLock(context.Background(), u.db, storage.BlobLockName(storage.DefaultOrgID, digest), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release()
-	b := &requestObjects{org: storage.DefaultOrgID, blob: lease, digest: digest, size: 15}
-	if err := claimBlob(tx, b, digest, u.container, 15, time.Now().UTC().Format(time.RFC3339)); err == nil {
+	b := &requestObjects{r: httptest.NewRequest("PUT", "/", nil), org: storage.DefaultOrgID, publishLeaseID: "lease", verified: true, digest: digest, size: 15}
+	if err := claimBlob(tx, b, digest, u.container, 15, time.Now().UTC().Format(time.RFC3339)); !errors.Is(err, auth.ErrOrgStopped) {
 		t.Fatal("claimBlob admitted write for suspended customer org while staff org active")
 	}
 }
