@@ -179,16 +179,19 @@ the click on "Sign in", at most 15 minutes. A tab that follows another one's sig
 
 A hosted sign-in that is ended elsewhere on purpose removes the key too: any logout from KyIdentity but `org_not_active`, also
 `sign_in_again`, after which a phone keeps its data; the person signed out everywhere; or the account was disabled, removed or
-erased, also after the sign-in had run out or its organization was stopped. One that only ran out, an outage and a stopped organization remove nothing. In the transaction that ends the sessions the server notes the hash of each one's
+erased, also after the sign-in had run out or been revoked (a restore revokes all) or its organization was stopped. One that only ran out, an outage and a stopped organization remove nothing. In the transaction that ends the sessions the server notes the hash of each one's
 token and its mark (`ended_sessions`, migration 0050, 30 days; no person, and it outlives the account), and the start-up
-session check of the browser that holds that session's cookie answers 401 with `reason: "ended"` and the mark. The session's
+session check of the browser that holds that session's cookie answers 401 with `reason: "ended"` and the mark. Only a check that says it
+is a page's start (`X-Kynotes-Start`) hears it; any other gets a plain 401 and leaves the cookies to the next start. The session's
 cookies last as long as the session, at most a day, so the hosted page's browser also holds the token's hash for 30 days
 (`kynotes_last_session`, HttpOnly, only for `/api/`): it signs nobody in, and says no more than which session the question is about.
 The cookies go with the answer, so it is said once; the page notes the mark in `localStorage` before it removes anything, and tries
 again at every start until a removal finished. The vault keeps beside the key the mark of the hosted session that used it last, and only that
-key goes, under the same rules as at a sign-out here; one kept from before keys had a mark goes only if the browser holds nobody else's.
+key goes, under the same rules as at a sign-out here; a key without a mark stays, and gets one at its next sign-in.
 If it has to stay, the page says so and starts no sign-in by itself. Limits: a closed browser keeps the key until Notes is opened there
 again, after 30 days it can't tell any more, and in a browser several people use only the last one's session is asked about.
+If somebody withdraws their Notes key at KyIdentity through its API and the session is ended before the next sign-in, this browser
+still takes its copy for one that comes back and removes it, although it was the last.
 
 The vault never holds the login verifier (`authSecret`): what a
 device keeps can open its notes but cannot sign in or step up, so a reopened tab asks for the

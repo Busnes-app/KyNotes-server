@@ -10,7 +10,8 @@ import (
 )
 
 // EndedSessionsKept is how long a browser that was closed is still told that its session was ended on purpose.
-// A multi-tenant server keeps the row of a session that ran out as long, or it couldn't note a later end.
+// A multi-tenant server keeps the row of a session that ran out or was revoked as long, or it couldn't note a later
+// end: after a restore, which revokes every session, somebody's erasure is replayed.
 const EndedSessionsKept = 30 * 24 * time.Hour
 
 // SessionMark names a session to its own web page without being a credential or needing a secret:
@@ -24,10 +25,11 @@ func SessionMark(sessionID string) string {
 
 // NoteEndedSessionsTx records the browser sessions where names as ended on purpose: signed out by KyIdentity, or
 // their person disabled, removed or erased. Call it before the statement that ends them, in its transaction, and
-// never for an expiry or a stopped organization. One that ran out counts too. A single-tenant server records nothing. Only hashes are kept, so
-// a record names no person and no row of theirs.
+// never for an expiry, a restore or a stopped organization. One that ran out or was revoked before counts too: its
+// browser may still hold the key. A single-tenant server records nothing. Only hashes are kept, so a record names no
+// person and no row of theirs.
 func NoteEndedSessionsTx(tx *sql.Tx, where string, args ...any) error {
-	rows, err := tx.Query(`SELECT token_hash,id FROM sessions WHERE revoked_at='' AND `+multiTenant+` AND (`+where+`)`, args...)
+	rows, err := tx.Query(`SELECT token_hash,id FROM sessions WHERE `+multiTenant+` AND (`+where+`)`, args...)
 	if err != nil {
 		return err
 	}
@@ -62,8 +64,34 @@ func LiveSessionsTx(tx *sql.Tx, where string, args ...any) (n int64, err error) 
 
 const multiTenant = `EXISTS(SELECT 1 FROM server_settings WHERE key='tenancy_mode' AND value='multi')`
 
-// Garbage collection, with a day ago, now and EndedSessionsKept ago, and with the last alone.
-const (
-	deleteOldSessions      = `DELETE FROM sessions WHERE (revoked_at!='' AND revoked_at<?) OR (hard_expires_at<? AND (hard_expires_at<? OR NOT ` + multiTenant + `))`
-	deleteOldEndedSessions = `DELETE FROM ended_sessions WHERE ended_at<?`
-)
+// endedSessionsBatch bounds the rows one of deleteOldSessions' statements removes: a day of an install's sign-ins in
+// one would run into the statement limit, on every pass again.
+const endedSessionsBatch = 500
+
+// deleteOldSessions removes the sessions nothing asks about any more, and what NoteEndedSessionsTx wrote longer than
+// EndedSessionsKept ago. A single-tenant server notes nothing, so there a session goes once it ran out, and a day
+// after it was revoked. exec runs one statement; each is complete in itself.
+func deleteOldSessions(now time.Time, exec func(q string, args ...any) (sql.Result, error)) error {
+	at := func(ago time.Duration) string { return now.Add(-ago).UTC().Format(time.RFC3339) }
+	for _, old := range []struct {
+		q    string
+		args []any
+	}{
+		{`DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE hard_expires_at<CASE WHEN ` + multiTenant + ` THEN ? ELSE ? END LIMIT ?)`, []any{at(EndedSessionsKept), at(0), endedSessionsBatch}},
+		{`DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE revoked_at!='' AND revoked_at<? AND NOT ` + multiTenant + ` LIMIT ?)`, []any{at(24 * time.Hour), endedSessionsBatch}},
+		{`DELETE FROM ended_sessions WHERE token_hash IN (SELECT token_hash FROM ended_sessions WHERE ended_at<? LIMIT ?)`, []any{at(EndedSessionsKept), endedSessionsBatch}},
+	} {
+		for {
+			res, err := exec(old.q, old.args...)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n < endedSessionsBatch {
+				break
+			}
+		}
+	}
+	return nil
+}

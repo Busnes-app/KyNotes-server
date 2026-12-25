@@ -725,17 +725,26 @@ describe("the identity at rest", () => {
         expect(await here("me")).toBe(false);
       });
 
-      it("takes a key from before keys knew their session only while this browser holds nobody else's", async () => {
-        await openVault("you");
-        await storeIdentityKey("me", me, held(), null, from());
-        await storeIdentityKey("you", other, held(), null, from());
-        expect(await releaseEndedKey(markA)).toBe("removed");
-        expect([await here("me"), await here("you")]).toEqual([true, true]);
-        await clearDeviceKey("you");
+      it("takes no key that no session has marked, until its next sign-in has", async () => {
+        const mine = held();
+        await storeIdentityKey("me", me, mine, null, from());
+        expect(await releaseEndedKey(markA)).toBe("removed"); // somebody who has no key here
+        expect(await here("me")).toBe(true);
+        expect(await markFromKeyring("me", me, mine.publicKey, from(markB))).toBe(true);
+        expect((await vaultRow("me"))!.identity).toMatchObject({ session: markB, fromKeyring: true });
+        expect(await markFromKeyring("me", me, mine.publicKey, from())).toBe(true); // an older server names none
+        expect((await vaultRow("me"))!.identity).toMatchObject({ session: markB });
         expect(await releaseEndedKey(markB)).toBe("removed");
         expect(await here("me")).toBe(false);
-        await storeIdentityKey("me", me, held()); // never delivered here
-        expect(await releaseEndedKey("e".repeat(32))).toBe("only-copy");
+      });
+
+      it("is marked by no session that has ended meanwhile", async () => {
+        await storeIdentityKey("me", me, held(), null, from(markA));
+        await releaseEndedKey(markB);
+        await noteKeySession(me, markB);
+        expect((await vaultRow("me"))!.identity).toMatchObject({ session: markA });
+        expect(await releaseEndedKey(markA)).toBe("removed");
+        expect(await here("me")).toBe(false);
       });
 
       it("keeps the session with a key an earlier version wrote raw", async () => {

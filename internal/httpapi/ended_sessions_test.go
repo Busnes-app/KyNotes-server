@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,10 +31,17 @@ func endedAnswer(t *testing.T, res *httptest.ResponseRecorder) (reason, mark str
 	return out.Error.Reason, out.Error.SessionMark
 }
 
-// openPage is the page's session check. It returns the answer, the session's mark and the browser's cookies after it.
+// openPage is the page's start-up check. It returns the answer and the browser's cookies after it.
 func (p *pauseFixture) openPage(cookies []*http.Cookie) (*httptest.ResponseRecorder, []*http.Cookie) {
 	p.t.Helper()
-	res := p.send(withCookies(httptest.NewRequest("GET", "/api/v1/auth/session", nil), cookies))
+	req := httptest.NewRequest("GET", "/api/v1/auth/session", nil)
+	req.Header.Set("X-Kynotes-Start", "1")
+	return p.ask(req, cookies)
+}
+
+func (p *pauseFixture) ask(req *http.Request, cookies []*http.Cookie) (*httptest.ResponseRecorder, []*http.Cookie) {
+	p.t.Helper()
+	res := p.send(withCookies(req, cookies))
 	jar := map[string]*http.Cookie{}
 	for _, c := range append(cookies[:len(cookies):len(cookies)], res.Result().Cookies()...) {
 		jar[c.Name] = c
@@ -73,6 +81,27 @@ func (p *pauseFixture) openedOnce() ([]*http.Cookie, string) {
 // when only the last session's cookie is left. An expiry, a stopped organization and a session nobody ended
 // stay a plain 401.
 func TestABrowserLearnsOnceThatItsSessionWasEnded(t *testing.T) {
+	// restored is what a restore does to every session, days ago, with the clean-up runs since.
+	restored := func(p *pauseFixture) {
+		tx, err := p.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := storage.RevokeRestoredCredentials(t.Context(), tx); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().UTC().Add(-3 * 24 * time.Hour).Format(time.RFC3339)
+		if _, err := p.db.Exec(`UPDATE sessions SET revoked_at=?,hard_expires_at=?`, past, past); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.RunGC(p.db, nil, time.Now().UTC(), time.Hour, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	noObjects := func(context.Context, string, func(context.Context) error) error { return nil }
 	for name, c := range map[string]struct {
 		end   func(p *pauseFixture, cookies []*http.Cookie)
@@ -142,7 +171,29 @@ func TestABrowserLearnsOnceThatItsSessionWasEnded(t *testing.T) {
 			}
 			ok200(t, "disable", p.update("user.updated", 2, false, nil))
 		}, true},
+		"restored, then disabled": {func(p *pauseFixture, _ []*http.Cookie) {
+			restored(p)
+			ok200(t, "disable", p.update("user.updated", 2, false, nil))
+		}, true},
+		"restored, then erased": {func(p *pauseFixture, _ []*http.Cookie) {
+			restored(p)
+			ok200(t, "erase", p.update("user.erased", 5, false, nil))
+			if err := storage.EraseMembers(t.Context(), p.db); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		"restored, then organization deleted": {func(p *pauseFixture, _ []*http.Cookie) {
+			restored(p)
+			p.at("deleted", true)
+			if err := p.orgPoll.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.purge(noObjects); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
 
+		"restored": {func(p *pauseFixture, _ []*http.Cookie) { restored(p) }, false},
 		"ran out": {func(p *pauseFixture, _ []*http.Cookie) {
 			if _, err := p.db.Exec(`UPDATE sessions SET expires_at='2020-01-01T00:00:00Z',hard_expires_at='2020-01-01T00:00:00Z'`); err != nil {
 				t.Fatal(err)
@@ -201,6 +252,23 @@ func TestABrowserLearnsOnceThatItsSessionWasEnded(t *testing.T) {
 	}
 }
 
+// Every other session check, such as an open tab's, gets a plain 401 and leaves the answer to the next start.
+func TestOnlyAStartingPageIsToldThatItsSessionWasEnded(t *testing.T) {
+	p := newPauseFixture(t)
+	cookies, mark := p.openedOnce()
+	ok200(t, "logout", p.logoutFor(nil))
+	for range 2 {
+		res, left := p.ask(httptest.NewRequest("GET", "/api/v1/auth/session", nil), cookies)
+		if reason, got := endedAnswer(t, res); reason != "" || got != "" || len(left) != len(cookies) || len(res.Result().Cookies()) != 0 {
+			t.Errorf("reason %q, mark %q, %d of %d cookies left", reason, got, len(left), len(cookies))
+		}
+	}
+	res, _ := p.openPage(cookies)
+	if reason, got := endedAnswer(t, res); reason != "ended" || got != mark {
+		t.Errorf("the next start: reason %q, mark %q, want %q", reason, got, mark)
+	}
+}
+
 // Only the session the browser's own cookie names is spoken of, and a stopped organization or a live session comes first.
 func TestAnEndedSessionIsSpokenOfOnlyToItsBrowser(t *testing.T) {
 	p := newPauseFixture(t)
@@ -235,6 +303,12 @@ func TestAnEndedSessionIsSpokenOfOnlyToItsBrowser(t *testing.T) {
 	res, left := p.openPage(cookies)
 	if res.Code != 503 || len(left) != len(cookies) {
 		t.Errorf("table unreadable: %d %s, %d of %d cookies left", res.Code, res.Body, len(left), len(cookies))
+	}
+	// What can't be a token's hash is never looked up.
+	for _, value := range []string{"x", strings.Repeat("A", 64), strings.Repeat("a", 65)} {
+		if res, _ := p.openPage([]*http.Cookie{{Name: lastSessionCookie, Value: value}}); res.Code != 401 {
+			t.Errorf("cookie %q: %d %s", value, res.Code, res.Body)
+		}
 	}
 	if _, err := p.db.Exec(`ALTER TABLE away RENAME TO ended_sessions`); err != nil {
 		t.Fatal(err)

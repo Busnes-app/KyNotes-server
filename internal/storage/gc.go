@@ -46,9 +46,7 @@ func RunGC(db *sql.DB, blobs blobstore.Backend, now time.Time, retention time.Du
 	}
 	rows.Close()
 	_, _ = db.Exec(`DELETE FROM upload_sessions WHERE status='expired' AND updated_at<?`, now.Add(-24*time.Hour).UTC().Format(time.RFC3339))
-	kept := now.Add(-EndedSessionsKept).UTC().Format(time.RFC3339)
-	_, _ = db.Exec(deleteOldSessions, now.Add(-24*time.Hour).UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339), kept)
-	_, _ = db.Exec(deleteOldEndedSessions, kept)
+	_ = deleteOldSessions(now, db.Exec)
 	_, _ = db.Exec(`DELETE FROM idempotency_keys WHERE created_at<?`, now.Add(-24*time.Hour).UTC().Format(time.RFC3339))
 	// An expired invitation can never be accepted; its envelopes are dead weight.
 	_, _ = db.Exec(`DELETE FROM invitation_envelopes WHERE invitation_id IN (SELECT id FROM invitations WHERE status='pending' AND expires_at<=?)`, now.UTC().Format(time.RFC3339))

@@ -449,18 +449,18 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 		}
 	}
 	at, cut := now.UTC().Format(time.RFC3339), now.Add(-24*time.Hour).UTC().Format(time.RFC3339)
-	kept := now.Add(-EndedSessionsKept).UTC().Format(time.RFC3339)
 	if err := deleteSpentPerOrg(ctx, db, cut, at); err != nil {
 		return err
 	}
 	// None of these touch an org's charge, so they need no org key.
 	atomicCtx := AtomicWrite(ctx)
+	if err := deleteOldSessions(now, func(q string, args ...any) (sql.Result, error) { return db.ExecContext(atomicCtx, q, args...) }); err != nil {
+		return err
+	}
 	for _, stmt := range []struct {
 		q    string
 		args []any
 	}{
-		{deleteOldSessions, []any{cut, at, kept}},
-		{deleteOldEndedSessions, []any{kept}},
 		{`DELETE FROM idempotency_keys WHERE created_at<?`, []any{cut}},
 		{`DELETE FROM invitation_envelopes WHERE invitation_id IN (SELECT id FROM invitations WHERE status='pending' AND expires_at<=?)`, []any{at}},
 		{`DELETE FROM link_requests WHERE expires_at<=?`, []any{at}},

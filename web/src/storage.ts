@@ -421,7 +421,7 @@ export async function sessionEnded(mark: string): Promise<boolean> {
 }
 /** Marks the key this browser already holds as one a hosted sign-in delivers. False: it holds another, or keeps nothing. */
 export async function markFromKeyring(username: string, userID: string, publicKey: Uint8Array, { ended, mark }: FromKeyring): Promise<boolean> {
-  return updateRecord(username, (record) => (!ended() && record.identity?.userID === userID && sameBytes(record.identity.publicKey, publicKey) ? { ...record, identity: { ...record.identity, fromKeyring: true } } : undefined), mark);
+  return updateRecord(username, (record) => (!ended() && record.identity?.userID === userID && sameBytes(record.identity.publicKey, publicKey) ? { ...record, identity: { ...record.identity, fromKeyring: true, ...(mark && { session: mark }) } } : undefined), mark);
 }
 /** KyIdentity or this server just showed that it can't give userID's key back: what this browser holds may be the only copy. */
 export async function unmarkFromKeyring(userID: string): Promise<void> {
@@ -431,11 +431,16 @@ export async function unmarkFromKeyring(userID: string): Promise<void> {
     row.update({ ...record, identity });
   }));
 }
-/** From now on mark's session uses the key kept here for userID, also if this sign-in can't open or deliver it. */
+/** From now on mark's session uses the key kept here for userID, also if this sign-in can't open or deliver it. Not one that has ended meanwhile. */
 export async function noteKeySession(userID: string, mark: string): Promise<void> {
-  if (mark) await write("keys", (keys) => eachRecord(keys, (record, row) => {
-    if (record.identity?.userID === userID && record.identity.session !== mark) row.update({ ...record, identity: { ...record.identity, session: mark } });
-  }));
+  if (mark) await write("keys", (keys) => {
+    const ended = keys.get(ENDED);
+    ended.onsuccess = guarded(keys.transaction, () => {
+      if (!endedIn(ended.result).includes(mark)) eachRecord(keys, (record, row) => {
+        if (record.identity?.userID === userID && record.identity.session !== mark) row.update({ ...record, identity: { ...record.identity, session: mark } });
+      });
+    });
+  });
 }
 /** Every vault record, then end. */
 function eachRecord(keys: IDBObjectStore, each: (record: VaultRecord, row: IDBCursorWithValue) => void, end = () => {}): void {
@@ -687,10 +692,9 @@ export async function releaseIdentityKey(username: string, userID: string, remov
 }
 /**
  * The same once the server said that mark's session was ended, which names nobody: the key that session used last. One
- * kept before keys knew their session goes only if this browser holds nobody else's, and one another session used stays.
+ * another session used stays, and so does one no session has marked yet: it may be anybody's, and its next sign-in marks it.
  */
-export const releaseEndedKey = (mark: string): Promise<KeyFate> => releaseKeyOf((held) =>
-  (held.find(({ session }) => session === mark) ?? (held.every(({ session, userID }) => !session && userID === held[0].userID) ? held[0] : undefined))?.userID, true, mark);
+export const releaseEndedKey = (mark: string): Promise<KeyFate> => releaseKeyOf((held) => held.find(({ session }) => session === mark)?.userID, true, mark);
 
 async function releaseKeyOf(whose: (held: VaultIdentity[]) => string | undefined, remove: boolean, mark: string): Promise<KeyFate> {
   const db = await openDatabase();

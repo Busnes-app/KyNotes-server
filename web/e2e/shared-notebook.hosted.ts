@@ -896,6 +896,8 @@ test("a sign-in KyIdentity ended takes its key out of the browser, also one open
   await endSessions("quinn.org_b");
   await context.clearCookies({ name: /^(kynotes_session|csrf_token)$/ });
   back = await waits();
+  // A look at the session that acts on nothing doesn't use the answer up.
+  expect(await looking.evaluate(async () => (await (await fetch("/api/v1/auth/session")).json() as { error: { reason?: string } }).error.reason)).toBeUndefined();
   await page.goto("/");
   await expect(page.getByText("Who are you?")).toBeVisible();
   expect(await vault(looking)).not.toContain("identity");
@@ -921,6 +923,34 @@ test("a sign-in KyIdentity ended takes its key out of the browser, also one open
   await expect(editor(page)).toContainText("And one more.");
   await expect.poll(() => unsent(page), ITSELF).toBe(0);
   expect(quinn.unexpected).toEqual([]);
+});
+
+test("an export's page keeps its result when KyIdentity ends the sign-in, and no key", async ({ browser }) => {
+  const sven = await member(browser, "sven.org_b");
+  const { page } = sven;
+  await answering(sven, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await page.getByRole("button", { name: "New page" }).click();
+  await page.getByRole("button", { name: "Add text" }).click();
+  await write(page, "Saved before the end.");
+  await saved(page);
+  // The page sees an export-only sign-in, as while a plan is paused.
+  await page.route("**/api/v1/auth/session", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: response.ok() ? { ...await response.json(), exportOnly: true, organizationStatus: "export" } : await response.json() });
+  });
+  await page.reload();
+  await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
+  sven.expected.push({ type: "confirm", text: /^The export is not encrypted/ });
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export all notebooks" }).click();
+  await download;
+  expect(await vault(page)).toContain("identity");
+  await endSessions("sven.org_b");
+  await expect(page.getByText("Your sign-in for saving your notes has ended.")).toBeVisible(ITSELF);
+  await expect(page.getByText("Exported 1", { exact: false })).toBeVisible();
+  await expect.poll(() => vault(page)).not.toContain("identity");
+  expect(await appKey(page)).toEqual([]);
+  expect(sven.unexpected).toEqual([]);
 });
 
 test("a key KyIdentity no longer opens stays when it ends the sign-in", async ({ browser }) => {

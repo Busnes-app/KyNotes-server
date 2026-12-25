@@ -38,6 +38,7 @@ import {
   leavePageSession,
   pageSessionLeaving,
   openSession,
+  sessionWasEnded,
   pageSessionHardExpiry,
   pageSessionMark,
   members,
@@ -93,7 +94,7 @@ import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, Unn
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
 import { askForgetDevice } from "./forgetDevice";
-import { clearSignOutPending, forgetSignedOut, isBorrowed, KEY_WIPE_MS, keyKept, type KeyKept, keysOwed, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteBorrowed, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, forgetSignedOut, isBorrowed, KEY_WIPE_MS, keptAfter, keyKept, type KeyKept, keysOwed, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteBorrowed, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -557,8 +558,8 @@ function App() {
       channel.postMessage("");
       channel.close();
     }
-    if (wiped && fate === "removed") return void (keyKept()?.kind === "hosted" && keepKey(null));
-    keepKey(wiped && fate && fate !== "removed" ? { kind: "stays", why: fate } : { kind: "hosted" });
+    keepKey(keptAfter(wiped, fate));
+    if (wiped && fate === "removed") return;
     setSignedOut((value) => value || "ended");
   };
   useEffect(() => {
@@ -598,6 +599,8 @@ function App() {
         if (!res.user?.username) return listened();
         keepKey(null);
         clearSignInPath();
+        // A key an ended session left goes before anybody's comes, also when an administrator, who has none, signs in.
+        await settleOwedKeys();
         // An administrator browser keeps no vault record, and a password someone else set unlocks nothing.
         if (res.user.accountKind === "admin" || res.passwordChangeRequired) {
           setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: res.sso, passwordChangeRequired: res.passwordChangeRequired });
@@ -607,7 +610,6 @@ function App() {
         if (res.sso && isBorrowed() && !res.exportOnly) return stopExport(true);
         // A single sign-on session never asks for a password: nothing it unlocks comes from one (I1).
         if (res.sso && res.keyringScope) {
-          await settleOwedKeys();
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
           const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
           if (borrowed) noteBorrowed();
@@ -642,10 +644,7 @@ function App() {
           // Also what finishes a sign-out's wipe that its page left running. On the page a sign-out
           // loaded, a wipe that fails again is said: the key is still in this browser.
           if (!pending.length && !signedOutPage) return void forgetKeyring();
-          return void removed(wipeKeyring).then((ok) => {
-            if (!ok) keepKey(keyKept() ?? { kind: "hosted" });
-            else if (keyKept()?.kind === "hosted") keepKey(null);
-          });
+          return void removed(wipeKeyring).then((ok) => keepKey(keptAfter(ok, "removed")));
         }
         early.current?.close();
         // A sign-out may still be open, and which session this is can't be told: keep the notes closed.
@@ -691,7 +690,12 @@ function App() {
   useEffect(() => {
     if (!exportOnly) return;
     let on = true;
-    const over = () => { if (!on || exportRunning) return; if (borrowedHere || exportResult) stopExport(borrowedHere); else location.reload(); };
+    const over = () => {
+      if (!on || exportRunning) return;
+      if (!borrowedHere && !exportResult) return location.reload();
+      stopExport(borrowedHere);
+      void sessionWasEnded().then((ended) => ended ? endedElsewhere(ended) : undefined); // the reload would have asked
+    };
     const onVisible = () => {
       if (document.visibilityState !== "visible" || exportRunning) return;
       void session().then((now) => {
@@ -706,7 +710,7 @@ function App() {
   // After a sign-out (finished or not), this page still listens: another tab's sign-in, or a session
   // found signed in when the tab comes back into view, reloads it as the account now signed in. A
   // waiting sign-out is left to Try again, and a page whose session is the one signing out stays put.
-  const afterSignOut = !signedIn && (signedOut || ending === "failed");
+  const afterSignOut = !signedIn && !exportOver && (signedOut || ending === "failed"); // an export's result stays, too
   useEffect(() => {
     if (!afterSignOut) return;
     // Taken over from the fresh page's early listener, which would also hear this page's own sign-in.
@@ -723,7 +727,6 @@ function App() {
   }, [afterSignOut]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
   if (sharedLink) return <SharedNote />;
-  if (exportOver) return <ExportOver {...exportOver} />;
   // While a flag is set, Try again checks which session this is first; without one (a browser that
   // keeps no cookie) this page's session is the one. A sign-out without a mark names none: this click
   // signs out the session the browser holds, unless that is another account's.
@@ -791,13 +794,14 @@ function App() {
     <KeyStillHere
       why={kept.kind === "stays" ? kept.why : undefined}
       onRetry={async () => {
-        const owed = await settleOwedKeys();
-        if (!owed || !(await removed(wipeKeyring))) return;
+        const owed = await settleOwedKeys(), wiped = await removed(wipeKeyring);
+        if (!owed || !wiped) return keepKey(keptAfter(wiped, owed, kept));
         if (kept.kind === "identity") return releaseKey(kept);
-        if (kept.kind !== "device" || (await removed(() => clearDeviceKey(kept.username)))) keepKey(owed === "removed" ? null : { kind: "stays", why: owed });
+        if (kept.kind !== "device" || (await removed(() => clearDeviceKey(kept.username)))) keepKey(keptAfter(true, owed, kept.kind === "device" ? null : kept));
       }}
     />
   );
+  if (exportOver) return <ExportOver {...exportOver} notice={keptNotice} />;
   if (auth?.passwordChangeRequired)
     return <ChoosePassword auth={auth} onChanged={(authSecret) => setAuth({ ...auth, authSecret: auth.user.accountKind === "admin" ? "" : authSecret, passwordChangeRequired: false })} onLogout={signOutHere} />;
   if (auth?.user.accountKind === "admin")
@@ -940,7 +944,7 @@ function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void
 }
 
 /** After an export-only sign-in, where a click has to start the next one (stopExport). */
-function ExportOver({ borrowed, result }: { borrowed: boolean; result: string }) {
+function ExportOver({ borrowed, result, notice }: { borrowed: boolean; result: string; notice?: React.ReactNode }) {
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const signIn = () => { setBusy(true); setFailed(false); forgetSignedOut(); void restartKeyringSignIn().catch(() => { setFailed(true); setBusy(false); }); };
@@ -948,6 +952,7 @@ function ExportOver({ borrowed, result }: { borrowed: boolean; result: string })
     <AuthScreen tagline="Your sign-in for saving your notes has ended.">
       <div className="ky-auth-card">
         {result && <p role="status">{result}</p>}
+        {notice}
         <p role="alert">{failed ? "Sign-in could not start. Try again." : `Sign in again to go on.${borrowed ? " This browser has kept none of your notes and no key. If you sign in now, it may keep your encryption key until you sign out. On a computer that isn’t yours, close this page instead." : ""}`}</p>
         <button type="button" className="ky-auth-submit" disabled={busy} onClick={signIn}>Sign in</button>
       </div>

@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearAllDeviceKeys, clearDeviceKey, clearUpload, loadIdentityRecord, openVault, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, storeIdentityKey, type PendingUpload } from "./storage";
 import { generateIdentity } from "./teamKeys";
-import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, keysOwed, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, signOutQuestion, signOutsPending, STAYS_OUT_MS, staysSignedOut, WAITING_READ_MS, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keptAfter, keyKept, keysOwed, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, signOutQuestion, signOutsPending, STAYS_OUT_MS, staysSignedOut, WAITING_READ_MS, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -270,7 +270,7 @@ describe("Forget this device's key removal", () => {
       expect(keyKept()).toBeNull();
       rememberKeyKept({ kind: "device", username: "alice" });
       expect(keyKept()).toEqual({ kind: "device", username: "alice" });
-      for (const kept of [{ kind: "identity", username: "alice", userID: me }, { kind: "stays", why: "unsent" }, { kind: "stays", why: "only-copy" }] as const) {
+      for (const kept of [{ kind: "identity", username: "alice", userID: me }, { kind: "stays", why: "unsent" }, { kind: "stays", why: "only-copy" }, { kind: "hosted", why: "unsent" }] as const) {
         rememberKeyKept(kept);
         expect(keyKept()).toEqual(kept);
       }
@@ -278,8 +278,10 @@ describe("Forget this device's key removal", () => {
       expect(keyKept()).toEqual({ kind: "hosted" });
       rememberKeyKept(null);
       expect(keyKept()).toBeNull();
-      store.set("kynotes-key-kept", "{\"kind\":\"device\"}"); // malformed: nothing is claimed
-      expect(keyKept()).toBeNull();
+      for (const malformed of [{ kind: "device" }, { kind: "hosted", why: "x" }, { kind: "stays" }]) { // nothing is claimed
+        store.set("kynotes-key-kept", JSON.stringify(malformed));
+        expect(keyKept()).toBeNull();
+      }
     } finally {
       vi.unstubAllGlobals();
     }
@@ -290,6 +292,24 @@ describe("Forget this device's key removal", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("what is left to say about a key", () => {
+  it("carries on why one stays through a wipe that failed, until a sign-in", () => {
+    const failed = keptAfter(false, "unsent", null);
+    expect(failed).toEqual({ kind: "hosted", why: "unsent" });
+    expect(keptAfter(false, "removed", failed)).toEqual(failed); // nothing owed any more, still not wiped
+    expect(keptAfter(true, "removed", failed)).toEqual({ kind: "stays", why: "unsent" });
+    expect(keptAfter(true, "removed", { kind: "stays", why: "unsent" })).toEqual({ kind: "stays", why: "unsent" });
+    expect(keptAfter(true, "only-copy", failed)).toEqual({ kind: "stays", why: "only-copy" });
+  });
+  it("says a key is still here until both went, and leaves one of this tab's own sign-out to its Try again", () => {
+    expect(keptAfter(true, "removed", null)).toBeNull();
+    expect(keptAfter(true, "removed", { kind: "hosted" })).toBeNull();
+    for (const [wiped, fate] of [[false, "removed"], [true, undefined], [false, undefined]] as const) expect(keptAfter(wiped, fate, null)).toEqual({ kind: "hosted" });
+    const own = { kind: "identity", username: "me", userID: me } as const;
+    expect([keptAfter(true, "removed", own), keptAfter(false, "unsent", own)]).toEqual([own, own]);
   });
 });
 

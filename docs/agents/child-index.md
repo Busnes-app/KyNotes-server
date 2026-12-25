@@ -80,7 +80,8 @@
   was disabled, removed or erased, or their organization deleted, first calls `storage.NoteEndedSessionsTx` in its transaction, with the same condition.
   Never for `org_not_active`, an expiry, an export-only sign-in that ends with its organization's stop, or a reset of a password, role or key.
   `auth.SayEnded` (around both `GET /auth/session` routes) looks only at the session its own cookies name, `kynotes_session` first, then
-  `kynotes_last_session`, answers 401 `reason: "ended"` with the mark, and clears them. The rows of sessions that ran out stay
+  `kynotes_last_session`, answers 401 `reason: "ended"` with the mark, and clears them, but only a check with `X-Kynotes-Start`
+  (`TestOnlyAStartingPageIsToldThatItsSessionWasEnded`). The rows of sessions that ran out or were revoked stay
   `storage.EndedSessionsKept` (30 days) too, or a later end couldn't be noted: a query
   that counts or lists sessions checks both times (`storage.LiveSessionsTx`). Verify `TestALogoutCountsNoSessionThatRanOut`, `TestABrowserLearnsOnceThatItsSessionWasEnded`,
   `TestAnEndedSessionIsSpokenOfOnlyToItsBrowser`, `TestASingleTenantServerRecordsNoEndedSessions`, `TestEverySessionThatEndsIsNoted`.

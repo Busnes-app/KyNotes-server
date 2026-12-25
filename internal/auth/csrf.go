@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"sync/atomic"
 	"time"
 
@@ -131,10 +132,16 @@ func tokenHash(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SayEnded is the session check of a multi-tenant server's browser. A browser whose session was ended on purpose
+// startHeader marks a page's start-up check: the one that acts on the answer. A link from elsewhere can't send it.
+const startHeader = "X-Kynotes-Start"
+
+var tokenHashShape = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// SayEnded is the session check of a multi-tenant server's browser. A starting page whose session was ended on purpose
 // (storage.NoteEndedSessionsTx) is told so, with the session's mark, so that the page removes the key of that
 // session's person. The session is the one its own cookies name, never one the request asks about. The cookies go
-// with the answer, so it is said once; a lost answer is given again.
+// with the answer, so it is said once; a lost answer is given again. Any other check, such as an open tab's, gets a
+// plain 401 and leaves the cookies to the next start.
 func SayEnded(db *sql.DB, insecure bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, ctx, err := ResolveSessionCached(db, r, time.Now().UTC())
@@ -150,7 +157,7 @@ func SayEnded(db *sql.DB, insecure bool, next http.Handler) http.Handler {
 		} else if c, e := r.Cookie(lastSessionCookie); e == nil {
 			hash = c.Value
 		}
-		if !SignedOut(err) || hash == "" {
+		if !SignedOut(err) || r.Header.Get(startHeader) == "" || !tokenHashShape.MatchString(hash) {
 			SessionFailure(w, err)
 			return
 		}
