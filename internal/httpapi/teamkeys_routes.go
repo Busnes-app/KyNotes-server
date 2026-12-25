@@ -82,7 +82,7 @@ func teamKeyError(err error) (status int, code, message string) {
 		return 403, auth.CodeOrgNotActive, "this organisation is not active here"
 	case errors.Is(err, auth.ErrSessionInvalid):
 		return 401, "unauthenticated", "authentication required"
-	case errors.Is(err, auth.ErrOrgUnknown):
+	case errors.Is(err, auth.ErrOrgUnknown), errors.Is(err, storage.ErrUploadTurnLost), errors.Is(err, storage.ErrBlobPublishLeaseExpired):
 		return 503, "unavailable", "temporarily unavailable, try again shortly"
 	case errors.Is(err, auth.ErrStepUpInvalid):
 		return 403, "step_up_required", "re-enter your password to continue"
@@ -378,10 +378,10 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		var deviceID, publicKey, fingerprint string
-		err := db.QueryRow(`SELECT d.id,d.public_key,d.fingerprint FROM devices d JOIN users u ON u.id=d.user_id AND u.status='active' JOIN users caller ON caller.id=?2 AND caller.org_id=u.org_id WHERE d.user_id=?1 AND d.platform='identity' AND d.revoked_at='' AND (?1=?2
+		var orgID, deviceID, publicKey, fingerprint string
+		err := db.QueryRow(`SELECT u.org_id,d.id,d.public_key,d.fingerprint FROM devices d JOIN users u ON u.id=d.user_id AND u.status='active' JOIN users caller ON caller.id=?2 AND caller.org_id=u.org_id WHERE d.user_id=?1 AND d.platform='identity' AND d.revoked_at='' AND (?1=?2
  OR EXISTS(SELECT 1 FROM memberships a JOIN memberships b ON b.container_id=a.container_id AND b.user_id=?1 AND b.revoked_at='' JOIN containers c ON c.id=a.container_id AND c.deleted_at='' AND c.org_id=u.org_id WHERE a.user_id=?2 AND a.revoked_at='')
- OR EXISTS(SELECT 1 FROM invitations i JOIN containers c ON c.id=i.container_id AND c.deleted_at='' AND c.kind IN ('team','project') AND c.org_id=u.org_id JOIN memberships a ON a.container_id=i.container_id AND a.user_id=?2 AND a.revoked_at='' AND a.role IN ('owner','admin') WHERE i.invitee_id=?1 AND i.inviter_id=?2 AND i.status='pending' AND i.expires_at>?3))`, target, s.UserID, time.Now().UTC().Format(time.RFC3339)).Scan(&deviceID, &publicKey, &fingerprint)
+ OR EXISTS(SELECT 1 FROM invitations i JOIN containers c ON c.id=i.container_id AND c.deleted_at='' AND c.kind IN ('team','project') AND c.org_id=u.org_id JOIN memberships a ON a.container_id=i.container_id AND a.user_id=?2 AND a.revoked_at='' AND a.role IN ('owner','admin') WHERE i.invitee_id=?1 AND i.inviter_id=?2 AND i.status='pending' AND i.expires_at>?3))`, target, s.UserID, time.Now().UTC().Format(time.RFC3339)).Scan(&orgID, &deviceID, &publicKey, &fingerprint)
 		if errors.Is(err, sql.ErrNoRows) {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
@@ -390,7 +390,7 @@ func TeamKeyRoutes(mux RouteMux, db *sql.DB) {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
 		}
-		writeJSON(w, map[string]string{"userId": target, "deviceId": deviceID, "publicKey": publicKey, "fingerprint": fingerprint})
+		writeJSON(w, map[string]string{"orgId": orgID, "userId": target, "deviceId": deviceID, "publicKey": publicKey, "fingerprint": fingerprint})
 	})))
 }
 

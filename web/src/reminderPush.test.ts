@@ -81,6 +81,34 @@ describe("reconcile planning", () => {
   });
 });
 
+describe("push subscription", () => {
+  it("is made anew when another account holds this one and the server can't tell the browser is the same", async () => {
+    const key = "BA";
+    const live = { endpoint: "https://fcm.googleapis.com/1", options: { applicationServerKey: Uint8Array.of(4).buffer }, toJSON: () => ({ keys: { p256dh: "p", auth: "a" } }), unsubscribe: vi.fn(async () => true) };
+    const made = { ...live, endpoint: "https://fcm.googleapis.com/2" };
+    const pushManager = { getSubscription: async () => live, subscribe: vi.fn(async () => made) };
+    vi.stubGlobal("navigator", { serviceWorker: { register: async () => undefined, ready: Promise.resolve({ pushManager }) } });
+    const api = await import("./api");
+    vi.spyOn(api, "pushKey").mockResolvedValue({ publicKey: key });
+    const put = vi.spyOn(api, "putPushSubscription").mockImplementation(async (endpoint) => endpoint !== live.endpoint);
+    try {
+      const { ensurePushSubscription } = await import("./reminders");
+      await ensurePushSubscription();
+      expect(put.mock.calls).toEqual([[live.endpoint, { p256dh: "p", auth: "a" }], [made.endpoint, { p256dh: "p", auth: "a" }]]);
+      expect(live.unsubscribe).toHaveBeenCalledOnce();
+      put.mockClear().mockResolvedValue(true);
+      await ensurePushSubscription();
+      expect(put).toHaveBeenCalledOnce();
+      expect(live.unsubscribe).toHaveBeenCalledOnce();
+      put.mockResolvedValue(false);
+      await expect(ensurePushSubscription()).rejects.toThrow("another account");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+});
+
 describe("reminder preferences", () => {
   it("are per account: another account in this browser starts with everything off", async () => {
     const store = new Map<string, string>();

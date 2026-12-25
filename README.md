@@ -67,7 +67,9 @@ to two seconds. Its response exposes fixed check names and statuses, never
 database errors or user data. `GET /livez` preserves the former alive-only
 `200 {"status":"ok"}` response. `GET /readyz` retains its startup-readiness
 response; in multi-tenant mode its 200 adds `"tenancy_sync":"failing"` once no replica
-has finished reading KyIdentity's organizations for five minutes. A router created without a database checks startup only.
+has finished reading KyIdentity's organizations for five minutes, or while a restored
+server is still reading them again, or when the database hasn't answered that question for
+five minutes. A router created without a database checks startup only.
 
 ## Development and test scope
 

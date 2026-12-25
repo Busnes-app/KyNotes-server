@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kynotes-server/internal/auth"
 	"github.com/Busnes-app/kynotes-server/internal/orgsync"
+	"github.com/Busnes-app/kynotes-server/internal/sso"
 	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
@@ -620,30 +621,93 @@ func TestManyLogoutsOfAStoppedOrgShareTheRead(t *testing.T) {
 // While a logout waits for KyIdentity it holds no request slot, and takes one again before it goes on.
 func TestALogoutWaitingForAnOrgHoldsNoSlot(t *testing.T) {
 	p := newPauseFixture(t)
+	slot, ctx := heldSlot(t)
+	p.mu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- refreshStoppedOrg(ctx, p.db, p.orgPoll, p.issuer.URL, "ann") }()
+	func() {
+		defer p.mu.Unlock()
+		slotGivenBack(t, slot, 3*time.Second)
+	}()
+	if err := <-done; err != nil || !slotHeld(ctx) {
+		t.Fatalf("after the read: %v, slot held %v", err, slotHeld(ctx))
+	}
+}
+
+// So does the check of a logout token, which may read KyIdentity's keys, and the wait for an organization
+// a sign-in names before its list came.
+func TestNoSlotWhileALogoutTokenOrANewOrgIsChecked(t *testing.T) {
+	p := newPauseFixture(t)
+	p.restartRouter() // one that has not read the keys yet
+	for name, ask := range map[string]func(context.Context) error{
+		"logout token": func(ctx context.Context) error {
+			req := httptest.NewRequestWithContext(ctx, "POST", logoutPath, strings.NewReader(url.Values{"logout_token": {p.sign("logout+jwt", p.logoutClaims("jti-slot", "nobody", ""))}}.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if res := p.send(req); res.Code != 200 {
+				return fmt.Errorf("%d %s", res.Code, res.Body)
+			}
+			return nil
+		},
+		"new org": func(ctx context.Context) error {
+			_, _, err := tenancyRefusal(ctx, p.db, storage.Tenancy{Mode: "multi", StaffOrg: "org_staff"}, &sso.Claims{Subject: "zoe", OrgID: "org_new"}, p.orgPoll)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			slot, ctx := heldSlot(t)
+			asked, answer := make(chan struct{}, 8), make(chan struct{})
+			wait := func() { asked <- struct{}{}; <-answer }
+			if name == "new org" {
+				p.mu.Lock()
+			} else {
+				p.logoutFixture.mu.Lock()
+				p.discoveryHook, p.jwksHook = wait, wait
+				p.logoutFixture.mu.Unlock()
+			}
+			goOn := sync.OnceFunc(func() {
+				if close(answer); name == "new org" {
+					p.mu.Unlock()
+				}
+			})
+			defer goOn()
+			done := make(chan error, 1)
+			go func() { done <- ask(ctx) }()
+			slotGivenBack(t, slot, 3*time.Second)
+			goOn()
+			if err := <-done; err != nil && !errors.Is(err, errOrgUnknown) || !slotHeld(ctx) {
+				t.Fatalf("%v, slot held %v", err, slotHeld(ctx))
+			}
+		})
+	}
+}
+
+// heldSlot is a request that holds the only slot there is.
+func heldSlot(t *testing.T) (databaseAdmission, context.Context) {
+	t.Helper()
 	slot := newDatabaseAdmission(1)
 	if !slot.admit(context.Background()) {
 		t.Fatal("no slot")
 	}
 	users := newUserAdmissionPool(1, 1)
-	held := &requestAdmission{db: slot, bodies: newDatabaseAdmission(1), userAPI: users, userBodies: users, held: true}
-	ctx := context.WithValue(context.Background(), requestAdmissionKey{}, held)
-	p.mu.Lock()
-	done := make(chan error, 1)
-	go func() { done <- refreshStoppedOrg(ctx, p.db, p.orgPoll, p.issuer.URL, "ann") }()
-	free, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	return slot, context.WithValue(context.Background(), requestAdmissionKey{}, &requestAdmission{db: slot, bodies: newDatabaseAdmission(1), userAPI: users, userBodies: users, held: true})
+}
+
+func slotHeld(ctx context.Context) bool {
+	return ctx.Value(requestAdmissionKey{}).(*requestAdmission).held
+}
+
+// slotGivenBack waits until the request has given its slot back.
+func slotGivenBack(t *testing.T, slot databaseAdmission, within time.Duration) {
+	t.Helper()
+	free, cancel := context.WithTimeout(context.Background(), within)
 	defer cancel()
 	for !slot.admit(free) {
 		if free.Err() != nil {
-			p.mu.Unlock()
 			t.Fatal("the slot stayed taken while KyIdentity was asked")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	slot.release()
-	p.mu.Unlock()
-	if err := <-done; err != nil || !held.held {
-		t.Fatalf("after the read: %v, slot held %v", err, held.held)
-	}
 }
 
 // The console sends an account's status back with every edit: a paused one stays paused and keeps

@@ -57,7 +57,7 @@ func NewRouter(log *logging.Logger, max int64, ready func() bool, extras ...any)
 	exempt := loadExemptNetworks(cfg, db, log)
 	mux, _, _ := buildRoutes(ready, append(extras, exempt)...)
 	proxies := parseTrustedProxies(cfg.Server.TrustedProxies)
-	next := withBlobTransferLimiter(newBlobTransferLimiter(slots), rateLimitMiddlewareWith(cfg, db, exempt, mux.ServeMux))
+	next := withBlobTransferLimiter(slots, rateLimitMiddlewareWith(cfg, db, exempt, mux.ServeMux))
 	if slots > 0 {
 		next = limitDatabaseRequests(log, slots, max, cfg.Server, db, next)
 	}
@@ -66,7 +66,9 @@ func NewRouter(log *logging.Logger, max int64, ready func() bool, extras ...any)
 }
 
 // orgFeedGrace is how long a server that just started, new or restored, waits before /readyz may call
-// the org list late. A variable for tests.
+// the org list late. A rollout or a restart delays that word by at most this much, which costs nothing:
+// people can work for storage.OrgFeedMaxAge, and a server that keeps restarting has an alert of its own.
+// A variable for tests.
 var orgFeedGrace = storage.OrgFeedLateAfter
 
 // buildRoutes registers every network route; the returned mux lists each pattern registered.
@@ -134,7 +136,7 @@ func buildRoutes(ready func() bool, extras ...any) (*recordingMux, config.Config
 		TeamKeyRoutes(mux, db)
 		if blobs != nil {
 			ObjectRoutes(mux, db, blobs, cfg.Limits)
-			ShareLinkRoutes(mux, db, blobs, cfg.Limits)
+			ShareLinkRoutes(mux, db, cfg.Limits)
 			UploadRoutes(mux, db, blobs, cfg)
 		}
 	}

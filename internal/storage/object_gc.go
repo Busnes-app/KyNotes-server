@@ -36,7 +36,8 @@ const orgUnreferenced = `NOT EXISTS(SELECT 1 FROM object_versions v WHERE v.org_
 // object takes around its I/O and short write transaction.
 func BlobLockName(org, digest string) string { return "blob/" + org + "/" + digest }
 
-// UploadLockName is shared by object upload requests and the orphan sweep.
+// UploadLockName is the sweep's session lock on one upload; a request's turn (TakeUploadTurn) starts and
+// commits only while it is free.
 func UploadLockName(org, id string) string { return "upload/" + org + "/" + id }
 
 // objectGCCursor holds the due-blob queue and last finished org of a pass in progress.
@@ -316,7 +317,7 @@ func sweepOrgOrphans(ctx context.Context, db *sql.DB, stores ObjectStores, org s
 	}
 	for id, at := range uploads {
 		if !at.IsZero() && at.Before(cutoff) {
-			due = append(due, orphan{UploadLockName(org, id), `SELECT count(*) FROM upload_sessions WHERE org_id=? AND id=? AND status='pending'`, id, store.DeleteParts})
+			due = append(due, orphan{UploadLockName(org, id), `SELECT (SELECT count(*) FROM upload_sessions WHERE org_id=?1 AND id=?2 AND status='pending')+CASE WHEN ` + uploadTurnLive("?1", "?2::text") + ` THEN 1 ELSE 0 END`, id, store.DeleteParts})
 		}
 	}
 	for k, o := range due {
@@ -550,7 +551,7 @@ func expireObjectUpload(ctx context.Context, db *sql.DB, stores ObjectStores, or
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE upload_sessions SET status='failed',updated_at=? WHERE id=? AND org_id=? AND ((status='pending' AND expires_at<?) OR (status='failed' AND finalized_digest='')) AND `+OrgServes("org_id"), now.UTC().Format(time.RFC3339), id, org, now.UTC().Format(time.RFC3339))
+	res, err := tx.Exec(`UPDATE upload_sessions SET status='failed',updated_at=? WHERE id=? AND org_id=? AND ((status='pending' AND expires_at<?) OR (status='failed' AND finalized_digest='')) AND NOT `+uploadTurnLive("upload_sessions.org_id", "upload_sessions.id")+` AND `+OrgServes("org_id"), now.UTC().Format(time.RFC3339), id, org, now.UTC().Format(time.RFC3339))
 	if err != nil {
 		return err
 	}

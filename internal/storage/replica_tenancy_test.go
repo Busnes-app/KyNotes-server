@@ -46,6 +46,13 @@ func TestReplicaOpenVerifiesImmutableTenancy(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatalf("binding: %v %v", got, err)
 	}
+	// A serving replica's statements have a limit, no other store's.
+	for s, want := range map[*Store]string{replica: "1min", st: "0"} {
+		var limit string
+		if err := s.DB().QueryRow(`SELECT current_setting('statement_timeout')`).Scan(&limit); err != nil || limit != want {
+			t.Fatalf("statement_timeout %q, want %q: %v", limit, want, err)
+		}
+	}
 	// Cells may be added or reordered; the staff org's recorded cell must stay listed.
 	if s, err := OpenPostgresReplica(context.Background(), u.String(), want, []string{"eu", "us-east-2", "local"}); err != nil {
 		t.Fatalf("added cell refused: %v", err)

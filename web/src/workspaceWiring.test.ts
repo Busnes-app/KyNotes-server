@@ -19,16 +19,21 @@ describe("workspace keys after P5", () => {
     expect(create).toContain("if (!recoverable(liveRef.current)) throw new Error(UNRECOVERABLE);");
     expect(create.indexOf("throw new Error(UNRECOVERABLE)")).toBeLessThan(create.indexOf("createKeyed(create,"));
     expect(create.indexOf("throw new Error(NO_KEY_HERE)")).toBeLessThan(create.indexOf("createKeyed(create,"));
-    // A failed mint or naming deletes the still-empty notebook (observe.ts createKeyed, M2).
-    expect(create).toContain("}, deleteContainer);");
-    expect(create).toContain("const container = await syncKeys(created, false, () => false, true, people);");
+    // A failed mint deletes only a notebook that is still blank; one that has its key stays, and is listed (observe.ts createKeyed, M2).
+    expect(create).toContain("}, deleteBlankContainer, (kept) => setItems(");
+    expect(create).toMatch(/try \{[^}]*encryptContainerMeta\([\s\S]*sendContainerName\([\s\S]*\} catch \(error\) \{\n\s+throw new UnnamedError\(/);
+    expect(main.match(/deleteContainer\(/g)).toHaveLength(1); // the person's own delete
+    expect(create).toContain("const container = await syncKeys(created, false, () => false, true, people, (result) => { found = unkeyed(result, people); });");
     // Nobody but the people named beforehand gets the first key: none for a notebook of one's own.
     expect(create).toContain("people: ReadonlySet<string> = new Set()");
     const inTeam = block("  async function newTeamWorkspace(");
-    expect(inTeam.indexOf("confirm(newTeamNotebook(people))")).toBeGreaterThan(-1);
-    expect(inTeam.indexOf("confirm(newTeamNotebook(people))")).toBeLessThan(inTeam.indexOf("createNamed("));
-    expect(inTeam).toContain("name, new Set(people.map((member) => member.userId)))");
-    expect(create).toContain("if (!write) throw new Error(NOT_KEYED);");
+    // The question comes before the creation (observe.ts createFor), and opening it right after gives nobody else a key.
+    expect(inTeam).toContain("(people, changed) => confirm(newTeamNotebook(people, changed)),");
+    expect(inTeam).toContain("name, named = new Set(people.map((member) => member.userId)))");
+    expect(inTeam).toContain("if (made) await chooseNotebook(made, named);");
+    expect(block("  async function chooseNotebook(")).toContain("await selectContainer(container, undefined, true, false, only);");
+    expect(block("  async function selectContainer(")).toContain("return await loadContainer(container, route, load.superseded, leaveQueue, keysHere, only);");
+    expect(create).toContain("if (!write) throw new UnkeyedError(NOT_KEYED, found.why, found.joined);");
     expect(main.match(/createNamed\(/g)).toHaveLength(4); // the definition, a notebook, a team notebook, one more for a team's people
     // Every creation goes through createNamed.
     const creations = main.split("\n").filter((line) => /newContainer\(floorSink/.test(line));
@@ -57,10 +62,17 @@ describe("workspace keys after P5", () => {
   });
 
   it("an approval shares keys for the team and its workspaces with the person approved only, as an SSO steward too", () => {
-    expect(block("  async function approve(")).toContain("await reloadTeamMembers(selected, new Set([userID]));");
+    expect(block("  async function approve(")).toContain("await reloadTeamMembers(selected, membersForTeam.find((member) => member.userId === userID)");
     const reload = block("  async function reloadTeamMembers(");
-    expect(reload).toContain("await syncKeys(child, false, () => false, share, only)");
-    expect(reload).toContain("await syncKeys(team, false, () => false, share, only)");
+    // A password session's passes share with everybody by themselves: nothing narrower is promised there.
+    expect(reload).toContain("const only = approved && auth.sso ? new Set([approved.userId]) : undefined;");
+    expect(reload).toContain("await syncKeys(entry, false, () => false, approved !== undefined, only,");
+    expect(reload).toContain("await listContainers(floorSink).catch((error) => { unlisted = reason(error); return items; })");
+    // What is missing afterwards is said once (approvedWithout), and one no ends the questions (passEach).
+    expect(reload).toContain("without = approved && leftWithout(result, approved.userId); declined = approved !== undefined && result.plan.kind === \"untrusted\";");
+    expect(reload).toContain("if (without === \"identity\") keyless = true;");
+    expect(reload).toContain("return declined ? \"stop\" : without === \"key\";");
+    expect(reload).toMatch(/const notice = approved && approvedWithout\(approved, left\.map\(.*\), keyless, why, unlisted\);\n\s+if \(notice\) setError\(notice\);/);
   });
 
   it("never tells an owner to wait for a team owner; copy follows the member list (keyNotices.ts)", () => {
@@ -244,13 +256,17 @@ describe("sharing keys after somebody joined", () => {
     const opened = block("  async function openUnlocked(");
     expect(opened).not.toContain("loadContainers(");
     expect(opened).toContain("await selectContainer(listed, { container: listed.id, section: sectionID, page: selectedNoteRef.current?.id }, false, true);");
-    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded)");
+    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only)");
   });
 
   it("what is queued starts a full key pass only when one can bring the key", () => {
     const pass = block("  async function passToSend(");
-    expect(pass).toContain("if (auth.sso && floorFor(container) && !writeKeyFor(container)) {");
-    expect(pass).toContain("if (!mine || ownEnvelopes(await keyAPI.envelopes(container.id), mine.deviceId) === ownSeen.current.get(container.id)) return container;");
+    expect(pass).toContain("if (!auth.sso || !floorFor(container) || writeKeyFor(container)) return pass();");
+    // Only what a pass really opened counts, never what a look has seen (ownSeen).
+    expect(pass).toContain("passUnlessSame(container, ownOpened.current.get(container.id), heldIdentity,");
+    expect(main.match(/ownOpened\.current\.set\(/g)).toHaveLength(1);
+    // A pass that stopped or left the current key closed takes the last one's word back.
+    expect(block("  async function syncKeys(")).toMatch(/const opened = identity && openedOwn\(result, identity\.deviceId\);\n\s+if \(opened === undefined\) ownOpened\.current\.delete\(container\.id\);\n\s+else ownOpened\.current\.set\(container\.id, opened\);/);
     expect(main.match(/passToSend\(/g)).toHaveLength(3); // its definition, the drain, an upload
   });
 

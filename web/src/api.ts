@@ -274,9 +274,11 @@ export function createContainer(kind = "workbook", teamId = "") {
   });
 }
 
-/** keyGeneration is the generation the name was sealed with; a shared container refuses any but the current one. */
-/** Owner only, and only within five minutes of sign-in (server rule); createKeyed's best-effort cleanup. */
+/** Owner only, and only within five minutes of sign-in (server rule). */
 export const deleteContainer = (id: string) => request<void>(`/api/v1/containers/${encodeURIComponent(id)}`, { method: "DELETE" });
+/** createKeyed's clean-up: deletes only what is still blank (409 not_blank); an older server knows no such route and deletes nothing. */
+export const deleteBlankContainer = (id: string) => request<void>(`/api/v1/containers/${encodeURIComponent(id)}/blank`, { method: "DELETE" });
+/** keyGeneration is the generation the name was sealed with; a shared container refuses any but the current one. */
 export function updateContainer(gate: Gate, id: string, metaCiphertext: string, baseVersion: number, keyGeneration: number) {
   return request<{ metaVersion: number; changeSeq: number }>(`/api/v1/containers/${encodeURIComponent(id)}`, {
     method: "PATCH", body: JSON.stringify({ metaCiphertext, baseVersion, keyGeneration }),
@@ -451,7 +453,11 @@ export async function fetchShareCiphertext(token: string) {
 export const deleteObject = (objectID: string) => request<void>(`/api/v1/objects/${encodeURIComponent(objectID)}`, { method: "DELETE" });
 // Reminder push (opt-in): an empty push at a UTC minute; the server never sees which task.
 export const pushKey = () => request<{ publicKey: string }>("/api/v1/push/web/key");
-export const putPushSubscription = (endpoint: string) => request<void>("/api/v1/push/web/subscriptions", { method: "PUT", body: JSON.stringify({ endpoint }) });
+/** False when another account registered this subscription and the server can't tell that it is this browser's: the browser needs a new one. */
+export async function putPushSubscription(endpoint: string, keys?: Record<string, string>): Promise<boolean> {
+  try { await request<void>("/api/v1/push/web/subscriptions", { method: "PUT", body: JSON.stringify({ endpoint, keys }) }); return true; }
+  catch (error) { if (error instanceof APIRequestError && error.code === "subscription_in_use") return false; throw error; }
+}
 export const deletePushSubscription = (endpoint: string) => request<void>("/api/v1/push/web/subscriptions", { method: "DELETE", body: JSON.stringify({ endpoint }) });
 export const serverReminders = () => request<Array<{ id: string; at: string }>>("/api/v1/reminders");
 export const putReminder = (id: string, at: string) => request<void>(`/api/v1/reminders/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ at }) });

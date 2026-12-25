@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
@@ -82,9 +83,13 @@ func tenancyRefusal(ctx context.Context, db *sql.DB, t storage.Tenancy, claims *
 	}
 	var pollErr error
 	if mirrored == 0 && poller != nil {
+		retake := yieldAdmission(ctx) // KyIdentity is asked: no slot meanwhile
 		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_, pollErr = poller.Await(wait, claims.OrgID)
 		cancel()
+		if !retake() {
+			return "", "", errOrgUnknown
+		}
 		if err = read(); err != nil {
 			return "", "", err
 		}
@@ -703,6 +708,24 @@ func provisionStaffAdmin(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg
 // settings allow, and refuses (writing the response) a mismatched org, an administrator-kind mismatch,
 // a taken username or a disabled account. Shared by the browser callback and the native exchange.
 func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg config.Config, settings sso.SSOSettings, tenancy storage.Tenancy, claims *sso.Claims) (userID, kind string, ok bool) {
+	// Every account an insert can collide with is found or refused by the checks before it, so the second
+	// try settles it; the end is for a name or an account that comes and goes at the same moment.
+	for range 3 {
+		var raced bool
+		if userID, kind, ok, raced = provisionSSOUserOnce(w, r, db, cfg, settings, tenancy, claims); !raced {
+			return userID, kind, ok
+		}
+	}
+	writeSignInRestart(w, r, cfg, "user.auto_provision", errors.New("another account was in the way at every try"))
+	return "", "", false
+}
+
+// onNoAccountFound is a test-only hook between a first sign-in's look for the account and its other checks.
+var onNoAccountFound atomic.Pointer[func()]
+
+// provisionSSOUserOnce is one try. raced: the insert met an account the checks had not seen; nothing was
+// written, neither to the database nor to w.
+func provisionSSOUserOnce(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg config.Config, settings sso.SSOSettings, tenancy storage.Tenancy, claims *sso.Claims) (userID, kind string, ok, raced bool) {
 	var userStatus, userOrg string
 	var err error
 	// 1. Try finding user by sso_subject
@@ -725,8 +748,12 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 
 	// 3. Auto-provision if user does not exist
 	if userID == "" {
+		if hook := onNoAccountFound.Load(); hook != nil {
+			(*hook)()
+		}
 		var occupied int
-		if err := db.QueryRow(`SELECT count(*) FROM users WHERE username=?`, strings.ToLower(claims.Username)).Scan(&occupied); err != nil {
+		// Not by this same person, whose other first sign-in may have made the account since step 1.
+		if err := db.QueryRow(`SELECT count(*) FROM users WHERE username=? AND NOT (sso_issuer=? AND sso_subject=?)`, strings.ToLower(claims.Username), settings.IssuerURL, claims.Subject).Scan(&occupied); err != nil {
 			WriteError(w, r, 500, "internal", "account lookup failed")
 			return
 		}
@@ -763,7 +790,7 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		if tenancy.Multi() {
 			org = claims.OrgID
 		}
-		refused := ""
+		refused, met := "", false
 		// The org's write lock orders this with an erasure and a disabling.
 		err = dbTxContext(storage.OrgWrite(context.Background(), org), db, func(tx *sql.Tx) error {
 			var erased, ended int
@@ -779,8 +806,13 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 				refused = "account_disabled"
 				return nil
 			}
-			_, err := tx.Exec(`INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) VALUES(?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ?)`,
+			res, err := tx.Exec(`INSERT INTO users(id, username, auth_secret_hash, login_salt, login_iterations, role, account_kind, status, sso_subject, sso_issuer, created_at, updated_at, org_id) VALUES(?, ?, ?, ?, 600000, ?, 'user', 'active', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
 				userID, strings.ToLower(claims.Username), dummyHash, loginSalt, role, claims.Subject, settings.IssuerURL, now, now, org)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			met = n == 0
 			return err
 		})
 		if storage.WriteBusy(err) {
@@ -799,6 +831,11 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 			WriteError(w, r, http.StatusForbidden, refused, message)
 			return
 		}
+		if met {
+			// This person's other first sign-in has just made the account, or somebody else took the name:
+			// the checks above take the one and refuse the other.
+			return "", "", false, true
+		}
 		_ = storage.RecordAuditOutcomeContext(storage.OrgWrite(context.Background(), org), db, userID, "user.auto_provision", "", "", "success", "", RequestID(r))
 	}
 
@@ -810,7 +847,7 @@ func provisionSSOUser(w http.ResponseWriter, r *http.Request, db *sql.DB, cfg co
 		WriteError(w, r, http.StatusForbidden, "account_disabled", "Account is disabled")
 		return
 	}
-	return userID, kind, true
+	return userID, kind, true, false
 }
 
 // Keep the product's error envelope at the library middleware boundary.

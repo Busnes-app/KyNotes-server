@@ -64,6 +64,10 @@ func BackupPostgres(ctx context.Context, db *sql.DB, w io.Writer) (ArchiveSummar
 			return err
 		}
 		defer pc.Exec(context.WithoutCancel(ctx), `ROLLBACK`)
+		// A table's COPY takes as long as the table is big: a serving replica's limit is not for it.
+		if _, err := pc.Exec(ctx, `SET LOCAL statement_timeout=0`); err != nil {
+			return err
+		}
 		var mode string
 		if err := pc.QueryRow(ctx, `SELECT COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')`).Scan(&mode); err != nil {
 			return err

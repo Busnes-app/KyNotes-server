@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,10 @@ const (
 )
 
 var errTooMany = errors.New("too many")
+
+// errOtherSubscription refuses an endpoint another account registered, by a browser that can't show the
+// same keys. The page then makes itself a new subscription.
+var errOtherSubscription = errors.New("another account's subscription")
 
 // reminderHandler: an everyday session, CSRF on mutations, no-store.
 func reminderHandler(db *sql.DB, h func(w http.ResponseWriter, r *http.Request, s auth.Session)) http.Handler {
@@ -60,21 +65,30 @@ func writeTx(w http.ResponseWriter, r *http.Request, db *sql.DB, org, event stri
 		auth.WriteAuthError(w, "unauthenticated", "authentication required")
 	case errors.Is(err, errTooMany):
 		WriteError(w, r, 409, "already_exists", "too many "+event+"s")
+	case errors.Is(err, errOtherSubscription):
+		WriteError(w, r, 409, "subscription_in_use", "this browser needs a new push subscription")
 	default:
 		writeInternal(w, r, event, err)
 	}
 	return false
 }
 
-func readEndpoint(w http.ResponseWriter, r *http.Request) (string, bool) {
+// readSubscription reads an endpoint and the hash of its keys, "" without any (webpush.KeysHash).
+func readSubscription(w http.ResponseWriter, r *http.Request) (endpoint, keys string, ok bool) {
 	var in struct {
 		Endpoint string `json:"endpoint"`
+		Keys     struct{ P256DH, Auth string }
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in) != nil || in.Endpoint == "" || len(in.Endpoint) > webpush.MaxEndpoint {
 		WriteError(w, r, 400, "invalid_request", "invalid request")
-		return "", false
+		return "", "", false
 	}
-	return in.Endpoint, true
+	keys, err := webpush.KeysHash(in.Keys.P256DH, in.Keys.Auth)
+	if err != nil {
+		WriteError(w, r, 400, "invalid_request", "invalid subscription keys")
+		return "", "", false
+	}
+	return in.Endpoint, keys, true
 }
 
 func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
@@ -85,9 +99,10 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 		}
 		writeJSON(w, map[string]string{"publicKey": sender.PublicKey()})
 	}))
-	// We send no payload, so the subscription's p256dh/auth keys are neither needed nor kept.
+	// We send no payload, so the subscription's p256dh/auth keys are not kept, only a hash of them: whoever
+	// shows the same keys is the browser that holds the subscription, and an endpoint alone proves nothing.
 	mux.Handle("PUT /api/v1/push/web/subscriptions", reminderHandler(db, func(w http.ResponseWriter, r *http.Request, s auth.Session) {
-		endpoint, ok := readEndpoint(w, r)
+		endpoint, keys, ok := readSubscription(w, r)
 		if !ok {
 			return
 		}
@@ -109,13 +124,15 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 			}
 			endsAt := s.CreatedAt.UTC().Add(pushLifetime).Format(time.RFC3339)
 			const signIn = `sso_issuer,sso_client_id,sso_subject,sso_sid,sso_issued_at`
-			var owner, session string
-			switch err := tx.QueryRow(`SELECT user_id,session_id FROM web_push_subscriptions WHERE endpoint=?`, endpoint).Scan(&owner, &session); {
-			case err == nil && owner == s.UserID && session == s.ID:
+			var owner, session, held string
+			switch err := tx.QueryRow(`SELECT user_id,session_id,keys_hash FROM web_push_subscriptions WHERE endpoint=?`, endpoint).Scan(&owner, &session, &held); {
+			case err == nil && owner == s.UserID && session == s.ID && (keys == "" || keys == held):
 				return nil // idempotent
 			case err == nil && owner == s.UserID: // every visit registers again: it belongs to this sign-in now
-				_, err := tx.Exec(`UPDATE web_push_subscriptions SET session_id=?,ends_at=?,(`+signIn+`)=(SELECT `+signIn+` FROM sessions WHERE id=?) WHERE endpoint=?`, s.ID, endsAt, s.ID, endpoint)
+				_, err := tx.Exec(`UPDATE web_push_subscriptions SET session_id=?,ends_at=?,keys_hash=?,(`+signIn+`)=(SELECT `+signIn+` FROM sessions WHERE id=?) WHERE endpoint=?`, s.ID, endsAt, cmp.Or(keys, held), s.ID, endpoint)
 				return err
+			case err == nil && (keys == "" || keys != held):
+				return errOtherSubscription
 			case err == nil:
 				// The same browser, now signed in to this account: the subscription moves here.
 				if _, err := tx.Exec(`DELETE FROM web_push_subscriptions WHERE endpoint=?`, endpoint); err != nil {
@@ -131,7 +148,7 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 			if n >= maxSubscriptions {
 				return errTooMany
 			}
-			if _, err := tx.Exec(`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at,session_id,ends_at,`+signIn+`) SELECT ?,?,?,?,?,?,`+signIn+` FROM sessions WHERE id=?`, id, s.UserID, endpoint, now.Format(time.RFC3339), s.ID, endsAt, s.ID); err != nil {
+			if _, err := tx.Exec(`INSERT INTO web_push_subscriptions(id,user_id,endpoint,created_at,session_id,ends_at,keys_hash,`+signIn+`) SELECT ?,?,?,?,?,?,?,`+signIn+` FROM sessions WHERE id=?`, id, s.UserID, endpoint, now.Format(time.RFC3339), s.ID, endsAt, keys, s.ID); err != nil {
 				return err
 			}
 			return audit(tx, r, s, "push.subscription.add", id, "success", "host="+u.Hostname())
@@ -141,7 +158,7 @@ func ReminderRoutes(mux RouteMux, db *sql.DB, sender *webpush.Sender) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	mux.Handle("DELETE /api/v1/push/web/subscriptions", reminderHandler(db, func(w http.ResponseWriter, r *http.Request, s auth.Session) {
-		endpoint, ok := readEndpoint(w, r)
+		endpoint, _, ok := readSubscription(w, r)
 		if !ok {
 			return
 		}
