@@ -209,7 +209,8 @@ describe("save queue wiring", () => {
     const load = block("  async function loadContainer(");
     // While a shared notebook's keys are missing the read-only notice explains what waits for them; what is damaged is reported all the same.
     expect(load).toContain("setUnread(objects.keyless);");
-    expect(load).toContain("const reported = keyed.sharedGeneration === 0 || writeKeyFor(keyed) ? objects.unreadable : objects.unreadable - objects.keyless;\n      if (reported) setError(unreadableNotice(reported));");
+    expect(load).toContain("const damaged = objects.unreadable - (keyed.sharedGeneration === 0 ? 0 : objects.keyless);");
+    expect(load).toContain("const older = keyed.sharedGeneration > 0 && writeKeyFor(keyed) ? objects.keyless : 0;");
     expect(read).toContain("noKey = keyMissing(container, ringsRef.current[container.id] ?? noKeys, object.keyGeneration, floorFor(container) ?? NO_FLOOR);");
     expect(read).toContain("if (noKey) keyless += 1;");
   });
@@ -244,10 +245,11 @@ describe("sharing keys after somebody joined", () => {
     expect(said).not.toContain("await");
     expect(pass).toContain("await keyNoticeFor(result, fresh, !background, share)");
     expect(click).toContain("if (!(superseded() || err instanceof SupersededError || err instanceof PageGoneError)) setIdentityRefusal(");
-    // Asked again right before each of the two dialogs, after the fingerprints were computed; both name the notebook.
+    // Asked again right before each dialog, after the fingerprints were computed; all name the notebook.
     const ask = block("  function confirmChangedKeys(");
     expect(ask.match(/if \(left\(\)\) return false;\n\s*const \w+ = confirm\(`[^`]*\$\{notebook\}/g)).toHaveLength(2);
-    expect(ask.match(/confirm\(/g)).toHaveLength(2);
+    expect(ask).toMatch(/if \(left\(\)\) return false;\n\s*if \(confirm\(newHolderQuestion\(change\.member, notebook\)\)\) continue;/);
+    expect(ask.match(/confirm\(/g)).toHaveLength(3);
     // Comparing shares only where the button says so.
     expect(main).toContain("onClick={() => void shareKeysNow(compareShares)}>{compareLabel(Boolean(auth.sso), compareShares)}</button>");
   });
@@ -256,7 +258,7 @@ describe("sharing keys after somebody joined", () => {
     const opened = block("  async function openUnlocked(");
     expect(opened).not.toContain("loadContainers(");
     expect(opened).toContain("await selectContainer(listed, { container: listed.id, section: sectionID, page: selectedNoteRef.current?.id }, false, true);");
-    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only)");
+    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only, (");
   });
 
   it("what is queued starts a full key pass only when one can bring the key", () => {

@@ -33,6 +33,17 @@ const recipients = (people: readonly Recipient[]) => listOf(people.map((member) 
 export const shareNotice = (people: readonly Recipient[]): string => people.length
   ? `${recipients(people)} can't read this notebook yet. Share its keys with them.`
   : "This notebook's keys are not set up or shared yet.";
+/**
+ * Items sealed with a key of the notebook that this browser lacks, while the current one is here. Which of the ways
+ * helps depends on what the server can't say, so it promises none. stewards: the others who may have the key.
+ */
+export const olderKeyNotice = (count: number, stewards: readonly string[]): string =>
+  `${count} item(s) in this notebook are sealed with an older key that this browser doesn't have, and are not shown. A browser you read them in before still shows them.${stewards.length
+    ? ` If you never read them, ask ${listOf(stewards, "or")} to open this notebook in ${names.notes}, or to show them to you.`
+    : ""}`;
+/** Whether somebody manages the notebook is another question than whether their key is right, so it is asked by itself. */
+export const newHolderQuestion = (person: Recipient, notebook: string): string =>
+  `The server says ${recipients([person])} now manages the notebook ${notebook} and gives you its key. Is that right?\n\nIf you didn't expect it, choose Cancel and ask somebody in the notebook.`;
 /** The same for a notebook that isn't open. */
 export const shareElsewhere = (notebook: string, people: readonly Recipient[]): string =>
   `${recipients(people)} can't read “${notebook}” until you share its keys.`;
@@ -97,7 +108,7 @@ export function approvedWithout(person: Recipient, notebooks: readonly string[],
 }
 /** This person said no to these colleagues' keys: they are offered for comparison, never for plain sharing. */
 export const compareNotice = (declined: readonly Recipient[]): string =>
-  `The encryption key of ${recipients(declined)} changed or is not verified. Compare fingerprints before this notebook's keys are exchanged with them.`;
+  `The encryption key of ${recipients(declined)} changed, is not verified or is new in this notebook. Check that before this notebook's keys are exchanged with them.`;
 /** The others who get their keys in the same step. */
 export const alsoWaiting = (people: readonly Recipient[]): string => `${recipients(people)} can't read this notebook until then either.`;
 /** The button beside a key to compare says so when it also shares. */
@@ -118,7 +129,7 @@ export function passNotices(result: Pick<KeySync, "plan" | "waiting" | "deferred
   else if (shared && result.deferred && !result.minted) notices.push(PEOPLE_CHANGED);
   if (plan.kind === "pq-upgrade") notices.push(`Key sharing waits for ${plan.members.join(", ")} to upgrade encryption in Settings → Account. Existing notebooks remain readable.`);
   else if (plan.kind === "unrecoverable") notices.push(UNRECOVERABLE);
-  else if (plan.kind === "untrusted") notices.push(asked ? `No keys were exchanged with ${plan.members.join(", ")}: you did not confirm their new encryption key.` : `The encryption key of ${plan.members.join(", ")} changed or is not verified. Compare fingerprints before this notebook's keys are exchanged with them.`);
+  else if (plan.kind === "untrusted") notices.push(asked ? `No keys were exchanged with ${plan.members.join(", ")}: you did not confirm them.` : `The encryption key of ${plan.members.join(", ")} changed, is not verified or is new in this notebook. Check that before this notebook's keys are exchanged with them.`);
   else if (plan.kind === "rollback") notices.push(ROLLBACK);
   else if (plan.kind === "pins-unsaved") notices.push("No keys were exchanged: this browser could not save the colleague keys it checked. Allow site storage and reopen the notebook.");
   const named = plan.kind === "untrusted" ? plan.userIds : declined.map((member) => member.userId);

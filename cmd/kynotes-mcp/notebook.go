@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Busnes-app/kynotes-server/internal/notecrypto"
@@ -24,9 +26,10 @@ type notebook struct {
 	log       io.Writer // first-contact pins are reported here
 
 	role                   string
-	keyGeneration, shared  int64 // as reported, raised to the stored floor
+	keyGeneration, shared  int64 // as last reported
 	migrated               bool  // the notebook's migration marker was seen: v1 objects are refused
 	ring                   map[int64][]byte
+	closed                 string            // the older generations without an accepted key, as last reported
 	cache                  map[string]cached // object ID → payload at a change sequence
 	sections, pages, other []entry           // filled by index
 }
@@ -54,8 +57,31 @@ var (
 	errOlderMeta = errors.New("the server serves this notebook's name from before its encryption upgrade, which this bridge has seen (possible rollback); refusing")
 )
 
+// state is what this bridge has stored about the notebook's keys.
+func (n *notebook) state() keyState {
+	if n.trust != nil && n.trust.Containers[n.id] != nil {
+		return *n.trust.Containers[n.id]
+	}
+	return keyState{}
+}
+
+// keep stores k and the pins of fresh, and only then believes them.
+func (n *notebook) keep(k keyState, fresh []member) error {
+	next := &trustState{Pins: maps.Clone(n.trust.Pins), Containers: maps.Clone(n.trust.Containers)}
+	for _, m := range fresh {
+		next.Pins[m.UserID] = m.identity.PublicKey
+	}
+	next.Containers[n.id] = &k
+	if err := next.save(n.trustPath); err != nil {
+		return err
+	}
+	n.trust = next
+	return nil
+}
+
 // refresh re-reads the notebook's key state, members and envelopes and opens the keys this
-// identity accepts. Nothing is used before the raised floor and new pins are stored.
+// identity accepts. It works on copies: a pass that is refused or can't be stored changes nothing,
+// except that a higher generation it heard of or proved is kept.
 func (n *notebook) refresh(ctx context.Context) error {
 	var list []container
 	if err := n.c.call(ctx, http.MethodGet, "/api/v1/containers", nil, &list, true); err != nil {
@@ -66,28 +92,27 @@ func (n *notebook) refresh(ctx context.Context) error {
 		return errNotMember
 	}
 	reported := list[i]
-	known := n.trust.Containers[n.id]
-	if known == nil {
-		known = &keyState{}
-		n.trust.Containers[n.id] = known
-	}
-	if err := known.raise(reported); err != nil {
+	stored := n.state()
+	known := stored
+	if err := known.check(reported); err != nil {
 		return err
 	}
-	if err := n.trust.save(n.trustPath); err != nil {
-		return err
+	known.hear(reported.KeyGeneration)
+	if known.Retired != stored.Retired || known.Claimed != stored.Claimed {
+		if err := n.keep(known, nil); err != nil {
+			return err
+		}
 	}
-	n.keyGeneration, n.shared = reported.KeyGeneration, reported.SharedGeneration
 
 	var members []member
 	if err := n.c.call(ctx, http.MethodGet, "/api/v1/containers/"+n.id+"/members", nil, &members, true); err != nil {
 		return err
 	}
-	n.role = ""
+	role := ""
 	for i := range members {
 		m := &members[i]
 		if m.UserID == n.c.userID {
-			n.role = m.Role
+			role = m.Role
 			continue
 		}
 		if !isSteward(m.Role) || !userID.MatchString(m.UserID) {
@@ -109,44 +134,87 @@ func (n *notebook) refresh(ctx context.Context) error {
 		return err
 	}
 	me := self{userID: n.c.userID, deviceID: n.c.identityDevice, raw: n.c.identity.Bytes(), orgID: n.c.orgID}
-	opened, err := openKeyring(n.id, rows, me, members, n.trust.Pins, *known)
+	opened, err := openKeyring(n.id, rows, me, members, n.trust.Pins, known)
 	if err != nil {
 		return err
 	}
-	for _, m := range opened.fresh {
-		pub, _ := base64.StdEncoding.DecodeString(m.identity.PublicKey)
-		fmt.Fprintf(n.log, "kynotes-mcp: trusting the %s %s · %q on first contact, key fingerprint %s\n", clean(m.Role), clean(m.UserID), clean(m.Username), fingerprint(pub))
-		n.trust.Pins[m.UserID] = m.identity.PublicKey
+	next := opened.known
+	next.settle()
+	// The keys just opened may prove more than the server reported. The mark is kept then, so that it can't
+	// leave the newer key out next time, and the digest, so that the key opens after its sender left. Not for
+	// somebody new in this notebook: they are to be pinned and reported by a pass that isn't refused.
+	if err := next.check(reported); err != nil {
+		if opened.proven > known.Mark {
+			g := strconv.FormatInt(opened.proven, 10)
+			digests := map[string]string{g: opened.known.Digests[g]}
+			maps.Copy(digests, known.Digests)
+			known.Mark, known.Digests = opened.proven, digests
+			known.settle()
+			if serr := n.keep(known, nil); serr != nil {
+				return errors.Join(err, serr)
+			}
+		}
+		return err
 	}
-	*known = opened.known
+	next.hear(reported.KeyGeneration)
 	// The migration marker (a v2 name carrying objects: 2) is pinned in trust.json. After it, a
 	// name without it (v1, which then fails to open, or v2 unmarked) is a rollback. Without the
 	// name's key nothing is decided.
 	if meta, _ := base64.StdEncoding.DecodeString(reported.MetaCiphertext); len(meta) > 0 {
-		if key := readKey(opened.ring, n.shared, n.keyGeneration); key != nil {
-			if _, migrated, _ := notecrypto.OpenContainerName(key, n.id, meta, known.Objects < 2); migrated {
-				known.Objects = 2
-			} else if known.Objects == 2 {
+		if key := readKey(opened.ring, reported.SharedGeneration, reported.KeyGeneration); key != nil {
+			if _, migrated, _ := notecrypto.OpenContainerName(key, n.id, meta, next.Objects < 2); migrated {
+				next.Objects = 2
+			} else if next.Objects == 2 {
 				return errOlderMeta
 			}
 		}
 	}
-	if err := n.trust.save(n.trustPath); err != nil {
+	if err := n.keep(next, opened.fresh); err != nil {
 		return err
 	}
-	if known.Objects == 2 && !n.migrated {
+	for _, m := range opened.fresh {
+		pub, _ := base64.StdEncoding.DecodeString(m.identity.PublicKey)
+		fmt.Fprintf(n.log, "kynotes-mcp: taking keys of this notebook from the %s %s · %q for the first time, key fingerprint %s\n", clean(m.Role), clean(m.UserID), clean(m.Username), fingerprint(pub))
+	}
+	if next.Objects == 2 && !n.migrated {
 		n.cache = nil // pages read as v1 before the marker are read again
 	}
-	n.ring, n.migrated = opened.ring, known.Objects == 2
+	n.role, n.keyGeneration, n.shared = role, reported.KeyGeneration, reported.SharedGeneration
+	n.ring, n.migrated = opened.ring, next.Objects == 2
+	if closed := n.closedGenerations(rows); closed != n.closed {
+		n.closed = closed
+		if closed != "" {
+			fmt.Fprintf(n.log, "kynotes-mcp: pages sealed with key generation %s stay closed: this bridge accepted no key for them. An owner or admin who can still read them in KyNotes can copy them into new pages\n", closed)
+		}
+	}
 	return nil
+}
+
+// closedGenerations lists the older generations this identity has an envelope for but accepted no key of.
+func (n *notebook) closedGenerations(rows []envelopeRow) string {
+	var closed []int64
+	for _, r := range rows {
+		if r.DeviceID == n.c.identityDevice && r.KeyGeneration >= n.shared && r.KeyGeneration < n.keyGeneration && n.ring[r.KeyGeneration] == nil {
+			closed = append(closed, r.KeyGeneration)
+		}
+	}
+	slices.Sort(closed)
+	return strings.Trim(fmt.Sprint(slices.Compact(closed)), "[]")
 }
 
 func (n *notebook) canWrite() bool {
 	return n.role == "owner" || n.role == "admin" || n.role == "editor"
 }
 
-// writeKey is keyring.ts writeKey: the current generation's key, or none.
+// writeKey is keyring.ts writeKey: the current generation's key, or none. Never one below the mark or a retired one.
 func (n *notebook) writeKey() ([]byte, int64, error) {
+	known := n.state()
+	if n.keyGeneration < known.Mark {
+		return nil, 0, errRollback
+	}
+	if known.Retired > 0 && n.keyGeneration <= known.Retired {
+		return nil, 0, errors.New("the server has named a newer key for this notebook than this bridge has, so it writes nothing with its present one; an owner or admin must open the notebook in KyNotes so their browser shares the next one. If nothing changes after that, the server gave a wrong number or was restored; ask your administrator")
+	}
 	if key := n.ring[n.keyGeneration]; n.shared > 0 && key != nil {
 		return key, n.keyGeneration, nil
 	}
@@ -212,7 +280,7 @@ func (n *notebook) index(ctx context.Context) error {
 	return nil
 }
 
-var errUnreadable = errors.New("this page cannot be opened with the keys this bridge accepted")
+var errUnreadable = errors.New("this page cannot be opened with the keys this bridge accepted; if it is an older page, somebody who can still read it in KyNotes can copy it into a new one")
 
 type opened struct {
 	notecrypto.Payload

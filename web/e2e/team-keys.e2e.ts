@@ -322,8 +322,8 @@ async function scenario(owner: Person, editor: Person, newcomer: Person, shared:
   for (const name of ["editor", "newcomer"]) await createUser(admin, name, TEMPORARY);
   await signIn(owner.page, OWNER.username, OWNER.password);
   await expect.poll(() => vaultOf(owner.page), { timeout: 30_000 }).toMatchObject({ identity: expect.anything() });
-  // The vault keeps the identity and nothing that can sign in.
-  const kept = ["identity", "keyStates", "pins", "resetSent", "updatedAt", "username"];
+  // The vault keeps the identity and nothing that can sign in (holders are user IDs, per notebook).
+  const kept = ["holders", "identity", "keyStates", "pins", "resetSent", "updatedAt", "username"];
   expect((await vaultOf(owner.page))!.fields.filter((field) => !kept.includes(field))).toEqual([]);
   teamID = await createTeamFor(admin, OWNER.username);
   // The owner's first open mints the key; the owner names the notebook.

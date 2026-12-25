@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,9 +76,104 @@ func TestTrustRules(t *testing.T) {
 		}
 	})
 	t.Run("pinned owner", func(t *testing.T) {
-		got, err := openKeyring(cid, []envelopeRow{seal(t, cid, 2, k2, owner, agent)}, me, members, map[string]string{owner.userID: owner.pub()}, keyState{})
-		if err != nil || !bytes.Equal(got.ring[2], k2) || len(got.fresh) != 0 {
+		rows, pins := []envelopeRow{seal(t, cid, 2, k2, owner, agent)}, map[string]string{owner.userID: owner.pub()}
+		got, err := openKeyring(cid, rows, me, members, pins, keyState{})
+		if err != nil || !bytes.Equal(got.ring[2], k2) || !slices.Equal(got.known.Holders, []string{owner.userID}) {
 			t.Fatalf("%+v %v", got, err)
+		}
+		if again, err := openKeyring(cid, rows, me, members, pins, got.known); err != nil || !bytes.Equal(again.ring[2], k2) || len(again.fresh) != 0 {
+			t.Fatalf("%+v %v", again, err)
+		}
+	})
+	t.Run("an admin pinned in another notebook is reported, once", func(t *testing.T) {
+		other, k3 := newPerson(t), randomKey()
+		pins := map[string]string{owner.userID: owner.pub(), other.userID: other.pub()}
+		first, _ := openKeyring(cid, []envelopeRow{seal(t, cid, 2, k2, owner, agent)}, me, members, pins, keyState{})
+		here := append(slices.Clone(members), other.as("admin"))
+		// A key this bridge knows says nothing about who else hands it out.
+		same, err := openKeyring(cid, []envelopeRow{seal(t, cid, 2, k2, other, agent)}, me, here, pins, first.known)
+		if err != nil || !bytes.Equal(same.ring[2], k2) || len(same.fresh) != 0 || len(same.known.Holders) != 1 {
+			t.Fatalf("%+v %v", same, err)
+		}
+		rows := []envelopeRow{seal(t, cid, 3, k3, other, agent), seal(t, cid, 4, k3, other, agent)}
+		got, err := openKeyring(cid, rows, me, here, pins, first.known)
+		if err != nil || !bytes.Equal(got.ring[3], k3) || len(got.fresh) != 1 || got.fresh[0].UserID != other.userID || !slices.Equal(got.known.Holders, []string{owner.userID, other.userID}) {
+			t.Fatalf("%+v %v", got, err)
+		}
+		if again, err := openKeyring(cid, rows, me, here, pins, got.known); err != nil || len(again.fresh) != 0 {
+			t.Fatalf("%+v %v", again, err)
+		}
+	})
+	t.Run("a key proves its generation only from a holder of this notebook", func(t *testing.T) {
+		other := newPerson(t)
+		pins := map[string]string{owner.userID: owner.pub(), other.userID: other.pub()}
+		here := append(slices.Clone(members), other.as("admin"))
+		known := keyState{Mark: 1, Digests: map[string]string{}, Holders: []string{owner.userID}}
+		for _, c := range []struct {
+			rows []envelopeRow
+			want int64
+		}{
+			{[]envelopeRow{seal(t, cid, 2, k2, owner, agent)}, 2},
+			{[]envelopeRow{seal(t, cid, 2, k2, agent, agent)}, 2},
+			{[]envelopeRow{seal(t, cid, 2, k2, other, agent), seal(t, cid, 3, randomKey(), other, agent)}, 0},
+		} {
+			if got, err := openKeyring(cid, c.rows, me, here, pins, known); err != nil || got.proven != c.want {
+				t.Fatalf("proven %d, want %d: %v", got.proven, c.want, err)
+			}
+		}
+	})
+	t.Run("history opens from a holder of this notebook only", func(t *testing.T) {
+		pins := map[string]string{owner.userID: owner.pub(), editor.userID: editor.pub()}
+		known := keyState{Mark: 2, Digests: map[string]string{}, Holders: []string{owner.userID}}
+		rows := []envelopeRow{seal(t, cid, 1, k1, editor, agent)}
+		if got, err := openKeyring(cid, rows, me, members, pins, known); err != nil || len(got.ring) != 0 {
+			t.Fatalf("%+v %v", got, err)
+		}
+		sum := sha256Sum(k1)
+		known.Digests["1"] = hex.EncodeToString(sum[:])
+		if got, err := openKeyring(cid, rows, me, members, pins, known); err != nil || !bytes.Equal(got.ring[1], k1) {
+			t.Fatalf("%+v %v", got, err)
+		}
+	})
+	t.Run("a file from before the list starts it with whoever brought a key it knows", func(t *testing.T) {
+		admin, k0 := newPerson(t), randomKey()
+		pins := map[string]string{owner.userID: owner.pub(), editor.userID: editor.pub(), admin.userID: admin.pub()}
+		here := append(slices.Clone(members), admin.as("admin"))
+		sum := sha256Sum(k2)
+		known := keyState{Mark: 2, Digests: map[string]string{"2": hex.EncodeToString(sum[:])}}
+		// The editor was an owner when they shared generation 2; the server says the others are now.
+		rows := []envelopeRow{seal(t, cid, 2, k2, editor, agent), seal(t, cid, 1, k1, editor, agent), seal(t, cid, 1, k0, admin, agent)}
+		got, err := openKeyring(cid, rows, me, here, pins, known)
+		if err != nil || !slices.Equal(got.known.Holders, []string{editor.userID, admin.userID}) || len(got.fresh) != 1 || got.fresh[0].UserID != admin.userID {
+			t.Fatalf("%+v %v", got, err)
+		}
+		// Nobody proven is an empty list, not null, and it stays one after a restart.
+		if got, err = openKeyring(cid, nil, me, here, pins, known); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := json.Marshal(got.known)
+		if err != nil || !bytes.Contains(saved, []byte(`"holders":[]`)) {
+			t.Fatalf("%s %v", saved, err)
+		}
+		var read keyState
+		if err := json.Unmarshal(saved, &read); err != nil {
+			t.Fatal(err)
+		}
+		if got, err = openKeyring(cid, rows[:1], me, here, pins, read); err != nil || len(got.known.Holders) != 0 {
+			t.Fatalf("%+v %v", got, err)
+		}
+	})
+	t.Run("the newest key opens after its sender left when it is known", func(t *testing.T) {
+		pins := map[string]string{stranger.userID: stranger.pub()}
+		rows := []envelopeRow{seal(t, cid, 2, k2, stranger, agent)}
+		sum := sha256Sum(k2)
+		known := keyState{Mark: 2, Digests: map[string]string{"2": hex.EncodeToString(sum[:])}, Holders: []string{stranger.userID}}
+		if got, err := openKeyring(cid, rows, me, members, pins, known); err != nil || !bytes.Equal(got.ring[2], k2) {
+			t.Fatalf("%+v %v", got, err)
+		}
+		known.Digests = map[string]string{}
+		if got, err := openKeyring(cid, rows, me, members, pins, known); err != nil || len(got.ring) != 0 {
+			t.Fatalf("a key never seen: %+v %v", got, err)
 		}
 	})
 	t.Run("owner with a malformed user ID is never trusted", func(t *testing.T) {
@@ -131,7 +227,7 @@ func TestTrustRules(t *testing.T) {
 	t.Run("demoted steward's history opens below the mark only", func(t *testing.T) {
 		pins := map[string]string{editor.userID: editor.pub()} // pinned while it was a steward
 		rows := []envelopeRow{seal(t, cid, 1, k1, editor, agent), seal(t, cid, 2, k2, agent, agent), seal(t, cid, 3, randomKey(), editor, agent)}
-		got, err := openKeyring(cid, rows, me, members, pins, keyState{})
+		got, err := openKeyring(cid, rows, me, members, pins, keyState{Mark: 1, Digests: map[string]string{}, Holders: []string{editor.userID}})
 		if err != nil || !bytes.Equal(got.ring[1], k1) || got.ring[3] != nil || got.known.Mark != 2 {
 			t.Fatalf("%+v %v", got, err)
 		}
@@ -145,23 +241,103 @@ func TestTrustRules(t *testing.T) {
 }
 
 func TestGenerationRollbackRefused(t *testing.T) {
-	k := keyState{}
-	if err := k.raise(container{KeyGeneration: 3, SharedGeneration: 2}); err != nil || k.Generation != 3 || k.Shared != 2 {
-		t.Fatalf("%+v %v", k, err)
-	}
-	for _, c := range []container{{KeyGeneration: 2, SharedGeneration: 2}, {KeyGeneration: 3, SharedGeneration: 1}} {
-		if err := k.raise(c); !errors.Is(err, errRollback) {
-			t.Fatalf("%+v: %v", c, err)
+	for _, k := range []keyState{{Mark: 3}, {Mark: 2, Retired: 3}} {
+		for _, c := range []container{{KeyGeneration: 2, SharedGeneration: 2}, {KeyGeneration: 3}, {KeyGeneration: 3, SharedGeneration: -1}, {}} {
+			if err := k.check(c); !errors.Is(err, errRollback) {
+				t.Fatalf("%+v %+v: %v", k, c, err)
+			}
+		}
+		if err := k.check(container{KeyGeneration: 3, SharedGeneration: 1}); err != nil {
+			t.Fatalf("%+v %v", k, err)
 		}
 	}
-	if k.Generation != 3 || k.Shared != 2 {
-		t.Fatalf("a refused report lowered the floor: %+v", k)
+}
+
+func TestRetiredNeverFalls(t *testing.T) {
+	k := keyState{Mark: 2, Retired: 5}
+	if k.hear(3); k.Retired != 5 {
+		t.Fatalf("%+v", k)
+	}
+}
+
+// Only an accepted key is a floor. A higher number the server reported costs the key at hand, once.
+func TestAReportedGenerationIsNoFloor(t *testing.T) {
+	cid, _ := ids.Mint("cnt")
+	agent, owner := newPerson(t), newPerson(t)
+	me := self{userID: agent.userID, deviceID: agent.deviceID, key: agent.key}
+	members, pins := []member{agent.as("editor"), owner.as("owner")}, map[string]string{owner.userID: owner.pub()}
+	rows := []envelopeRow{seal(t, cid, 2, randomKey(), owner, agent)}
+	report := func(k *keyState, generation int64) error {
+		if err := k.check(container{KeyGeneration: generation, SharedGeneration: 1}); err != nil {
+			return err
+		}
+		k.hear(generation)
+		return nil
+	}
+
+	k := keyState{}
+	for _, generation := range []int64{9, 2} {
+		if err := report(&k, generation); err != nil || k.Mark != 0 || k.Retired != 0 || k.Claimed != 9 {
+			t.Fatalf("a report of %d before any key: %+v %v", generation, k, err)
+		}
+	}
+	got, err := openKeyring(cid, rows, me, members, pins, k)
+	k = got.known
+	k.settle()
+	if err != nil || got.ring[2] == nil || k.Mark != 2 || k.Retired != 2 || k.Claimed != 0 {
+		t.Fatalf("%+v %v", k, err)
+	}
+	n := notebook{id: cid, trust: &trustState{Containers: map[string]*keyState{cid: &k}}, ring: got.ring, shared: 1, keyGeneration: 2}
+	if _, _, err := n.writeKey(); err == nil || readKey(n.ring, n.shared, 2) == nil {
+		t.Fatal("wrote with a retired key, or could not read with it:", err)
+	}
+	// The next key ends that: the number is used up.
+	if err := report(&k, 3); err != nil || k.Retired != 2 {
+		t.Fatalf("%+v %v", k, err)
+	}
+	got, err = openKeyring(cid, append(rows, seal(t, cid, 3, randomKey(), owner, agent)), me, members, pins, k)
+	k = got.known
+	k.settle()
+	n.ring, n.keyGeneration = got.ring, 3
+	if _, g, werr := n.writeKey(); err != nil || werr != nil || g != 3 || k.Mark != 3 {
+		t.Fatalf("%+v %v %v", k, err, werr)
+	}
+	if err := report(&k, 2); !errors.Is(err, errRollback) {
+		t.Fatal("a real rollback:", err)
+	}
+	// Whatever generation the notebook was left at, nothing below the mark is written with.
+	n.keyGeneration = 2
+	if _, _, err := n.writeKey(); !errors.Is(err, errRollback) {
+		t.Fatal("wrote below the mark:", err)
+	}
+}
+
+func TestAnOlderTrustFileHasAReportedGeneration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trust.json")
+	if err := os.WriteFile(path, []byte(`{"pins":{},"containers":{
+		"high":{"mark":2,"shared":9,"generation":9,"digests":{},"holders":[]},
+		"same":{"mark":2,"shared":1,"generation":2,"digests":{},"holders":[]},
+		"none":{"mark":0,"shared":9,"generation":9,"digests":{},"holders":null}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := loadTrust(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string][2]int64{"high": {2, 0}, "same": {0, 0}, "none": {0, 9}} {
+		k := st.Containers[id]
+		if k.Retired != want[0] || k.Claimed != want[1] {
+			t.Fatalf("%s: %+v", id, k)
+		}
+		if err := k.check(container{KeyGeneration: 2, SharedGeneration: 1}); err != nil {
+			t.Fatalf("%s: the real generation: %v", id, err)
+		}
 	}
 }
 
 func TestReadKeyOnlyAtOrAboveTheFirstKey(t *testing.T) {
 	ring := map[int64][]byte{1: {1}, 2: {2}}
-	if readKey(ring, 2, 1) != nil || readKey(ring, 0, 2) != nil || readKey(ring, 2, 3) != nil || readKey(ring, 2, 2) == nil {
+	if readKey(ring, 2, 1) != nil || readKey(ring, 0, 2) != nil || readKey(ring, -1, 2) != nil || readKey(ring, 2, 3) != nil || readKey(ring, 2, 2) == nil {
 		t.Fatal("readKey opened a row it must not")
 	}
 }
@@ -173,7 +349,7 @@ func TestTrustFileIsPrivateAndRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Pins["usr_x"] = "key"
-	st.Containers["cnt_x"] = &keyState{Mark: 2, Digests: map[string]string{"2": "d"}}
+	st.Containers["cnt_x"] = &keyState{Mark: 2, Digests: map[string]string{"2": "d"}, Holders: []string{}}
 	if err := st.save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +358,7 @@ func TestTrustFileIsPrivateAndRoundTrips(t *testing.T) {
 		t.Fatalf("mode %o", info.Mode().Perm())
 	}
 	again, err := loadTrust(path)
-	if err != nil || again.Pins["usr_x"] != "key" || again.Containers["cnt_x"].Digests["2"] != "d" {
+	if err != nil || again.Pins["usr_x"] != "key" || again.Containers["cnt_x"].Digests["2"] != "d" || again.Containers["cnt_x"].Holders == nil {
 		t.Fatalf("%+v %v", again, err)
 	}
 	_ = os.Chmod(path, 0o644)
@@ -266,7 +442,7 @@ func TestPQIdentityRefusesClassicalWriteGeneration(t *testing.T) {
 		}
 		return b
 	}
-	priv, _, err := teamkeys.GeneratePQIdentity(dec(v.RecipientPrivateKey))
+	priv, own, err := teamkeys.GeneratePQIdentity(dec(v.RecipientPrivateKey))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,13 +453,24 @@ func TestPQIdentityRefusesClassicalWriteGeneration(t *testing.T) {
 	me := self{userID: "usr_00000000000000000000000000", deviceID: v.RecipientDeviceID, raw: priv}
 	members := []member{{UserID: "usr_11111111111111111111111111", Username: "owner", Role: "owner", identity: &publicIdentity{v.SenderDeviceID, base64.StdEncoding.EncodeToString(pub)}}}
 	rows := []envelopeRow{{DeviceID: v.RecipientDeviceID, KeyGeneration: v.KeyGeneration, Alg: teamkeys.LegacyEnvelopeAlg, Envelope: base64.StdEncoding.EncodeToString(dec(v.Envelope))}}
-	for _, g := range []int64{v.KeyGeneration, v.KeyGeneration + 1} {
-		out, err := openKeyring(v.ContainerID, rows, me, members, map[string]string{}, keyState{Generation: g})
+	// What decides is this bridge's own mark, never a generation the server reports.
+	for _, mark := range []int64{0, v.KeyGeneration, v.KeyGeneration + 1} {
+		out, err := openKeyring(v.ContainerID, rows, me, members, map[string]string{}, keyState{Mark: mark})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (len(out.ring) > 0) != (g > v.KeyGeneration) {
-			t.Fatal("classical generation policy", g)
+		if (len(out.ring) > 0) != (mark > v.KeyGeneration) {
+			t.Fatal("classical generation policy", mark)
 		}
+	}
+	// A PQ key above it raises the mark first, wherever its row stands.
+	newer, err := teamkeys.SealPQEnvelope(randomKey(), own, me.orgID, v.ContainerID, uint32(v.KeyGeneration+1), me.deviceID, priv, me.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows = append(rows, envelopeRow{DeviceID: me.deviceID, KeyGeneration: v.KeyGeneration + 1, Alg: teamkeys.PQEnvelopeAlg, Envelope: base64.StdEncoding.EncodeToString(newer)})
+	out, err := openKeyring(v.ContainerID, rows, me, members, map[string]string{}, keyState{})
+	if err != nil || len(out.ring) != 2 || out.known.Mark != v.KeyGeneration+1 {
+		t.Fatalf("classical history under a PQ key: %+v %v", out, err)
 	}
 }

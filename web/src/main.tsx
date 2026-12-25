@@ -43,6 +43,7 @@ import {
   objectConflicts,
   conflictCiphertext,
   containerEnvelopes,
+  putSenderNotes,
   stepUp,
   userIdentity,
   resolveConflict,
@@ -87,9 +88,10 @@ import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from ".
 import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
+import { askForgetDevice } from "./forgetDevice";
 import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
-import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newTeamNotebook, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
+import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
   decryptComment,
   decryptAttachment,
@@ -170,6 +172,7 @@ import {
   openVault,
   storeIdentityKey,
   storeConfirmedPin,
+  storeKeyPass,
   storeKeyState,
   storePins,
   type PendingSave,
@@ -342,8 +345,6 @@ function noKeyHint(state: IdentityStatus | "unknown", sso: boolean): string {
   return "";
 }
 const FORGET_DEVICE = `Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. To get the key back here, link this browser from another one or enter your recovery code (or sign in with your password, if it still unlocks your key; accounts that use ${names.account} have no password copy). Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.`;
-/** A hosted account's key comes back with the next sign-in; only what this browser remembered of colleagues is lost. */
-const HOSTED_FORGET_DEVICE = "Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. Your key comes back here the next time you sign in. Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.";
 /** A password session's reset: its typed password gives the step-up and the new key's password copy (recovery.ts resetIdentity). */
 const passwordReset = (username: string) => ({
   derive: async (password: string) => { const params = await loginParams(username); return deriveLoginKeys(password, params.loginSalt, params.iterations, loginFloor(username)); },
@@ -1287,7 +1288,7 @@ function Workspace({
   useEffect(() => { closed.current = false; return () => { closed.current = true; }; }, []);
   const over = () => closed.current || pageSessionLeaving();
   /** raiseFloorIn for key passes. */
-  const raiseHere = (containerID: string, floor: KeyFloor): KeyFloor => over() ? floor : raiseFloorIn(containerID, floor);
+  const raiseHere = (containerID: string, floor: KeyFloor, saved = true): KeyFloor => over() ? floor : raiseFloorIn(containerID, floor, saved);
   const ringsRef = useRef<Record<string, Keyring>>({});
   const [rings, setRings] = useState(ringsRef.current);
   const putRing = (containerID: string, ring: Keyring) => { ringsRef.current = { ...ringsRef.current, [containerID]: ring }; setRings(ringsRef.current); };
@@ -1401,7 +1402,7 @@ function Workspace({
   // Who waits for this steward in which notebook, so that it is seen whichever one is open.
   const [sharesDue, setSharesDue] = useState<Array<{ containerID: string; people: MemberKey[] }>>([]);
   /** Those waiting whose key this person said no to: they are offered for comparison again, never as an ordinary "Share keys". */
-  const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declinedKeys.current.has(declineID(change))).map((change) => change.member) : [];
+  const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declined(change, result.container.id)).map((change) => change.member) : [];
   const shareDue = (id: string, result: KeySync) =>
     !auth.exportOnly && result.deferred && result.waiting.length && !declinedBy(result).length ? [{ containerID: id, people: result.waiting }] : [];
   // The open notebook, once the server said it is gone or no longer this person's; a key pass that works says otherwise.
@@ -1539,6 +1540,8 @@ function Workspace({
     },
     wrap: (container, envelopes) => sendEnvelopes(container, envelopes, over),
     rotate: (container, envelopes) => sendNextKey(container, envelopes, over),
+    // The server refuses it to an export-only sign-in; the keys are open all the same.
+    noteSenders: async (containerID, notes) => { if (!auth.exportOnly) await putSenderNotes(containerID, notes); },
   }, over);
   // Reads are not caught: empty pins or key memory would make a swapped key look first-seen.
   const pinStore: PinStore = whileThere<PinStore>({
@@ -1547,6 +1550,7 @@ function Workspace({
     confirm: (confirmation, expected) => storeConfirmedPin(auth.username, auth.user.id, confirmation, expected),
     loadKeyState: (containerID) => getKeyState(auth.username, auth.user.id, containerID),
     saveKeyState: (containerID, state) => storeKeyState(auth.username, auth.user.id, containerID, state),
+    keepPass: (containerID, state, from, pins) => storeKeyPass(auth.username, auth.user.id, containerID, state, from, pins),
   }, over);
   // Hosted (owner D8): keys move only with colleagues whose fingerprint this user compared. ponytail:
   // confirmed pins only; the D7 key-transparency proof plugs in here as a second KeyVerifier.
@@ -1556,6 +1560,10 @@ function Workspace({
   const fingerprintOf = (publicKey: string) => fingerprint(publicKey).catch(() => "unreadable key");
   // Pins are per user, so a decline covers every notebook; a different new key asks again.
   const declineID = (change: PinChange) => `${change.member.userId}:${change.member.identity?.publicKey ?? ""}`;
+  /** A no to somebody as a key holder is for that notebook alone. */
+  const holderID = (change: PinChange, containerID: string) => `${declineID(change)}:${containerID}`;
+  const declined = (change: PinChange, containerID: string) =>
+    (change.holder && declinedKeys.current.has(holderID(change, containerID))) || (!change.keyKnown && declinedKeys.current.has(declineID(change)));
   /**
    * The only path to a pin replacement: an explicit yes in a dialog that shows the fingerprints and names the
    * notebook. left: the person opened another notebook or signed out meanwhile, so nothing is asked any more.
@@ -1563,18 +1571,26 @@ function Workspace({
    */
   function confirmChangedKeys(containerID: string, left: () => boolean = over, again = false) {
     return async (changes: PinChange[]) => {
-      if (left() || (!again && changes.some((change) => declinedKeys.current.has(declineID(change))))) return false;
-      const notebook = `“${shortName(namesRef.current[containerID] ?? "", `Notebook ${containerID.slice(-6)}`)}”`;
+      if (left() || (!again && changes.some((change) => declined(change, containerID)))) return false;
+      const notebook = `“${shortName(namesRef.current[containerID] ?? "", `Notebook ${containerID.slice(4, 10)}`)}”`;
+      for (const change of changes.filter((entry) => entry.holder)) {
+        if (left()) return false;
+        if (confirm(newHolderQuestion(change.member, notebook))) continue;
+        declinedKeys.current.add(holderID(change, containerID));
+        return false;
+      }
+      const keys = changes.filter((change) => !change.keyKnown);
+      if (!keys.length) return !left();
       // Hosted: a key this browser never verified is checked before any key is exchanged with it (owner D8).
-      const unseen = changes.filter((change) => change.pinned === undefined || sameKey(change.pinned, change.member.identity!.publicKey));
+      const unseen = keys.filter((change) => change.pinned === undefined || sameKey(change.pinned, change.member.identity!.publicKey));
       if (unseen.length) {
         const prints = await Promise.all(unseen.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)}`));
         if (left()) return false;
         const verified = confirm(`Notebook ${notebook}\n\n${VERIFY_KEYS}\n\n${prints.join("\n")}\n\nDo these match what each person's Settings shows?`);
         if (!verified) for (const change of unseen) declinedKeys.current.add(declineID(change));
-        if (!verified || unseen.length === changes.length) return verified;
+        if (!verified || unseen.length === keys.length) return verified;
       }
-      const moved = changes.filter((change) => !unseen.includes(change));
+      const moved = keys.filter((change) => !unseen.includes(change));
       const lines = await Promise.all(moved.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)} (was ${await fingerprintOf(change.pinned!)})`));
       if (left()) return false;
       const accepted = confirm(`The encryption key of ${moved.map((change) => displayName(change.member.username, change.member.userId)).join(", ")} changed since this browser last saw it. A password reset or account recovery does this; so would a server substituting its own key. Compare these fingerprints with the person (Settings shows theirs) before continuing:\n\n${lines.join("\n")}\n\nTrust the new key and exchange the keys of the notebook ${notebook} with it?`);
@@ -1623,7 +1639,7 @@ function Workspace({
       else ownOpened.current.set(container.id, opened);
       putRing(container.id, result.ring);
       for (const member of result.members) colleagueNames.current[member.userId] = member.username;
-      raiseHere(container.id, provenFloor(result.known));
+      raiseHere(container.id, provenFloor(result.known), result.keyStateSaved);
       let next = { ...container, keyGeneration: result.container.keyGeneration, sharedGeneration: result.container.sharedGeneration };
       setItems((value) => value.map((entry) => (entry.id === next.id ? { ...entry, keyGeneration: next.keyGeneration, sharedGeneration: next.sharedGeneration } : entry)));
       let renamed = "";
@@ -1638,9 +1654,9 @@ function Workspace({
         delete unannounced.current[container.id];
         // A rolled-back server's generations would mislabel every member; the rollback notice explains the pause.
         setKeyMembers({ containerID: container.id, members: result.members, status: result.plan.kind === "rollback" ? {} : memberKeyStatus(result.container, result.members, result.envelopes), waiting: result.waiting });
-        const declined = declinedBy(result).length > 0;
-        setKeyDeferred(!auth.exportOnly && result.deferred && !declined);
-        setKeyUnverified(result.plan.kind === "untrusted" || declined);
+        const refused = declinedBy(result).length > 0;
+        setKeyDeferred(!auth.exportOnly && result.deferred && !refused);
+        setKeyUnverified(result.plan.kind === "untrusted" || refused);
         setKeyNotice(notice);
       } else {
         unannounced.current[container.id] = fresh;
@@ -2186,7 +2202,7 @@ function Workspace({
               const pass = await syncContainerKeys(listed, item.id, { userId: auth.user.id, identity, canWrap: false, recoverable: false, verify }, pinStore, () => false, ringsRef.current[item.id], raiseHere);
               putRing(item.id, pass.ring);
               for (const member of pass.members) colleagueNames.current[member.userId] = member.username;
-              raiseHere(item.id, provenFloor(pass.known));
+              raiseHere(item.id, provenFloor(pass.known), pass.keyStateSaved);
               return pass;
             });
             if (result.plan.kind !== "pins-unsaved" && result.fresh.length) unannounced.current[item.id] = [...(unannounced.current[item.id] ?? []), ...result.fresh];
@@ -2336,7 +2352,8 @@ function Workspace({
     }
     try {
       // Keys first: an owner may mint or re-mint here, and reads need the current generation.
-      const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only).catch((error) => {
+      let people: readonly MemberKey[] | undefined = keyMembers?.containerID === container.id ? keyMembers.members : undefined;
+      const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only, (result) => { people = result.members; }).catch((error) => {
         if (!superseded()) setError(error instanceof Error ? `Unable to share this notebook's keys: ${error.message}` : "Unable to share this notebook's keys");
         return container;
       });
@@ -2347,8 +2364,9 @@ function Workspace({
       if (superseded()) return [];
       setUnread(objects.keyless);
       // While its keys are missing the read-only notice says so for what waits for them. What is damaged is reported all the same.
-      const reported = keyed.sharedGeneration === 0 || writeKeyFor(keyed) ? objects.unreadable : objects.unreadable - objects.keyless;
-      if (reported) setError(unreadableNotice(reported));
+      const damaged = objects.unreadable - (keyed.sharedGeneration === 0 ? 0 : objects.keyless);
+      const older = keyed.sharedGeneration > 0 && writeKeyFor(keyed) ? objects.keyless : 0;
+      if (damaged || older) setError([damaged ? unreadableNotice(damaged) : "", older ? olderKeyNotice(older, otherStewards(people, auth.user.id)) : ""].filter(Boolean).join(" "));
       const loaded = carryAll(objects.notes, loadCarried.current);
       const loadedSections = carryVersions(objects.sections, loadCarried.current);
       patchSections(() => loadedSections);
@@ -4642,7 +4660,7 @@ function SettingsView({
             <button
               type="button"
               className="secondary danger"
-              onClick={() => { if (confirm(hosted ? HOSTED_FORGET_DEVICE : FORGET_DEVICE)) onForgetDevice(); }}
+              onClick={async () => { if (hosted ? await askForgetDevice(username, userID) : confirm(FORGET_DEVICE)) onForgetDevice(); }}
             >
               Forget this device & sign out
             </button>

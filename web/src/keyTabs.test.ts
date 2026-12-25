@@ -42,7 +42,7 @@ async function tab(user = me, name = "me") {
     /** This tab opened a key and took it; stored false: the vault didn't keep it. */
     accept: async (mark: number, stored = true) => {
       if (stored) await sink.save(cnt, { mark, digests: {} });
-      floors.raiseFloorIn(cnt, keyring.provenFloor({ mark }));
+      floors.raiseFloorIn(cnt, keyring.provenFloor({ mark }), stored);
     },
     /** The server lists the container at this generation. */
     listed: (keyGeneration: number, broken: { load?: true; save?: true } = {}) => observe.observeContainer({
@@ -151,7 +151,7 @@ describe("key memory across tabs and the vault", () => {
     ["A made key 3 itself, B lists before the reload", { reported: false, listed: true }],
     ["A made key 3 itself, B reloads at once", { reported: false, listed: false }],
   ];
-  it.each(reloads)("a key one tab took and couldn't store is stored by the tab that hears of it (%s)", async (_name, { reported, listed }) => {
+  it.each(reloads)("of a key one tab took and couldn't store, the others keep that the one before is retired (%s)", async (_name, { reported, listed }) => {
     const a = await tab(), b = await tab();
     await a.accept(2);
     await b.listed(2);
@@ -160,37 +160,39 @@ describe("key memory across tabs and the vault", () => {
     await a.accept(3, false);
     if (listed) await b.listed(3);
     const c = await reloaded(2);
-    expect(c.floors.floorOf(cnt)).toMatchObject({ shared: 1, generation: 3 });
+    // No mark without a digest: the envelope that brings key 3 may be from somebody who has left.
+    expect(await c.load(cnt)).toEqual({ mark: 2, digests: {}, retired: 2 });
     expect(await c.writes(2)).toBe(false);
     await c.accept(3);
     await c.listed(3);
     expect(await c.writes(3)).toBe(true);
   });
 
-  it("a first key is stored for the tab that couldn't too, before the hearing tab has loaded the notebook", async () => {
+  it("a first key one tab couldn't store leaves nothing in the others", async () => {
     const a = await tab();
     await tab();
     a.vault.broken = true;
     await a.accept(1, false);
     const c = await reloaded(0);
-    expect(c.floors.floorOf(cnt)).toEqual({ shared: 1, generation: 1 });
+    expect(await c.load(cnt)).toEqual({ mark: 0, digests: {} });
+    expect(a.floors.floorOf(cnt)).toEqual({ shared: 1, generation: 1 });
   });
 
-  it("the tab that couldn't store its key, or what it heard, tries again when the notebook is listed", async () => {
+  it("the tab that couldn't store what is retired tries again when the notebook is listed", async () => {
     const a = await tab();
     await a.accept(2);
     await a.accept(3, false);
     await a.listed(3);
     const b = await reloaded(3), c = await tab();
-    expect(await b.load(cnt)).toEqual({ mark: 3, digests: {} });
+    expect(await b.load(cnt)).toEqual({ mark: 2, digests: {}, retired: 2 });
     c.vault.broken = b.vault.broken = true;
     await b.accept(4, false);
     await settled();
-    expect((await c.load(cnt)).mark).toBe(3);
-    expect(c.floors.floorOf(cnt) ?? (await c.listed(3), c.floors.floorOf(cnt))).toMatchObject({ generation: 4 }); // memory has it
+    expect((await c.load(cnt)).retired).toBe(2);
+    expect(c.floors.floorOf(cnt) ?? (await c.listed(3), c.floors.floorOf(cnt))).toMatchObject({ retired: 3 }); // memory has it
     c.vault.broken = false;
     await c.listed(3);
-    expect((await c.load(cnt)).mark).toBe(4);
+    expect(await c.load(cnt)).toEqual({ mark: 2, digests: {}, retired: 3 });
   });
 
   it("a key retired by an earlier report, or by an older tab's number, stays so after a reload at once", async () => {
