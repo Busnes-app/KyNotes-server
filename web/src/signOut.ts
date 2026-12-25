@@ -21,7 +21,7 @@ export const WAITING_READ_MS = 3000;
  * also those Settings → Unsent edits lists. True when it could not be read: a hosted sign-out then keeps the key.
  */
 export async function unsentHere(userID: string): Promise<boolean> {
-  const left = async () => (await pendingSaves()).some((item) => item.owner === userID) || (await pendingUploads(userID)).length > 0;
+  const left = async () => (await pendingSaves()).filter((item) => item.owner === userID).length > 0 || (await pendingUploads(userID)).length > 0;
   return (await within(left(), WAITING_READ_MS)) ?? true;
 }
 
