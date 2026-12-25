@@ -355,7 +355,7 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   const janas = await own(jana.page);
   await open(hana.page, cid, "Team plans");
   const options = async (name: string) => { await hana.page.getByRole("button", { name: "Notebook options" }).click(); await hana.page.locator("#notebook-menu").getByRole("button", { name }).click(); };
-  await answering(hana, [idPrompt(janas.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], () => options("Add person"));
+  await answering(hana, [{ type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await options("Add person"); await choose(hana.page, janas.id); });
   let joined = false;
   await hana.page.route("**/api/v1/containers", async (route) => {
     if (route.request().method() === "POST" && !joined) {
