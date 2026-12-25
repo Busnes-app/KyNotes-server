@@ -61,7 +61,17 @@ async function answering(who: Person, dialogs: Dialog[], action: () => Promise<u
 const NAME: Dialog = { type: "prompt", text: "Notebook name", answer: "Team plans" };
 const NOBODY = "Nobody added yet. People you invite are listed here once they have joined.";
 const UNKNOWN = "Nobody in your organization has this user ID. Ask the person for the one their Settings shows.";
-const idPrompt = (answer: string): Dialog => ({ type: "prompt", text: /^User ID to invite/, answer });
+const FIRST_OPEN = "Bea Example (bea@example.com) has to open KyNotes once first.";
+
+const adding = (page: Page) => page.getByRole("dialog", { name: "Add a person" });
+const looking = (page: Page, typed: string) => adding(page).getByLabel("Name, email address or user ID").fill(typed);
+/** In the window that asks whom to add: a name to choose from the list, or a user ID. */
+async function choose(page: Page, person: string) {
+  const byID = person.startsWith("usr_");
+  await looking(page, person);
+  await adding(page).getByRole("button", { name: byID ? "Invite" : person }).click();
+  await expect(adding(page)).toHaveCount(0);
+}
 
 const waitingFor = (name: string) => `Waiting for ${name} to open KyNotes. Once they share this notebook's keys with you, it opens here by itself.`;
 /** Without a reload: an open page looks every 15 seconds while somebody waits. */
@@ -140,12 +150,42 @@ test("members of one organization share a notebook that one of them started", as
   let link = "";
   const sent: Dialog = { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } };
   await openNotebooks(anna.page);
-  await answering(anna, [NAME, idPrompt(bens.id), sent], () => anna.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  await answering(anna, [NAME, sent], async () => {
+    await anna.page.getByRole("button", { name: "＋ New team notebook" }).click();
+    await looking(anna.page, "be");
+    await expect(adding(anna.page).getByRole("status")).toHaveText(/^2 found/);
+    await expect(adding(anna.page).getByText(FIRST_OPEN)).toBeVisible();
+    await adding(anna.page).getByRole("button", { name: "Ben Example ben@example.com" }).click();
+  });
   expect(link).toContain("invite");
   await expect(anna.page.getByText(NOBODY)).toBeVisible();
 
   // Somebody of another organization is nobody here: as an invited ID, and with somebody else's link.
-  await answering(anna, [idPrompt(cleos.id)], () => anna.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click());
+  await anna.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click();
+  for (const [typed, text] of [["cleo", "Nobody found."], ["anna", "Anna Example (anna@example.com) is in this notebook already."], ["outage", "Names can't be looked up right now."]]) {
+    await looking(anna.page, typed);
+    await expect(adding(anna.page)).toContainText(text);
+    await expect(adding(anna.page).getByRole("button")).toHaveText(["Cancel"]);
+  }
+  // A long address is shown whole and can be searched for; while a search runs again, nobody found before can be chosen.
+  const long = `${"d".repeat(70)}@example.com`, asked: string[] = [];
+  let hold: Promise<void> | undefined, go = () => {};
+  await anna.page.route("**/api/v1/suite/people?*", async (route) => {
+    asked.push(new URL(route.request().url()).searchParams.get("q")!);
+    await hold;
+    await route.fulfill({ json: { people: [{ name: "", email: long, userId: cleos.id }] } });
+  });
+  await looking(anna.page, long);
+  const found = adding(anna.page).getByRole("button", { name: long });
+  await expect(found).toBeVisible();
+  hold = new Promise((resolve) => { go = resolve; });
+  await adding(anna.page).getByRole("textbox").press("Enter");
+  await expect(found).toHaveCount(0);
+  go();
+  await expect(found).toBeVisible();
+  expect(asked).toEqual([long.slice(0, 64), long.slice(0, 64)]);
+  await anna.page.unroute("**/api/v1/suite/people?*");
+  await choose(anna.page, cleos.id);
   await expect(anna.page.getByText(UNKNOWN)).toBeVisible();
   await join(cleo, link);
   await expect(cleo.page.getByText("This invitation is no longer valid", { exact: false })).toBeVisible();
@@ -184,6 +224,8 @@ test("members of one organization share a notebook that one of them started", as
   await openNotebooks(anna.page);
   await answering(anna, [{ type: "confirm", text: "Remove this person from the team?" }], () => anna.page.locator(".member-row", { hasText: "ben" }).getByRole("button", { name: "Remove" }).click());
   await expect(anna.page.locator(".member-row", { hasText: "ben" })).toHaveCount(0);
+  await expect(anna.page.getByText("This notebook is read-only until you set up its key.")).toBeVisible();
+  await expect(setUp(anna.page)).toBeVisible();
   await expect(anna.page.getByText(NOBODY)).toBeVisible();
   await ben.page.goto("about:blank");
   await ben.page.goto("/");
@@ -213,7 +255,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await answering(eva, [{ type: "prompt", text: "Notebook name", answer: "Eva's own" }], () => eva.page.getByRole("button", { name: "＋ New notebook" }).click());
   const evas = await made(eva.page, "Eva's own");
   await openNotebooks(eva.page);
-  await answering(eva, [NAME, idPrompt(finns.id), sent], () => eva.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  await answering(eva, [NAME, sent], async () => { await eva.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(eva.page, finns.id); });
   const cid = cidOf(eva.page);
   const finnsLink = link;
   await eva.page.getByRole("button", { name: "New page" }).click();
@@ -222,7 +264,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await eva.page.getByRole("button", { name: "New page" }).click();
   await eva.page.getByRole("button", { name: "Add text" }).click();
   await write(eva.page, "Nobody edits this one.");
-  await answering(eva, [idPrompt(ginas.id), sent], () => eva.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click());
+  await answering(eva, [sent], async () => { await eva.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click(); await choose(eva.page, "Gina"); });
 
   // Eva is away: Finn is told whom to wait for, and nothing there claims that a reload helps.
   await eva.page.goto("about:blank");
@@ -308,7 +350,7 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   const [hanas] = await Promise.all([start(hana, "Hana's own"), start(ivo, "Ivo's own")]);
   let link = "";
   await openNotebooks(hana.page);
-  await answering(hana, [NAME, idPrompt(ivos.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], () => hana.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  await answering(hana, [NAME, { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await hana.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(hana.page, ivos.id); });
   const cid = cidOf(hana.page);
   await join(ivo, link);
   await expect(ivo.page.getByText("You joined the team.")).toBeVisible();
@@ -378,7 +420,7 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   const janas = await own(jana.page);
   await open(hana.page, cid, "Team plans");
   const options = async (name: string) => { await hana.page.getByRole("button", { name: "Notebook options" }).click(); await hana.page.locator("#notebook-menu").getByRole("button", { name }).click(); };
-  await answering(hana, [idPrompt(janas.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], () => options("Add person"));
+  await answering(hana, [{ type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await options("Add person"); await choose(hana.page, janas.id); });
   let joined = false;
   await hana.page.route("**/api/v1/containers", async (route) => {
     if (route.request().method() === "POST" && !joined) {
@@ -415,7 +457,7 @@ test("a notebook opened before its first key opens by itself, and a name that co
   await expect(setUp(kai.page)).toBeVisible();
   let link = "";
   const option = async (name: string) => { await kai.page.getByRole("button", { name: "Notebook options" }).click(); await kai.page.locator("#notebook-menu").getByRole("button", { name }).click(); };
-  const invite = async (id: string) => answering(kai, [idPrompt(id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], () => option("Add person"));
+  const invite = async (id: string) => answering(kai, [{ type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await option("Add person"); await choose(kai.page, id); });
   await invite(leas.id);
   const leasLink = link;
   await invite(monas.id);
@@ -464,20 +506,32 @@ test("a phone and the keyboard start one, and an interrupted start goes on later
   await openNotebooks(page);
   // Named, then no person given: the page closes on a notebook that has a name and one member.
   await page.getByRole("button", { name: "＋ New team notebook" }).focus();
-  await answering(anna, [NAME, { ...idPrompt(""), decline: true }], () => page.keyboard.press("Enter"));
+  await answering(anna, [NAME], () => page.keyboard.press("Enter"));
+  await expect(adding(page)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(adding(page)).toHaveCount(0);
   const cid = cidOf(page);
   await open(page, cid, NAME.answer!);
   await expect(page.getByText(NOBODY)).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   // An ID nobody has, and one that is no ID at all.
   const add = page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" });
-  for (const nobody of ["usr_00000000000000000000000000", "ben"]) {
+  for (const nobody of ["usr_00000000000000000000000000", "usr_ben"]) {
     await add.focus();
-    await answering(anna, [idPrompt(nobody)], () => page.keyboard.press("Enter"));
+    await page.keyboard.press("Enter");
+    await page.keyboard.type(nobody);
+    await page.keyboard.press("Enter");
     await expect(page.getByText(UNKNOWN)).toBeVisible();
     await page.getByText(UNKNOWN).click();
     await expect(page.getByText(UNKNOWN)).toHaveCount(0);
   }
+  await add.focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("example");
+  await expect(adding(page).getByRole("status")).toHaveText(/^\d found/);
+  await page.screenshot({ path: "test-results/phone-add.png" });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await adding(page).getByRole("button", { name: "Cancel" }).click();
   // No name given: nothing is created.
   const count = () => page.evaluate(async () => ((await (await fetch("/api/v1/containers")).json()) as unknown[]).length);
   const before = await count();
@@ -538,8 +592,8 @@ test("a paused organization's people save a shared notebook with its files in a 
   const walts = await own(walt.page);
   let link = "";
   await openNotebooks(vera.page);
-  await answering(vera, [NAME, idPrompt(walts.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
-    () => vera.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  await answering(vera, [NAME, { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
+    async () => { await vera.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(vera.page, walts.id); });
   await openNotebooks(vera.page);
   await vera.page.getByRole("button", { name: "New page" }).click();
   await vera.page.getByRole("button", { name: "Add text" }).click();

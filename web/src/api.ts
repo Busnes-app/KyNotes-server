@@ -200,6 +200,9 @@ export const session = () => request<Session>("/api/v1/auth/session");
 export const openSession = () => session().then(belongsTo);
 export type SuiteApp = { id: string; name: string; url: string };
 export const suiteApps = () => request<{ apps: SuiteApp[] }>("/api/v1/suite/apps");
+/** Somebody KyIdentity lets this person find; userId is "" while they have no account here. */
+export type FoundPerson = { name: string; email: string; userId: string };
+export const suitePeople = async (typed: string) => (await request<{ people: FoundPerson[] }>(`/api/v1/suite/people?q=${encodeURIComponent(typed)}`)).people;
 export const serverTheme = () => request<{ defaultTheme: string }>("/api/v1/theme");
 /** mark: the session this sign-out is for; the server ends no other (409 session_changed). */
 export const logout = (mark: string) => request<void>("/api/v1/auth/logout", { method: "POST", headers: mark ? { [HEADER_SESSION_MARK]: mark } : {} });

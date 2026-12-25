@@ -82,9 +82,9 @@ export function comparePins(pins: Pins, members: MemberKey[]): { fresh: MemberKe
 
 // C0, DEL, C1, zero-width, line/paragraph separators, and bidi marks, embeddings, overrides and isolates.
 const unsafe = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
-const clean = (text: string) => {
+const clean = (text: string, most = 64) => {
   const chars = [...text.replace(unsafe, " ").replace(/\s+/g, " ").trim()];
-  return chars.length > 64 ? `${chars.slice(0, 63).join("")}…` : chars.join("");
+  return chars.length > most ? `${chars.slice(0, most - 1).join("")}…` : chars.join("");
 };
 /** A server-supplied name for trust prompts and key notices: the user ID first, so a name cannot pose as it. */
 export function displayName(username: string, userId: string): string {
@@ -92,6 +92,8 @@ export function displayName(username: string, userId: string): string {
 }
 /** The name alone, for a notice that asks for no trust (who is waiting for whom). */
 export const shortName = (username: string, userId: string): string => clean(username) || clean(userId);
+/** An address to tell people apart by, so never cut short: mail allows 254 characters. */
+export const wholeAddress = (address: string): string => clean(address, 254);
 
 /** Computed locally from the key, never taken from the server: SHA-256, hex in groups of four. */
 export async function fingerprint(publicKey: string): Promise<string> {

@@ -104,7 +104,7 @@ func newLogoutFixtureWithSessionSupport(t *testing.T, sessionSupport bool) *logo
 				f.tokenHook()
 			}
 			_ = json.NewEncoder(w).Encode(sso.TokenResponse{IDToken: token})
-		case "/api/suite/apps", "/api/suite/email-domains":
+		case "/api/suite/apps", "/api/suite/people", "/api/suite/email-domains":
 			f.mu.Lock()
 			suite := f.suite
 			f.mu.Unlock()

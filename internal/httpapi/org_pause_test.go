@@ -459,6 +459,60 @@ func TestALogoutThatAsksForANewSignInExpires(t *testing.T) {
 	q := newPauseFixture(t)
 	ok200(t, "logout", q.logoutFor("something_new"))
 	q.revoked("an unknown reason")
+
+	r := newPauseFixture(t)
+	ok200(t, "logout", r.logoutFor("sign_in_again"))
+	r.expired("sign_in_again")
+	ok200(t, "disable", r.update("user.updated", 2, false, nil))
+	r.revoked("disabled after expiring")
+}
+
+// A sign-in ended on purpose, without a reason or as access_revoked, is told to the phone, also when it had been
+// asked for a new sign-in long before and the clean-up has run since.
+func TestALogoutOnPurposeRevokesLongAfterAnExpiry(t *testing.T) {
+	const later = 97 * 24 * time.Hour
+	for _, reason := range []any{nil, "access_revoked"} {
+		p := newPauseFixture(t)
+		var sid, expires, hard string
+		var issued int64
+		logout := func(reason any) {
+			t.Helper()
+			for _, s := range []string{"sid-browser", sid} {
+				ok200(t, "logout", p.logoutNaming("org_a", "ann", s, reason))
+			}
+		}
+		read := func() {
+			t.Helper()
+			if err := p.db.QueryRow(`SELECT sso_sid,expires_at,hard_expires_at,sso_issued_at FROM devices WHERE id=?`, p.phone.ID).Scan(&sid, &expires, &hard, &issued); err != nil || sid == "" {
+				t.Fatalf("the phone's sid %q: %v", sid, err)
+			}
+		}
+		earlier := func(s string) string {
+			at, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return at.Add(-later).Format(time.RFC3339)
+		}
+		read()
+		logout("sign_in_again")
+		p.expired("sign_in_again")
+		read()
+		if _, err := p.db.Exec(`UPDATE devices SET expires_at=?,hard_expires_at=?,sso_issued_at=? WHERE id=?`, earlier(expires), earlier(hard), issued-int64(later/time.Second), p.phone.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.db.Exec(`UPDATE sessions SET hard_expires_at=?`, earlier(expires)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.RunGC(p.db, nil, time.Now().UTC(), time.Hour, false); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(t, p.db, `SELECT count(*) FROM sessions`); n != 0 {
+			t.Fatalf("%d sessions after the clean-up", n)
+		}
+		logout(reason)
+		p.revoked(fmt.Sprintf("reason %v, much later", reason))
+	}
 }
 
 // Turning the app off sends every member an inactive update. With org_not_active it pauses: refused

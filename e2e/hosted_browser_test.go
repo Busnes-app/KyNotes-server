@@ -152,6 +152,21 @@ func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			results = append(results, map[string]any{"org_id": v.OrgID, "result": "ok", "seq": v.Seq, "ceiling_bytes": v.UsedBytes + v.WantBytes, "ttl_seconds": 900, "pool_bytes": 1 << 40, "org_used_bytes": v.UsedBytes})
 		}
 		answer(map[string]any{"results": results})
+	case "/api/suite/people": // of the same organization; bea has never opened KyNotes
+		q := strings.ToLower(r.URL.Query().Get("q"))
+		if q == "outage" {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		people := []any{}
+		_, org, _ := strings.Cut(r.URL.Query().Get("sub"), ".")
+		for _, sub := range []string{"anna.org_a", "bea.org_a", "ben.org_a", "cleo.org_b", "dora.org_a", "eva.org_a", "finn.org_a", "gina.org_a"} {
+			name, theirs, _ := strings.Cut(sub, ".")
+			if theirs == org && (strings.HasPrefix(name, q) || strings.HasPrefix("example", q)) {
+				people = append(people, map[string]string{"sub": sub, "name": strings.ToUpper(name[:1]) + name[1:] + " Example", "email": name + "@example.com"})
+			}
+		}
+		answer(map[string]any{"people": people})
 	case "/api/suite/apps":
 		answer(map[string]any{"apps": []any{}})
 	default:
