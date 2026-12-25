@@ -31,7 +31,7 @@ export type Me = HeldIdentity & { userId: string };
  * Keys opened, pins to persist (only first-contact additions), key holders to surface
  * (fresh: pinned now; changed: refused), generations whose envelope disagreed with a key
  * already accepted, and this device's new high-water mark to persist (storeKeyMark).
- * senders: whose public key opened each envelope somebody else sealed, for the notes about them.
+ * senders: the public key each envelope from a holder of this notebook was opened with, for the notes about them.
  */
 export type OpenedKeyring = { ring: Keyring; pins: Pins; fresh: MemberKey[]; changed: PinChange[]; conflicts: number[]; known: KeyState; senders: ReadonlyMap<Envelope, Uint8Array> };
 /**
@@ -98,8 +98,10 @@ export type OpenKeyringInput = {
   containerID: string; envelopes: Envelope[]; me: Me | undefined; members: MemberKey[]; pins: Pins;
   /** This device's key memory for the container (getKeyState); never taken from the server. */
   known: KeyState;
-  /** Keys accepted earlier in this session; they always win. */
+  /** Keys accepted earlier in this session; they always win. Storage may not have kept them: they prove the notebook known all the same. */
   held?: Keyring;
+  /** This tab's floor: what it, or another tab, accepted a key for. It counts as known too; only an accepted key raises the stored mark. */
+  floor?: KeyFloor;
   /**
    * Hosted (Daybreak DB-H3): once this device holds keys (mark > 0), a steward it never pinned, or whose
    * keys it never took in this notebook, is not trusted on the server's word. It is reported in changed,
@@ -124,9 +126,10 @@ export const isSteward = (role: string) => role === "owner" || role === "admin";
  * device holds a key here, an owner or admin who isn't a holder is a stranger: strict asks,
  * otherwise they are surfaced as fresh. Anybody pinned may bring a key this device already accepted.
  * This person's own envelopes come first, then those they left a note about; from the first one on, the
- * notebook counts as known. A device that knew the notebook before takes a note's word for nothing: it uses the
- * public key in it only where the key inside is one it already accepted. For any other device a note is no
- * more than the first contact it replaces, and a browser that was deceived may have written it.
+ * notebook counts as known. A note is no more than the first contact it replaces, and a browser that was deceived
+ * may have written it: only while the notebook is unknown does it make its sender a holder. Later in the same call
+ * it opens its one envelope and vouches for nobody. A device that knew the notebook before uses the public key in
+ * it only where the key inside is one it already accepted.
  * Memory from before the list starts it with whoever's envelope opens to a key it already holds.
  * ponytail: a holder stays one after a removal, until key transparency covers roles (KeyVerifier).
  */
@@ -152,9 +155,11 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
     return true;
   };
   // Held keys pass the same digest check as envelopes; a mismatch is dropped and reported.
-  for (const [generation, key] of input.held ?? []) accept(generation, key);
+  for (const [generation, key] of input.held ?? []) if (accept(generation, key)) known.mark = Math.max(known.mark, generation);
   if (!me) return out;
-  const before = input.known.mark > 0;
+  /** The highest generation this device accepted, stored or not. */
+  const mark = () => Math.max(known.mark, input.floor?.generation ?? 0);
+  const before = mark() > 0;
   let established = before;
   const open = async (alg: string, envelope: Uint8Array, generation: number, sender: Uint8Array) => {
     try { return asContentKey(await unwrapEnvelope(alg, envelope, me.privateKey, containerID, generation, me.deviceId, sender, me.orgId ?? "")); } catch { return undefined; }
@@ -163,7 +168,7 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
   async function provenHolders(): Promise<string[]> {
     const proven = new Set<string>();
     for (const row of envelopes) {
-      const digest = input.known.digests[row.keyGeneration], from = sealedBy(row);
+      const digest = known.digests[row.keyGeneration], from = sealedBy(row);
       if (row.deviceId !== me!.deviceId || digest === undefined || from === undefined || from === me!.deviceId) continue;
       const envelope = fromBase64(row.envelope);
       for (const sender of pinnedKeys) {
@@ -196,7 +201,7 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
     // write generation would let a future break of the retained classical key
     // downgrade new writes, even though v4 itself cannot be forged. Below the mark it
     // can never be the write key, whatever generation the server reports.
-    if (pq && row.alg !== ENVELOPE_ALG && row.keyGeneration >= known.mark) continue;
+    if (pq && row.alg !== ENVELOPE_ALG && row.keyGeneration >= mark()) continue;
     try {
       const envelope = fromBase64(row.envelope);
       const sender = envelopeSender(row.alg, envelope);
@@ -205,18 +210,23 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
       if (member?.userId === me.userId) continue;
       const steward = member && isSteward(member.role) ? member : undefined;
       const pinned = steward && out.pins[steward.userId];
-      const note = self || before ? undefined : await noted(row, envelope);
-      if (note && !(steward && sameKey(steward.identity!.publicKey, base64(note)))) {
-        // Whoever sent it isn't an owner or admin now, or not with that key: it opens this one, nothing more.
+      const digest = known.digests[row.keyGeneration];
+      const note = self || (before && (pinned !== undefined || digest === undefined)) ? undefined : await noted(row, envelope);
+      if (note && before) {
+        // Nobody is asked about somebody whose envelope only brings a key this device already has.
+        const key = await open(row.alg, envelope, row.keyGeneration, note);
+        if (key && digestOf(key) === digest && accept(row.keyGeneration, key)) continue;
+      } else if (note && (established || !(steward && sameKey(steward.identity!.publicKey, base64(note))))) {
+        // The notebook is known by now, or whoever sent it isn't an owner or admin, or not with that key: it opens this one, nothing more.
         const key = await open(row.alg, envelope, row.keyGeneration, note);
         if (!key || !accept(row.keyGeneration, key)) continue;
         known.mark = Math.max(known.mark, row.keyGeneration);
         established = true;
         continue;
       }
-      const unvouched = pinned === undefined && input.strict === true && established && !note;
+      const unvouched = pinned === undefined && input.strict === true && established;
       const trusted = self || (steward && !unvouched && (pinned === undefined || sameKey(pinned, steward.identity!.publicKey)));
-      const newHolder = steward !== undefined && established && !note && !holders.has(steward.userId) && known.digests[row.keyGeneration] === undefined;
+      const newHolder = steward !== undefined && established && !holders.has(steward.userId) && known.digests[row.keyGeneration] === undefined;
       if (steward && !trusted) ask(steward, pinned, newHolder);
       const key = trusted ? await open(row.alg, envelope, row.keyGeneration, self ? me.publicKey : publicKeyBytes(steward!.identity!.publicKey)) : undefined;
       if (!key) { deferred.push({ row, envelope, generation: row.keyGeneration }); continue; }
@@ -230,10 +240,10 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
         established = true;
         continue;
       }
-      senders.set(row, publicKeyBytes(steward.identity!.publicKey));
       if (pinned === undefined) out.pins[steward.userId] = steward.identity!.publicKey;
       if (pinned === undefined || newHolder) out.fresh.push(steward);
-      if (pinned === undefined || newHolder || note || !established) holders.add(steward.userId);
+      if (pinned === undefined || newHolder || !established) holders.add(steward.userId);
+      if (holders.has(steward.userId)) senders.set(row, publicKeyBytes(steward.identity!.publicKey));
       if (note) established = true;
     } catch { /* A row this identity cannot open is someone else's mistake, never a key. */ }
   }
@@ -241,12 +251,12 @@ export async function openKeyring(input: OpenKeyringInput): Promise<OpenedKeyrin
   // knows: whoever sent it may have left before the next one is here.
   for (const { row, envelope, generation } of deferred) {
     const digested = known.digests[generation] !== undefined;
-    if (generation > known.mark || (generation === known.mark && !digested)) continue;
+    if (generation > mark() || (generation === mark() && !digested)) continue;
     const note = digested ? await noted(row, envelope) : undefined;
-    for (const sender of [...(note ? [note] : []), ...pinnedKeys.filter((entry) => digested || holders.has(entry.userId)).map((entry) => entry.key)]) {
-      const key = await open(row.alg, envelope, generation, sender);
+    for (const sender of [...(note ? [{ userId: undefined, key: note }] : []), ...pinnedKeys.filter((entry) => digested || holders.has(entry.userId))]) {
+      const key = await open(row.alg, envelope, generation, sender.key);
       if (!key) continue;
-      if (accept(generation, key)) senders.set(row, sender);
+      if (accept(generation, key) && sender.userId !== undefined && holders.has(sender.userId)) senders.set(row, sender.key);
       break;
     }
   }

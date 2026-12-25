@@ -6,7 +6,7 @@ import { KeysWaitingError } from "./outbound";
 import { PageGoneError } from "./whileThere";
 import { guardContainer, keysAllowed, memberKeyStatus, mergeFloor, newContainerKey, openKeyring, ownEnvelopes, planSweep, provenFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
 import { comparePins, confirmFingerprintChange, displayName, publicKeyBytes, sameKey, type PinChange, type PinConfirmation, type Pins } from "./pins";
-import type { PinsStored } from "./storage";
+import type { KeysKept, PinsStored } from "./storage";
 import { isPQPublic } from "./pqIdentity";
 import { signSenderNote } from "./teamKeys";
 
@@ -37,6 +37,11 @@ export type PinStore = {
   confirm: (confirmation: PinConfirmation, expected: string | undefined) => Promise<boolean>;
   loadKeyState: (containerID: string) => Promise<KeyState>;
   saveKeyState: (containerID: string, state: KeyState) => Promise<boolean>;
+  /**
+   * What a pass learned and the pins of whom it met first, in one write, and only while this device's memory is
+   * still from, what the pass started with. moved: another tab learned more meanwhile, and nothing was kept.
+   */
+  keepPass: (containerID: string, state: KeyState, from: KeyState, pins?: Pins) => Promise<KeysKept>;
 };
 /**
  * True only when member's current identity key was proven outside the page server: today a
@@ -95,7 +100,13 @@ export type KeySync = {
   toCompare: PinChange[];
 };
 type Pass = Omit<KeySync, "keyStateSaved">;
-type Latest = { saved?: { containerID: string; known: KeyState } };
+/** Another tab learned a key of this notebook during the pass: what the pass took on the server's word may be no first contact. */
+class KeysMovedError extends Error {
+  constructor() {
+    super("This notebook's keys changed in another tab. Open the notebook again");
+    this.name = "KeysMovedError";
+  }
+}
 
 /** The most the server takes in one request (maxSenderNotes). */
 const SENDER_NOTES = 64;
@@ -109,13 +120,14 @@ const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item,
  * session may wrap, it then shares keys: the first mint, the re-mint after a removal, and
  * wraps for members missing a generation. A changed colleague key stops everything unless
  * the user confirms it. Another steward winning a race (409 already_exists), people who changed before a new
- * key was accepted (400 invalid_request), and keys that changed before the upload (KeysWaitingError), are retried once from fresh server state. Key memory is written after every attempt, even one that throws.
- * onFloor receives the stored floor before any envelope fetch, again after a mint, and what an attempt
- * accepted when it ends, also where it throws or the key memory can't be written, so the caller's floor
- * (merged with mergeFloor) is at least as high; it returns that floor. It hears of a new key only once that is
- * written: other tabs store the number they are told, and without the key's digest and holders it says nothing.
+ * key was accepted (400 invalid_request), and keys that changed before the upload (KeysWaitingError), are retried once from fresh server state. What a pass accepted is written before
+ * anything of it is used: no key is returned or sealed and no note leaves before. If another tab wrote meanwhile, the
+ * pass starts again from what that one knows.
+ * onFloor receives the stored floor before any envelope fetch, and what was accepted right after each write, so the
+ * caller's floor (merged with mergeFloor) is at least as high; it returns that floor. saved: whether this device kept
+ * it. Only then may other tabs hear the number: without the key's digest and holders it says nothing.
  */
-export async function syncContainerKeys(api: KeyAPI, containerID: string, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>, held?: Keyring, onFloor?: (containerID: string, floor: KeyFloor) => KeyFloor): Promise<KeySync> {
+export async function syncContainerKeys(api: KeyAPI, containerID: string, caller: Caller, store: PinStore, confirmChanged: (changes: PinChange[]) => boolean | Promise<boolean>, held?: Keyring, onFloor?: (containerID: string, floor: KeyFloor, saved: boolean) => KeyFloor): Promise<KeySync> {
   const identity = caller.identity;
   const me = identity && { ...identity, userId: caller.userId };
   const own = identity && { deviceId: identity.deviceId, publicKey: base64(identity.publicKey) };
@@ -126,23 +138,34 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
   const accepted = new Set<string>();
   const checked: Caller = caller.verify ? { ...caller, verify: async (member) => (confirmedNow[member.userId] !== undefined && member.identity !== undefined && sameKey(confirmedNow[member.userId], member.identity.publicKey)) || caller.verify!(member) } : caller;
 
-  /** latest receives the key memory of the newest keyring this attempt opened. */
-  const pass = async (attempt: number, latest: Latest): Promise<Pass | "retry"> => {
+  /** Whether this device kept what the pass learned last. */
+  let saved = false;
+  const pass = async (attempt: number): Promise<Pass | "retry"> => {
     let container = await api.container(containerID);
     // Sharing state never goes below what this device's accepted keys prove, nor below what the caller
     // holds: storage may not have kept it.
     const known = await store.loadKeyState(container.id);
-    const floor = mergeFloor(provenFloor(known), onFloor?.(container.id, provenFloor(known)) ?? {});
+    const floor = mergeFloor(provenFloor(known), onFloor?.(container.id, provenFloor(known), true) ?? {});
     const { rollback } = guardContainer(container, floor);
     const envelopes = await api.envelopes(container.id);
     let seen: Envelope[] = envelopes;
     const members: MemberKey[] = await Promise.all((await api.members(container.id)).map(async (member) => ({ ...member, identity: member.userId === caller.userId && own ? own : await api.userIdentity(member.userId) })));
     // An open is speculative while it holds first-contact pins this device has not stored: its keys,
-    // digests and mark are used and saved only once those pins are persisted (trusted).
+    // digests and mark are used only once they and those pins are stored (keep).
     const open = (pins: Pins, rows: Envelope[], from?: OpenedKeyring): Promise<OpenedKeyring> =>
-      openKeyring({ containerID: container.id, envelopes: rows, me, members, pins, known: from?.known ?? known, held: from?.ring ?? held, strict: caller.verify !== undefined, accepted });
-    const trusted = (opened: OpenedKeyring): OpenedKeyring => {
-      latest.saved = { containerID: container.id, known: opened.known };
+      openKeyring({ containerID: container.id, envelopes: rows, me, members, pins, known: from?.known ?? known, held: from?.ring ?? held, floor, strict: caller.verify !== undefined, accepted });
+    let base: KeyState = known;
+    /** Stores what this pass learned. Without new pins it may be used even where storage takes nothing: this tab then holds it alone. */
+    const keep = async (state: KeyState, met?: Pins): Promise<KeysKept> => {
+      const kept = await store.keepPass(container.id, state, base, met).catch((error): KeysKept => { if (error instanceof PageGoneError) throw error; return { ok: false, conflicts: [] }; });
+      if (!kept.ok && kept.moved) throw new KeysMovedError();
+      saved = kept.ok;
+      if (kept.ok) base = { mark: Math.max(base.mark, state.mark), digests: { ...state.digests, ...base.digests } };
+      if (kept.ok || !met) onFloor?.(container.id, provenFloor(state), kept.ok);
+      return kept;
+    };
+    const trusted = async (opened: OpenedKeyring): Promise<OpenedKeyring> => {
+      await keep(opened.known);
       return opened;
     };
     /** A pass that stops puts nobody on the notebook's list of key holders, and starts none. */
@@ -159,11 +182,11 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       const stored = await store.load();
       const again = await open(stored, envelopes);
       if (!again.fresh.length) return trusted(unlisted(again));
-      latest.saved = { containerID: container.id, known };
+      await keep(known);
       return { ...(await open(stored, [])), known };
     };
     /** A conflict means another pass pinned a different key first: stop; the next pass asks about it. */
-    const pinFailure = (stored: PinsStored): KeySync["plan"] | undefined => {
+    const pinFailure = (stored: PinsStored | KeysKept): KeySync["plan"] | undefined => {
       if (stored.ok) return undefined;
       if (!stored.conflicts.length) return { kind: "pins-unsaved" };
       return untrusted(members.filter((member) => stored.conflicts.includes(member.userId)));
@@ -189,7 +212,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     let opened = await open(pins, envelopes);
     // Reads only: nothing is pinned, wrapped or minted against a rolled-back server.
     if (rollback) {
-      const safe = opened.fresh.length ? await persistedOnly() : trusted(unlisted(opened));
+      const safe = opened.fresh.length ? await persistedOnly() : await trusted(unlisted(opened));
       return { container, changed: [], conflicts: safe.conflicts, known: safe.known, fresh: [], ring: safe.ring, plan: { kind: "rollback" }, minted: false, members, envelopes, deferred: false, waiting: [], toCompare: [] };
     }
     let sweep = plan(opened);
@@ -213,7 +236,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       changed.push(...pending);
       if ((await confirmChanged(pending)) !== true) {
         // A no to one of them leaves open what the others sent: whom this pass met first is pinned all the same.
-        const met = opened.fresh.length > 0 && (await store.addFresh(opened.pins)).ok;
+        const met = opened.fresh.length > 0 && (await keep(known, opened.pins)).ok;
         return stopped(untrusted(pending.map((change) => change.member)), met ? opened.fresh : []);
       }
       // Only a yes to that question makes a holder, never one to a key or to a recipient.
@@ -230,13 +253,13 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     }
     toCompare = await asking(waiting);
     const fresh = [...opened.fresh];
-    const firstContact = opened.fresh.length ? pinFailure(await store.addFresh(opened.pins)) : undefined;
-    // A refused first pin: the keys its sender sealed are never returned, adopted or remembered.
+    // Refused first pins: the keys their senders sealed are never returned, adopted or remembered.
+    const kept = await keep(opened.known, opened.fresh.length ? opened.pins : undefined);
+    const firstContact = opened.fresh.length ? pinFailure(kept) : undefined;
     if (firstContact) return stopped(firstContact, []);
-    trusted(opened);
     // Whoever sealed an envelope may leave, and a new browser of this person's then has nobody to ask for their
-    // public key. The envelope stays as it came; this only adds who opened it, once.
-    const notes = me && isPQPublic(me.publicKey) ? [...opened.senders].filter(([row]) => !row.senderNote) : [];
+    // public key. The envelope stays as it came; this only adds whose key opened it, once, and only for a holder.
+    const notes = saved && me && isPQPublic(me.publicKey) ? [...opened.senders].filter(([row]) => !row.senderNote) : [];
     for (let from = 0; from < notes.length; from += SENDER_NOTES) {
       try {
         const signed = await Promise.all(notes.slice(from, from + SENDER_NOTES).map(async ([row, sender]) =>
@@ -295,9 +318,10 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     seen = [...seen, ...rows];
     waiting = [];
     if (sweep.kind === "wrap") return result({ ring: opened.ring, plan: sweep, minted: false }, fresh);
-    const after = trusted(await open(pins, seen, opened));
-    await store.saveKeyState(container.id, after.known).catch(() => false);
-    onFloor?.(container.id, provenFloor(after.known));
+    // Added to whatever another tab stored meanwhile: the one new key is this browser's own.
+    const after = await open(pins, seen, opened);
+    saved = await store.saveKeyState(container.id, after.known).catch(() => false);
+    onFloor?.(container.id, provenFloor(after.known), saved);
     // One more plan in the same pass, never more: a steward who mints also wraps the older
     // generations members are missing (a reset member's team history). Its recipients were all
     // sealed for by the mint, so it asks nothing new; a changed or unstored pin, or a failed
@@ -324,18 +348,15 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     return result({ ring: after.ring, plan: sweep, minted: true }, fresh, after);
   };
 
-  for (let attempt = 0; ; attempt += 1) {
-    const latest: Latest = {};
-    let outcome: Pass | "retry";
-    let keyStateSaved = false;
+  for (let attempt = 0, moved = 0; ;) {
     try {
-      outcome = await pass(attempt, latest);
-    } finally {
-      // A failing save never hides the pass's own error; it reads as keyStateSaved false.
-      if (latest.saved) keyStateSaved = await store.saveKeyState(latest.saved.containerID, latest.saved.known).catch(() => false);
-      if (latest.saved) onFloor?.(latest.saved.containerID, provenFloor(latest.saved.known));
+      const outcome = await pass(attempt);
+      if (outcome !== "retry") return { ...outcome, keyStateSaved: saved };
+      attempt += 1;
+    } catch (error) {
+      // Nothing was used or sent. The next one starts from what the other tab stored.
+      if (!(error instanceof KeysMovedError) || (moved += 1) > 2) throw error;
     }
-    if (outcome !== "retry") return { ...outcome, keyStateSaved };
   }
 }
 
