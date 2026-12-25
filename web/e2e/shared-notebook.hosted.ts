@@ -520,6 +520,7 @@ test("people of an organization that is due for deletion read and export their n
   await again.page.reload();
   await again.page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(again.page)).toContainText("Keep this sentence");
+  expect(written.filter((request) => request === "POST /api/v1/auth/oidc/login")).toHaveLength(1);
   expect(await keptHere(again.page)).toEqual([]);
 
   // The browser that was signed in before gets there with a new sign-in, and keeps its key.
@@ -737,6 +738,48 @@ function signInsOf(page: Page): string[] {
   page.context().on("request", (request) => { if (request.url().endsWith("/api/v1/auth/oidc/login")) started.push(request.method()); });
   return started;
 }
+
+test("a page that signs in again by itself starts one sign-in, and offers it again if it gets nowhere", async ({ browser }) => {
+  const sam = await member(browser, "sam.org_b");
+  const { page } = sam;
+  const signIns = signInsOf(page);
+  const loseKey = () => page.evaluate(() => new Promise<void>((resolve) => {
+    const open = indexedDB.open("ky-kynotes-keyring");
+    open.onsuccess = () => { const tx = open.result.transaction("kek", "readwrite"); tx.objectStore("kek").clear(); tx.oncomplete = () => { open.result.close(); resolve(); }; };
+  }));
+  const unlock = page.getByRole("button", { name: /^Unlock with/ });
+  const opened = () => expect(page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+
+  // The server refuses to start it.
+  await loseKey();
+  await page.route("**/api/v1/auth/oidc/login", (route) => route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "refused" } } }));
+  await page.reload();
+  await expect(unlock).toBeEnabled();
+  expect(signIns).toEqual(["POST"]);
+  await page.unroute("**/api/v1/auth/oidc/login");
+  await unlock.click();
+  await opened();
+  expect(await keptHere(page)).not.toContain("ky-kynotes-keyring/seed");
+
+  // KyIdentity sends no page: nothing else starts meanwhile, and after a while the person can try again. (A page
+  // that waits for its next address for ever would do too, but Playwright reads nothing of one.)
+  await loseKey();
+  signIns.length = 0;
+  let left = false;
+  await page.route(`${issuer}/**`, async (route) => { await route.fulfill({ status: 204 }); left = true; });
+  await page.clock.install();
+  await page.reload();
+  await expect.poll(() => left).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(signIns).toEqual(["POST"]);
+  await page.clock.fastForward(20_000);
+  await expect(unlock).toBeEnabled();
+  await page.unroute(`${issuer}/**`);
+  await unlock.click();
+  await opened();
+  expect(signIns).toEqual(["POST", "POST"]);
+  expect(sam.unexpected).toEqual([]);
+});
 
 test("who signed out stays signed out in every tab until they click Sign in", async ({ browser }) => {
   const quin = await member(browser, "quin.org_b");
