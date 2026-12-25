@@ -4,11 +4,16 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync/atomic"
 	"time"
+
+	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
 // csrfKey signs CSRF tokens. Until SetCSRFKey runs it is a random per-process key, so a
@@ -98,6 +103,74 @@ func RefreshSessionCookies(w http.ResponseWriter, r *http.Request, s Session, in
 	secure := !insecure
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
 	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: CSRFToken(token), Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
+	http.SetCookie(w, lastSession(tokenHash(raw), secure))
+}
+
+// lastSession outlives the session's own cookie, which goes when the session runs out: it holds only the
+// session token's hash, which signs nobody in, so that a browser opened days later can still be told that its
+// session was ended on purpose (SayEnded). An empty hash removes it; a new sign-in replaces it.
+func lastSession(hash string, secure bool) *http.Cookie {
+	maxAge := int(storage.EndedSessionsKept / time.Second)
+	if hash == "" {
+		maxAge = -1
+	}
+	return &http.Cookie{Name: lastSessionCookie, Value: hash, Path: "/api/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge}
+}
+
+// ForgetLastSession clears lastSession's cookie where a browser has one: the person signed out here.
+func ForgetLastSession(w http.ResponseWriter, r *http.Request, secure bool) {
+	if _, err := r.Cookie(lastSessionCookie); err == nil {
+		http.SetCookie(w, lastSession("", secure))
+	}
+}
+
+const lastSessionCookie = "kynotes_last_session"
+
+func tokenHash(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// SayEnded is the session check of a multi-tenant server's browser. A browser whose session was ended on purpose
+// (storage.NoteEndedSessionsTx) is told so, with the session's mark, so that the page removes the key of that
+// session's person. The session is the one its own cookies name, never one the request asks about. The cookies go
+// with the answer, so it is said once; a lost answer is given again.
+func SayEnded(db *sql.DB, insecure bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, ctx, err := ResolveSessionCached(db, r, time.Now().UTC())
+		if err == nil {
+			next.ServeHTTP(w, r.WithContext(ctx)) // which finds it cached
+			return
+		}
+		var hash string
+		if c, e := r.Cookie(sessionCookie); e == nil {
+			if raw, e := base64.RawURLEncoding.DecodeString(c.Value); e == nil && len(raw) == 32 {
+				hash = tokenHash(raw)
+			}
+		} else if c, e := r.Cookie(lastSessionCookie); e == nil {
+			hash = c.Value
+		}
+		if !SignedOut(err) || hash == "" {
+			SessionFailure(w, err)
+			return
+		}
+		var mark string
+		if e := db.QueryRowContext(r.Context(), `SELECT mark FROM ended_sessions WHERE token_hash=?`, hash).Scan(&mark); errors.Is(e, sql.ErrNoRows) {
+			SessionFailure(w, err)
+			return
+		} else if e != nil {
+			SessionUnavailable(w)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true, Secure: !insecure, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: csrfCookie, Path: "/", Secure: !insecure, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+		http.SetCookie(w, lastSession("", !insecure))
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": codeUnauthenticated, "message": "this session was ended",
+			"reason": "ended", "sessionMark": mark, "requestId": w.Header().Get("X-Request-Id")}})
+	})
 }
 
 func remainingCookieMaxAge(hardExpiresAt time.Time, exportOnly bool, now time.Time) int {

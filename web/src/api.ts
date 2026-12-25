@@ -24,9 +24,12 @@ export type AdminTeam = { id: string; ownerUserId: string; ownerUsername: string
 export type Change = { id: string; kind: string; changeSeq: number; deleted: boolean };
 export type Note = { id: string; title: string; body: string; version: number; updatedAt: string; section?: string; order?: string; level?: 0 | 1 | 2; legacy?: Legacy };
 
-type APIError = { error?: { code?: string; message?: string; challenge?: string }; conflictId?: string; currentVersion?: number };
-/** challenge: the open KySignOn confirmation a 409 step_up_pending names, so the caller can cancel it. */
-export class APIRequestError extends Error { code?: string; challenge?: string; conflictId?: string; currentVersion?: number; status?: number; constructor(message: string, detail: APIError, status?: number) { super(message); this.name = "APIRequestError"; this.code = detail.error?.code; this.challenge = typeof detail.error?.challenge === "string" ? detail.error.challenge : undefined; this.conflictId = detail.conflictId; this.currentVersion = detail.currentVersion; this.status = status; } }
+type APIError = { error?: { code?: string; message?: string; challenge?: string; reason?: string; sessionMark?: string }; conflictId?: string; currentVersion?: number };
+/**
+ * challenge: the open KySignOn confirmation a 409 step_up_pending names, so the caller can cancel it. endedSession: the
+ * mark of this browser's last session when the server says it was ended on purpose, not that it ran out (said once).
+ */
+export class APIRequestError extends Error { code?: string; challenge?: string; endedSession?: string; conflictId?: string; currentVersion?: number; status?: number; constructor(message: string, detail: APIError, status?: number) { super(message); this.name = "APIRequestError"; this.code = detail.error?.code; this.challenge = typeof detail.error?.challenge === "string" ? detail.error.challenge : undefined; this.endedSession = status === 401 && detail.error?.reason === "ended" && typeof detail.error.sessionMark === "string" ? detail.error.sessionMark : undefined; this.conflictId = detail.conflictId; this.currentVersion = detail.currentVersion; this.status = status; } }
 
 /** Marks writes from a bundle that seals shared containers with their container key; the server refuses shared-container writes without it. */
 export const KEY_SCHEME = "shared-v2";

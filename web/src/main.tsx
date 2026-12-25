@@ -92,7 +92,7 @@ import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, Unn
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
 import { askForgetDevice } from "./forgetDevice";
-import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, type KeyKept, keysOwed, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -141,6 +141,7 @@ import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
   clearDeviceKey,
   markFromKeyring,
+  noteKeySession,
   releaseIdentityKey,
   noteSessionEnded,
   sessionEnded,
@@ -408,6 +409,7 @@ let hostedOpening: Promise<LockReason | "restarting" | null> | undefined;
 const openHostedKeyring = (username: string, userID: string, scope: string[], readOnly = false, borrowed = false) => (hostedOpening ??= unlockHosted(username, userID, scope, readOnly, borrowed));
 async function unlockHosted(username: string, userID: string, scope: string[], readOnly: boolean, borrowed: boolean): Promise<LockReason | "restarting" | null> {
   const keyring = { ended: signedOutElsewhere, mark: pageSessionMark() };
+  await noteKeySession(userID, keyring.mark).catch(() => undefined);
   // Signed out meanwhile, nothing starts a sign-in by itself.
   const restart = async () => (await signedOutMeanwhile()) ? followSignOut() : restartKeyringSignIn();
   /** Why it stays locked. If no sign-in brings the key back as things are, a sign-out may not remove this browser's copy. */
@@ -465,7 +467,8 @@ function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [sessionUser, setSessionUser] = useState<Session["user"] | null>(null);
   const [checking, setChecking] = useState(true);
-  const [signedOut, setSignedOut] = useState(false);
+  // "ended": not by the person here; the server says their session was ended (disabled, or signed out elsewhere).
+  const [signedOut, setSignedOut] = useState<boolean | "ended">(false);
   // The session check could not get an answer (503, offline): not a sign-out. Bumping attempt retries in place.
   // "paused": the server answered that the organization isn't active; the session is kept for its return.
   const [unreachable, setUnreachable] = useState<false | "outage" | "paused">(false);
@@ -522,6 +525,24 @@ function App() {
     window.addEventListener("pageshow", shown);
     return () => window.removeEventListener("pageshow", shown);
   }, []);
+  /**
+   * The server ended the session on purpose (ended: its mark), or an earlier removal is still owed: that person's key
+   * goes, as at their own sign-out, before any sign-in starts. If it has to stay the page says so, and starts none.
+   */
+  const endedElsewhere = async (ended: string) => {
+    const fate = await settleOwedKeys(ended); // first: it notes the end, which a starting tab looks for after it kept the subkey
+    const wiped = await removed(wipeKeyring);
+    // The other tabs drop their notes too, as when the person signs out in one. Not this page, which would hear it.
+    early.current?.close();
+    if (ended && typeof BroadcastChannel !== "undefined") {
+      const channel = new BroadcastChannel("kynotes-account");
+      channel.postMessage("");
+      channel.close();
+    }
+    if (wiped && fate === "removed") return void (keyKept()?.kind === "hosted" && keepKey(null));
+    keepKey(wiped && fate && fate !== "removed" ? { kind: "stays", why: fate } : { kind: "hosted" });
+    setSignedOut((value) => value || "ended");
+  };
   useEffect(() => {
     applyStoredTheme();
     // A sign-out this browser started and the server has not confirmed: finish it, never reopen that
@@ -566,6 +587,7 @@ function App() {
         }
         // A single sign-on session never asks for a password: nothing it unlocks comes from one (I1).
         if (res.sso && res.keyringScope) {
+          await settleOwedKeys();
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
           const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
           const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
@@ -593,6 +615,7 @@ function App() {
             setEnding(null);
           }
           if (pending.length || signedOutPage || staysSignedOut()) setSignedOut(true);
+          if (error.endedSession || keysOwed().length) return endedElsewhere(error.endedSession ?? "");
           // Also what finishes a sign-out's wipe that its page left running. On the page a sign-out
           // loaded, a wipe that fails again is said: the key is still in this browser.
           if (!pending.length && !signedOutPage) return void forgetKeyring();
@@ -735,9 +758,10 @@ function App() {
     <KeyStillHere
       why={kept.kind === "stays" ? kept.why : undefined}
       onRetry={async () => {
-        if (!(await removed(wipeKeyring))) return;
+        const owed = await settleOwedKeys();
+        if (!owed || !(await removed(wipeKeyring))) return;
         if (kept.kind === "identity") return releaseKey(kept);
-        if (kept.kind !== "device" || (await removed(() => clearDeviceKey(kept.username)))) keepKey(null);
+        if (kept.kind !== "device" || (await removed(() => clearDeviceKey(kept.username)))) keepKey(owed === "removed" ? null : { kind: "stays", why: owed });
       }}
     />
   );
@@ -882,13 +906,13 @@ function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void
   );
 }
 
-function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: React.ReactNode }) {
+function HostedSignIn({ signedOut, notice }: { signedOut: boolean | "ended"; notice?: React.ReactNode }) {
   const [autoFailed, setAutoFailed] = useState(false);
   // A key that is still here after this tab's sign-out is said first: signing in by itself would take the notice away.
   const failed = signInFailed() || autoFailed;
   // Said once, it stays: "Try again" in the notice removes the key and signs nobody in.
   const said = useRef(false);
-  said.current ||= signedOut || (Boolean(notice) && !failed);
+  said.current ||= Boolean(signedOut) || (Boolean(notice) && !failed);
   const out = said.current;
   const stopped = out || failed;
   const [busy, setBusy] = useState(false);
@@ -918,7 +942,7 @@ function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: Reac
     <AuthScreen tagline={`Sign in with your ${names.account}.`}>
       {notice}
       <div className="ky-auth-card">
-        <p role={out && !retryFailed ? "status" : "alert"}>{out && !retryFailed ? `You signed out of ${names.notes}.` : signInFailure(`${names.notes} couldn’t complete sign-in.`)}</p>
+        <p role={out && !retryFailed ? "status" : "alert"}>{out && !retryFailed ? `You ${signedOut === "ended" ? "were signed" : "signed"} out of ${names.notes}.` : signInFailure(`${names.notes} couldn’t complete sign-in.`)}</p>
         <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void retry()}>
           {out && !retryFailed ? "Sign in" : "Try again"}
         </button>
@@ -935,7 +959,7 @@ function Login({
   onForgetDevice,
   notice,
 }: {
-  signedOut: boolean;
+  signedOut: boolean | "ended";
   onLogin: (auth: AuthState) => void;
   sessionUser?: Session["user"] | null;
   onClearSession?: () => void;

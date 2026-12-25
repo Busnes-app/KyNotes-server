@@ -315,9 +315,10 @@ export async function rememberAfter<T>(call: () => Promise<T>, username: string,
  * keep the raw key, as before. deviceId "" marks an identity created here that the server has not
  * confirmed yet (settleSSOIdentity). fromKeyring: this browser opened the server's copy of this very key with the subkey from KyIdentity, or the server took it,
  * so the next one brings it back and a sign-out may remove it (releaseIdentityKey). Without it this may be the only copy.
+ * session: the mark of the last hosted sign-in that used it, so that the end of that session finds it (releaseEndedKey).
  */
-type SealedIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; sealed: Uint8Array; deviceKey: CryptoKey };
-type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; privateKey: Uint8Array };
+type SealedIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; session?: string; sealed: Uint8Array; deviceKey: CryptoKey };
+type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; session?: string; privateKey: Uint8Array };
 type VaultIdentity = SealedIdentity | RawIdentity;
 /** resetSent: the public key a reset from this browser sent; cleared once this browser keeps that key. */
 /**
@@ -382,7 +383,7 @@ const holds = (record: VaultRecord, userID: string, expected: HeldIdentity | nul
  */
 export async function storeIdentityKey(username: string, userID: string, identity: HeldIdentity, expected?: HeldIdentity | null, keyring?: FromKeyring): Promise<boolean> {
   const plain = await sealForDevice(userID, identity).catch(() => undefined);
-  const stored = plain && keyring ? { ...plain, fromKeyring: true as const } : plain;
+  const stored = plain && keyring ? { ...plain, fromKeyring: true as const, ...(keyring.mark ? { session: keyring.mark } : {}) } : plain;
   // Only in an opened vault record: updateRecord never creates one.
   const kept = stored ? await updateRecord(username, (record) => {
     if (keyring?.ended() || (expected !== undefined && !holds(record, userID, expected))) return undefined;
@@ -430,6 +431,12 @@ export async function unmarkFromKeyring(userID: string): Promise<void> {
     row.update({ ...record, identity });
   }));
 }
+/** From now on mark's session uses the key kept here for userID, also if this sign-in can't open or deliver it. */
+export async function noteKeySession(userID: string, mark: string): Promise<void> {
+  if (mark) await write("keys", (keys) => eachRecord(keys, (record, row) => {
+    if (record.identity?.userID === userID && record.identity.session !== mark) row.update({ ...record, identity: { ...record.identity, session: mark } });
+  }));
+}
 /** Every vault record, then end. */
 function eachRecord(keys: IDBObjectStore, each: (record: VaultRecord, row: IDBCursorWithValue) => void, end = () => {}): void {
   const rows = keys.openCursor();
@@ -460,7 +467,7 @@ export async function loadIdentityRecord(username: string, userID: string): Prom
   if (held && "privateKey" in stored && identityStorage() === "wrapped") {
     // Written raw by an earlier version: sealed now, only while the record still holds that copy.
     const upgraded = await sealForDevice(userID, held).catch(() => undefined);
-    if (upgraded) await updateRecord(username, (record) => (record.identity && "privateKey" in record.identity && sameBytes(record.identity.privateKey, stored.privateKey) ? { ...record, identity: { ...upgraded, ...(record.identity.fromKeyring ? { fromKeyring: true as const } : {}) } } : undefined));
+    if (upgraded) await updateRecord(username, (record) => (record.identity && "privateKey" in record.identity && sameBytes(record.identity.privateKey, stored.privateKey) ? { ...record, identity: { ...upgraded, ...(record.identity.fromKeyring ? { fromKeyring: true as const } : {}), ...(record.identity.session ? { session: record.identity.session } : {}) } } : undefined));
   }
   return held;
 }
@@ -676,12 +683,21 @@ export type KeyFate = "removed" | "unsent" | "only-copy";
 export async function releaseIdentityKey(username: string, userID: string, remove: boolean, mark = ""): Promise<KeyFate> {
   // An export-only sign-in works from memory, also where a key is stored that didn't open: the record below decides.
   if (remove && memoryVault?.username === username) closeMemoryVault();
+  return releaseKeyOf(() => userID, remove, mark);
+}
+/**
+ * The same once the server said that mark's session was ended, which names nobody: the key that session used last. One
+ * kept before keys knew their session goes only if this browser holds nobody else's, and one another session used stays.
+ */
+export const releaseEndedKey = (mark: string): Promise<KeyFate> => releaseKeyOf((held) =>
+  (held.find(({ session }) => session === mark) ?? (held.every(({ session, userID }) => !session && userID === held[0].userID) ? held[0] : undefined))?.userID, true, mark);
+
+async function releaseKeyOf(whose: (held: VaultIdentity[]) => string | undefined, remove: boolean, mark: string): Promise<KeyFate> {
   const db = await openDatabase();
   try {
     const tx = db.transaction(["keys", storeName, "pending", "uploads"], remove ? "readwrite" : "readonly");
     let fate: KeyFate = "removed";
     const done = committed(tx, () => fate);
-    const mine = IDBKeyRange.bound([userID], [userID, []]);
     /** Reads rows until one is unsent, then stops; next runs when none is. */
     const unless = (name: string, range: IDBKeyRange | undefined, unsent: (row: unknown) => boolean, next: () => void) => {
       const rows = tx.objectStore(name).openCursor(range);
@@ -695,8 +711,11 @@ export async function releaseIdentityKey(username: string, userID: string, remov
     guarded(tx, () => {
       const keys = tx.objectStore("keys");
       if (remove) putEnded(keys, mark);
-      const copies: Array<VaultRecord & { identity: VaultIdentity }> = [];
-      eachRecord(keys, (record) => { if (record.identity?.userID === userID) copies.push({ ...record, identity: record.identity }); }, () => {
+      const held: Array<VaultRecord & { identity: VaultIdentity }> = [];
+      eachRecord(keys, (record) => { if (record.identity) held.push({ ...record, identity: record.identity }); }, () => {
+        const userID = whose(held.map(({ identity }) => identity));
+        if (!userID) return;
+        const copies = held.filter(({ identity }) => identity.userID === userID), mine = IDBKeyRange.bound([userID], [userID, []]);
         const going = copies.filter((copy) => copies.some(({ identity }) => identity.fromKeyring && sameBytes(identity.publicKey, copy.identity.publicKey)));
         if (going.length < copies.length) fate = "only-copy";
         if (!going.length) return;

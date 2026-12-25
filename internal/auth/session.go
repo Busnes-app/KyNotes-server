@@ -111,14 +111,8 @@ func sessionExpired(now, expires, hard time.Time, multi bool) bool {
 // HeaderSessionMark carries the mark of the session a page believes it is using (SessionMark).
 const HeaderSessionMark = "X-Kynotes-Session"
 
-// SessionMark names a session to its own web page without being a credential or needing a secret:
-// SHA-256 over a fixed prefix and the session row's random ID (never the token). It is the same for
-// the session's whole life (renewal keeps the row), differs for every sign-in, survives a change
-// of the pairing secret, and cannot be turned back into anything that signs in. Never logged.
-func SessionMark(sessionID string) string {
-	sum := sha256.Sum256([]byte("kynotes/session-mark/v1\x00" + sessionID))
-	return hex.EncodeToString(sum[:16])
-}
+// SessionMark is storage.SessionMark.
+func SessionMark(sessionID string) string { return storage.SessionMark(sessionID) }
 
 type Session struct {
 	ID, UserID, OrgID, CSRF             string
@@ -142,6 +136,7 @@ type sessionCredentials struct {
 	tokenHash string
 	csrfHash  string
 	maxAge    int
+	multi     bool
 }
 
 func prepareSession(userID string, now time.Time) (sessionCredentials, error) {
@@ -163,7 +158,7 @@ func prepareSessionWithLimits(userID string, now time.Time, multi, exportOnly bo
 	csrfHash := sha256.Sum256([]byte(csrf))
 	idle, hard := sessionLimits(multi, exportOnly)
 	s := Session{ID: id, UserID: userID, CSRF: csrf, CreatedAt: now, ExpiresAt: now.Add(idle), HardExpiresAt: now.Add(hard), ExportOnly: exportOnly}
-	return sessionCredentials{session: s, token: raw, tokenHash: hex.EncodeToString(hash[:]), csrfHash: hex.EncodeToString(csrfHash[:]), maxAge: int(hard / time.Second)}, nil
+	return sessionCredentials{session: s, token: raw, tokenHash: hex.EncodeToString(hash[:]), csrfHash: hex.EncodeToString(csrfHash[:]), maxAge: int(hard / time.Second), multi: multi}, nil
 }
 
 func (c *sessionCredentials) applyLimits(now time.Time, multi, exportOnly bool) {
@@ -172,7 +167,7 @@ func (c *sessionCredentials) applyLimits(now time.Time, multi, exportOnly bool) 
 	c.session.ExpiresAt = now.Add(idle)
 	c.session.HardExpiresAt = now.Add(hard)
 	c.session.ExportOnly = exportOnly
-	c.maxAge = int(hard / time.Second)
+	c.maxAge, c.multi = int(hard/time.Second), multi
 }
 
 func (c sessionCredentials) setCookies(w http.ResponseWriter, insecure bool) {
@@ -183,6 +178,9 @@ func (c sessionCredentials) setCookies(w http.ResponseWriter, insecure bool) {
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: c.token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
 	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: c.session.CSRF, Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
+	if c.multi {
+		http.SetCookie(w, lastSession(c.tokenHash, secure))
+	}
 }
 
 func MintSession(db *sql.DB, w http.ResponseWriter, userID string, insecure bool, now time.Time) (Session, error) {

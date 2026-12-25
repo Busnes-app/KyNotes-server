@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { expect as shortly, test, type Browser, type Page } from "@playwright/test";
+import { expect as shortly, test, type Browser, type Page, type Route } from "@playwright/test";
 import { backToNotes, openNotebooks, openSettings, person, saved, type Dialog, type Person } from "./people";
 
 // Several browsers and the server share one machine in CI.
@@ -49,6 +49,15 @@ async function erase(subject: string) {
   const answer = await fetch(`${authorize}/erase?as=${subject}`);
   if (!answer.ok) throw new Error(await answer.text());
 }
+
+/** KyIdentity signs this person out everywhere, as when they sign out of their account. */
+async function endSessions(subject: string) {
+  const answer = await fetch(`${authorize}/end?as=${subject}`);
+  if (!answer.ok) throw new Error(await answer.text());
+}
+
+/** KyIdentity hands out another subkey for this person than before, or the first one again. */
+const remakeSubkey = (subject: string, back = "") => fetch(`${authorize}/remake?as=${subject}${back}`);
 
 /** The dialogs this action brings up, in this order; KyIdentity's confirmation in between is answered. */
 async function answering(who: Person, dialogs: Dialog[], action: () => Promise<unknown>) {
@@ -754,6 +763,103 @@ test("a key that may be the only copy stays at sign-out, also when the page can'
   await expect(stays).toHaveCount(0);
   expect(await vault(page)).not.toContain("identity");
   expect(omar.unexpected).toEqual([]);
+});
+
+test("a sign-in KyIdentity ended takes its key out of the browser, also one opened later, unless something unsent needs it", async ({ browser }) => {
+  const quinn = await member(browser, "quinn.org_b");
+  const { page } = quinn, context = page.context();
+  // Nobody is signed in again while this looks: KyIdentity answers with its own sign-in page.
+  const asks = (route: Route) => route.fulfill({ status: 200, contentType: "text/html", body: "Who are you?" });
+  const waits = async () => { await context.route(`${issuer}/**`, asks); return () => context.unroute(`${issuer}/**`, asks); };
+  /** One sign-in by itself in a minute, and that one ended at "Who are you?": the next needs a click. */
+  const signIn = async () => { await page.goto("/"); await page.getByRole("button", { name: "Try again" }).click(); };
+  /** The browser's own storage of Notes while its page is elsewhere: a tab that runs none of the app. */
+  const looking = await context.newPage();
+  await looking.route("**/looking", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "looking" }));
+  await looking.goto("/looking");
+  await answering(quinn, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await page.getByRole("button", { name: "New page" }).click();
+  await page.getByRole("button", { name: "Add text" }).click();
+  await write(page, "Still here afterwards.");
+  await saved(page);
+  expect(await vault(looking)).toContain("identity");
+  const other = await context.newPage();
+  await other.goto("/");
+  await expect(other.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+
+  // The page was open meanwhile: the next look at it says so, and the other tab closes its notes too.
+  let back = await waits();
+  await endSessions("quinn.org_b");
+  await page.reload();
+  await expect(page.getByText("Who are you?")).toBeVisible();
+  expect(await vault(looking)).not.toContain("identity");
+  expect(await appKey(looking)).not.toContain("ky-kynotes-keyring/kek"); // the sign-in that just started keeps a new one-time seed there
+  await expect(other.locator("#notebook-navigation")).toHaveCount(0);
+  await other.close();
+  await back();
+
+  // The next sign-in brings it back.
+  await signIn();
+  await page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(page)).toContainText("Still here afterwards.");
+  expect(await vault(looking)).toContain("identity");
+
+  // Closed when it happened, and opened only once the session's own cookie had run out.
+  await page.goto("/looking").catch(() => undefined);
+  await endSessions("quinn.org_b");
+  await context.clearCookies({ name: /^(kynotes_session|csrf_token)$/ });
+  back = await waits();
+  await page.goto("/");
+  await expect(page.getByText("Who are you?")).toBeVisible();
+  expect(await vault(looking)).not.toContain("identity");
+  await back();
+
+  // An edit that was not sent needs the key: it stays, the page says so and signs nobody in by itself.
+  await signIn();
+  await page.getByRole("button", { name: /Untitled page/ }).click();
+  const refused = "**/api/v1/objects/**";
+  await page.route(refused, (route) => route.request().method() === "PUT" ? route.abort() : route.fallback());
+  await editor(page).click();
+  await page.keyboard.press("ControlOrMeta+End");
+  await page.keyboard.type(" And one more.");
+  await expect.poll(() => unsent(page)).toBe(1);
+  await endSessions("quinn.org_b");
+  await page.reload();
+  await expect(page.getByText("You were signed out of", { exact: false })).toBeVisible();
+  await expect(page.getByText("so your encryption key stays here too", { exact: false })).toBeVisible();
+  expect(await vault(looking)).toContain("identity");
+  await page.unroute(refused);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(page)).toContainText("And one more.");
+  await expect.poll(() => unsent(page), ITSELF).toBe(0);
+  expect(quinn.unexpected).toEqual([]);
+});
+
+test("a key KyIdentity no longer opens stays when it ends the sign-in", async ({ browser }) => {
+  const rosa = await member(browser, "rosa.org_b");
+  const { page } = rosa;
+  await answering(rosa, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await page.getByRole("button", { name: "New page" }).click();
+  await page.getByRole("button", { name: "Add text" }).click();
+  await write(page, "Only this browser opens it.");
+  await saved(page);
+
+  // The session ran out, and the next sign-in delivers a subkey that doesn't open the server's copy of the key.
+  await remakeSubkey("rosa.org_b");
+  await page.context().clearCookies();
+  await page.goto("/");
+  await expect(page.getByText("Your encryption key could not be opened here.", { exact: false })).toBeVisible({ timeout: 30_000 });
+  await endSessions("rosa.org_b");
+  await page.reload();
+  await expect(page.getByText("This browser may hold the only copy of your encryption key", { exact: false })).toBeVisible();
+  expect(await vault(page)).toContain("identity");
+
+  await remakeSubkey("rosa.org_b", "&back");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(page)).toContainText("Only this browser opens it.");
+  expect(rosa.unexpected).toEqual([]);
 });
 
 test("a tab that is just opening brings no key back after another one signed out", async ({ browser }) => {

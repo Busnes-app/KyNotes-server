@@ -76,6 +76,14 @@
   `TestAdminIntakeAnswers503WhenTheStoreFails`, `TestSignOutDuringAnOutageKeepsTheSessionAndItsCookies`,
   `TestSSOStepUpCallbackRestartsWhenTheSessionLookupFails`, `TestSignOutRefusesADeviceCredentialItWouldNotEnd`,
   `TestSessionReadReissuesALostCSRFCookie`.
+- Sessions ended on purpose (multi mode): every statement that ends browser sessions because KyIdentity logged it out, the person signed out everywhere,
+  was disabled, removed or erased, or their organization deleted, first calls `storage.NoteEndedSessionsTx` in its transaction, with the same condition.
+  Never for `org_not_active`, an expiry, an export-only sign-in that ends with its organization's stop, or a reset of a password, role or key.
+  `auth.SayEnded` (around both `GET /auth/session` routes) looks only at the session its own cookies name, `kynotes_session` first, then
+  `kynotes_last_session`, answers 401 `reason: "ended"` with the mark, and clears them. The rows of sessions that ran out stay
+  `storage.EndedSessionsKept` (30 days) too, or a later end couldn't be noted: a query
+  that counts or lists sessions checks both times (`storage.LiveSessionsTx`). Verify `TestALogoutCountsNoSessionThatRanOut`, `TestABrowserLearnsOnceThatItsSessionWasEnded`,
+  `TestAnEndedSessionIsSpokenOfOnlyToItsBrowser`, `TestASingleTenantServerRecordsNoEndedSessions`, `TestEverySessionThatEndsIsNoted`.
 - Session mark in `internal/auth`: `SessionMark(id)` (SHA-256 of `kynotes/session-mark/v1\x00` + the
   stored session ID, first 16 bytes as hex) names a session for its whole life, independent of the pairing
   secret; login, setup and `GET /auth/session` answer it as `sessionMark`. `refuseChangedSession` runs in

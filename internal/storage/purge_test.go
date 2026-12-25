@@ -60,6 +60,7 @@ func seedPurgeOrg(t *testing.T, s *Store, org, tag string) []string {
 			`INSERT INTO audit_events(id,user_id,event,created_at,at,outcome,org_id) VALUES('` + id("aud") + `','` + u + `','e','t','t','success','` + org + `')`,
 			`INSERT INTO org_pool(org_id,seq,expires_at) VALUES('` + org + `',1,'pool-` + tag + `')`,
 			`INSERT INTO ended_devices(secret_hash,ended_on) VALUES('ended-` + tag + `','2026-01-01')`,
+			`INSERT INTO ended_sessions(token_hash,mark,ended_at) VALUES('ended-` + tag + `','` + SessionMark(ses) + `','2099')`,
 		} {
 			if _, err := tx.Exec(q); err != nil {
 				return fmt.Errorf("%.90s: %w", q, err)

@@ -1,7 +1,8 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearDeviceKey, clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, STAYS_OUT_MS, staysSignedOut, WAITING_READ_MS, waitingChanges, within } from "./signOut";
+import { clearAllDeviceKeys, clearDeviceKey, clearUpload, loadIdentityRecord, openVault, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, storeIdentityKey, type PendingUpload } from "./storage";
+import { generateIdentity } from "./teamKeys";
+import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, keysOwed, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, signOutQuestion, signOutsPending, STAYS_OUT_MS, staysSignedOut, WAITING_READ_MS, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -289,5 +290,60 @@ describe("Forget this device's key removal", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("a key the server said is to go", () => {
+  const markA = "a".repeat(32), markB = "b".repeat(32), key = "kynotes-keys-owed";
+  let kept: Map<string, string>;
+  beforeEach(async () => {
+    kept = new Map();
+    vi.stubGlobal("localStorage", { getItem: (name: string) => kept.get(name) ?? null, setItem: (name: string, value: string) => { kept.set(name, value); }, removeItem: (name: string) => { kept.delete(name); } });
+    await clearAllDeviceKeys();
+    await openVault("me");
+    await storeIdentityKey("me", me, { ...generateIdentity(), deviceId: `dev_${"c".repeat(26)}` }, null, { ended: () => false, mark: markA });
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const here = async () => (await loadIdentityRecord("me", me)) !== undefined;
+
+  it("goes, and nothing is owed after it", async () => {
+    expect(await settleOwedKeys()).toBe("removed"); // nothing owed: nothing touched
+    expect(await settleOwedKeys(markB)).toBe("removed");
+    expect(await here()).toBe(true);
+    expect(await settleOwedKeys(markA)).toBe("removed");
+    expect([await here(), keysOwed(), kept.size]).toEqual([false, [], 0]);
+  });
+
+  it("is owed until a removal finished, also after a reload", async () => {
+    const works = indexedDB;
+    for (const broken of [{ open: () => { throw new Error("storage disabled"); } }, { open: () => ({}) }]) {
+      vi.stubGlobal("indexedDB", broken);
+      expect(await settleOwedKeys(markA, 20)).toBeUndefined();
+      expect(keysOwed()).toEqual([markA]); // the server says it once
+      vi.stubGlobal("indexedDB", works);
+    }
+    expect(await here()).toBe(true);
+    expect(await settleOwedKeys()).toBe("removed");
+    expect([await here(), keysOwed()]).toEqual([false, []]);
+  });
+
+  it("says why one stays, and asks no more", async () => {
+    await queueSave(save("obj_1", me));
+    expect(await settleOwedKeys(markA)).toBe("unsent");
+    expect([await here(), keysOwed()]).toEqual([true, []]);
+    for (const entry of await pendingSaves()) await replaceQueuedSave(entry);
+  });
+
+  it("believes no mark it did not write, and works where localStorage does not", async () => {
+    for (const bad of ["{", "1", JSON.stringify(["x", 3, null])]) {
+      kept.set(key, bad);
+      expect(keysOwed()).toEqual([]);
+    }
+    expect(await settleOwedKeys("x")).toBe("removed");
+    expect(await here()).toBe(true);
+    const blocked = () => { throw new Error("blocked"); };
+    vi.stubGlobal("localStorage", { getItem: blocked, setItem: blocked, removeItem: blocked });
+    expect(await settleOwedKeys(markA)).toBe("removed");
+    expect(await here()).toBe(false);
   });
 });

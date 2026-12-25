@@ -449,6 +449,7 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 		}
 	}
 	at, cut := now.UTC().Format(time.RFC3339), now.Add(-24*time.Hour).UTC().Format(time.RFC3339)
+	kept := now.Add(-EndedSessionsKept).UTC().Format(time.RFC3339)
 	if err := deleteSpentPerOrg(ctx, db, cut, at); err != nil {
 		return err
 	}
@@ -458,7 +459,8 @@ func RunObjectMaintenance(ctx context.Context, db *sql.DB, stores ObjectStores, 
 		q    string
 		args []any
 	}{
-		{`DELETE FROM sessions WHERE (revoked_at!='' AND revoked_at<?) OR hard_expires_at<?`, []any{cut, at}},
+		{deleteOldSessions, []any{cut, at, kept}},
+		{deleteOldEndedSessions, []any{kept}},
 		{`DELETE FROM idempotency_keys WHERE created_at<?`, []any{cut}},
 		{`DELETE FROM invitation_envelopes WHERE invitation_id IN (SELECT id FROM invitations WHERE status='pending' AND expires_at<=?)`, []any{at}},
 		{`DELETE FROM link_requests WHERE expires_at<=?`, []any{at}},

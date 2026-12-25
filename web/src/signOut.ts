@@ -1,4 +1,4 @@
-import { pendingSaves, pendingUploads, type KeyFate } from "./storage";
+import { pendingSaves, pendingUploads, releaseEndedKey, type KeyFate } from "./storage";
 
 /**
  * This account's changes still waiting in this browser: queued saves the next sign-in here sends
@@ -106,6 +106,33 @@ export const KEY_WIPE_MS = 3000;
  */
 export async function removed(remove: () => Promise<unknown>, ms = KEY_WIPE_MS): Promise<boolean> {
   return (await within(remove().then(() => true), ms)) === true;
+}
+
+/**
+ * The marks of sessions the server ended (api.ts endedSession) whose key this browser still has to remove. The server
+ * says it once, so it is noted before the removal, and every start tries again until one finished.
+ */
+const KEYS_OWED = "kynotes-keys-owed";
+export function keysOwed(): string[] {
+  try {
+    const marks: unknown = JSON.parse(localStorage.getItem(KEYS_OWED) ?? "[]");
+    return Array.isArray(marks) ? marks.filter((mark) => typeof mark === "string" && isMark(mark)) : [];
+  } catch { return []; }
+}
+const oweKeys = (marks: string[]) => {
+  try {
+    if (marks.length) localStorage.setItem(KEYS_OWED, JSON.stringify(marks.slice(-16)));
+    else localStorage.removeItem(KEYS_OWED);
+  } catch { /* storage blocked: only this page knows */ }
+};
+/** Removes those keys, with that of ended ("" for none). What came of it: why one stays, or undefined when a removal didn't finish. */
+export async function settleOwedKeys(ended = "", ms = KEY_WIPE_MS): Promise<KeyFate | undefined> {
+  const owed = [...new Set([...keysOwed(), ...(isMark(ended) ? [ended] : [])])];
+  if (!owed.length) return "removed";
+  oweKeys(owed);
+  const fates = await Promise.all(owed.map((mark) => within(releaseEndedKey(mark), ms)));
+  oweKeys(keysOwed().filter((mark) => !fates[owed.indexOf(mark)]));
+  return fates.includes(undefined) ? undefined : fates.find((fate) => fate !== "removed") ?? "removed";
 }
 
 /**

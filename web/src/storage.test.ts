@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { closeMemoryVault, openMemoryVault, clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, markFromKeyring, noteSessionEnded, releaseIdentityKey, sessionEnded, unmarkFromKeyring, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
+import { closeMemoryVault, openMemoryVault, clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, markFromKeyring, noteKeySession, noteSessionEnded, releaseEndedKey, releaseIdentityKey, sessionEnded, unmarkFromKeyring, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
 import { generateIdentity } from "./teamKeys";
 import { confirmFingerprintChange, PinConfirmation } from "./pins";
 import type { KeyState } from "./keyring";
@@ -682,6 +682,70 @@ describe("the identity at rest", () => {
       const [, fate] = await Promise.all([putNote(me, row(me, "obj_1", { unsent: true })), releaseIdentityKey("me", me, true)]);
       expect(fate === "unsent").toBe((await vaultRow("me"))!.identity !== undefined);
       await deleteNote(me, "obj_1");
+    });
+
+    describe("one the server says was ended", () => {
+      const markA = "a".repeat(32), markB = "b".repeat(32), markD = "d".repeat(32);
+      const from = (mark?: string) => ({ ended: () => false, mark });
+      const here = async (username: string) => (await vaultRow(username))?.identity !== undefined;
+
+      it("takes the key that session used last, under every username, and nobody else's", async () => {
+        const mine = held();
+        await openVault("me-before");
+        await openVault("you");
+        await storeIdentityKey("me-before", me, mine, null, from(markA));
+        await storeIdentityKey("me", me, mine, null, from(markA));
+        await storeIdentityKey("you", other, held(), null, from(markB));
+        expect(await releaseEndedKey("c".repeat(32))).toBe("removed"); // no key of that session: nothing to do
+        expect([await here("me"), await here("me-before"), await here("you")]).toEqual([true, true, true]);
+        expect(await releaseEndedKey(markA)).toBe("removed");
+        expect([await here("me"), await here("me-before"), await here("you")]).toEqual([false, false, true]);
+        expect(await sessionEnded(markA)).toBe(true); // a tab still starting keeps none
+        expect(await storeIdentityKey("me", me, mine, null, from(markA))).toBe(false);
+      });
+
+      it("goes by the last sign-in, also one that could not open or deliver the key", async () => {
+        const mine = held();
+        await storeIdentityKey("me", me, mine, null, from(markA));
+        await noteKeySession(other, markB); // somebody else's sign-in
+        await noteKeySession(me, "");
+        await noteKeySession(me, markB);
+        expect(await loadIdentityRecord("me", me)).toEqual(mine);
+        expect(await releaseEndedKey(markA)).toBe("removed");
+        expect(await here("me")).toBe(true); // the later session's
+        await unmarkFromKeyring(me);
+        expect(await releaseEndedKey(markB)).toBe("only-copy");
+        await markFromKeyring("me", me, mine.publicKey, from(markD));
+        await noteKeySession(me, markD);
+        await putNote(me, row(me, "obj_1", { unsent: true }));
+        expect(await releaseEndedKey(markD)).toBe("unsent");
+        expect(await here("me")).toBe(true);
+        await deleteNote(me, "obj_1");
+        expect(await releaseEndedKey(markD)).toBe("removed");
+        expect(await here("me")).toBe(false);
+      });
+
+      it("takes a key from before keys knew their session only while this browser holds nobody else's", async () => {
+        await openVault("you");
+        await storeIdentityKey("me", me, held(), null, from());
+        await storeIdentityKey("you", other, held(), null, from());
+        expect(await releaseEndedKey(markA)).toBe("removed");
+        expect([await here("me"), await here("you")]).toEqual([true, true]);
+        await clearDeviceKey("you");
+        expect(await releaseEndedKey(markB)).toBe("removed");
+        expect(await here("me")).toBe(false);
+        await storeIdentityKey("me", me, held()); // never delivered here
+        expect(await releaseEndedKey("e".repeat(32))).toBe("only-copy");
+      });
+
+      it("keeps the session with a key an earlier version wrote raw", async () => {
+        const mine = held();
+        vi.stubGlobal("isSecureContext", false);
+        await storeIdentityKey("me", me, mine, null, from(markA));
+        vi.stubGlobal("isSecureContext", true);
+        expect(await loadIdentityRecord("me", me)).toEqual(mine);
+        expect((await vaultRow("me"))!.identity).toMatchObject({ session: markA, fromKeyring: true, sealed: expect.anything() });
+      });
     });
 
     it("brings no key back once this sign-in was signed out in another tab", async () => {

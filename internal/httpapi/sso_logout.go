@@ -95,7 +95,7 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 			writeJSON(w, map[string]string{"status": "org_not_active"})
 			return
 		}
-		if err = auth.ApplySSOLogout(r.Context(), db, c, settings.ClientID, RequestID(r), store.Fixed(), stop || reason == "sign_in_again"); err != nil {
+		if err = auth.ApplySSOLogout(r.Context(), db, c, settings.ClientID, RequestID(r), store.Fixed(), stop || reason == "sign_in_again", stop); err != nil {
 			if errors.Is(err, auth.ErrSSOLogoutRejected) {
 				WriteError(w, r, 400, "invalid_logout", "invalid logout token")
 			} else {
