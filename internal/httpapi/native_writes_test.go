@@ -838,12 +838,18 @@ func TestAPhoneOfAViewerOnlyReads(t *testing.T) {
 	}
 }
 
-// racing holds org_a's writer lock until req, already admitted, waits for it; then it applies change and
-// lets go. It holds nothing else: with the gate every writer shares, a phone's request would wait at
-// its device check already, and find the change there.
+// racing is racingWriter for a request to f in org_a.
 func (f *logoutFixture) racing(t *testing.T, req *http.Request, change string) *httptest.ResponseRecorder {
 	t.Helper()
-	writer, err := f.db.BeginTx(storage.OrgWrite(t.Context(), "org_a"), nil)
+	return racingWriter(t, f.db, "org_a", func() *httptest.ResponseRecorder { return f.send(req) }, change)
+}
+
+// racingWriter holds org's writer lock until what send sends, already admitted, waits for it; then it applies
+// change and lets go. It holds nothing else: with the gate every writer shares, a phone's request would wait at
+// its device check already, and find the change there.
+func racingWriter[T any](t *testing.T, db *sql.DB, org string, send func() T, change string) T {
+	t.Helper()
+	writer, err := db.BeginTx(storage.OrgWrite(t.Context(), org), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -853,7 +859,7 @@ func (f *logoutFixture) racing(t *testing.T, req *http.Request, change string) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx, err := f.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true}) // takes no lock of its own
+	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true}) // takes no lock of its own
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -865,13 +871,13 @@ func (f *logoutFixture) racing(t *testing.T, req *http.Request, change string) *
 	if err := tx.QueryRow(`SELECT pg_backend_pid() FROM (SELECT pg_advisory_xact_lock(CAST(CAST(CAST(? AS bigint) AS bit(32)) AS int),CAST(CAST(CAST(? AS bigint) AS bit(32)) AS int))) l`, hi, lo).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- f.send(req) }()
+	done := make(chan T, 1)
+	go func() { done <- send() }()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(2 * time.Millisecond) {
 		var waiting bool
-		err := f.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND CAST(? AS int)=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
+		err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND CAST(? AS int)=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
 		if err != nil || time.Now().After(deadline) || len(done) > 0 {
-			t.Fatalf("%s %s did not wait for the writer lock (%v)", req.Method, req.URL, err)
+			t.Fatalf("the request did not wait for the writer lock (%v)", err)
 		}
 		if waiting {
 			break

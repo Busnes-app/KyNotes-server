@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 
 	"github.com/Busnes-app/kynotes-server/internal/teamkeys"
@@ -49,6 +50,7 @@ type keyState struct {
 	Generation int64             `json:"generation"`        // highest keyGeneration seen
 	Digests    map[string]string `json:"digests"`           // generation → SHA-256 of the key accepted for it
 	Objects    int64             `json:"objects,omitempty"` // 2 once the migration marker was seen
+	Holders    []string          `json:"holders"`           // user IDs whose keys were accepted for this notebook; null in a file from before it
 }
 
 // trustState is state-dir/trust.json: TOFU pins (user ID → identity public key, base64) and key
@@ -142,25 +144,33 @@ type self struct {
 
 type openedRing struct {
 	ring  map[int64][]byte
-	fresh []member // stewards pinned on first contact
+	fresh []member // stewards whose key was taken in this notebook for the first time
 	known keyState
 }
 
 // openKeyring ports web/src/keyring.ts openKeyring: a key is accepted only from this identity, a
 // current owner or admin whose identity key matches its pin (first contact pins it), or, below
-// this bridge's own mark, any identity pinned before this call. The first key per generation
+// this bridge's own mark (at it when the key is known), a holder of this notebook pinned before this call. The first key per generation
 // wins, across runs through the stored digest. A changed steward key is an error, never trusted.
+// A pin may come from another notebook: a steward who isn't among this one's holders is surfaced as fresh.
+// ponytail: sender notes aren't read here, so a bridge that starts anew doesn't open what somebody who has left
+// shared; it says which keys are missing. Port readSenderNote when that matters.
 func openKeyring(containerID string, rows []envelopeRow, me self, members []member, pins map[string]string, known keyState) (openedRing, error) {
 	out := openedRing{ring: map[int64][]byte{}, known: known}
 	out.known.Digests = map[string]string{}
 	for g, d := range known.Digests {
 		out.known.Digests[g] = d
 	}
-	var pinnedKeys [][]byte
-	for _, k := range pins {
+	pinnedKeys := map[string][]byte{}
+	for id, k := range pins {
 		if raw, err := base64.StdEncoding.DecodeString(k); err == nil && teamkeys.ValidatePublicIdentity(raw) == nil {
-			pinnedKeys = append(pinnedKeys, raw)
+			pinnedKeys[id] = raw
 		}
+	}
+	established := known.Mark > 0
+	digested := func(generation int64) bool {
+		_, ok := out.known.Digests[strconv.FormatInt(generation, 10)]
+		return ok
 	}
 	accept := func(generation int64, key []byte) bool {
 		sum := sha256.Sum256(key)
@@ -191,6 +201,10 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 			return nil
 		}
 		return key
+	}
+	holders := append([]string{}, known.Holders...)
+	if known.Holders == nil && established { // a file from before the list
+		holders = provenHolders(rows, me.deviceID, pinnedKeys, known.Digests, open)
 	}
 	newPins := map[string]string{}
 	type row struct {
@@ -247,32 +261,71 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 			deferred = append(deferred, row{r.Alg, envelope, r.KeyGeneration})
 			continue
 		}
+		newHolder := steward != nil && !slices.Contains(holders, steward.UserID) && (!established || !digested(r.KeyGeneration))
 		if !accept(r.KeyGeneration, key) {
 			continue
 		}
 		out.known.Mark = max(out.known.Mark, r.KeyGeneration)
-		if steward != nil {
-			if _, ok := pins[steward.UserID]; !ok {
-				if _, ok := newPins[steward.UserID]; !ok {
-					newPins[steward.UserID] = steward.identity.PublicKey
-					out.fresh = append(out.fresh, *steward)
-				}
+		if steward == nil {
+			continue
+		}
+		_, pinned := pins[steward.UserID]
+		_, met := newPins[steward.UserID]
+		if !pinned && !met {
+			newPins[steward.UserID] = steward.identity.PublicKey
+		}
+		if !pinned && !met || newHolder {
+			out.fresh = append(out.fresh, *steward)
+			if !slices.Contains(holders, steward.UserID) {
+				holders = append(holders, steward.UserID)
 			}
 		}
 	}
-	// History from identities pinned before this call, strictly below the mark.
+	// History from identities pinned before this call, below the mark. At the mark only a key this bridge knows:
+	// whoever sent it may have left before the next one is here.
 	for _, d := range deferred {
-		if d.generation >= out.known.Mark {
+		if d.generation > out.known.Mark || d.generation == out.known.Mark && !digested(d.generation) {
 			continue
 		}
-		for _, sender := range pinnedKeys {
+		for id, sender := range pinnedKeys {
+			if !slices.Contains(holders, id) && !digested(d.generation) {
+				continue
+			}
 			if key := open(d.alg, d.envelope, d.generation, sender); key != nil {
 				accept(d.generation, key)
 				break
 			}
 		}
 	}
+	out.known.Holders = holders
 	return out, nil
+}
+
+// provenHolders is whose envelope opens to a key this bridge already accepted: they have given it one in this
+// notebook. The server's roles prove nothing.
+func provenHolders(rows []envelopeRow, me string, pinned map[string][]byte, digests map[string]string, open func(alg string, envelope []byte, generation int64, sender []byte) []byte) []string {
+	holders := []string{}
+	for _, r := range rows {
+		digest, ok := digests[strconv.FormatInt(r.KeyGeneration, 10)]
+		envelope, err := base64.StdEncoding.DecodeString(r.Envelope)
+		if !ok || err != nil || r.DeviceID != me {
+			continue
+		}
+		if sender, err := teamkeys.EnvelopeSender(r.Alg, envelope); err != nil || sender == me {
+			continue
+		}
+		for id, public := range pinned {
+			key := open(r.Alg, envelope, r.KeyGeneration, public)
+			if sum := sha256.Sum256(key); key == nil || hex.EncodeToString(sum[:]) != digest {
+				continue
+			}
+			if !slices.Contains(holders, id) {
+				holders = append(holders, id)
+			}
+			break
+		}
+	}
+	return holders
 }
 
 func sameKey(a, b string) bool {

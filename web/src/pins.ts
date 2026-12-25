@@ -6,8 +6,12 @@ import type { MemberKey } from "./keyring";
 
 /** Trust-on-first-use pins: colleague user ID → identity public key (standard base64). */
 export type Pins = Record<string, string>;
-/** A key to confirm: pinned is the key this device holds for the member, or undefined when it holds none (first contact). */
-export type PinChange = { member: MemberKey; pinned?: string };
+/**
+ * A key to confirm: pinned is the key this device holds for the member, or undefined when it holds none (first contact).
+ * holder: the member never gave this device a key of this notebook before and now does: whether they manage it is
+ * a question of its own, beside the one about their key. keyKnown: only that one is asked, the key is the one compared before.
+ */
+export type PinChange = { member: MemberKey; pinned?: string; holder?: true; keyKnown?: true };
 
 /** Decodes a standard-base64 X25519 public key; anything but exactly 32 bytes throws. */
 export function publicKeyBytes(publicKey: string): Uint8Array {

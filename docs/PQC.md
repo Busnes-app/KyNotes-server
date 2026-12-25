@@ -50,9 +50,15 @@ are big-endian. Standard base64 encodes public keys and opaque blobs in JSON.
   The org comes from the authenticated account's identity response; empty means absent.
   Context is both HPKE info and AAD. HybridSig label `kynotes/envelope/v4/sender` signs
   `context | unsignedEnvelope`, including the outer version and inner X-Wing frame.
-  The recipient resolves the sender through the existing steward/pin policy and verifies
+  The recipient resolves the sender through the steward, pin and key-holder policy (`DESIGN.md`) and verifies
   both signatures before decrypting. Alg, version and exact length must agree. Server
   writes accept only v4 framing; historical v2/v3 rows are returned unchanged.
+- Sender note, by which a person's browsers tell each other who sealed an envelope for them:
+  `HybridSig(3389) | senderPublic`, the sender's identity public key in its own encoding. HybridSig label
+  `kynotes/sender-note/v1`, signed by the recipient's PQ identity over
+  `context | SHA-256(envelope) | senderPublic`, where `context` is the v4 one with the sender ID the envelope names,
+  also for a v2/v3 envelope. The server (`keyprotocol.VerifySenderNote`) and the browser (`readSenderNote`) both check
+  it, and for a v4 envelope that `senderPublic` sealed it. A note says who sealed, never that they may hand out keys.
 - Linking v3 (7905 for PQ identities, 4559 for legacy): `03 | xwing.Seal(identityPrivate) | HybridSig(3389)`.
   Each one-time public key uses the identity public encoding, with its own X-Wing and
   HybridSig keys. Info and AAD: `kynotes/link/v3 | userID | requestID | identityDeviceID | approverPublic | newcomerPublic`.

@@ -27,6 +27,7 @@ type notebook struct {
 	keyGeneration, shared  int64 // as reported, raised to the stored floor
 	migrated               bool  // the notebook's migration marker was seen: v1 objects are refused
 	ring                   map[int64][]byte
+	closed                 string            // the older generations without an accepted key, as last reported
 	cache                  map[string]cached // object ID → payload at a change sequence
 	sections, pages, other []entry           // filled by index
 }
@@ -115,7 +116,7 @@ func (n *notebook) refresh(ctx context.Context) error {
 	}
 	for _, m := range opened.fresh {
 		pub, _ := base64.StdEncoding.DecodeString(m.identity.PublicKey)
-		fmt.Fprintf(n.log, "kynotes-mcp: trusting the %s %s · %q on first contact, key fingerprint %s\n", clean(m.Role), clean(m.UserID), clean(m.Username), fingerprint(pub))
+		fmt.Fprintf(n.log, "kynotes-mcp: taking keys of this notebook from the %s %s · %q for the first time, key fingerprint %s\n", clean(m.Role), clean(m.UserID), clean(m.Username), fingerprint(pub))
 		n.trust.Pins[m.UserID] = m.identity.PublicKey
 	}
 	*known = opened.known
@@ -138,7 +139,25 @@ func (n *notebook) refresh(ctx context.Context) error {
 		n.cache = nil // pages read as v1 before the marker are read again
 	}
 	n.ring, n.migrated = opened.ring, known.Objects == 2
+	if closed := n.closedGenerations(rows); closed != n.closed {
+		n.closed = closed
+		if closed != "" {
+			fmt.Fprintf(n.log, "kynotes-mcp: pages sealed with key generation %s stay closed: this bridge accepted no key for them. An owner or admin who can still read them in KyNotes can copy them into new pages\n", closed)
+		}
+	}
 	return nil
+}
+
+// closedGenerations lists the older generations this identity has an envelope for but accepted no key of.
+func (n *notebook) closedGenerations(rows []envelopeRow) string {
+	var closed []int64
+	for _, r := range rows {
+		if r.DeviceID == n.c.identityDevice && r.KeyGeneration >= n.shared && r.KeyGeneration < n.keyGeneration && n.ring[r.KeyGeneration] == nil {
+			closed = append(closed, r.KeyGeneration)
+		}
+	}
+	slices.Sort(closed)
+	return strings.Trim(fmt.Sprint(slices.Compact(closed)), "[]")
 }
 
 func (n *notebook) canWrite() bool {
@@ -212,7 +231,7 @@ func (n *notebook) index(ctx context.Context) error {
 	return nil
 }
 
-var errUnreadable = errors.New("this page cannot be opened with the keys this bridge accepted")
+var errUnreadable = errors.New("this page cannot be opened with the keys this bridge accepted; if it is an older page, somebody who can still read it in KyNotes can copy it into a new one")
 
 type opened struct {
 	notecrypto.Payload
