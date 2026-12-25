@@ -117,7 +117,7 @@ export const isSteward = (role: string) => role === "owner" || role === "admin";
  * opens (TOFU); a changed steward key is surfaced and refused. The first key
  * accepted for a generation wins; a different one is reported, never used.
  * The role is the server's word, and a pin may come from another notebook. So once this
- * device holds a key here, an owner or admin who isn't a holder counts as never seen: strict asks,
+ * device holds a key here, an owner or admin who isn't a holder is a stranger: strict asks,
  * otherwise they are surfaced as fresh. Anybody pinned may bring a key this device already accepted.
  * ponytail: memory from before the list takes the owners and admins the server names then, once; and
  * a holder stays one after a removal. Both end with key transparency that covers roles (KeyVerifier).
