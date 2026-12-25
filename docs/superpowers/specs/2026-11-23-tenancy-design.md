@@ -1711,7 +1711,7 @@ size/hash before PUT/download publication and are removed on Close/error. Existi
 keys/parts are checked and reused. Explicit key/org cleanup covers physical versions/markers
 (delete markers only under `KYNOTES_BLOB_S3_ERASURE=markers`, the hosted default);
 no kept logical version is pruned. Parts survive final assembly until explicit post-commit
-cleanup; a rolled-back counter explicitly trims its uncommitted tail. Assembly verifies ordered
+cleanup; a part is written once, and one a rolled-back counter left is confirmed by the same bytes sent again. Assembly verifies ordered
 sizes and the final digest. Independent single-connection PG pools hold a key lock across I/O
 and a short claim, while a separate writer can still acquire N3.
 

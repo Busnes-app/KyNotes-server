@@ -197,16 +197,16 @@ func TakeUploadTurn(ctx context.Context, db *sql.DB, org, id string) (*UploadTur
 		return nil, err
 	}
 	defer tx.Rollback()
-	var free bool
+	// Turns begin one at a time (KeyWrite), so what this reads stays true. Whoever finds the turn taken leaves
+	// its lock alone: held for a moment only, it would still refuse the holder's commit (Hold).
+	var taken, free bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+uploadTurnLive("?1", "?2::text"), org, id).Scan(&taken); err != nil || taken {
+		return nil, err
+	}
 	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(?)`, t.key).Scan(&free); err != nil || !free {
 		return nil, err
 	}
-	// A statement of its own: it sees whatever the lock's last holder committed.
-	res, err := tx.ExecContext(ctx, `INSERT INTO replica_blob_publishes(org_id,digest,lease_id,expires_at) SELECT ?1,'upload/'||?2::text,?3,floor(extract(epoch FROM clock_timestamp()))::bigint+?4 WHERE NOT `+uploadTurnLive("?1", "?2::text"), org, id, t.lease, int64(uploadTurnTTL/time.Second))
-	if err != nil {
-		return nil, err
-	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO replica_blob_publishes(org_id,digest,lease_id,expires_at) VALUES(?,?,?,floor(extract(epoch FROM clock_timestamp()))::bigint+?)`, org, "upload/"+id, t.lease, int64(uploadTurnTTL/time.Second)); err != nil {
 		return nil, err
 	}
 	return t, tx.Commit()

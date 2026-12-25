@@ -491,31 +491,21 @@ func TestObjectPartsCrossReplicasRetriesRollbackAndFinalize(t *testing.T) {
 	}
 	key, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", id, 1)
 	fixture.mu.Lock()
-	puts := fixture.puts[key]
+	puts, conditional := fixture.puts[key], fixture.ifNoneMatchPuts[key]
 	fixture.mu.Unlock()
-	if puts != 1 {
-		t.Fatal("retry wrote another physical version", puts)
+	if puts != 2 || conditional != 2 {
+		t.Fatalf("%d of %d writes would leave a part that is there", conditional, puts)
 	}
-	if err := b.PutPart(t.Context(), id, 1, strings.NewReader("EFGH"), 4); !errors.Is(err, blobstore.ErrCorruptBlob) {
+	if err := b.PutPart(t.Context(), id, 1, strings.NewReader("EFGH"), 4); !errors.Is(err, blobstore.ErrDigestMismatch) {
 		t.Fatal("different retry replaced a committed part", err)
 	}
 	if _, _, err := other.OpenPart(t.Context(), id, 0); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("part read crossed org", err)
 	}
-	// The DB counter retained only chunk0: explicitly discard uncommitted remote tail.
-	if err := b.DeletePartsFrom(t.Context(), id, 1); err != nil {
-		t.Fatal(err)
+	if err := b.PutPart(t.Context(), id, 1, strings.NewReader("ef"), 2); !errors.Is(err, blobstore.ErrDigestMismatch) {
+		t.Fatal("a shorter retry replaced a part", err)
 	}
-	if _, _, err := a.OpenPart(t.Context(), id, 1); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("uncommitted tail retained", err)
-	}
-	if err := a.PutPart(t.Context(), id, 1, strings.NewReader("EFGH"), 4); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.PutPart(t.Context(), id, 2, strings.NewReader("i"), 1); err != nil {
-		t.Fatal(err)
-	}
-	want := []byte("abcdEFGHi")
+	want := []byte("abcdefghi")
 	digest := objectDigest(want)
 	stream, gotDigest, err := b.AssembleParts(t.Context(), id, 9, 4, digest)
 	if err != nil || gotDigest != digest {
@@ -560,8 +550,8 @@ func TestObjectPartsCrossReplicasRetriesRollbackAndFinalize(t *testing.T) {
 	noObjectFiles(t, dirB)
 }
 
-func TestObjectPartsRefuseGapsSizesDigestAndMalformedTailWithoutLeakingFiles(t *testing.T) {
-	fixture, client := newObjectFixture(t)
+func TestObjectPartsRefuseGapsSizesAndDigestWithoutLeakingFiles(t *testing.T) {
+	_, client := newObjectFixture(t)
 	dir := t.TempDir()
 	store := objectStore(t, client, "org_a", dir)
 	id, err := ids.Mint("ups")
@@ -571,8 +561,11 @@ func TestObjectPartsRefuseGapsSizesDigestAndMalformedTailWithoutLeakingFiles(t *
 	if err := store.PutPart(t.Context(), id, 0, strings.NewReader("abcd"), 4); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.AssembleParts(t.Context(), id, 8, 4, ""); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := store.AssembleParts(t.Context(), id, 8, 4, ""); !errors.Is(err, blobstore.ErrPartMissing) {
 		t.Fatal("missing chunk admitted", err)
+	}
+	if _, _, err := store.OpenPart(t.Context(), id, 1); !errors.Is(err, blobstore.ErrPartMissing) {
+		t.Fatal("missing part", err)
 	}
 	noObjectFiles(t, dir)
 	if err := store.PutPart(t.Context(), id, 1, strings.NewReader("efgh"), 4); err != nil {
@@ -585,19 +578,6 @@ func TestObjectPartsRefuseGapsSizesDigestAndMalformedTailWithoutLeakingFiles(t *
 	if _, _, err := store.AssembleParts(t.Context(), id, 8, 4, strings.Repeat("0", 64)); !errors.Is(err, blobstore.ErrDigestMismatch) {
 		t.Fatal("wrong final digest admitted", err)
 	}
-	noObjectFiles(t, dir)
-	key, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", id, 0)
-	fixture.mu.Lock()
-	fixture.objects[strings.TrimSuffix(key, "0")+"not-an-index"] = []byte("bad")
-	fixture.mu.Unlock()
-	if err := store.DeletePartsFrom(t.Context(), id, 0); !errors.Is(err, blobstore.ErrCorruptBlob) {
-		t.Fatal("malformed tail admitted", err)
-	}
-	remaining, _, err := store.OpenPart(t.Context(), id, 0)
-	if err != nil {
-		t.Fatal("malformed tail allowed partial removal", err)
-	}
-	_ = remaining.Close()
 	noObjectFiles(t, dir)
 }
 
@@ -675,4 +655,19 @@ func TestObjectsPutVerifiedUsesPutIfAbsentWithoutHead(t *testing.T) {
 		t.Fatalf("PutVerified(assumeNew=false) existing = (%v, %v), want (true, nil)", existed, err)
 	}
 	noObjectFiles(t, dir)
+	// Stored bytes that are not what their key says are replaced, whether their size gives them away or not.
+	for _, damaged := range []string{"short", strings.Repeat("x", len(body))} {
+		key, _ := blobstore.BlobKey("kynotes", "eu", "org_a", digest)
+		fixture.mu.Lock()
+		fixture.objects[key] = []byte(damaged)
+		fixture.mu.Unlock()
+		if _, err := store.PutVerified(t.Context(), digest, bytes.NewReader(body), int64(len(body)), false); err != nil {
+			t.Fatalf("%q in the way: %v", damaged, err)
+		}
+		repaired, _, err := store.Open(t.Context(), digest)
+		if err != nil {
+			t.Fatalf("%q was kept: %v", damaged, err)
+		}
+		_ = repaired.Close()
+	}
 }

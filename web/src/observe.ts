@@ -31,18 +31,51 @@ export const listContainers = async (sink: FloorSink) => observeContainers(sink,
 export const newContainer = async (sink: FloorSink, ...args: Parameters<typeof createContainer>) => observeContainer(sink, await createContainer(...args));
 
 export const NOT_CREATED = "The notebook could not get its own key, so it was not created. Try again.";
+/** A new notebook got no key. why: what to say once it is deleted, instead of NOT_CREATED; joined: somebody was there who had not been named. */
+export class UnkeyedError extends Error {
+  constructor(message: string, readonly why?: string, readonly joined = false) {
+    super(message);
+    this.name = "UnkeyedError";
+  }
+}
+export const UNNAMED = "The notebook was created, but its name could not be saved. It is in your list without a name: open it and rename it.";
+/** A new notebook has its key, and others may have it too: only its name is missing, so it stays. */
+export class UnnamedError extends Error {
+  constructor(options?: ErrorOptions) {
+    super(UNNAMED, options);
+    this.name = "UnnamedError";
+  }
+}
 /**
- * Creates a container, then keys and names it (setUp). If setUp fails the new container is still empty
- * and unnamed, so it is deleted rather than left behind as an "Unnamed" notebook; NOT_CREATED then says
- * so. If the delete is refused too, setUp's own error stands (NOT_KEYED: reopen it to finish).
+ * Creates a container, then keys and names it (setUp). If setUp fails before it has a key, remove may delete it
+ * while it is blank, rather than leave an "Unnamed" notebook behind; NOT_CREATED, or why (UnkeyedError), then says
+ * so. Otherwise it stays (kept), somebody may already write in it, and setUp's own error stands (UNNAMED; NOT_KEYED: reopen it to finish).
  */
-export async function createKeyed<C extends { id: string }>(create: () => Promise<C>, setUp: (created: C) => Promise<C>, remove: (id: string) => Promise<void>): Promise<C> {
+export async function createKeyed<C extends { id: string }>(create: () => Promise<C>, setUp: (created: C) => Promise<C>, remove: (id: string) => Promise<void>, kept: (created: C) => void = () => {}): Promise<C> {
   const created = await create();
   try {
     return await setUp(created);
   } catch (error) {
-    if (await remove(created.id).then(() => true, () => false)) throw new Error(NOT_CREATED, { cause: error });
+    if (!(error instanceof UnnamedError) && await remove(created.id).then(() => true, () => false)) throw new Error((error instanceof UnkeyedError && error.why) || NOT_CREATED, { cause: error });
+    kept(created);
     throw error;
   }
 }
 
+/**
+ * Makes a notebook for exactly the people who were named (ask). Somebody who joins in between gets nothing and the
+ * notebook is not made: the people are read and named anew. undefined: the person said no.
+ */
+export async function createFor<P, C>(people: () => Promise<P[]>, ask: (people: P[], changed: boolean) => boolean, create: (people: P[]) => Promise<C>): Promise<C | undefined> {
+  for (let joined: unknown; ;) {
+    const there = await people();
+    if (joined && !there.length) throw joined;
+    if (there.length && !ask(there, joined !== undefined)) return undefined;
+    try {
+      return await create(there);
+    } catch (error) {
+      if (!(error instanceof Error && error.cause instanceof UnkeyedError && error.cause.joined)) throw error;
+      joined = error;
+    }
+  }
+}

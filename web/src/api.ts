@@ -271,9 +271,11 @@ export function createContainer(kind = "workbook", teamId = "") {
   });
 }
 
-/** keyGeneration is the generation the name was sealed with; a shared container refuses any but the current one. */
-/** Owner only, and only within five minutes of sign-in (server rule); createKeyed's best-effort cleanup. */
+/** Owner only, and only within five minutes of sign-in (server rule). */
 export const deleteContainer = (id: string) => request<void>(`/api/v1/containers/${encodeURIComponent(id)}`, { method: "DELETE" });
+/** createKeyed's clean-up: deletes only what is still blank (409 not_blank); an older server knows no such route and deletes nothing. */
+export const deleteBlankContainer = (id: string) => request<void>(`/api/v1/containers/${encodeURIComponent(id)}/blank`, { method: "DELETE" });
+/** keyGeneration is the generation the name was sealed with; a shared container refuses any but the current one. */
 export function updateContainer(gate: Gate, id: string, metaCiphertext: string, baseVersion: number, keyGeneration: number) {
   return request<{ metaVersion: number; changeSeq: number }>(`/api/v1/containers/${encodeURIComponent(id)}`, {
     method: "PATCH", body: JSON.stringify({ metaCiphertext, baseVersion, keyGeneration }),

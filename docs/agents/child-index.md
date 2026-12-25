@@ -129,8 +129,11 @@
   returns any other error at once. Never send a setting as a startup parameter (`cfg.RuntimeParams`):
   PgBouncer drops it. `setSession` sets the limits after connecting, reads them back and refuses the
   connection otherwise (`ErrSession`); `openPostgresBound` adds `statement_timeout` for a serving replica
-  only, and `migratePostgres` lifts the limits for its own connection, which it then drops. Verify
-  `go test ./internal/storage/pgdialect`, `TestStartWaitsForAnotherMigration` and
+  only, and `migratePostgres` lifts the limits for its own connection, which it then drops. `BackupPostgres`
+  lifts the statement limit for its transaction: a table's `COPY` is one statement. Every other scheduled job
+  works in batches or under a limit of its own (`gcSliceLimit`); a new one must too. Verify
+  `go test ./internal/storage/pgdialect`, `TestStartWaitsForAnotherMigration`,
+  `TestBackupOutlastsTheStatementLimit` and
   `TestReplicaOpenVerifiesImmutableTenancy`. With `KYNOTES_TEST_DATABASE_URL` set (a UTF8, C-locale PostgreSQL),
   every `storage.Open(path)` in a test opens a schema named after the path; ci.yml `postgres` runs
   the store-using suites that way, without `internal/backup` and `cmd/kynotes-server` (capsules and
@@ -446,13 +449,21 @@
   with generation-bound success/refunds so a slow request cannot clear a newer window. A device's secret is
   compared first and judged by `Lockout.Attempt` (`storage.CountAttempt`): attempts of one device and address take
   their turn at a lock of their own (`storage.KeyWrite`), right and wrong alike, so a burst gets no more guesses than the
-  limit; a right one writes nothing and nobody waits for another key or for the writer gate
+  limit; a right one writes nothing and nobody waits for another key or for the writer gate. An org has 2,000
+  places for such counts, one device 50 and two in any case (`storage.DeviceCount`). A full share gives up its ended
+  locks, else its smallest running count, never a live lock: nobody's guesses switch off another org's or device's count
   (`TestCountAttempt*`, `TestLockoutAttempt`).
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
   Reminders claim for two minutes before sending and delete only their own token; rescheduling
   clears the claim. `SessionLock` pins a connection and is for
   workers only, whose heartbeats use their own idle lock connection. PostgreSQL
-  `/readyz` adds a one-second cached ping; `/livez` stays independent of the database.
+  `/readyz` adds a one-second cached ping; `/livez` stays independent of the database. Hosted (a router with the
+  `orgsync.Poller`), its 200 adds `"tenancy_sync":"failing"` once no replica has read the org feed to its end for
+  `storage.OrgFeedLateAfter` (`OrgFeedLate`: the one stamp all replicas share, the DB clock, never before this
+  server has run that long). A restore's replay that still runs counts as failing too, so the monitoring may page
+  during a restore. It stays 200, and the exact field is what the monitoring matches
+  (`TestReadyzSaysWhenNoReplicaReadsTheOrgList`). Ping and question share the second the probe slot waits; a question without
+  an answer keeps the last word for five minutes, then counts as failing (`internal/health/replica.go`, `TestLateQuestionWithoutAnAnswerKeepsTheLast`).
   `VerifyReplicaConfig` prepares keyed, value-free per-field startup comparison; the app
   enumerates shared fields, and startup invocation stays gated until phase 6. `ResetTenancyAfterRestore`
   is PG restore preparation: use the credential-revocation transaction, retain erased-subject
@@ -504,7 +515,10 @@
   `PutVerified(..., assumeNew=true)`, or check the stored object when there is a `blobs` row or the key exists,
   without pinning a PostgreSQL connection across S3 I/O. An upload's turn is a row there too, under
   `upload/<id>` (`storage.TakeUploadTurn`, `TestReplicaUploadTurn`); both upload sweeps leave an upload alone while
-  a request has its turn. Orphan/GC deletion checks
+  a request has its turn. A part is written once (`Objects.PutPart`, `PutIfAbsent`) and deleted only when its upload is
+  over, so a storage call that arrives after its turn ran out changes nothing (`TestALateChunkChangesNothing`).
+  An upload that lost a part ends with 410 (`endLostUpload`), and `PutVerified` replaces a stored file whose bytes
+  are not what its key says. Orphan/GC deletion checks
   `replica_blob_publishes` under the digest session lock and skips leased keys, and `claimBlob`
   atomically consumes the lease (with `BlobPublishSafetyMargin` = 15m left) in the same per-org
   transaction that inserts `blobs` (`TestReplicaSameKeyPublishFencedAgainstConcurrentOrphanDeletion`,
@@ -862,7 +876,7 @@
 - `internal/httpapi` serves public `GET /healthz` as cached `ky.health/1`: startup
   readiness and SQLite ping determine 200/503; the response exposes fixed check
   names and statuses only. `GET /livez` keeps the alive-only 200 response, and
-  `/readyz` keeps its existing startup-readiness response. A router without a
+  `/readyz` keeps its existing startup-readiness response (replicas: above). A router without a
   database checks startup only. Unlabelled routes, including probes, bypass
   session resolution in the rate-limit middleware even when sent a cookie.
 - Backups use `ky-primitives/recoveryclient` through `internal/backup`; HTTP admin,
@@ -1198,8 +1212,10 @@
   container, so the `outbound.ts` gate refuses it; local copies wait under `waitingKey(identity)` (HKDF
   `kynotes/waiting/v1`) or are not kept; `planSweep` mints a first key for every keyed member only when
   the caller's identity is `recoverable` (plan `unrecoverable` otherwise; re-mints never wait).
-  Notebooks are created only through `createNamed` (`observe.ts` `createKeyed`: a still-empty notebook
-  whose mint or naming failed is deleted). Waiting copy follows the member list, never `kind`
+  Notebooks are created only through `createNamed` (`observe.ts` `createKeyed`: one that
+  got no key is deleted through `DELETE /api/v1/containers/{id}/blank`, which refuses anything but a blank notebook with 409
+  `not_blank` whoever asks (`TestTheCleanUpOfAFailedCreationDeletesOnlyABlankNotebook`), and `unkeyed` says why where it can;
+  one that has its key stays, listed without its name. Never the ordinary delete: that takes along what somebody wrote meanwhile). Waiting copy follows the member list, never `kind`
   (`web/src/keyNotices.ts`).   `web/src/components/RecoveryCode.tsx` is the only UI that shows, uploads, restores or resets a recovery
   code: shown once (print or download on a click, never the clipboard, URL or storage), type-back of a
   random group, autofill opt-outs on every code field, restore beside "Link this browser", and a reset
@@ -1436,12 +1452,17 @@
   somebody who isn't there yet (else 90 seconds, and on return to the tab, `passDue`). A look is one request; the key pass follows only when this
   browser's own envelopes changed (`ownEnvelopes`) or an invited person is there (looked for until a pass has worked, `passForJoined`), and never without an identity here, on a rollback or
   once the server says the notebook is gone (`awaitsKeys`, `goneNotebook`). Before a notebook's first key everybody waits but its steward. One background pass runs at a time (`passLane`).
-  The click shares with the people named beside the button only (`Caller.only`; somebody new defers it and is named first), and ends when another
+  The click shares with the people named beside the button only (`Caller.only`; somebody new defers it and is named first). "Approve and share keys" is
+  for the person approved under single sign-on (a password session's passes share with everybody by themselves), in every notebook of the team as the server lists them
+  then; where they got no key is said once, with the notebooks' names (`reloadTeamMembers`, `leftWithout`, `approvedWithout`); one refused fingerprint ends the round (`passEach` "stop"). A notebook made inside a team asks first,
+  naming everybody who gets its key (`newTeamNotebook`); with anybody else among its members it is not created, and the question comes again with the new names (`createFor`), also when somebody joined during the account confirmation (400 `invalid_request` to a new key: `syncContainerKeys` reads the people again). The click ends when another
   notebook is opened: asked again before each dialog, and by the `outbound.ts` gate before and after the account confirmation (`SupersededError`; `actionFetch` then gives the confirmation back, but asks and gives back nothing once a sign-out began).
   What a pass says is one function (`passNotices`): everybody the button beside it gives keys to is named. Older keys that a mint could not hand on stay on offer (`KeySync.deferred`).
   The dialogs name the notebook. "Compare fingerprints" shares nothing unless its label says so (`compareLabel`); a declined key stays
   behind that button, in every notebook, until the person compares it again.
   The first keys of a notebook open it in place (`openUnlocked`): this one only, from Settings too. Where only its name was missing, only that is read again (`openName`).
+  A queued edit or upload of a notebook this browser has no key for looks at its own envelopes only, under single sign-on, instead of running a full pass (`passToSend`),
+  but only once a pass has opened what is there (`openedOwn`): after one that stopped, or failed to open the current key, the next is a full pass again. `ownSeen` also holds what a look has seen, so it never decides this.
   From the start of a sign-out, or once the workspace is closed, a key pass asks, stores, raises and sends nothing, also with an answer that arrives later (`over`, `whileThere.ts`); an edit refused then stays sealed in this browser.
   Envelopes sealed by an owner who is gone open only below this browser's mark, so the next owner reads the
   older pages after their own "Set up keys". Verify `bash e2e/check-browsers.sh`.

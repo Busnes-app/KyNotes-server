@@ -122,7 +122,9 @@ func takeUploadTurn(r *http.Request, db *sql.DB, backend blobstore.Backend, id s
 	}
 	turn := &uploadTurn{ctx: r.Context()}
 	if shared {
+		var began time.Time // before the turn is asked for: the holder stops first, whatever the asking takes
 		take := func() (bool, error) {
+			began = time.Now()
 			turn.shared, err = storage.TakeUploadTurn(r.Context(), db, credentialOrg(r), id)
 			return turn.shared != nil, err
 		}
@@ -135,7 +137,7 @@ func takeUploadTurn(r *http.Request, db *sql.DB, backend blobstore.Backend, id s
 			return nil, err
 		}
 		var cancel context.CancelFunc
-		turn.ctx, cancel = context.WithTimeout(r.Context(), storage.UploadTurnWork)
+		turn.ctx, cancel = context.WithDeadline(r.Context(), began.Add(storage.UploadTurnWork))
 		turn.release = sync.OnceFunc(func() {
 			ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
 			defer stop()
@@ -165,6 +167,22 @@ func (b *requestObjects) dropEndedParts(id string) {
 	}
 	yieldAdmission(b.r.Context())
 	_ = b.objects.DeleteParts(b.turn.ctx, id)
+}
+
+// uploadLost is a step that finds a part gone, or other bytes where it was about to write one: sending
+// the request again can't help.
+func uploadLost(err error) bool {
+	return errors.Is(err, blobstore.ErrPartMissing) || errors.Is(err, blobstore.ErrDigestMismatch)
+}
+
+// endLostUpload ends such an upload as if it had expired: its space is free at once, and the client sends
+// the file as a new upload. Its turn drops the parts.
+func endLostUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, turn *uploadTurn, id string) {
+	if _, err := failUpload(r, db, turn, id); err != nil {
+		writeUploadFault(w, r, err)
+		return
+	}
+	WriteError(w, r, 410, "gone", "upload session expired")
 }
 
 // writeUploadFault answers a step of an upload that failed though its bytes are not at fault: nothing of it
@@ -417,16 +435,12 @@ func (t *objectTemp) Write(raw []byte) (int, error) {
 	if len(raw) == 0 || int64(len(raw)) > t.chunk || t.size+int64(len(raw)) > t.declared || t.size%t.chunk != 0 {
 		return 0, os.ErrInvalid
 	}
-	// A part may outlive a rolled-back DB counter; replace only that uncommitted tail.
 	if err := t.admit(); err != nil {
 		return 0, err
 	}
-	index := t.size / t.chunk
+	// The part may be there already, uncounted: its bytes sent again are the same, others are refused.
 	if err := t.b.remote(func(ctx context.Context) error {
-		if err := t.b.objects.DeletePartsFrom(ctx, t.id, index); err != nil {
-			return err
-		}
-		return t.b.objects.PutPart(ctx, t.id, index, bytes.NewReader(raw), int64(len(raw)))
+		return t.b.objects.PutPart(ctx, t.id, t.size/t.chunk, bytes.NewReader(raw), int64(len(raw)))
 	}); err != nil {
 		return 0, err
 	}
@@ -479,13 +493,7 @@ func (t *objectTemp) Truncate(size int64) error {
 	if size < 0 || size > t.size || size%t.chunk != 0 {
 		return os.ErrInvalid
 	}
-	if t.b.turn == nil {
-		return errNoTurn
-	}
-	if err := t.b.remote(func(ctx context.Context) error { return t.b.objects.DeletePartsFrom(ctx, t.id, size/t.chunk) }); err != nil {
-		return err
-	}
-	t.size = size
+	t.size = size // a part goes only with its upload (Objects.PutPart)
 	return nil
 }
 func (t *objectTemp) Finalize(expected string) (string, int64, error) {

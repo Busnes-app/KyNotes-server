@@ -14,7 +14,8 @@ The public `GET /healthz` returns cached `ky.health/1` dependency health for
 startup readiness and SQLite connectivity: 200 when both pass, 503 otherwise.
 Responses contain fixed check names and statuses, without error details or
 user data. `GET /livez` retains the alive-only response; `GET /readyz` retains
-its existing startup-readiness response.
+its existing startup-readiness response, to which multi-tenant mode adds one word
+while no replica can read KyIdentity's organizations.
 
 ## 2. Initial scope
 
@@ -1112,11 +1113,11 @@ private file. Literal org keys own listing and explicit all-version key/org dele
 is no persistent cache, volume fallback or automatic pruning.
 
 Numbered upload parts use the selected org/upload/index namespace. Identical retries reuse
-bytes; counter rollback explicitly removes the uncommitted tail. Final assembly enforces part
+bytes; a part is written once and goes only with its upload. Final assembly enforces part
 sizes/order and the optional final digest, and retains live parts until the caller commits and
 explicitly cleans them. A request holds the upload's turn and the digest's publish lease,
 both rows that end by themselves, and no connection during its I/O; each short counter/claim transaction checks
-them, and only a wrong size or digest ends an upload. The sweeps hold the session locks. I/O occurs before N3. The prepared module
+them, and only a wrong size or digest or a lost part ends an upload. The sweeps hold the session locks. I/O occurs before N3. The prepared module
 is not the full Backend/Temporary or route/worker adapter. Shared create-exclusive control PUT
 and provider-age metadata, GC/orphan policy binding, provider proof and multi startup remain
 unbuilt. It consumes the published shared library, never a private S3 implementation.

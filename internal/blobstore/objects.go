@@ -103,6 +103,7 @@ func (s *Objects) Put(ctx context.Context, digest string, body io.Reader, size i
 // copying it into a second temporary file or hashing it again. When assumeNew is true, it uses a
 // single conditional PutIfAbsent (If-None-Match: *) with no preceding HEAD and reports existed=true
 // if the provider already holds the key so the caller can fall back to the locked verification path.
+// That path reads the stored bytes back, and replaces them when they are not what their key says.
 func (s *Objects) PutVerified(ctx context.Context, digest string, body io.ReadSeeker, size int64, assumeNew bool) (existed bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, putDeadline)
 	defer cancel()
@@ -124,17 +125,13 @@ func (s *Objects) PutVerified(ctx context.Context, digest string, body io.ReadSe
 		return false, err
 	}
 	existing, err := s.client.Head(ctx, key, "")
-	if err == nil {
-		if existing.Size != size {
-			return true, ErrCorruptBlob
+	if err == nil && existing.Size == size {
+		var verified *privateObject
+		if verified, _, err = s.openKey(ctx, key, digest); err == nil {
+			return true, verified.Close()
 		}
-		verified, _, err := s.Open(ctx, digest)
-		if err != nil {
-			return true, err
-		}
-		return true, verified.Close()
 	}
-	if !errors.Is(err, shareds3.ErrNotFound) {
+	if err != nil && !errors.Is(err, shareds3.ErrNotFound) && !errors.Is(err, ErrCorruptBlob) {
 		return false, err
 	}
 	if _, err := body.Seek(0, io.SeekStart); err != nil {

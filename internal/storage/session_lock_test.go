@@ -198,6 +198,29 @@ func TestReplicaUploadTurn(t *testing.T) {
 	if first == nil || take(b) != nil {
 		t.Fatal("a turn is taken twice, or not at all")
 	}
+	// Whoever asks meanwhile never costs the holder its commit.
+	asking, stop := context.WithCancel(ctx)
+	var asked sync.WaitGroup
+	for range 4 {
+		asked.Go(func() {
+			for asking.Err() == nil {
+				if won, err := TakeUploadTurn(asking, b, DefaultOrgID, id); won != nil || (err != nil && asking.Err() == nil) {
+					t.Errorf("asked during a turn: %v %v", won, err)
+					return
+				}
+			}
+		})
+	}
+	for range 200 {
+		tx, err := hold(a, first)
+		if err != nil {
+			t.Errorf("the holder lost its turn to one who only asked: %v", err)
+			break
+		}
+		_ = tx.Rollback()
+	}
+	stop()
+	asked.Wait()
 	if _, err := a.ExecContext(AtomicWrite(ctx), `UPDATE replica_blob_publishes SET expires_at=1`); err != nil {
 		t.Fatal(err)
 	}

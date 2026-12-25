@@ -4,7 +4,7 @@ import type { HeldIdentity, PublicIdentity } from "./identity";
 import type { Invitation } from "./api";
 import { KeysWaitingError } from "./outbound";
 import { PageGoneError } from "./whileThere";
-import { guardContainer, keysAllowed, mergeFloor, newContainerKey, openKeyring, planSweep, provenFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
+import { guardContainer, keysAllowed, memberKeyStatus, mergeFloor, newContainerKey, openKeyring, ownEnvelopes, planSweep, provenFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
 import { comparePins, confirmFingerprintChange, displayName, publicKeyBytes, sameKey, type PinChange, type PinConfirmation, type Pins } from "./pins";
 import type { PinsStored } from "./storage";
 
@@ -101,8 +101,8 @@ const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item,
  * members' identities and this device's pins. When the caller is an owner or admin whose
  * session may wrap, it then shares keys: the first mint, the re-mint after a removal, and
  * wraps for members missing a generation. A changed colleague key stops everything unless
- * the user confirms it. Another steward winning a race (409 already_exists), and keys that changed
- * before the upload (KeysWaitingError), are retried once from fresh server state. Key memory is written after every attempt, even one that throws.
+ * the user confirms it. Another steward winning a race (409 already_exists), people who changed before a new
+ * key was accepted (400 invalid_request), and keys that changed before the upload (KeysWaitingError), are retried once from fresh server state. Key memory is written after every attempt, even one that throws.
  * onFloor receives the stored floor before any envelope fetch, again after a mint, and what an attempt
  * accepted when it ends, also where it throws or the key memory can't be written, so the caller's floor
  * (merged with mergeFloor) is at least as high; it returns that floor.
@@ -247,8 +247,11 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       }
     } catch (error) {
       // already_exists: another steward rotated or wrapped first. Re-read once; the caller's container may be stale.
+      // invalid_request: a first or next key must reach exactly who is there, and somebody joined or left while this
+      // was confirmed. Whoever nobody named gets nothing: the next attempt then only reports them (only).
       // KeysWaitingError: nothing left; what changed is in the caller's floor, so the next attempt plans with it.
-      if ((code(error) !== "already_exists" && !(error instanceof KeysWaitingError)) || attempt > 0) throw error;
+      const moved = code(error) === "already_exists" || (sweep.kind === "mint" && code(error) === "invalid_request");
+      if ((!moved && !(error instanceof KeysWaitingError)) || attempt > 0) throw error;
       carried.push(...fresh);
       return "retry";
     }
@@ -297,6 +300,34 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     }
     if (outcome !== "retry") return { ...outcome, keyStateSaved };
   }
+}
+
+/**
+ * This browser's envelopes as a pass left them, if another pass over the same ones would bring nothing: it
+ * didn't stop, and it opened the current key if there is one for this browser. Otherwise undefined: a colleague's
+ * key may be verified, a pin kept, or the server back meanwhile.
+ */
+export function openedOwn(result: Pick<KeySync, "plan" | "ring" | "envelopes" | "container">, deviceId: string): string | undefined {
+  const { plan, ring, envelopes, container } = result;
+  if (plan.kind === "untrusted" || plan.kind === "pins-unsaved" || plan.kind === "rollback") return undefined;
+  if (envelopes.some((row) => row.deviceId === deviceId && row.keyGeneration >= container.keyGeneration && !ring.has(row.keyGeneration))) return undefined;
+  return ownEnvelopes(envelopes, deviceId);
+}
+/**
+ * Before something queued is sent from a notebook whose key only somebody else's browser can bring: one look at
+ * this browser's envelopes. The pass runs unless they are what the last one opened (openedOwn).
+ */
+export async function passUnlessSame<C>(container: C, opened: string | undefined, held: () => Promise<Pick<HeldIdentity, "deviceId"> | undefined>, envelopes: () => Promise<Envelope[]>, pass: () => Promise<C>): Promise<C> {
+  const mine = await held();
+  if (!mine || (opened !== undefined && ownEnvelopes(await envelopes(), mine.deviceId) === opened)) return container;
+  return pass();
+}
+/** What a pass left a member of the notebook without: a key it has or could give, or already the encryption key to give one to. */
+export function leftWithout(result: Pick<KeySync, "container" | "members" | "envelopes" | "waiting">, userID: string): "key" | "identity" | undefined {
+  const member = result.members.find((entry) => entry.userId === userID);
+  if (!member) return undefined;
+  if (!member.identity) return "identity";
+  return result.waiting.some((entry) => entry.userId === userID) || memberKeyStatus(result.container, result.members, result.envelopes)[userID] !== "has-key" ? "key" : undefined;
 }
 
 export type InviteAPI = Pick<KeyAPI, "userIdentity" | "stepUp"> & {

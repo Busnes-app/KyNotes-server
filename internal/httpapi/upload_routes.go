@@ -309,6 +309,10 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			previous := make([]byte, expected)
 			readN, readErr := tmp.ReadAt(previous, idx*chunk)
 			_ = tmp.Close()
+			if errors.Is(readErr, blobstore.ErrPartMissing) {
+				endLostUpload(w, r, db, turn, id)
+				return
+			}
 			// Only a stored chunk of another size or content is a conflict (io.EOF: a shorter file).
 			if readErr != nil && readN != len(previous) && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, blobstore.ErrDigestMismatch) {
 				writeUploadFault(w, r, readErr)
@@ -351,6 +355,10 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		}
 		n, e := io.Copy(tmp, bytes.NewReader(body))
 		_ = tmp.Close()
+		if uploadLost(e) {
+			endLostUpload(w, r, db, turn, id)
+			return
+		}
 		if e != nil { // it isn't counted: the same chunk may be sent again
 			writeUploadFault(w, r, e)
 			return
@@ -376,7 +384,8 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			}
 			return storage.ErrUploadTurnLost // counted meanwhile by a replica of an earlier version
 		})
-		if writeTeamKeyError(w, r, e) {
+		if e != nil {
+			writeUploadFault(w, r, e)
 			return
 		}
 		writeJSON(w, map[string]any{"receivedBytes": received + n, "nextChunk": next + 1})
@@ -422,7 +431,7 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		// A cancel or another finalize may have ended the upload while this request waited for its lock.
 		ended := func() bool {
 			if err := db.QueryRow(`SELECT status,finalized_digest FROM upload_sessions WHERE id=?`, id).Scan(&status, &finalized); err != nil {
-				WriteError(w, r, 500, "internal", "internal server error")
+				writeUploadFault(w, r, err)
 				return true
 			}
 			if replay() {
@@ -540,6 +549,10 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			mismatch("ciphertext digest mismatch")
 			return
 		}
+		if errors.Is(e, blobstore.ErrPartMissing) {
+			endLostUpload(w, r, db, turn, id)
+			return
+		}
 		if e != nil { // the upload stays live: finalize may be sent again
 			writeUploadFault(w, r, e)
 			return
@@ -571,9 +584,11 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			if writeQuota(w, r, false, e) {
 				return
 			}
-			if writeOrgRefusal(w, r, e) || writeTeamKeyError(w, r, e) {
+			if e != nil {
+				writeUploadFault(w, r, e)
 				return
 			}
+			blobsCommitted(blobs)
 			writeJSON(w, map[string]any{"previewDigest": digest, "bytes": size})
 			return
 		}
@@ -636,9 +651,11 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 		if writeQuota(w, r, false, e) {
 			return
 		}
-		if writeOrgRefusal(w, r, e) || writeTeamKeyError(w, r, e) {
+		if e != nil {
+			writeUploadFault(w, r, e)
 			return
 		}
+		blobsCommitted(blobs)
 		writeJSON(w, map[string]any{"attachmentId": att, "digest": digest, "bytes": size})
 	})))
 	mux.Handle("GET /api/v1/attachments/{id}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

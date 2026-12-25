@@ -414,7 +414,11 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 		}
 		return id
 	}
-	abandoned, live := part(false), part(true)
+	abandoned, live, turned := part(false), part(true), part(false)
+	turn, err := storage.TakeUploadTurn(t.Context(), db, "org_a", turned) // its request is still at work
+	if err != nil || turn == nil {
+		t.Fatalf("turn %v: %v", turn, err)
+	}
 	n, err := storage.SweepOrphanObjects(t.Context(), db, stores(t, db, client))
 	if err != nil || n != 2 {
 		t.Fatalf("swept=%d err=%v", n, err)
@@ -430,7 +434,7 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 	if !objectExists(t, client, "org_b", stopped) {
 		t.Error("a stopped org's object was swept")
 	}
-	for id, want := range map[string]bool{abandoned: false, live: true} {
+	for id, want := range map[string]bool{abandoned: false, live: true, turned: true} {
 		key, _ := blobstore.UploadPartKey("kynotes", "eu", "org_a", id, 0)
 		fixture.mu.Lock()
 		_, ok := fixture.objects[key]
@@ -438,6 +442,12 @@ func TestOrphanSweepDeletesOnlyOldUnclaimedObjects(t *testing.T) {
 		if ok != want {
 			t.Errorf("upload %s part present=%v, want %v", id, ok, want)
 		}
+	}
+	if err := turn.Release(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := storage.SweepOrphanObjects(t.Context(), db, stores(t, db, client)); err != nil || n != 1 {
+		t.Fatalf("after the turn: swept=%d err=%v", n, err)
 	}
 }
 

@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,7 +16,7 @@ func TestCountAttemptKeepsTheLimitAcrossReplicas(t *testing.T) {
 	ctx := t.Context()
 	attempt := func(db *sql.DB, key string, right bool) bool {
 		t.Helper()
-		ok, err := CountAttempt(ctx, db, "device", key, 3, 100, time.Minute, right)
+		ok, err := CountAttempt(ctx, db, DeviceCount{"org_a", key, "ip", 100, 100}, 3, time.Minute, right)
 		if err != nil {
 			t.Error(err)
 		}
@@ -25,7 +24,7 @@ func TestCountAttemptKeepsTheLimitAcrossReplicas(t *testing.T) {
 	}
 	rows := func(key string) (failures int, locked bool) {
 		t.Helper()
-		if err := a.QueryRow(`SELECT COALESCE(max(failures),0),COALESCE(max(locked_until),0)>0 FROM replica_lockouts WHERE namespace='device' AND key_hash=?`, StateHash(key)).Scan(&failures, &locked); err != nil {
+		if err := a.QueryRow(`SELECT COALESCE(max(failures),0),COALESCE(max(locked_until),0)>0 FROM replica_lockouts WHERE namespace='device/org_a' AND key_hash=?`, DeviceCount{Device: key, Address: "ip"}.key()).Scan(&failures, &locked); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -50,7 +49,7 @@ func TestCountAttemptKeepsTheLimitAcrossReplicas(t *testing.T) {
 	// replica, may not overtake it.
 	attempt(a, "x", false)
 	attempt(b, "x", false)
-	turn, err := a.BeginTx(KeyWrite(ctx, "lockout/device/"+StateHash("x")), nil)
+	turn, err := a.BeginTx(KeyWrite(ctx, "lockout/device/org_a/"+DeviceCount{Device: "x", Address: "ip"}.key()), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +119,7 @@ func TestCountAttemptWaitsForNobodyElse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer holder.Rollback()
-	other, err := a.BeginTx(KeyWrite(t.Context(), "lockout/device/"+StateHash("other")), nil)
+	other, err := a.BeginTx(KeyWrite(t.Context(), "lockout/device/org_a/"+DeviceCount{Device: "other", Address: "ip"}.key()), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +127,7 @@ func TestCountAttemptWaitsForNobodyElse(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	for _, right := range []bool{true, false, true} {
-		if ok, err := CountAttempt(ctx, b, "device", "x", 3, 100, time.Minute, right); err != nil || ok != right {
+		if ok, err := CountAttempt(ctx, b, DeviceCount{"org_a", "x", "ip", 100, 100}, 3, time.Minute, right); err != nil || ok != right {
 			t.Fatalf("right %v: accepted %v, %v", right, ok, err)
 		}
 	}
@@ -141,43 +140,88 @@ func TestCountAttemptWaitsForNobodyElse(t *testing.T) {
 	if _, err := table.Exec(`LOCK TABLE replica_lockouts IN SHARE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := CountAttempt(ctx, b, "device", "x", 3, 100, time.Minute, true); err != nil || !ok {
+	if ok, err := CountAttempt(ctx, b, DeviceCount{"org_a", "x", "ip", 100, 100}, 3, time.Minute, true); err != nil || !ok {
 		t.Fatalf("the right secret wrote something: accepted %v, %v", ok, err)
 	}
 }
 
-// A full table drops ended locks and counts, never a live lock, and refuses nobody with the right secret.
-func TestCountAttemptWithAFullTable(t *testing.T) {
+// An org's full share, or one device's, gives up ended locks, then one running count, never a live lock. It
+// refuses nobody with the right secret, and every device has two places in any case.
+func TestCountAttemptWithFullShares(t *testing.T) {
 	a, _ := sharedReplicas(t)
-	attempt := func(key string, right bool) bool {
+	limit := 1
+	attempt := func(org, device, address string, right bool) bool {
 		t.Helper()
-		ok, err := CountAttempt(t.Context(), a, "device", key, 1, 3, time.Minute, right)
+		ok, err := CountAttempt(t.Context(), a, DeviceCount{org, device, address, 4, 3}, limit, time.Minute, right)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return ok
 	}
-	count := func() (n int) {
+	wrong := func(org, device string, addresses ...string) {
 		t.Helper()
-		if err := a.QueryRow(`SELECT count(*) FROM replica_lockouts`).Scan(&n); err != nil {
+		for _, address := range addresses {
+			attempt(org, device, address, false)
+		}
+	}
+	// want compares the failures counted for each address of a device, 0 for one that has no place.
+	want := func(why, org, device string, failures map[string]int) {
+		t.Helper()
+		for address, n := range failures {
+			of := DeviceCount{Org: org, Device: device, Address: address}
+			var got int
+			if err := a.QueryRow(`SELECT COALESCE(max(failures),0) FROM replica_lockouts WHERE namespace=? AND key_hash=?`, of.namespace(), of.key()).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != n {
+				t.Fatalf("%s: %s from %s has %d failures counted, want %d", why, device, address, got, n)
+			}
+		}
+	}
+	end := func(org, device, address string) {
+		t.Helper()
+		of := DeviceCount{Org: org, Device: device, Address: address}
+		if _, err := a.Exec(`UPDATE replica_lockouts SET locked_until=1 WHERE namespace=? AND key_hash=?`, of.namespace(), of.key()); err != nil {
 			t.Fatal(err)
 		}
-		return n
 	}
-	for i := range 4 {
-		attempt(fmt.Sprintf("key-%d", i), false)
+
+	// Live locks.
+	wrong("org_a", "noisy", "1", "2", "3", "4")
+	want("a device's places", "org_a", "noisy", map[string]int{"1": 1, "2": 1, "3": 1, "4": 0})
+	if !attempt("org_a", "noisy", "4", true) || attempt("org_a", "noisy", "1", true) {
+		t.Fatal("a device's full share refuses only the locked addresses")
 	}
-	if n := count(); n != 3 {
-		t.Fatalf("%d rows, want the limit", n)
-	}
-	if !attempt("key-3", true) || attempt("key-0", true) {
-		t.Fatal("a full table refuses only the locked keys")
-	}
-	if _, err := a.Exec(`UPDATE replica_lockouts SET locked_until=1 WHERE key_hash=?`, StateHash("key-1")); err != nil {
-		t.Fatal(err)
-	}
-	attempt("key-3", false)
-	if n := count(); n != 3 || attempt("key-3", true) || attempt("key-0", true) {
-		t.Fatalf("%d rows after an ended lock made room", n)
+	wrong("org_a", "b", "1")
+	wrong("org_a", "c", "1", "2", "3")
+	want("two places in any case, the third only while the org has room", "org_a", "c", map[string]int{"1": 1, "2": 1, "3": 0})
+	wrong("org_b", "c", "3")
+	want("another org", "org_b", "c", map[string]int{"3": 1})
+	end("org_a", "noisy", "1")
+	wrong("org_a", "c", "3")
+	want("room made by an ended lock", "org_a", "c", map[string]int{"3": 1})
+	want("only the ended lock went", "org_a", "noisy", map[string]int{"1": 0, "2": 1, "3": 1})
+	end("org_a", "b", "1")
+	wrong("org_a", "c", "4")
+	want("a full device takes nobody else's place", "org_a", "c", map[string]int{"4": 0})
+	want("a full device takes nobody else's place", "org_a", "b", map[string]int{"1": 1})
+	end("org_a", "c", "1")
+	wrong("org_a", "c", "4")
+	want("a device's own ended lock", "org_a", "c", map[string]int{"1": 0, "2": 1, "3": 1, "4": 1})
+
+	// Running counts.
+	limit = 3
+	wrong("org_c", "victim", "1", "1")
+	wrong("org_c", "noisy", "1", "2", "2", "3", "3", "4")
+	want("a full device gives up its smallest count", "org_c", "noisy", map[string]int{"1": 0, "2": 2, "3": 2, "4": 1})
+	wrong("org_c", "d", "1", "1", "2", "2", "3")
+	want("a full org gives up its smallest count", "org_c", "noisy", map[string]int{"2": 2, "3": 2, "4": 0})
+	want("a full org gives up one count", "org_c", "d", map[string]int{"1": 2, "2": 2, "3": 1})
+	end("org_c", "d", "1")
+	wrong("org_c", "d", "4")
+	want("an ended lock goes before a running count", "org_c", "d", map[string]int{"1": 0, "2": 2, "3": 1, "4": 1})
+	want("the others go on counting", "org_c", "victim", map[string]int{"1": 2})
+	if wrong("org_c", "victim", "1"); attempt("org_c", "victim", "1", true) {
+		t.Fatal("the third wrong one didn't lock")
 	}
 }
