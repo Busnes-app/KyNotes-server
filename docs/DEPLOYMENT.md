@@ -344,7 +344,10 @@ trusted client IP and a five-second read deadline (or the shorter server limit, 
 reading). Admin endpoints require admin authorization before reading a body and check it again
 afterward. Incoming ciphertext releases its database slot while the client sends bytes and
 reacquires it before locking or writing metadata. Control bodies use `server.max_request_bytes`
-(16 MiB if it is zero); ciphertext keeps its object and chunk limits. Bodyless requests bypass
+(16 MiB if it is zero); from a caller their route lets in, a notebook's keys may have 8 MiB and a sealed share
+link just over 16 MiB even if it is lower (a proxy in front needs room for 17 MiB). Such larger bodies are in
+memory until their request ends, at most four at once and one per account: about 64 MiB. They never take more
+than half of the places for verified bodies. Ciphertext keeps its object and chunk limits. Bodyless requests bypass
 intake.
 
 Use PgBouncer **session** mode: KyNotes relies on PostgreSQL session advisory locks and on the time

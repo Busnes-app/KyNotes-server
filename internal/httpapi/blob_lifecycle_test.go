@@ -106,6 +106,121 @@ func TestDeletingANoteTombstonesOnlyItsOwnAttachments(t *testing.T) {
 	}
 }
 
+// An attachment taken off its last page is gone, also from the storage in use; one that another page still
+// shows, or that was never on a page, stays.
+func TestAnAttachmentGoesWithItsLastPage(t *testing.T) {
+	tm := newTeam(t)
+	tm.rotate(t, tm.id, 1)
+	first, _ := tm.owner.save(t, tm.id, "", 2)
+	second, _ := tm.owner.save(t, tm.id, "", 2)
+	att, fresh := mint(t, "att"), mint(t, "att")
+	for id, cid := range map[string]string{att: tm.id, fresh: tm.child} { // one row for a file in a notebook
+		if _, err := tm.owner.db.Exec(`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at) SELECT ?,?,blob_digest,1000,x'00',2,1,'now' FROM object_versions WHERE object_id=?`, id, cid, first); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := func(id string) (n int) {
+		t.Helper()
+		if err := tm.owner.db.QueryRow(`SELECT count(*) FROM attachments WHERE id=? AND deleted_at=''`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	remove := func(page, id, version string, want int) {
+		t.Helper()
+		if code, out := status(t, tm.owner.do(t, http.MethodDelete, "/api/v1/objects/"+page+"/attachments/"+id+version, nil, true, false)); code != want {
+			t.Fatalf("remove%s=%d %s, want %d", version, code, out, want)
+		}
+	}
+	link := func(page string, want int) {
+		t.Helper()
+		if code, out := status(t, tm.owner.do(t, http.MethodPost, "/api/v1/objects/"+page+"/attachments", []byte(`{"attachmentId":`+quote(att)+`,"objectVersion":1}`), true, false)); code != want {
+			t.Fatalf("link=%d %s, want %d", code, out, want)
+		}
+	}
+	linked := func(page string) (n int) {
+		t.Helper()
+		if err := tm.owner.db.QueryRow(`SELECT count(*) FROM attachment_refs WHERE object_id=? AND attachment_id=?`, page, att).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	set := func(q string, args ...any) {
+		t.Helper()
+		if _, err := tm.owner.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const v1 = "?objectVersion=1"
+	link(first, http.StatusNoContent)
+	link(second, http.StatusNoContent)
+	remove(first, att, v1, http.StatusNoContent)
+	remove(first, att, v1, http.StatusNoContent)
+	remove(first, fresh, v1, http.StatusNoContent)
+	if live(att) != 1 || live(fresh) != 1 {
+		t.Fatal("an attachment another page shows, or one about to be linked, went")
+	}
+
+	// The page went on, or a copy of it waits for a decision: nothing changes.
+	for _, bad := range []string{"?objectVersion=", "?objectVersion=0", "?objectVersion=x"} {
+		remove(second, att, bad, http.StatusBadRequest)
+	}
+	remove(second, att, "?objectVersion=2", http.StatusConflict)
+	set(`INSERT INTO conflicts(id,object_id,container_id,base_version,current_version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at) SELECT 'cfl_open',object_id,?,1,1,blob_digest,1,2,1,'now' FROM object_versions WHERE object_id=?`, tm.id, second)
+	remove(second, att, v1, http.StatusConflict)
+	if live(att) != 1 || linked(second) != 1 {
+		t.Fatal("an attachment another version may show went")
+	}
+	set(`UPDATE conflicts SET resolved_at='now'`)
+
+	// An app that names no version ends the link and nothing more.
+	remove(second, att, "", http.StatusNoContent)
+	if live(att) != 1 || linked(second) != 0 {
+		t.Fatal("without a version: the link stayed or the attachment went")
+	}
+
+	link(second, http.StatusNoContent)
+	remove(second, att, v1, http.StatusNoContent)
+	if live(att) != 0 || linked(second) != 0 {
+		t.Fatal("an attachment on no page any more stayed")
+	}
+	if code, _ := status(t, tm.owner.do(t, http.MethodGet, "/api/v1/attachments/"+att, nil, true, false)); code != http.StatusNotFound {
+		t.Fatalf("download of a removed attachment: %d", code)
+	}
+
+	// Linked again, by an edit that was on its way: it is back, within the quota, and its file's time starts anew.
+	set(`UPDATE users SET quota_bytes=1 WHERE id=?`, pairUser)
+	link(first, http.StatusRequestEntityTooLarge)
+	set(`UPDATE users SET quota_bytes=0 WHERE id=?`, pairUser)
+	set(`UPDATE blobs SET unreferenced_since='2020-01-01T00:00:00Z'`)
+	link(first, http.StatusNoContent)
+	var marked int
+	if err := tm.owner.db.QueryRow(`SELECT count(*) FROM blobs b JOIN attachments a ON a.blob_digest=b.digest WHERE a.id=? AND b.unreferenced_since<>''`, att).Scan(&marked); err != nil || marked != 0 {
+		t.Fatalf("still marked for deletion: %d %v", marked, err)
+	}
+	if code, _ := status(t, tm.owner.do(t, http.MethodGet, "/api/v1/attachments/"+att, nil, true, false)); code != http.StatusOK || live(att) != 1 || linked(first) != 1 {
+		t.Fatalf("an attachment linked again: download %d", code)
+	}
+
+	// Its file is gone: it does not come back.
+	remove(first, att, v1, http.StatusNoContent)
+	var digest string
+	if err := tm.owner.db.QueryRow(`SELECT blob_digest FROM attachments WHERE id=?`, att).Scan(&digest); err != nil {
+		t.Fatal(err)
+	}
+	blobs, err := blobstore.New(tm.owner.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := blobs.Delete(digest); err != nil {
+		t.Fatal(err)
+	}
+	link(first, http.StatusNotFound)
+	if live(att) != 0 {
+		t.Fatal("an attachment without a file came back")
+	}
+}
+
 func TestReuploadRevivesADeletedAttachment(t *testing.T) {
 	u := newUploadClient(t)
 	upload := func() string {

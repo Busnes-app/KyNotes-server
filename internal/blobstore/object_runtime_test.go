@@ -169,6 +169,31 @@ func TestObjectGCDeleteFailureLeavesNoRowPointingAtAMissingObject(t *testing.T) 
 	}
 }
 
+// With the app switched off for an org, what an erasure left without a row referring to it still goes, and
+// everything saved stays for the day the app is switched on again.
+func TestObjectGCFinishesAnErasureWhileTheAppIsOff(t *testing.T) {
+	db := runtimeDatabase(t)
+	_, client := newObjectFixture(t)
+	now := time.Now()
+	erased := putBlob(t, db, client, "org_a", []byte("somebody erased"), now)
+	saved := putBlob(t, db, client, "org_a", []byte("saved by a colleague"), now)
+	if _, err := db.Exec(`INSERT INTO object_versions(object_id,version,blob_digest,ciphertext_bytes,key_generation,change_seq,created_at,org_id) VALUES('obj_a',1,?,1,1,1,'t','org_a')`, saved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE orgs SET enabled=0 WHERE id='org_a'`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := storage.RunObjectGC(t.Context(), db, stores(t, db, client), now, time.Hour); err != nil || n != 1 {
+		t.Fatalf("deleted=%d err=%v", n, err)
+	}
+	if blobRow(t, db, "org_a", erased) || objectExists(t, client, "org_a", erased) {
+		t.Fatal("the erased content stayed")
+	}
+	if !blobRow(t, db, "org_a", saved) || !objectExists(t, client, "org_a", saved) {
+		t.Fatal("saved content went with it")
+	}
+}
+
 func TestObjectGCWaitsWhileTheOrgIsStoppedAndRefusesSingleMode(t *testing.T) {
 	db := runtimeDatabase(t)
 	_, client := newObjectFixture(t)

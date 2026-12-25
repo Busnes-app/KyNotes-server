@@ -74,6 +74,17 @@ func TestSSOStepUpBodyCapIsAJSONError(t *testing.T) {
 	if r.Code != 413 || !strings.Contains(r.Body.String(), `"code":"payload_too_large"`) {
 		t.Fatal("oversized confirmation", r.Code, r.Body.String())
 	}
+	// The keys of a large team are confirmed at once, up to their own limit.
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	for _, path := range []string{"/api/v1/containers/test/envelopes", "/api/v1/containers/test/more/key-rotations"} {
+		f.router.(*http.ServeMux).Handle("POST "+path, auth.RequireUserActionStepUp(f.db, ok))
+		if r := reauthAction(f, cookies, "", path, strings.Repeat(" ", auth.MaxKeyBody)); r.Code != 403 || !strings.Contains(r.Body.String(), "sso_step_up_required") {
+			t.Fatal(path, r.Code, r.Body.String())
+		}
+		if r := reauthAction(f, cookies, "", path, strings.Repeat(" ", auth.MaxKeyBody+1)); r.Code != 413 {
+			t.Fatal(path, "over its limit", r.Code, r.Body.String())
+		}
+	}
 }
 
 func TestSSOStepUpScopeIsBoundToTheGrant(t *testing.T) {
