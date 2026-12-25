@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -256,6 +257,19 @@ func TestMultiModeExportOnlySignInDuringDeletion(t *testing.T) {
 	var marked int
 	if err := f.db.QueryRow(`SELECT count(*) FROM sessions s JOIN users u ON u.id=s.user_id WHERE u.sso_subject='exporter' AND s.export_only=1`).Scan(&marked); err != nil || marked != 1 {
 		t.Fatalf("export_only session not marked: %d %v", marked, err)
+	}
+	// A paused org admits it only while KyIdentity's list says so.
+	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region,revision,export_revision) VALUES('org_unpaid','suspended','eu',3,3),('org_blocked','suspended','eu',3,0),('org_gone','deleted','eu',3,3)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		org    string
+		export bool
+		code   int
+	}{{"org_unpaid", true, 302}, {"org_unpaid", false, 403}, {"org_blocked", true, 403}, {"org_gone", true, 403}} {
+		if res := f.signInWith(fmt.Sprintf("%s-%t", c.org, c.export), map[string]any{"org_id": c.org, "export_only": c.export}); res.Code != c.code {
+			t.Errorf("%s, export_only %t: %d %s, want %d", c.org, c.export, res.Code, res.Body.String(), c.code)
+		}
 	}
 	// A string "true" is not the claim.
 	if res := f.signInWith("stringly", map[string]any{"org_id": "org_closing", "export_only": "true"}); res.Code != 403 {

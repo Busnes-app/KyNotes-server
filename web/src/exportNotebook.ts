@@ -1,5 +1,5 @@
 import type { PartialBlock } from "@blocknote/core";
-import type { Note } from "./api";
+import { accessEnded, type Note } from "./api";
 import { CANVAS_FORMAT, isStructuredNoteBody, pageBlocks } from "./document";
 import { displayLevels, groupParents, groupPath, sectionGroup } from "./outline";
 import { compareOrdered, pagesInSection, QUICK_NOTES, sortedSections, type Group, type Section } from "./pages";
@@ -95,6 +95,7 @@ function pageMarkdown(blocks: PartialBlock[], toMarkdown: (blocks: PartialBlock[
 /**
  * Builds the plaintext export of one decrypted notebook: Markdown per page, canvas pages also as
  * their kynotes.canvas.v1 JSON, attachments as files, and manifest.json. Runs in the browser only.
+ * An item that can't be read is counted; access that ends on the way (accessEnded) fails the whole export.
  */
 export async function buildNotebookExport<T extends { id: string }>(input: NotebookInput<T>, exportedAt = new Date()): Promise<{ entries: ZipEntry[]; pages: number; unreadable: number }> {
   const encoder = new TextEncoder();
@@ -130,7 +131,7 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
   const failed = new Set<string>();
   const pageAttachments = async (pageID: string) => {
     let refs: T[];
-    try { refs = await input.attachments.list(pageID); } catch { unreadable += 1; return []; }
+    try { refs = await input.attachments.list(pageID); } catch (error) { if (accessEnded(error)) throw error; unreadable += 1; return []; }
     const found: Array<{ id: string; name: string; type: string; path: string }> = [];
     for (const ref of refs) {
       if (failed.has(ref.id) || found.some((entry) => entry.id === ref.id)) continue;
@@ -144,7 +145,8 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
           attachmentMeta.set(ref.id, meta);
           attachmentPaths.set(ref.id, path);
           entries.push({ path, data: opened.bytes });
-        } catch {
+        } catch (error) {
+          if (accessEnded(error)) throw error;
           failed.add(ref.id);
           unreadable += 1;
           continue;

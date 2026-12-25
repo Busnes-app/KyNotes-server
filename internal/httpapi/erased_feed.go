@@ -162,7 +162,7 @@ func FinishRestoreReplay(ctx context.Context, db *sql.DB, dir suitedir.Client) e
 	cursors := func(q interface {
 		QueryRowContext(context.Context, string, ...any) *sql.Row
 	}) (orgs, erased int64, err error) {
-		err = q.QueryRowContext(ctx, `SELECT COALESCE(MAX(CASE WHEN key='org_poll_revision' THEN CAST(value AS BIGINT) END),0),COALESCE(MAX(CASE WHEN key=? THEN CAST(value AS BIGINT) END),0) FROM server_settings WHERE key IN ('org_poll_revision',?)`, erasedCursor, erasedCursor).Scan(&orgs, &erased)
+		err = q.QueryRowContext(ctx, `SELECT COALESCE(MAX(CASE WHEN key='org_feed_revision' THEN CAST(value AS BIGINT) END),0),COALESCE(MAX(CASE WHEN key=? THEN CAST(value AS BIGINT) END),0) FROM server_settings WHERE key IN ('org_feed_revision',?)`, erasedCursor, erasedCursor).Scan(&orgs, &erased)
 		return orgs, erased, err
 	}
 	orgCursor, erasedAt, err := cursors(db)

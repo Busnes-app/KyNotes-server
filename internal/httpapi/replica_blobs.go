@@ -294,8 +294,8 @@ func (b *requestObjects) resolve() error {
 		return auth.ErrSessionInvalid
 	}
 	state := storage.OrgState("u.org_id")
-	// An export_only session reaches only the export reads (auth.ExportRoutes), and its
-	// deletion_scheduled org still serves them (spec N11).
+	// An export_only session reaches only the export reads (auth.ExportRoutes), and an
+	// org open for exports still serves them (spec N11).
 	if s, ok := auth.SessionFromContext(b.r); ok && s.ExportOnly {
 		state = `CASE WHEN ` + storage.OrgExports("u.org_id") + ` THEN 1 WHEN ` + storage.OrgExportPending("u.org_id") + ` THEN 2 ELSE ` + state + ` END`
 	}

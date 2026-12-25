@@ -36,6 +36,7 @@ type pauseFixture struct {
 	mu       sync.Mutex
 	status   string
 	enabled  bool
+	export   bool
 	revision int64
 	down     bool
 	reads    atomic.Int32
@@ -54,7 +55,7 @@ func newPauseFixture(t *testing.T) *pauseFixture {
 		if since >= p.revision {
 			return nil, since, nil
 		}
-		return []suitedir.Org{{ID: "org_a", Status: p.status, Revision: p.revision, HomeRegion: "local", Enabled: p.enabled}}, p.revision, nil
+		return []suitedir.Org{{ID: "org_a", Status: p.status, Revision: p.revision, HomeRegion: "local", Enabled: p.enabled, Export: suitedir.OptIn(p.export)}}, p.revision, nil
 	})
 	settings := p.settings.Load()
 	settings.HMACSecret = strings.Repeat("s", 32)
@@ -223,6 +224,103 @@ func TestALogoutForAStoppedOrgKeepsEverySignIn(t *testing.T) {
 			// The person's own access ends later: the same logout comes without the reason.
 			ok200(t, "the second logout", p.logoutFor(nil))
 			p.revoked("the second logout")
+		})
+	}
+}
+
+// A sign-in that may only export ends with every org_not_active logout that names it, as expired, also while the
+// mirror still lets the org export and when KyIdentity can't be asked, and none under way becomes one. The
+// person's ordinary sign-ins are kept, and an ordinary one under way still works after the resume.
+func TestALogoutForAStoppedOrgEndsItsExportSignIns(t *testing.T) {
+	for _, c := range []struct {
+		name, status string
+		sid          string // the logout's; "" names the person
+		down         bool
+	}{
+		{"paused, by person", "suspended", "", false},
+		{"paused, by sid", "suspended", "sid-export", false},
+		{"due for deletion", "deletion_scheduled", "", false},
+		{"active here, KyIdentity down", "active", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newPauseFixture(t)
+			p.export = true
+			begin := func(sid string, export bool) *http.Request {
+				req := p.beginLogin("ann", sid, time.Now())
+				p.mu.Lock()
+				proof := p.proofs[req.URL.Query().Get("state")]
+				proof["org_id"], proof["export_only"] = "org_a", export
+				p.mu.Unlock()
+				return req
+			}
+			p.at("suspended", true)
+			if err := p.orgPoll.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			res := p.send(begin("sid-export", true))
+			if res.Code != 302 {
+				t.Fatalf("export sign-in: %d %s", res.Code, res.Body)
+			}
+			exporting := res.Result().Cookies()
+			session := func() int {
+				return p.send(withCookies(httptest.NewRequest("GET", "/api/v1/auth/session", nil), exporting)).Code
+			}
+			p.at(c.status, true)
+			if err := p.orgPoll.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if code := session(); code != 200 {
+				t.Fatalf("the export before the logout: %d", code)
+			}
+			lateExport, late := begin("sid-export", true), begin("sid-export", false)
+			subject := "ann"
+			if c.sid != "" {
+				subject = ""
+			}
+			claims := p.logoutClaims("jti-export", subject, c.sid)
+			if subject == "" {
+				delete(claims, "sub")
+			}
+			claims["org_id"], claims["ky_reason"] = "org_a", "org_not_active"
+			token := p.sign("logout+jwt", claims)
+			p.down = c.down
+			reads := p.reads.Load()
+			want := 200
+			if c.down {
+				want = 503
+			}
+			for range 2 { // KyIdentity sends it again when the answer was lost
+				if res := p.logout(token); res.Code != want {
+					t.Fatalf("logout: %d %s, want %d", res.Code, res.Body, want)
+				}
+			}
+			if n := p.reads.Load(); !c.down && c.sid == "" && n != reads {
+				t.Errorf("a stop already known was read again: %d reads after %d", n, reads)
+			}
+			if code := session(); code != 401 {
+				t.Errorf("the export after the logout: %d", code)
+			}
+			if n := count(t, p.db, `SELECT (SELECT count(*) FROM sessions WHERE revoked_at<>'')+(SELECT count(*) FROM devices WHERE revoked_at<>'')`); n != 0 {
+				t.Errorf("%d sessions and devices revoked", n)
+			}
+			if res := p.send(lateExport); res.Code == 302 {
+				t.Errorf("an export sign-in under way: %d", res.Code)
+			}
+			if n := count(t, p.db, `SELECT count(*) FROM sessions WHERE export_only=1`); n != 1 {
+				t.Errorf("%d export sessions, want the ended one", n)
+			}
+			if !c.down {
+				p.paused("the ordinary sign-ins")
+			}
+			p.down = false
+			p.at("active", true)
+			if err := p.orgPoll.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			p.works("resumed")
+			if res := p.send(late); res.Code != 302 {
+				t.Errorf("an ordinary sign-in under way, after the resume: %d %s", res.Code, res.Body)
+			}
 		})
 	}
 }

@@ -7,6 +7,9 @@ the same way opening it does and sends nothing to the server.
 **The zip is not encrypted.** Anyone who gets the file can read the notes. The browser says
 so and asks before it starts.
 
+If the sign-in or its access ends while the export runs (the server answers 401 or 403), the page says so and saves
+no file. Anything else that can't be read is left out and counted (`unreadable`).
+
 ## Layout (`kynotes.export.v1`)
 
 ```

@@ -130,7 +130,7 @@ type Session struct {
 	// SSO sessions never carry it: they did not use the password.
 	PasswordChangeRequired bool
 	// ExportOnly: signed in with KyIdentity's export_only claim (tenancy N11); it reaches only
-	// ExportRoutes, and is admitted while its org is deletion_scheduled.
+	// ExportRoutes, and is admitted while its org is open for exports (storage.OrgExports).
 	ExportOnly bool
 	// What the request was authorized against, for RecheckUserStepUpTx.
 	stepUpRaw, passwordHash string
@@ -244,8 +244,8 @@ func MintPasswordSession(db *sql.DB, w http.ResponseWriter, userID, passwordHash
 // exportOrg: the account's org admits an export_only session (storage.OrgExports).
 var exportOrg = storage.OrgExports("u.org_id")
 
-// sessionOrgState is SQL over s and u: storage.OrgState of the account's org, for this session. Its
-// deletion_scheduled org still serves an export_only session. A session of an org that is pending or
+// sessionOrgState is SQL over s and u: storage.OrgState of the account's org, for this session. An
+// org open for exports still serves an export_only session. A session of an org that is pending or
 // stopped is refused with ErrOrgUnknown or ErrOrgStopped, never answered as signed out.
 var sessionOrgState = `CASE WHEN s.export_only=1 AND ` + exportOrg + ` THEN 1 WHEN s.export_only=1 AND ` + storage.OrgExportPending("u.org_id") + ` THEN 2 ELSE ` + storage.OrgState("u.org_id") + ` END`
 

@@ -718,7 +718,9 @@ and a mirrored callback fence. Session-aware issuers must supply a sid.
 Verified tokens bypass the IP abuse bucket; malformed/unverifiable traffic alone
 consumes it. Logout audits retain the JWT ID and actual session/device counts.
 KyIdentity may say why in the token's `ky_reason` claim. `org_not_active` (the organisation was
-suspended, scheduled for deletion, or lost this app) never revokes: in multi mode the server reads
+suspended, scheduled for deletion, or lost this app) never revokes. The export-only sign-ins it names end as
+expired at once, with a fence for those only, before anything is read and whatever the org's row says
+(`auth.EndExportSignIns`): KyIdentity ends an export that way. For the others, in multi mode the server reads
 the org directory before it answers, unless it already knows the org is stopped, and answers 503 when
 it can't, so the logout is sent again. Deliveries that wait together share one read that began after
 they arrived. The sign-ins are kept only if this server then refuses them already, because the org or
@@ -1005,6 +1007,12 @@ page and attachment reads); every other route answers `403 export_only`. When an
 produces no plaintext: the export runs in the browser, as before. A browser that holds no key of the account
 keeps none from such a sign-in: the subkey and the identity stay in the page's memory (`openMemoryVault`), so
 a reload signs in again. One that already held the account's key keeps its rules.
+
+A paused plan exports the same way (migration 0049, `orgs.export_revision`: the revision that said so, which counts only while it is the org's): KyIdentity lists the org as `suspended` with
+`"export": true`, which it never sends for one blocked for abuse. `storage.OrgExports` admits an enabled org that is
+`suspended` with it, or `deletion_scheduled`; the second also without it, for a KyIdentity older than the field, since a
+newer one lists such a closed org as not enabled. Closing ends a running export with its next request: the page saves no file and says that access has ended. Phones get no
+exception and keep their notes.
 
 ## Tenancy amendment, PR 4d (purging a deleted org)
 

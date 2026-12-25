@@ -197,7 +197,7 @@
   reason code for `ssoKindMessages` only (`web/src/signIn.ts` explains each). Verify `TestMultiModeRefusesEveryPassword`, `TestMultiModeRefusesSingleModeRoutesFirst`,
   `TestMultiModeRefusesSetupAndSSOConfiguration`, `internal/httpapi/staff_signin_test.go`, `web/src/signIn.test.ts`.
 - Tenancy PR 4a, the org mirror: `internal/orgsync` (`Poller.Poll` applies `suitedir.Client.Orgs` from the
-  `server_settings` cursor `org_poll_revision` in one transaction, `WHERE excluded.revision>=orgs.revision`;
+  `server_settings` cursor `org_feed_revision` (`org_poll_revision` before migration 0049; a new column that the listing fills needs a new name again, or orgs already read stay without it) in one transaction, `WHERE excluded.revision>=orgs.revision`;
   `Poller.Await` is sign-in's single-flight wait, gated per org ID; the poll slot is a one-slot channel taken in a `select` on the caller's context, so no wait outlives its deadline). The router takes a `*orgsync.Poller`
   extra and passes it to `SSORoutes`; `tenancyRefusal` waits for it only when the token's org is not
   mirrored. Never delete an `orgs` row: a deleted org stays as a tombstone. Verify
@@ -255,14 +255,16 @@
   missing entry. Such a session claims KyIdentity's key handoff like any other, but never the first-key
   allowance (`TestKeyringExportOnlySessionOnlyOpensItsKey`), so a new browser opens the key the account has,
   in memory only unless it held the account's key before (`openVaultFor` in `web/src/main.tsx`);
+  the org admits it while `storage.exportStates` holds (`deletion_scheduled`, or `suspended` with `orgs.export_revision` = `orgs.revision`, KyIdentity's
+  `export`; a server that doesn't know the column moves the revision on, which closes it), always with `enabled`; `Session.organizationStatus` picks the page's words (`exportOnlyText`);
   `Session.exportOnly` makes the whole page read-only (`writer`, `drainQueue`, `resumeUploads` in
-  `web/src/main.tsx`; the browser check "people of an organization that is due for deletion …"). The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
+  `web/src/main.tsx`; the browser check "people of an organization that is due for deletion …" and "a paused organization's people …"). The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
   confirmation keeps the session's server-recorded `export_only` through verify and consume, so
   an SSO export session can fetch its recovery copy; the blob reads (`replica_blobs.go`) admit
   `storage.OrgExports` for an export_only session (KyNotes H4). Verify that test,
   `TestMultiModeSSOStepUpCreatesAnIdentityAndServesExport`, the export reads in
   `TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock` (PostgreSQL), `TestExportOnlySessionSurvives`,
-  `TestMultiModeExportOnlySignInDuringDeletion` and `TestPollKeepsExportOnlySessionsForDeletion`.
+  `TestMultiModeExportOnlySignInDuringDeletion` `TestPollMirrorsExport` and `TestPollKeepsSessionsForDeletion`.
 - Tenancy PR 4d, the purge: `storage.purgeSteps` (`internal/storage/purge.go`) is the deletion order,
   children first, one batched `DELETE ... WHERE key IN (SELECT key ... LIMIT purgeBatch)` per transaction.
   A new table with a foreign key to a purged table must join it (`TestPurgeOrderCoversEveryCascade` reads
@@ -836,7 +838,8 @@
 - Migration `0016_sso_logout.sql` binds users by issuer/subject and SSO sessions
   by issuer/client/subject/sid/issued-at. The canonical back-channel logout POST
   uses `oidcverify@v0.7.0`; replay admission, pending-callback fences, session/device
-  revocation and audit commit together. `ky_reason` `org_not_active` waits for
+  revocation and audit commit together. `ky_reason` `org_not_active` first ends the export_only sign-ins it names
+  (`auth.EndExportSignIns`, a fence of its own under `exportFence`, `TestALogoutForAStoppedOrgEndsItsExportSignIns`), then waits for
   `orgsync.Poller.Refresh`, then keeps the sign-ins if the org or the person is off here, else expires
   them (`logoutAlreadyRefused`, `TestAStopNotKnownHereExpiresTheSignIn`); `sign_in_again` expires instead of revoking (`org_pause_test.go`).
   Audit names the JWT ID and counts sessions

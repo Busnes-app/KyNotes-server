@@ -181,11 +181,19 @@ func orgServes(col, enabled, feed string) string {
 	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')<>'multi' OR EXISTS(SELECT 1 FROM orgs so WHERE so.id=` + col + ` AND so.status='active' AND so.enabled IN (` + enabled + `) AND ` + InServedCell("so") + ` AND (so.id=(SELECT value FROM server_settings WHERE key='staff_org_id') OR ` + feed + `)))`
 }
 
-// OrgExports is SQL true while the org col names is deletion_scheduled, enabled and in a served
-// cell: the one non-serving state that still admits an export_only session (spec N11). It too
+// OrgExports is SQL true while the org col names is open for exports (exportStates), enabled and in a
+// served cell: it admits an export_only session although it doesn't serve (spec N11). It too
 // needs the org feed current, so a restored database exports nothing before its replay ends.
 func OrgExports(col string) string {
-	return `(EXISTS(SELECT 1 FROM orgs eo WHERE eo.id=` + col + ` AND eo.status='deletion_scheduled' AND eo.enabled=1 AND ` + InServedCell("eo") + `) AND ` + orgFeedCurrent() + `)`
+	return `(EXISTS(SELECT 1 FROM orgs eo WHERE eo.id=` + col + ` AND ` + exportStates("eo") + ` AND eo.enabled=1 AND ` + InServedCell("eo") + `) AND ` + orgFeedCurrent() + `)`
+}
+
+// exportStates: a paused plan exports only while KyIdentity says so ("export"), which it never does for an
+// org blocked for abuse. export_revision is the revision that said so: another one, written by a server that
+// doesn't know the field, says nothing about it. A scheduled deletion exports without it, for a KyIdentity older than the field;
+// a newer one that closes such an org lists it as not enabled.
+func exportStates(o string) string {
+	return `(` + o + `.status='deletion_scheduled' OR ` + o + `.status='suspended' AND ` + o + `.export_revision=` + o + `.revision AND ` + o + `.revision>0)`
 }
 
 // OrgPending is SQL true, in multi mode, for a customer org whose state is unknown: KyIdentity's
@@ -198,7 +206,7 @@ func OrgPending(col string) string {
 	return orgPending(col, `(po.status='active' OR po.status='stale' AND EXISTS(SELECT 1 FROM server_settings WHERE key='`+RestoreReplayKey+`'))`)
 }
 
-func OrgExportPending(col string) string { return orgPending(col, `po.status='deletion_scheduled'`) }
+func OrgExportPending(col string) string { return orgPending(col, exportStates("po")) }
 
 func orgPending(col, admits string) string {
 	return `(COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND NOT ` + orgFeedCurrent() +
