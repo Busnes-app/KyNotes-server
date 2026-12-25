@@ -587,7 +587,24 @@ test("a key that may be the only copy stays at sign-out, also when the page can'
   const { page } = omar;
   const signIns: string[] = [];
   page.on("request", (request) => { if (request.url().endsWith("/api/v1/auth/oidc/login")) signIns.push(request.method()); });
+  // "Forget this device" removes the key in any case, so it says what becomes of it. Nobody confirms it here.
+  const forget = page.getByRole("button", { name: "Forget this device & sign out" });
+  await openSettings(page);
+  await answering(omar, [{ type: "confirm", text: /^Forget this device and sign out\? .*Your key comes back here the next time you sign in\./, decline: true }], () => forget.click());
   await vault(page, true);
+  await forget.click();
+  const warning = page.getByRole("dialog", { name: "Forget this device?" });
+  await expect(warning).toContainText("This browser may hold the only copy of an encryption key of yours.");
+  await expect(warning.getByRole("button", { name: "Forget anyway" })).toBeVisible();
+  await expect(warning.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(warning).toHaveCount(0);
+  await forget.click();
+  await expect(warning).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(warning).toHaveCount(0);
+  expect(await vault(page)).toContain("identity");
+  await backToNotes(page);
   // Without its subkey and the crypto program this page can open nothing, and can't tell what it holds.
   await page.evaluate(() => new Promise<void>((resolve) => {
     sessionStorage.setItem("kynotes-keyring-restart", "1");

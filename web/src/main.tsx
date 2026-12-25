@@ -88,6 +88,7 @@ import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from ".
 import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
+import { askForgetDevice } from "./forgetDevice";
 import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
@@ -344,8 +345,6 @@ function noKeyHint(state: IdentityStatus | "unknown", sso: boolean): string {
   return "";
 }
 const FORGET_DEVICE = `Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. To get the key back here, link this browser from another one or enter your recovery code (or sign in with your password, if it still unlocks your key; accounts that use ${names.account} have no password copy). Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.`;
-/** A hosted account's key comes back with the next sign-in; only what this browser remembered of colleagues is lost. */
-const HOSTED_FORGET_DEVICE = "Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. Your key comes back here the next time you sign in. Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.";
 /** A password session's reset: its typed password gives the step-up and the new key's password copy (recovery.ts resetIdentity). */
 const passwordReset = (username: string) => ({
   derive: async (password: string) => { const params = await loginParams(username); return deriveLoginKeys(password, params.loginSalt, params.iterations, loginFloor(username)); },
@@ -4647,7 +4646,7 @@ function SettingsView({
             <button
               type="button"
               className="secondary danger"
-              onClick={() => { if (confirm(hosted ? HOSTED_FORGET_DEVICE : FORGET_DEVICE)) onForgetDevice(); }}
+              onClick={async () => { if (hosted ? await askForgetDevice(username, userID) : confirm(FORGET_DEVICE)) onForgetDevice(); }}
             >
               Forget this device & sign out
             </button>
