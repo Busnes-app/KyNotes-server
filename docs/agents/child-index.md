@@ -1166,7 +1166,8 @@
   `RecheckUserActionTx` (SSO stewards confirm each request with KySignOn; invitation envelopes stay local-password).
   `PUT .../sender-notes` (`putSenderNotes`, at most `maxSenderNotes`) needs no step-up: it keeps who sealed the caller's
   own identity envelopes (`key_envelopes.sender_note`, migration 0048), each note signed by that identity for exactly that
-  envelope, once; it never changes an envelope or a note, and `GET .../envelopes` shows a note to its person only. A
+  envelope, once (a generation named twice is refused, an envelope with a note isn't checked again); it never changes an
+  envelope or a note, and `GET .../envelopes` shows a note to its person only. A
   re-wrap clears it. Verify `sender_notes_test.go`. Rotation compares and increments `key_generation`, sets
   `containers.shared_generation` (migration 0022) once, and requires the caller and every active
   member identity. `checkWriteGate` serves object saves, comment create and attachment
@@ -1263,14 +1264,18 @@
   `main.tsx` imports a raw container fetcher; the in-memory floor is one tab-wide store
   (`web/src/floors.ts`, add-only, cleared on sign-out) that every component and key decision reads at
   decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors-2`
-  BroadcastChannel (`{userID, containerID, shared, generation, retired}`, no secret) and other tabs merge it add-only
+  BroadcastChannel (`{userID, containerID, shared, generation, retired}`, no secret; `generation` only once its key is
+  stored (`told`), else `alone`, which is nobody's floor and only decides what a higher report retires) and other tabs merge it add-only
   (and on `kynotes-floors`, as a generation marked `relayed`, for tabs of the version before; what such a tab
   says there itself counts as a server's report, once per number, never as a floor)
   into a floor they already hold after validating the ID pattern and non-negative safe integers; what is news to
-  them they store at once (`setFloorKeeper`, `keepNews`: a generation another tab accepted is this device's mark), a
-  message names the account and another account's is ignored, and `observe.ts` stores at each listing whatever the tab
-  holds above storage; and `syncContainerKeys` passes it through `onFloor` before any
-  envelope fetch, again once a minted key is opened, and with what an attempt accepted when it ends or throws; the post-mint ring opens from the accepted
+  them about retired generations they store at once (`setFloorKeeper`, `keepNews`; never a mark, which needs its digest), a
+  message names the account and another account's is ignored, and `observe.ts` stores at each listing what the tab
+  knows retired above storage; and `syncContainerKeys` passes it through `onFloor` before any
+  envelope fetch and right after each save, with whether it worked; `PinStore.keepPass` (`storeKeyPass`) saves pins and
+  key memory in one write before a note is sent, a key sealed or returned, compares the stored mark and digests with
+  what the pass started from, and on `moved` the pass runs again (at most twice); held keys and the floor count as
+  known in `openKeyring`; the post-mint ring opens from the accepted
   rows, never a re-fetch, so a pass that later throws still pauses writes), and a lower report is plan
   `rollback`: writes paused. `kind`/`teamId` are server claims for layout only and
   decide no key; every notebook gets a key pass. `keyring.test.ts` fails if a key module reads them.

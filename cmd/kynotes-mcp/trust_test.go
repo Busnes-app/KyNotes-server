@@ -129,11 +129,19 @@ func TestTrustRules(t *testing.T) {
 		if err != nil || !slices.Equal(got.known.Holders, []string{editor.userID, admin.userID}) || len(got.fresh) != 1 || got.fresh[0].UserID != admin.userID {
 			t.Fatalf("%+v %v", got, err)
 		}
-		// Nobody proven is an empty list, and it stays one.
-		if got, err = openKeyring(cid, nil, me, here, pins, known); err != nil || got.known.Holders == nil || len(got.known.Holders) != 0 {
-			t.Fatalf("%+v %v", got, err)
+		// Nobody proven is an empty list, not null, and it stays one after a restart.
+		if got, err = openKeyring(cid, nil, me, here, pins, known); err != nil {
+			t.Fatal(err)
 		}
-		if got, err = openKeyring(cid, rows[:1], me, here, pins, got.known); err != nil || len(got.known.Holders) != 0 {
+		saved, err := json.Marshal(got.known)
+		if err != nil || !bytes.Contains(saved, []byte(`"holders":[]`)) {
+			t.Fatalf("%s %v", saved, err)
+		}
+		var read keyState
+		if err := json.Unmarshal(saved, &read); err != nil {
+			t.Fatal(err)
+		}
+		if got, err = openKeyring(cid, rows[:1], me, here, pins, read); err != nil || len(got.known.Holders) != 0 {
 			t.Fatalf("%+v %v", got, err)
 		}
 	})

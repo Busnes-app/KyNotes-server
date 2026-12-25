@@ -166,6 +166,7 @@ import {
   openVault,
   storeIdentityKey,
   storeConfirmedPin,
+  storeKeyPass,
   storeKeyState,
   storePins,
   type PendingSave,
@@ -1192,7 +1193,7 @@ function Workspace({
   useEffect(() => { closed.current = false; return () => { closed.current = true; }; }, []);
   const over = () => closed.current || pageSessionLeaving();
   /** raiseFloorIn for key passes. */
-  const raiseHere = (containerID: string, floor: KeyFloor): KeyFloor => over() ? floor : raiseFloorIn(containerID, floor);
+  const raiseHere = (containerID: string, floor: KeyFloor, saved = true): KeyFloor => over() ? floor : raiseFloorIn(containerID, floor, saved);
   const ringsRef = useRef<Record<string, Keyring>>({});
   const [rings, setRings] = useState(ringsRef.current);
   const putRing = (containerID: string, ring: Keyring) => { ringsRef.current = { ...ringsRef.current, [containerID]: ring }; setRings(ringsRef.current); };
@@ -1454,6 +1455,7 @@ function Workspace({
     confirm: (confirmation, expected) => storeConfirmedPin(auth.username, auth.user.id, confirmation, expected),
     loadKeyState: (containerID) => getKeyState(auth.username, auth.user.id, containerID),
     saveKeyState: (containerID, state) => storeKeyState(auth.username, auth.user.id, containerID, state),
+    keepPass: (containerID, state, from, pins) => storeKeyPass(auth.username, auth.user.id, containerID, state, from, pins),
   }, over);
   // Hosted (owner D8): keys move only with colleagues whose fingerprint this user compared. ponytail:
   // confirmed pins only; the D7 key-transparency proof plugs in here as a second KeyVerifier.
@@ -1475,7 +1477,7 @@ function Workspace({
   function confirmChangedKeys(containerID: string, left: () => boolean = over, again = false) {
     return async (changes: PinChange[]) => {
       if (left() || (!again && changes.some((change) => declined(change, containerID)))) return false;
-      const notebook = `“${shortName(namesRef.current[containerID] ?? "", `Notebook ${containerID.slice(-6)}`)}”`;
+      const notebook = `“${shortName(namesRef.current[containerID] ?? "", `Notebook ${containerID.slice(4, 10)}`)}”`;
       for (const change of changes.filter((entry) => entry.holder)) {
         if (left()) return false;
         if (confirm(newHolderQuestion(change.member, notebook))) continue;
@@ -1542,7 +1544,7 @@ function Workspace({
       else ownOpened.current.set(container.id, opened);
       putRing(container.id, result.ring);
       for (const member of result.members) colleagueNames.current[member.userId] = member.username;
-      raiseHere(container.id, provenFloor(result.known));
+      raiseHere(container.id, provenFloor(result.known), result.keyStateSaved);
       let next = { ...container, keyGeneration: result.container.keyGeneration, sharedGeneration: result.container.sharedGeneration };
       setItems((value) => value.map((entry) => (entry.id === next.id ? { ...entry, keyGeneration: next.keyGeneration, sharedGeneration: next.sharedGeneration } : entry)));
       let renamed = "";
@@ -2098,7 +2100,7 @@ function Workspace({
               const pass = await syncContainerKeys(listed, item.id, { userId: auth.user.id, identity, canWrap: false, recoverable: false, verify }, pinStore, () => false, ringsRef.current[item.id], raiseHere);
               putRing(item.id, pass.ring);
               for (const member of pass.members) colleagueNames.current[member.userId] = member.username;
-              raiseHere(item.id, provenFloor(pass.known));
+              raiseHere(item.id, provenFloor(pass.known), pass.keyStateSaved);
               return pass;
             });
             if (result.plan.kind !== "pins-unsaved" && result.fresh.length) unannounced.current[item.id] = [...(unannounced.current[item.id] ?? []), ...result.fresh];

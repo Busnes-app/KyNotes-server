@@ -256,7 +256,13 @@ func putSenderNotes(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	}
 	type noted struct{ envelope, note []byte }
 	checked := make([]noted, len(in.Notes))
+	seen := map[int64]bool{}
 	for i, v := range in.Notes { // before the transaction, which others wait for
+		if seen[v.KeyGeneration] {
+			WriteError(w, r, 400, "invalid_request", "invalid request")
+			return
+		}
+		seen[v.KeyGeneration] = true
 		if checked[i].envelope, checked[i].note, err = checkSenderNote(db, own, cid, v); err != nil {
 			writeTeamKeyError(w, r, err)
 			return
@@ -278,6 +284,9 @@ func putSenderNotes(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 			return errEnvelopeInvalid
 		}
 		for i, v := range in.Notes {
+			if checked[i].note == nil {
+				continue
+			}
 			// Already noted, or another envelope by now: nothing to keep, and nothing is replaced.
 			if _, err := tx.Exec(`UPDATE key_envelopes SET sender_note=? WHERE container_id=? AND device_id=? AND key_generation=? AND envelope=? AND sender_note IS NULL`, checked[i].note, cid, own["deviceId"], v.KeyGeneration, checked[i].envelope); err != nil {
 				return err
@@ -292,6 +301,7 @@ func putSenderNotes(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 }
 
 // checkSenderNote returns the stored envelope v speaks of, and the note when own signed it for that envelope.
+// An envelope that has its note already keeps it: v is neither checked nor returned.
 func checkSenderNote(db *sql.DB, own map[string]string, cid string, v senderNoteIn) (envelope, note []byte, err error) {
 	if own == nil || v.KeyGeneration < 1 || v.KeyGeneration > math.MaxUint32 {
 		return nil, nil, errEnvelopeInvalid
@@ -303,12 +313,16 @@ func checkSenderNote(db *sql.DB, own map[string]string, cid string, v senderNote
 	if err != nil {
 		return nil, nil, errEnvelopeInvalid
 	}
-	err = db.QueryRow(`SELECT envelope FROM key_envelopes WHERE container_id=? AND device_id=? AND key_generation=?`, cid, own["deviceId"], v.KeyGeneration).Scan(&envelope)
+	var has bool
+	err = db.QueryRow(`SELECT envelope,sender_note IS NOT NULL FROM key_envelopes WHERE container_id=? AND device_id=? AND key_generation=?`, cid, own["deviceId"], v.KeyGeneration).Scan(&envelope, &has)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, errEnvelopeInvalid
 	}
 	if err != nil {
 		return nil, nil, err
+	}
+	if has {
+		return envelope, nil, nil
 	}
 	if keyprotocol.VerifySenderNote(note, envelope, own["orgId"], cid, uint32(v.KeyGeneration), own["deviceId"], public) != nil {
 		return nil, nil, errEnvelopeInvalid

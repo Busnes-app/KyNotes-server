@@ -140,6 +140,7 @@ func TestSenderNotesNeedTheRecipientsSignatureForThatEnvelope(t *testing.T) {
 		"no such envelope":            {noteIn(9, n.signed(t, n.private, envelope, n.org, n.id, 9, n.editorID, n.adminPublic))},
 		"generation out of range":     {noteIn(1<<32+2, good)},
 		"a good one beside a bad one": {noteIn(2, good), noteIn(3, good)},
+		"one envelope twice":          {noteIn(2, good), noteIn(2, n.note(t, 2))},
 	} {
 		if code := n.put(t, ed, true, items...); code != http.StatusBadRequest {
 			t.Errorf("%s: %d", name, code)
@@ -171,6 +172,16 @@ func TestSenderNotesNeedTheRecipientsSignatureForThatEnvelope(t *testing.T) {
 	// The first stays. HybridSig signatures differ each time, so a second one would be seen.
 	if code := n.put(t, ed, true, noteIn(2, n.note(t, 2))); code != http.StatusNoContent {
 		t.Fatal("again", code)
+	}
+	if _, note := n.stored(t, n.editorID, 2); !bytes.Equal(note, good) {
+		t.Fatal("a stored note was replaced")
+	}
+	// Nothing is checked for an envelope that has its note, and the one beside it still gets checked.
+	if code := n.put(t, ed, true, noteIn(2, bent)); code != http.StatusNoContent {
+		t.Error("noted already", code)
+	}
+	if code := n.put(t, ed, true, noteIn(2, bent), noteIn(9, good)); code != http.StatusBadRequest {
+		t.Error("a bad one beside one noted already", code)
 	}
 	if _, note := n.stored(t, n.editorID, 2); !bytes.Equal(note, good) {
 		t.Fatal("a stored note was replaced")
@@ -219,6 +230,7 @@ func TestSenderNotesNeedTheRecipientsSignatureForThatEnvelope(t *testing.T) {
 		}
 		n.exec(t, c.undo, c.arg)
 	}
+	n.exec(t, `UPDATE key_envelopes SET sender_note=NULL WHERE container_id=? AND device_id=? AND key_generation=2`, n.id, n.editorID)
 	n.setKey(t, n.editorID, n.adminPublic)
 	if code := n.put(t, ed, true, noteIn(2, good)); code != http.StatusBadRequest {
 		t.Error("signed by the key before a reset", code)

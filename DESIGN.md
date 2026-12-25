@@ -278,20 +278,22 @@ notebook now, and separately for the fingerprint to be compared; a single-tenant
 browser from before the list starts it with whoever's envelope opens to a key it already holds. Nobody proven is an
 empty list, and the next owner or admin is asked about once. A pass that was rolled back or refused starts no list.
 
-A browser also leaves a **sender note** for each envelope it accepted from somebody else: which public key
-sealed it, signed by its person's identity for exactly this container, generation, recipient, sender and envelope
+A browser also leaves a **sender note** for each envelope it accepted from somebody on that list, never about
+anybody else: which public key sealed it, signed by its person's identity for exactly this container, generation, recipient, sender and envelope
 (`PUT /containers/{id}/sender-notes`, `docs/PQC.md`). The server checks that signature, keeps the first note beside the
 envelope (`key_envelopes.sender_note`) and shows it to that person alone. It needs no confirmation: a note gives nobody
 a key. A browser that knows nothing of the notebook opens the noted envelopes with it, so it reads the notebook also
 after whoever shared the keys has left; from the first envelope that opens this way, or from its own, it counts as
-knowing the notebook, and other owners and admins are asked about. A browser that knows the notebook uses a note only
+knowing the notebook, and other owners and admins are asked about. From then on a note opens its one envelope and
+does nothing else: it pins nobody and puts nobody on the list. A browser that knows the notebook uses a note only
 where the key inside is one it already accepted. The MCP bridge doesn't read notes yet.
 
 Known limits. First contact still believes the server, so a browser that was deceived then may leave a note about a
 false admin, which another new browser believes as it would have believed the server; one that knows the notebook never
 does. Someone who hasn't opened the notebook since before whoever shared a key left has no note, and that key stays
 closed for their next new browser. A key a browser never saw, from somebody who has left and isn't on its list, stays
-closed there and isn't asked about. Whoever is on the list stays on it after losing the role, so a server that calls
+closed there and isn't asked about. A list made from memory older than the list believes a pinned member who holds an
+old key, if that member works together with a dishonest server. Whoever is on the list stays on it after losing the role, so a server that calls
 them admin again is believed. An older generation without an accepted key stays closed; the notebook says how many pages
 that concerns and whom to ask.
 
@@ -304,8 +306,15 @@ is also the floor for what the server reports: a `keyGeneration` below it, or no
 key at all once the device accepted one, pauses writes ("The server reported an
 older key state for this notebook than this device has a key for"), so a server cannot
 roll a notebook back to a generation older than a key the device holds. A generation the
-server only reports is never remembered. A browser's open tabs tell each other what they accepted or retired, and
-a tab stores what it hears at once: the tab that accepted it may not have been able to. But a report above the high-water mark retires the
+server only reports is never remembered.
+
+What a pass accepted is stored before anything of it is used: before a note leaves, a key is sealed for somebody or
+the notebook opens. New pins, digests, mark and list are one write, which compares the stored mark and digests with
+what the pass started from. If another tab learned more meanwhile, nothing is stored and the pass runs again from the
+memory as it is now. Where storage takes nothing, the keys work in that tab alone, count there as known, and no note
+is left; people met for the first time are then not accepted at all. A browser's open tabs tell each other a
+generation only once its key is stored. Of a key a tab couldn't store the others learn only that the generations
+before it are retired, and store that at once. A report above the high-water mark retires the
 device's own generation: no new content, no invitation and no first key is sealed with it or an older
 one again, also if the server goes back to it. What was written with them stays readable, so they are
 still wrapped for current members. An owner's or admin's browser that holds it retired makes the
