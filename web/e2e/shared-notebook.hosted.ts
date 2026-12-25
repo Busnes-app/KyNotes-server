@@ -214,7 +214,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   /** What the next owner finds on coming back: one step of their own, and nobody to wait for. */
   const takeOver = async (who: Person, dialogs: Dialog[], text: string) => {
     await open(who.page, cid, /^Notebook /);
-    await expect(who.page.getByText("You can read and write in this notebook once you set up its key.")).toBeVisible();
+    await expect(who.page.getByText("This notebook is read-only until you set up its key.")).toBeVisible();
     await expect(who.page.getByText(/another owner|Waiting for/)).toHaveCount(0);
     await expect(who.page.getByRole("button", { name: "Ask an owner" })).toHaveCount(0);
     await answering(who, dialogs, () => setUp(who.page).click());
@@ -227,10 +227,13 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
     await expect(editor(who.page)).toContainText("Written by Eva.");
     await write(who.page, text);
   };
-  // Two are left. Finn, the longer-standing one, owns it now; Gina waits for Finn, not for Eva.
+  // Two are left. Finn, the longer-standing one, owns it now; Gina waits for Finn, not for Eva, and goes on
+  // reading meanwhile: the copies of Eva's keys are Gina's own.
   await erase("eva.org_a");
   await open(gina.page, cid, /^Notebook /);
-  await expect(gina.page.getByText(waitingFor("finn"))).toBeVisible();
+  await expect(gina.page.getByText("Waiting for finn to open KyNotes. You can read this notebook; you can write again once they share its new key.")).toBeVisible();
+  await gina.page.locator(".note-row", { hasText: "Nobody edits this one." }).click();
+  await expect(editor(gina.page)).toContainText("Nobody edits this one.");
   await takeOver(finn, [compare(ginas.fingerprint)], " Finn goes on.");
   // Finn hands out keys for the first time: Gina compares before accepting them, and may say no first.
   const comparing = gina.page.locator(".conflict-banner", { hasText: "finn changed or is not verified." }).getByRole("button", { name: "Compare fingerprints" });
@@ -246,7 +249,15 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await erase("finn.org_a");
   await takeOver(gina, [], " Gina alone.");
   await expect(editor(gina.page)).toContainText("Finn goes on.");
-  expect([eva.unexpected, finn.unexpected, gina.unexpected]).toEqual([[], [], []]);
+  // A browser of Gina's that never met Eva or Finn reads what both of them shared, and asks about nobody.
+  const elsewhereGina = await member(browser, "gina.org_a");
+  await open(elsewhereGina.page, cid, NAME.answer!);
+  await expect(elsewhereGina.page.getByText(/could not be read or decrypted/)).toHaveCount(0);
+  await elsewhereGina.page.locator(".note-row", { hasText: "Nobody edits this one." }).click();
+  await expect(editor(elsewhereGina.page)).toContainText("Nobody edits this one.");
+  await elsewhereGina.page.locator(".note-row", { hasText: "Written by Eva." }).click();
+  await expect(editor(elsewhereGina.page)).toContainText("Written by Eva. Finn goes on. Gina alone.");
+  expect([eva.unexpected, finn.unexpected, gina.unexpected, elsewhereGina.unexpected]).toEqual([[], [], [], []]);
 });
 
 test("opening another notebook ends a step under way, and keys that arrive leave the person where they are", async ({ browser }) => {

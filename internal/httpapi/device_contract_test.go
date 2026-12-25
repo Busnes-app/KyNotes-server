@@ -328,11 +328,13 @@ func TestDeviceCannotMintPairingToken(t *testing.T) {
 func TestDeviceCannotWriteEnvelopes(t *testing.T) {
 	p := newPairClient(t, strings.Repeat("p", 32))
 	p.deviceID, p.deviceSecret, _ = p.register(t, p.mintToken(t), bytes.Repeat([]byte{7}, 32))
-	res := p.doDeviceOnly(t, http.MethodPut, "/api/v1/containers/cnt_missing/envelopes", []byte(`{"envelopes":[]}`))
-	if res.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("status=%d", res.StatusCode)
+	for _, route := range []string{"envelopes", "own-envelopes"} {
+		res := p.doDeviceOnly(t, http.MethodPut, "/api/v1/containers/cnt_missing/"+route, []byte(`{"envelopes":[]}`))
+		if res.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s status=%d", route, res.StatusCode)
+		}
+		res.Body.Close()
 	}
-	res.Body.Close()
 }
 
 func TestDeviceContainerSelectionIsEnforced(t *testing.T) {

@@ -240,7 +240,13 @@ re-wrap but never write first: a steward or an accepted invitation supplies
 it. Recipients must be live devices or identities of active members. Any member
 may write envelopes for its own paired devices; owners and admins may write for
 any member. Envelope writes and rotations need a fresh step-up: a password re-proof for
-local sessions, a KySignOn confirmation of the exact request for SSO sessions. A container has no key until its first rotation (`containers.shared_generation`, the first keyed generation); until then it takes no content, name or envelope, and it is created without a name. Afterwards a write needs the writer's own identity to hold an envelope at the current generation. Both gates also need a live membership, and
+local sessions, a KySignOn confirmation of the exact request for SSO sessions. The one exception
+is `PUT /containers/{id}/own-envelopes`: a member replaces their own identity's envelopes with v4 ones that
+identity sealed itself, and the server checks its signature for exactly this container, generation and
+recipient, which a session alone can't produce. After each pass that kept its pins, the web client does this
+for every key it accepted from somebody else, so a new browser, which has no pins, still opens them once the
+sender is no longer an owner or admin. A copy vouches for what that browser accepted, first contact included;
+classical envelopes are never sealed again, since v4 would hide that they were classical. A container has no key until its first rotation (`containers.shared_generation`, the first keyed generation); until then it takes no content, name or envelope, and it is created without a name. Afterwards a write needs the writer's own identity to hold an envelope at the current generation. Both gates also need a live membership, and
 the write transaction checks them again. Object saves also recheck the writer's
 role there; comment and attachment writes recheck only the gate.
 

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 
@@ -220,6 +221,92 @@ func insertEnvelopeTx(tx *sql.Tx, cid string, generation int64, caller, role str
 		return errEnvelopeExists
 	}
 	return nil
+}
+
+// maxOwnCopies is how many generations one PUT own-envelopes replaces: each costs a signature check.
+const maxOwnCopies = 64
+
+// putOwnCopies replaces the caller's own identity envelopes with ones that identity sealed itself, so
+// their keys still open in a new browser once whoever shared them is gone. It asks for no confirmation:
+// a session alone can't make them, because each must carry the identity key's own signature for this
+// notebook, generation and recipient. It gives nobody a key, and a generation the caller holds no
+// envelope for is refused as in insertEnvelopeTx.
+func putOwnCopies(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+	if auth.CheckCSRF(r) != nil {
+		WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
+		return
+	}
+	s, _ := auth.SessionFromContext(r)
+	cid := r.PathValue("id")
+	var in struct {
+		Envelopes []envelopeIn `json:"envelopes"`
+	}
+	if ids.Validate("cnt", cid) != nil || json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Envelopes) == 0 || len(in.Envelopes) > maxOwnCopies {
+		WriteError(w, r, 400, "invalid_request", "invalid request")
+		return
+	}
+	own, err := loadIdentity(db, s.UserID, false)
+	if err != nil {
+		writeTeamKeyError(w, r, err)
+		return
+	}
+	copies := make([][]byte, len(in.Envelopes))
+	for i, v := range in.Envelopes {
+		if copies[i], err = ownCopy(own, cid, v); err != nil { // before the transaction, which others wait for
+			writeTeamKeyError(w, r, err)
+			return
+		}
+	}
+	err = requestOrgTx(db, r, func(tx *sql.Tx) error {
+		now := time.Now().UTC()
+		if _, err := auth.RecheckSessionTx(tx, s, now); err != nil {
+			return err
+		}
+		if _, _, err := memberTx(tx, cid, s.UserID); err != nil {
+			return err
+		}
+		// Reset, upgraded or revoked since the signatures were checked: no longer this person's identity.
+		var live int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM user_identities i JOIN devices d ON d.id=i.device_id WHERE i.user_id=? AND d.id=? AND d.public_key=? AND d.revoked_at=''`, s.UserID, own["deviceId"], own["publicKey"]).Scan(&live); err != nil {
+			return err
+		}
+		if live != 1 {
+			return errEnvelopeInvalid
+		}
+		for i, v := range in.Envelopes {
+			res, err := tx.Exec(`UPDATE key_envelopes SET alg=?,envelope=?,created_at=? WHERE container_id=? AND device_id=? AND key_generation=?`, v.Alg, copies[i], now.Format(time.RFC3339), cid, v.DeviceID, v.KeyGeneration)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n != 1 {
+				return errInsufficientRole
+			}
+		}
+		return nil
+	})
+	if writeTeamKeyError(w, r, err) {
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ownCopy is v's envelope when the identity own sealed it for itself.
+func ownCopy(own map[string]string, cid string, v envelopeIn) ([]byte, error) {
+	env, ok := v.bytes()
+	if !ok || own == nil || v.DeviceID != own["deviceId"] || v.KeyGeneration < 1 || v.KeyGeneration > math.MaxUint32 {
+		return nil, errEnvelopeInvalid
+	}
+	sender, err := keyprotocol.EnvelopeSender(v.Alg, env)
+	if err != nil || sender != v.DeviceID {
+		return nil, errEnvelopeInvalid
+	}
+	public, err := base64.StdEncoding.DecodeString(own["publicKey"])
+	if err != nil || keyprotocol.VerifyEnvelope(env, own["orgId"], cid, uint32(v.KeyGeneration), v.DeviceID, public) != nil {
+		return nil, errEnvelopeInvalid
+	}
+	return env, nil
 }
 
 // putGenerationTx is the generation a PUT envelope targets: any generation from shared_generation

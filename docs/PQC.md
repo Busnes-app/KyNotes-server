@@ -52,7 +52,9 @@ are big-endian. Standard base64 encodes public keys and opaque blobs in JSON.
   `context | unsignedEnvelope`, including the outer version and inner X-Wing frame.
   The recipient resolves the sender through the existing steward/pin policy and verifies
   both signatures before decrypting. Alg, version and exact length must agree. Server
-  writes accept only v4 framing; historical v2/v3 rows are returned unchanged.
+  writes accept only v4 framing; historical v2/v3 rows are returned unchanged. The server verifies
+  the signature itself only where it stands in for a confirmation: a member's own copies
+  (`PUT /containers/{id}/own-envelopes`, `keyprotocol.VerifyEnvelope`), sender = recipient = their identity.
 - Linking v3 (7905 for PQ identities, 4559 for legacy): `03 | xwing.Seal(identityPrivate) | HybridSig(3389)`.
   Each one-time public key uses the identity public encoding, with its own X-Wing and
   HybridSig keys. Info and AAD: `kynotes/link/v3 | userID | requestID | identityDeviceID | approverPublic | newcomerPublic`.

@@ -359,6 +359,8 @@ export const cancelSSOStepUp = (challenge: string) => request<void>(`/api/v1/aut
 export const identityAPI: IdentityAPI = { myIdentity, putMyIdentity, stepUp: async (authSecret) => (await stepUp(authSecret))?.identity };
 export const containerEnvelopes = (containerID: string) => request<Envelope[]>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`);
 export const putEnvelopes = (gate: Gate, containerID: string, envelopes: Envelope[]) => request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/envelopes`, { method: "PUT", body: JSON.stringify({ envelopes }) }, gate);
+/** This account's own envelopes, sealed by its own identity; the signature stands in for a confirmation. */
+export const putOwnEnvelopes = (gate: Gate, containerID: string, envelopes: Envelope[]) => request<void>(`/api/v1/containers/${encodeURIComponent(containerID)}/own-envelopes`, { method: "PUT", body: JSON.stringify({ envelopes }) }, gate);
 export const rotateKeys = (gate: Gate, containerID: string, expectedGeneration: number, envelopes: Envelope[]) => request<{ keyGeneration: number }>(`/api/v1/containers/${encodeURIComponent(containerID)}/key-rotations`, { method: "POST", body: JSON.stringify({ expectedGeneration, envelopes }) }, gate);
 /** A colleague's public identity; undefined when they have none or the server will not show it. */
 export async function userIdentity(userID: string): Promise<PublicIdentity | undefined> {

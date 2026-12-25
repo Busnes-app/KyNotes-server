@@ -187,6 +187,7 @@ func DeviceRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
+	mux.Handle("PUT /api/v1/containers/{id}/own-envelopes", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { putOwnCopies(w, r, db) })))
 	mux.Handle("GET /api/v1/devices", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
 		rows, e := db.Query(`SELECT id,fingerprint,platform,created_at,last_seen_at,revoked_at FROM devices WHERE user_id=? AND platform<>'identity'`, s.UserID)

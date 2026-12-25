@@ -6,7 +6,7 @@ import { keysAllowed, newContainerKey, WAITING_GENERATION, waitingKey, writeKey,
 import { generateIdentity } from "./teamKeys";
 import { confirmCheckCode, confirmTypedCheckCode, discardLinkKey, LINK_BUNDLE_BYTES, newLinkKey } from "./linking";
 import { leavePageSession, openSession } from "./api";
-import { collectLinkBundle, KeysWaitingError, SupersededError, sendCiphertext, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendLinkBundle, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource } from "./outbound";
+import { collectLinkBundle, KeysWaitingError, SupersededError, sendCiphertext, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendLinkBundle, sendNextKey, sendObject, sendOwnCopies, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource } from "./outbound";
 import type { PendingUpload } from "./storage";
 import { PageGoneError } from "./whileThere";
 
@@ -29,6 +29,7 @@ const senders: Record<string, () => Promise<unknown>> = {
   uploadChunk: () => sendUploadChunk(sealed, "upl", 0, new Uint8Array([1])),
   finalizeUpload: () => sendUploadFinal(sealed, "upl", "AA=="),
   putEnvelopes: () => sendEnvelopes(shared, [row]),
+  putOwnEnvelopes: () => sendOwnCopies(shared, [row]),
   rotateKeys: () => sendNextKey(shared, [{ ...row, keyGeneration: 3 }]),
   inviteMember: () => sendInvitation(shared, "usr_x", "editor", [{ ...row, containerId: cnt }]),
 };
@@ -111,7 +112,8 @@ describe("outbound ciphertext gate", () => {
   });
 
   const later = { shared: 1, generation: 3 }, retired = { shared: 1, generation: 2, retired: 2 };
-  describe.each(Object.entries(senders))("%s", (name, send) => {
+  // What a person seals for themselves tells nobody a key: it has a rule of its own, below.
+  describe.each(Object.entries(senders).filter(([name]) => name !== "putOwnEnvelopes"))("%s", (name, send) => {
     beforeEach(() => { ring.set(2, newContainerKey()); raiseFloorIn(cnt, { shared: 1, generation: 2 }); });
     // The next key is what a retired one waits for.
     const refused: Array<{ generation: number; retired?: number }> = name === "rotateKeys" ? [later] : [later, retired];
@@ -170,6 +172,16 @@ describe("outbound ciphertext gate", () => {
     await expect(send(() => left)).rejects.toThrow(SupersededError);
     expect((fetches.mock.calls as unknown as [string, RequestInit][]).slice(1).map(([path, init]) => [init.method, path])).toEqual([["DELETE", "/api/v1/auth/oidc/step-up/c"]]);
     confirmed.during = () => {};
+  });
+  it("a person's own copies leave at a retired generation too, and not once the person left, the page signs out or no workspace is mounted", async () => {
+    raiseFloorIn(cnt, retired);
+    await sendOwnCopies(shared, [row]);
+    expect(fetches).toHaveBeenCalledOnce();
+    expect((fetches.mock.calls[0] as unknown as [string, RequestInit])[0]).toBe(`/api/v1/containers/${cnt}/own-envelopes`);
+    await expect(sendOwnCopies(shared, [row], () => true)).rejects.toThrow(SupersededError);
+    unregister();
+    await expect(sendOwnCopies(shared, [row])).rejects.toThrow(KeysWaitingError);
+    expect(fetches).toHaveBeenCalledOnce();
   });
   const newSession = async () => { fetches.mockImplementationOnce(async () => new Response(JSON.stringify({ sessionMark: "m" }), { status: 200 })); await openSession(); fetches.mockClear(); };
   it("asks for no confirmation of what is no longer wanted, and gives nothing back once the page signs out", async () => {
@@ -248,7 +260,7 @@ describe("outbound ciphertext gate", () => {
 
 describe("outbound structure", () => {
   const source = (path: string) => import.meta.glob<string>(["./**/*.{ts,tsx}", "!./**/*.test.{ts,tsx}", "!./ky-ui/**"], { query: "?raw", import: "default", eager: true })[path];
-  const GATED = ["createComment", "createUpload", "finalizeUpload", "inviteMember", "putEnvelopes", "rotateKeys", "saveObject", "updateContainer", "uploadChunk"];
+  const GATED = ["createComment", "createUpload", "finalizeUpload", "inviteMember", "putEnvelopes", "putOwnEnvelopes", "rotateKeys", "saveObject", "updateContainer", "uploadChunk"];
 
   it("only outbound.ts reaches the API functions that carry a key or something sealed with one", () => {
     const sources = import.meta.glob<string>(["./**/*.{ts,tsx}", "!./**/*.test.{ts,tsx}", "!./api.ts", "!./outbound.ts", "!./ky-ui/**"], { query: "?raw", import: "default", eager: true });

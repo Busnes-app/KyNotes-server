@@ -1,5 +1,5 @@
 import { bytesToHex } from "@noble/ciphers/utils.js";
-import { base64, sha256, type KeyRef } from "./crypto";
+import { base64, fromBase64, sha256, type KeyRef } from "./crypto";
 import type { HeldIdentity, PublicIdentity } from "./identity";
 import type { Invitation } from "./api";
 import { KeysWaitingError } from "./outbound";
@@ -7,6 +7,7 @@ import { PageGoneError } from "./whileThere";
 import { guardContainer, keysAllowed, memberKeyStatus, mergeFloor, newContainerKey, openKeyring, ownEnvelopes, planSweep, provenFloor, sealFor, type Envelope, type InvitationEnvelope, type KeyedContainer, type KeyFloor, type KeyState, type Keyring, type Member, type MemberKey, type OpenedKeyring, type ReportedContainer, type SweepPlan } from "./keyring";
 import { comparePins, confirmFingerprintChange, displayName, publicKeyBytes, sameKey, type PinChange, type PinConfirmation, type Pins } from "./pins";
 import type { PinsStored } from "./storage";
+import { ENVELOPE_ALG, envelopeSender } from "./teamKeys";
 
 export type KeyAPI = {
   /** The container's current generations; read at the start of every pass, never trusted from a tab's memory. */
@@ -19,6 +20,8 @@ export type KeyAPI = {
   /** These two are asked at the outbound gate: KeysWaitingError when the server went back, or a key was retired, since the pass read them. */
   wrap: (container: KeyedContainer, envelopes: Envelope[]) => Promise<void>;
   rotate: (container: KeyedContainer, envelopes: Envelope[]) => Promise<{ keyGeneration: number }>;
+  /** Replaces this person's own envelopes with ones their identity sealed; asks for no confirmation. */
+  keepOwn: (container: KeyedContainer, envelopes: Envelope[]) => Promise<void>;
 };
 /** This device's pins and per-container key memory. Writes return false when nothing was kept. */
 export type PinStore = {
@@ -92,6 +95,9 @@ export type KeySync = {
 type Pass = Omit<KeySync, "keyStateSaved">;
 type Latest = { saved?: { containerID: string; known: KeyState } };
 
+/** The most the server takes in one request (maxOwnCopies). */
+const OWN_COPIES = 64;
+const sealedBy = (row: Envelope): string | undefined => { try { return envelopeSender(row.alg, fromBase64(row.envelope)); } catch { return undefined; } };
 const code = (error: unknown) => (error as { code?: string }).code;
 const untrusted = (members: MemberKey[]): KeySync["plan"] => ({ kind: "untrusted", members: members.map((member) => displayName(member.username, member.userId)), userIds: members.map((member) => member.userId) });
 const uniqueBy = <T>(items: T[], id: (item: T) => string) => items.filter((item, i) => items.findIndex((other) => id(other) === id(item)) === i);
@@ -211,6 +217,20 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
     // A refused first pin: the keys its sender sealed are never returned, adopted or remembered.
     if (firstContact) return stopped(firstContact, []);
     trusted(opened);
+    // A copy this person sealed opens in any browser of theirs, whoever shared the key and whether they are
+    // still here. Classical rows stay as they are: sealing one again would hide that nobody signed for it.
+    const borrowed = me ? envelopes.filter((row) => row.deviceId === me.deviceId && row.alg === ENVELOPE_ALG && opened.ring.has(row.keyGeneration) && !opened.conflicts.includes(row.keyGeneration) && sealedBy(row) !== me.deviceId) : [];
+    for (let from = 0; from < borrowed.length; from += OWN_COPIES) {
+      try {
+        const copies = await Promise.all(borrowed.slice(from, from + OWN_COPIES).map(async ({ keyGeneration }) =>
+          (await sealFor({ userId: caller.userId, username: "", role: "", identity: own! }, container.id, keyGeneration, opened.ring.get(keyGeneration)!, me!, pins)).envelope));
+        await api.keepOwn(container, copies);
+        seen = seen.map((row) => copies.find((copy) => copy.deviceId === row.deviceId && copy.keyGeneration === row.keyGeneration) ?? row);
+      } catch (error) {
+        if (error instanceof PageGoneError) throw error;
+        break; // the keys are open here; the next pass tries again
+      }
+    }
     if (sweep.kind === "idle" || sweep.kind === "unrecoverable" || sweep.kind === "pq-upgrade") return result({ ring: opened.ring, plan: sweep, minted: false }, fresh);
 
     // Seal first so every recipient's pin is stored before anything leaves this browser.
@@ -256,7 +276,7 @@ export async function syncContainerKeys(api: KeyAPI, containerID: string, caller
       return "retry";
     }
     // The rows just accepted include this browser's own envelope for the new key: no re-fetch to fail.
-    seen = [...envelopes, ...rows];
+    seen = [...seen, ...rows];
     waiting = [];
     if (sweep.kind === "wrap") return result({ ring: opened.ring, plan: sweep, minted: false }, fresh);
     const after = trusted(await open(pins, seen, opened.ring));

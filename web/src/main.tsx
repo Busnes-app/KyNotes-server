@@ -77,7 +77,7 @@ import { keyMissing, keysAllowed, memberKeyStatus, NO_FLOOR, ownCopyKeys, ownEnv
 import { confirmedPins, inviteWithKeys, leftWithout, openedOwn, passUnlessSame, syncContainerKeys, type InviteKeys, type KeyAPI, type KeySync, type PinStore } from "./keyService";
 import { attachmentStep, liveUploadRows, noteConflictMessage, notSaved, readyToSend, sealAttachment, uploadOver, uploadRefusal, type AttachmentFile } from "./drain";
 import { mentionedUserIDs } from "./mentions";
-import { KeysWaitingError, SupersededError, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
+import { KeysWaitingError, SupersededError, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendNextKey, sendObject, sendOwnCopies, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
 import { dropInvite, finalRefusal, inviteLink, keyRequestText, pendingInvite, sessionStore, takeInviteLink } from "./invitations";
 import { PinnedKeys } from "./components/PinnedKeys";
 import { UnsentEdits } from "./components/UnsentEdits";
@@ -1409,6 +1409,7 @@ function Workspace({
     },
     wrap: (container, envelopes) => sendEnvelopes(container, envelopes, over),
     rotate: (container, envelopes) => sendNextKey(container, envelopes, over),
+    keepOwn: (container, envelopes) => sendOwnCopies(container, envelopes, over),
   }, over);
   // Reads are not caught: empty pins or key memory would make a swapped key look first-seen.
   const pinStore: PinStore = whileThere<PinStore>({

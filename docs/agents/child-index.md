@@ -1158,7 +1158,10 @@
   is re-wrap only (stewards or an accepted invitation write it first). Members wrap for their own
   devices, stewards for any member; recipients must be live devices or identities of active members.
   `PUT .../envelopes` and `POST .../key-rotations` use `auth.RequireUserActionStepUp` plus
-  `RecheckUserActionTx` (SSO stewards confirm each request with KySignOn; invitation envelopes stay local-password). Rotation compares and increments `key_generation`, sets
+  `RecheckUserActionTx` (SSO stewards confirm each request with KySignOn; invitation envelopes stay local-password).
+  `PUT .../own-envelopes` (`putOwnCopies`, at most `maxOwnCopies`) is the one without a step-up: it only updates existing
+  rows of the caller's own live identity, each with that identity's verified signature; never widen it to another
+  recipient, sender or a first write. Verify `TestOwnCopiesNeedTheIdentityKeysSignature`. Rotation compares and increments `key_generation`, sets
   `containers.shared_generation` (migration 0022) once, and requires the caller and every active
   member identity. `checkWriteGate` serves object saves, comment create and attachment
   finalize, before streaming and inside the transaction (object saves also recheck role there):
@@ -1313,7 +1316,9 @@
   owner/admin whose key matches its pin (first contact pins and is surfaced, mismatch refused), or,
   below this device's vault high-water mark (`getKeyState`/`storeKeyState`, never from the server), an
   identity already pinned here; the first key per generation wins, across reloads via stored key
-  digests (`conflicts`); pins are only added (`storePins` merges) or replaced with a
+  digests (`conflicts`); a pass whose pins were kept then seals every v4 key somebody else shared again for this same
+  identity (`KeyAPI.keepOwn`, `sendOwnCopies`; best effort, never a classical row or a conflicting generation, never
+  on a rollback), so a new browser opens it after the sender left; pins are only added (`storePins` merges) or replaced with a
   `PinConfirmation` (`storeConfirmedPin`);
   `sealFor` pins first-seen recipients and throws `FingerprintChangedError` until
   `confirmFingerprintChange`; `readKeys` opens rows at or above `sharedGeneration` only with their own
