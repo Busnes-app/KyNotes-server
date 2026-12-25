@@ -89,6 +89,16 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
     const restart = vi.fn(async () => undefined);
     expect(await unlockKek({ ...deps(claims(null), null, restart), persistKek: false })).toEqual({ restarting: true });
   });
+  it("keeps no subkey once this sign-in was signed out in another tab, before the write or during it", async () => {
+    for (const answers of [[true, true], [false, true]]) {
+      const pk = await started();
+      const b = binding(pk);
+      expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), ended: async () => answers.shift()! })).toEqual({ locked: "storage_unavailable" });
+      expect(answers).toEqual([]);
+      expect(await keyringStore.getKek()).toBeUndefined();
+      expect(await keyringStore.getSeed(pk)).toBeUndefined();
+    }
+  });
   it.each([
     ["a client the app is not", (b: Binding) => ({ ...b, client_id: "other" }), "decrypt_failed"],
     ["a tampered nonce", (b: Binding) => ({ ...b, nonce: "nonce-2" }), "decrypt_failed"],
