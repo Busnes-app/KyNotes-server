@@ -208,7 +208,7 @@ func TestErasedFeedAfterRestoreReplaysFromZero(t *testing.T) {
 	})
 	bindErasedSubject(t, p.db, dir.Issuer)
 	toMultiMode(t, p.db, "org_staff")
-	for _, q := range []string{`UPDATE orgs SET revision=90`, `INSERT INTO orgs(id,status,home_region,revision) VALUES('org_missing','active','local',91)`, `INSERT INTO server_settings(key,value,updated_at) VALUES('erased_poll_revision','999','t'),('org_poll_revision','999','t')`} {
+	for _, q := range []string{`UPDATE orgs SET revision=90`, `INSERT INTO orgs(id,status,home_region,revision) VALUES('org_missing','active','local',91)`, `INSERT INTO server_settings(key,value,updated_at) VALUES('erased_poll_revision','999','t'),('org_feed_revision','999','t')`} {
 		if _, err := p.db.Exec(q); err != nil {
 			t.Fatal(err)
 		}

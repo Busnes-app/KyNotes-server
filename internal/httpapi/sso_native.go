@@ -359,7 +359,7 @@ func registerNativeKeyring(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore
 		if claims.ExportOnly {
 			// An export_only identity reaches only the browser's export routes; a paired device has none.
 			recordAuditOutcome(db, "", "auth.sso_refused", "", claims.Subject, "denied", "reason=export_only_native", RequestID(r))
-			WriteError(w, r, http.StatusForbidden, "export_only", "this organisation is being deleted")
+			WriteError(w, r, http.StatusForbidden, "export_only", "this sign-in can only export notes, in a browser")
 			return
 		}
 		if code, reason, err := tenancyRefusal(r.Context(), db, tenancy, claims, poller); errors.Is(err, errOrgUnknown) {

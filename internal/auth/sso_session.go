@@ -106,11 +106,11 @@ func checkSSOIdentityTx(tx *sql.Tx, userID string, identity SSOIdentity, now tim
  AND ((COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),'single')='multi' AND ?=1) OR (EXISTS(SELECT 1 FROM server_settings WHERE key='sso_enabled' AND value IN ('true','1'))
  AND EXISTS(SELECT 1 FROM server_settings WHERE key='sso_issuer_url' AND value=?)
  AND EXISTS(SELECT 1 FROM server_settings WHERE key='sso_client_id' AND value=?)))
- AND NOT EXISTS(SELECT 1 FROM sso_logout_events WHERE issuer=? AND client_id=? AND retain_until>=?
+ AND NOT EXISTS(SELECT 1 FROM sso_logout_events WHERE issuer=? AND client_id=? AND retain_until>=? AND (?=1 OR jti NOT LIKE '`+exportFence+`%')
  AND ((sid<>'' AND sid=? AND (subject='' OR subject=?))
  OR (?='' AND subject<>'' AND subject=? AND issued_at>=?)
  OR (sid='' AND subject=? AND issued_at>=?)))`,
-		userID, identity.Issuer, identity.Subject, identity.ExportOnly, identity.Subject, identity.Issuer, identity.Subject, fence, identity.Issuer, identity.Subject, fence, identity.FixedConfiguration, identity.Issuer, identity.ClientID, identity.Issuer, identity.ClientID, now.Unix(), identity.SessionID, identity.Subject, identity.SessionID, identity.Subject, identity.IssuedAt.Unix(), identity.Subject, identity.IssuedAt.Unix()).Scan(&allowed)
+		userID, identity.Issuer, identity.Subject, identity.ExportOnly, identity.Subject, identity.Issuer, identity.Subject, fence, identity.Issuer, identity.Subject, fence, identity.FixedConfiguration, identity.Issuer, identity.ClientID, identity.Issuer, identity.ClientID, now.Unix(), identity.ExportOnly, identity.SessionID, identity.Subject, identity.SessionID, identity.Subject, identity.IssuedAt.Unix(), identity.Subject, identity.IssuedAt.Unix()).Scan(&allowed)
 	if err != nil {
 		return err
 	}

@@ -182,7 +182,7 @@ func TestPollEndsOnlyADeletedOrgsSessions(t *testing.T) {
 	twice := func() {
 		t.Helper()
 		for range 2 {
-			if _, err := s.DB().Exec(`DELETE FROM server_settings WHERE key='org_poll_revision'`); err != nil {
+			if _, err := s.DB().Exec(`DELETE FROM server_settings WHERE key='org_feed_revision'`); err != nil {
 				t.Fatal(err)
 			}
 			if err := p.Poll(context.Background()); err != nil {
@@ -335,6 +335,55 @@ func TestPollKeepsSessionsForDeletion(t *testing.T) {
 	}
 }
 
+// KyIdentity's "export" is mirrored with each listing, and gone with the next one that lacks it. A server
+// upgraded from one that didn't know the field reads every org again, whatever revision that one had reached.
+func TestPollMirrorsExport(t *testing.T) {
+	s := open(t)
+	for _, q := range []string{
+		`UPDATE server_settings SET value='multi' WHERE key='tenancy_mode'`,
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('region','eu','t'),('cell:eu','','t'),('staff_org_id','org_staff','t'),('org_poll_revision','9','t')`,
+		`INSERT INTO orgs(id,status,revision,home_region) VALUES('org_a','suspended',9,'eu'),('org_b','suspended',8,'eu')`,
+	} {
+		if _, err := s.DB().Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	listed := func(id, status string, revision int64, export bool) suitedir.Org {
+		return suitedir.Org{ID: id, Status: status, Revision: revision, HomeRegion: "eu", Enabled: true, Export: suitedir.OptIn(export)}
+	}
+	dir := &fakeDirectory{orgs: []suitedir.Org{listed("org_b", "suspended", 8, false), listed("org_a", "suspended", 9, true)}}
+	p := New(s.DB(), dir.list)
+	open := func() (out string) {
+		t.Helper()
+		if err := p.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DB().QueryRow(`SELECT CASE WHEN ` + storage.OrgExports("'org_a'") + ` THEN '1' ELSE '0' END||CASE WHEN ` + storage.OrgExports("'org_b'") + ` THEN '1' ELSE '0' END`).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got := open(); got != "10" {
+		t.Fatalf("after the upgrade: %q", got)
+	}
+	dir.orgs = []suitedir.Org{listed("org_a", "suspended", 10, false), listed("org_b", "suspended", 11, true)}
+	if got := open(); got != "01" {
+		t.Fatalf("after a block and a pause: %q", got)
+	}
+	// A server from before the field, polling in a rolling update, writes the block of org_b as it always did.
+	if _, err := s.DB().Exec(`INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at) VALUES('org_b','suspended',12,1,'eu','t') ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=excluded.enabled,seen_at=excluded.seen_at WHERE excluded.revision>=orgs.revision`); err != nil {
+		t.Fatal(err)
+	}
+	dir.orgs = nil
+	if got := open(); got != "00" {
+		t.Fatalf("after a block an older server took: %q", got)
+	}
+	dir.orgs = []suitedir.Org{listed("org_b", "suspended", 12, true)}
+	if got := open(); got != "01" {
+		t.Fatalf("after reading that revision here: %q", got)
+	}
+}
+
 // C4, no moves: a listing that puts a serving org in a cell this deployment does not serve
 // stops it here, and its sessions stay as for a suspension.
 func TestPollStopsAnOrgMovedToAnotherCell(t *testing.T) {
@@ -462,7 +511,7 @@ func TestPollRefusesStaffOrgDeletion(t *testing.T) {
 		t.Fatalf("staff refusal audits after deletion_scheduled=%d, want 2", n)
 	}
 	// A stale revision does not emit another refusal audit.
-	if _, err := s.DB().Exec(`DELETE FROM server_settings WHERE key='org_poll_revision'`); err != nil {
+	if _, err := s.DB().Exec(`DELETE FROM server_settings WHERE key='org_feed_revision'`); err != nil {
 		t.Fatal(err)
 	}
 	dir.orgs = []suitedir.Org{{ID: "org_staff", Status: "deleted", Revision: 0, HomeRegion: "eu", Enabled: false}}

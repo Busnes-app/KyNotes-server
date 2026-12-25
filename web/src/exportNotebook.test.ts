@@ -1,6 +1,6 @@
 import type { PartialBlock } from "@blocknote/core";
 import { describe, expect, it } from "vitest";
-import type { Note } from "./api";
+import { APIRequestError, type Note } from "./api";
 import { stringifyCanvasPage, stringifyNoteDocument } from "./document";
 import { buildNotebookExport, EXPORT_FORMAT, safeName, type ExportedAttachment, type NotebookInput } from "./exportNotebook";
 import type { Group, Section } from "./pages";
@@ -42,6 +42,18 @@ function input(overrides: Partial<NotebookInput<{ id: string }>> = {}, opened: s
 }
 
 describe("notebook export", () => {
+  it("counts what the server does not have, and stops when access ends on the way", async () => {
+    const refused = (status: number) => async () => { throw new APIRequestError("refused", {}, status); };
+    const { attachments } = input();
+    for (const status of [404, 410, 500, 503]) {
+      expect((await buildNotebookExport(input({ attachments: { ...attachments, open: refused(status) } }))).unreadable).toBe(3);
+      expect((await buildNotebookExport(input({ attachments: { ...attachments, list: refused(status) } }))).unreadable).toBe(4);
+    }
+    for (const status of [401, 403]) {
+      await expect(buildNotebookExport(input({ attachments: { ...attachments, open: refused(status) } }))).rejects.toMatchObject({ status });
+      await expect(buildNotebookExport(input({ attachments: { ...attachments, list: refused(status) } }))).rejects.toMatchObject({ status });
+    }
+  });
   it("lays pages out as Markdown files by group and section, in notebook order", async () => {
     const result = await buildNotebookExport(input(), new Date("2026-10-17T00:00:00Z"));
     expect(result.entries.map((entry) => entry.path)).toEqual([

@@ -369,6 +369,13 @@ func AuthRoutes(mux RouteMux, db *sql.DB, cfg config.Config) {
 		var org string
 		if s.ExportOnly {
 			out["exportOnly"] = true
+			// Why, for the page's words: "suspended" is a paused plan, "active" one that was paid since.
+			var status string
+			if err := db.QueryRow(`SELECT o.status FROM users u JOIN orgs o ON o.id=u.org_id WHERE u.id=?`, s.UserID).Scan(&status); err != nil {
+				auth.SessionUnavailable(w)
+				return
+			}
+			out["organizationStatus"] = status
 		}
 		if hostedClient(tenancy) && s.SSOIssuer != "" && s.AccountKind == auth.KindEveryday && db.QueryRow(`SELECT org_id FROM users WHERE id=?`, s.UserID).Scan(&org) == nil {
 			out["keyringScope"] = []string{s.SSOIssuer, org, s.SSOSubject, s.SSOClientID}
