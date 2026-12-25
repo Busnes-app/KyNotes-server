@@ -569,6 +569,28 @@ test("a paused organization's people save a shared notebook with its files in a 
   await again.page.getByRole("button", { name: "Export notebook" }).click();
   const zip = (await readFile(await (await download).path())).toString("latin1");
   for (const text of ["Written by Vera", "the budget itself", '"unreadable": 0']) expect(zip).toContain(text);
+  // Access that ends on the way, at a page or at a file, saves nothing and says so; a file that is gone is only counted.
+  const files: string[] = [];
+  again.page.on("download", (file) => files.push(file.suggestedFilename()));
+  for (const [path, status] of [["attachments", 403], ["objects", 401], ["attachments", 404]] as const) {
+    const refuse = `**/api/v1/${path}/*`;
+    await again.page.route(refuse, (route) => route.fulfill({ status, json: { error: { code: "refused", message: "refused" } } }));
+    again.expected.push({ type: "confirm", text: /^The export is not encrypted/ });
+    await again.page.getByRole("button", { name: "Notebook options" }).click();
+    await again.page.getByRole("button", { name: "Export notebook" }).click();
+    await expect(again.page.getByText(status === 404 ? "1 items could not be read" : "Your access to these notes ended before the export was complete, so no file was saved.", { exact: false })).toBeVisible();
+    await again.page.unroute(refuse);
+    if (status !== 404) expect(files).toEqual([]);
+  }
+  await expect.poll(() => files.length).toBe(1);
+  // The words follow the organization's status when the tab comes back into view.
+  await again.page.route("**/api/v1/auth/session", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), organizationStatus: "deletion_scheduled" } });
+  });
+  await again.page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(again.page.getByText("Your organization is due for deletion.", { exact: false })).toBeVisible();
+  await expect(again.page.getByText("Your organization's plan is paused.", { exact: false })).toBeHidden();
   expect(await keptHere(again.page)).toEqual([]);
   expect([vera.unexpected, walt.unexpected, again.unexpected]).toEqual([[], [], []]);
 });

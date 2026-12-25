@@ -204,6 +204,8 @@ export const serverTheme = () => request<{ defaultTheme: string }>("/api/v1/them
 /** mark: the session this sign-out is for; the server ends no other (409 session_changed). */
 export const logout = (mark: string) => request<void>("/api/v1/auth/logout", { method: "POST", headers: mark ? { [HEADER_SESSION_MARK]: mark } : {} });
 
+/** A read was refused because this sign-in, or its access, is over: whatever is read after it would be refused too. */
+export const accessEnded = (error: unknown) => error instanceof APIRequestError && (error.status === 401 || error.status === 403);
 const answered = (error: unknown, status: number, code?: string) => error instanceof APIRequestError && error.status === status && (code === undefined || error.code === code);
 
 /**
@@ -432,7 +434,7 @@ export function uploadChunk(gate: Gate, uploadID: string, index: number, bytes: 
 export function finalizeUpload(gate: Gate, uploadID: string, metadataCiphertext: string, keyGeneration: number) { return request<{ attachmentId: string; digest: string; bytes: number }>(`/api/v1/uploads/${encodeURIComponent(uploadID)}/finalize`, { method: "POST", body: JSON.stringify({ metadataCiphertext, keyGeneration }) }, gate); }
 export function attachToObject(objectID: string, attachmentID: string, objectVersion: number) { return request<void>(`/api/v1/objects/${encodeURIComponent(objectID)}/attachments`, { method: "POST", body: JSON.stringify({ attachmentId: attachmentID, objectVersion }) }); }
 export const objectAttachments = (objectID: string) => request<Array<{ id: string; bytes: number; metadataCiphertext: string; keyGeneration?: number }>>(`/api/v1/objects/${encodeURIComponent(objectID)}/attachments`).then(withGeneration);
-export async function downloadAttachment(attachmentID: string) { const response = await fetch(`/api/v1/attachments/${encodeURIComponent(attachmentID)}`, { credentials: "include", headers: { Accept: "application/octet-stream" } }); if (!response.ok) throw new Error("Unable to download attachment"); return new Uint8Array(await response.arrayBuffer()); }
+export async function downloadAttachment(attachmentID: string) { const response = await fetch(`/api/v1/attachments/${encodeURIComponent(attachmentID)}`, { credentials: "include", headers: { Accept: "application/octet-stream" } }); if (!response.ok) throw await refusal(response, "Unable to download attachment"); return new Uint8Array(await response.arrayBuffer()); }
 
 export const objectConflicts = (objectID: string) => request<Array<{ id: string; baseVersion: number; currentVersion: number; keyGeneration?: number; createdAt: string; resolved: boolean }>>(`/api/v1/objects/${encodeURIComponent(objectID)}/conflicts`).then(withGeneration);
 export async function conflictCiphertext(conflictID: string) { const response = await fetch(`/api/v1/conflicts/${encodeURIComponent(conflictID)}`, { credentials: "include", headers: { Accept: "application/octet-stream" } }); if (!response.ok) throw new Error(`Unable to read conflicting version (${response.status})`); return new Uint8Array(await response.arrayBuffer()); }

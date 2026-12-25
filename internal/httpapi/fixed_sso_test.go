@@ -82,7 +82,7 @@ func TestFixedSSOSettingsAuthenticateAcrossPoolsWithoutDatabaseSecrets(t *testin
 		t.Fatal("export-only deletion exception lost", err)
 	}
 	for open, want := range []error{auth.ErrSSOLoginRejected, nil} {
-		if _, err := first.db.Exec(`UPDATE orgs SET status='suspended',export_open=? WHERE id=?`, open, storage.DefaultOrgID); err != nil {
+		if _, err := first.db.Exec(`UPDATE orgs SET status='suspended',revision=7,export_revision=7*? WHERE id=?`, open, storage.DefaultOrgID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := auth.MintSSOSession(t.Context(), first.db, httptest.NewRecorder(), userID, identity, true, "fixed-export-paused"); !errors.Is(err, want) {

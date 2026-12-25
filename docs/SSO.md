@@ -35,7 +35,7 @@ KyIdentity can add a `ky_reason` claim to the logout token:
 | `ky_reason` | KyNotes does |
 |---|---|
 | absent, or a value it doesn't know | revokes the sign-in; a phone app erases its copy |
-| `org_not_active` | revokes nothing. If neither the organisation nor the person is known as inactive here, the sign-in ends as expired (401 `session_expired`), so an app keeps its data and asks for a new one. Otherwise it is kept: while the organisation isn't active, its people get 403 `org_not_active`; afterwards the same sign-ins work again. 503 with `Retry-After` if the organisation's status can't be read: send the logout again |
+| `org_not_active` | revokes nothing. A sign-in that may only export always ends as expired, and none under way becomes one. For the others: if neither the organisation nor the person is known as inactive here, the sign-in ends as expired (401 `session_expired`), so an app keeps its data and asks for a new one. Otherwise it is kept: while the organisation isn't active, its people get 403 `org_not_active`; afterwards the same sign-ins work again. 503 with `Retry-After` if the organisation's status can't be read: send the logout again |
 | `sign_in_again` | ends the sign-in as expired; an app keeps its data and asks for a new sign-in |
 
 `org_not_active` counts only when the token's `org_id` is the account's own organisation. With another

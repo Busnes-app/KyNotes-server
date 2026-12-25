@@ -110,7 +110,7 @@ func TestExportOnlySessionSurvives(t *testing.T) {
 	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusForbidden {
 		t.Fatalf("an export_only session in a suspended org: %d", code)
 	}
-	if _, err := p.db.Exec(`UPDATE orgs SET export_open=1 WHERE id=?`, storage.DefaultOrgID); err != nil {
+	if _, err := p.db.Exec(`UPDATE orgs SET revision=7,export_revision=7 WHERE id=?`, storage.DefaultOrgID); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusOK {

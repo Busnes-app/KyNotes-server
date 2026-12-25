@@ -259,7 +259,7 @@ func TestMultiModeExportOnlySignInDuringDeletion(t *testing.T) {
 		t.Fatalf("export_only session not marked: %d %v", marked, err)
 	}
 	// A paused org admits it only while KyIdentity's list says so.
-	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region,export_open) VALUES('org_unpaid','suspended','eu',1),('org_blocked','suspended','eu',0),('org_gone','deleted','eu',1)`); err != nil {
+	if _, err := f.db.Exec(`INSERT INTO orgs(id,status,home_region,revision,export_revision) VALUES('org_unpaid','suspended','eu',3,3),('org_blocked','suspended','eu',3,0),('org_gone','deleted','eu',3,3)`); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {

@@ -74,6 +74,12 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 			stop, err = logoutOrgOwn(r.Context(), db, c, org)
 		}
 		keep := false
+		if stop && err == nil { // an export was open to them, and KyIdentity ends it: whatever is mirrored here
+			if err = auth.EndExportSignIns(r.Context(), db, c, settings.ClientID, RequestID(r), store.Fixed()); errors.Is(err, auth.ErrSSOLogoutRejected) {
+				WriteError(w, r, 400, "invalid_logout", "invalid logout token")
+				return
+			}
+		}
 		if stop && err == nil {
 			if err = refreshStoppedOrg(r.Context(), db, poller, settings.IssuerURL, c.Subject); err == nil {
 				keep, err = logoutAlreadyRefused(r.Context(), db, c)
@@ -103,8 +109,9 @@ func registerSSOLogout(mux RouteMux, db *sql.DB, store *sso.Store, cfg config.Co
 }
 
 // reasonOrgNotActive is KyIdentity's ky_reason for access that ends with the organisation's, not the
-// person's: suspended, deletion scheduled, or this app turned off. Nothing is revoked for it: the
-// sign-ins are kept if this server refuses them already (logoutAlreadyRefused), else they expire.
+// person's: suspended, deletion scheduled, or this app turned off. Nothing is revoked for it. The
+// export_only sign-ins it names end as expired in any case (auth.EndExportSignIns); the others
+// are kept if this server refuses them already (logoutAlreadyRefused), else they expire.
 const reasonOrgNotActive = "org_not_active"
 
 // logoutContext reads the org_id and ky_reason claims of a logout token whose signature is verified.
