@@ -202,6 +202,8 @@ describe("pin and key-mark writes never downgrade", () => {
     expect(await holders()).toEqual(["usr_b", "usr_c"]);
     await storeKeyState("alice", userID, "cnt_bbbbbbbbbbbbbbbbbbbbbbbbbb", { mark: 1, digests: {}, holders: ["usr_d"] });
     expect(await holders()).toEqual(["usr_b", "usr_c"]);
+    // Another account under this name has none of them.
+    await storeKeyState("alice", "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz", cnt, { mark: 1, digests: {} });
     expect((await getKeyState("alice", "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz", cnt)).holders).toBeUndefined();
   });
   it("keeps the content migration marker once seen, so an older name the server serves later is refused", async () => {
