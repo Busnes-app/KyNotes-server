@@ -97,7 +97,7 @@ func tenancyRefusal(ctx context.Context, db *sql.DB, t storage.Tenancy, claims *
 	switch {
 	case erased > 0:
 		return "account_erased", "erased", nil
-	case serving == 1 || claims.ExportOnly && exporting == 1: // N11: export_only during deletion
+	case serving == 1 || claims.ExportOnly && exporting == 1: // N11
 		return "", "", nil
 	case pending == 1 || claims.ExportOnly && exportPending == 1 || mirrored == 0 && (pollErr != nil || current == 0):
 		return "", "", errOrgUnknown

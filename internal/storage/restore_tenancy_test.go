@@ -14,7 +14,7 @@ func TestReplicaRestoreResetIsAtomicAndKeepsDeletionFences(t *testing.T) {
 		`INSERT INTO orgs(id,status,home_region,revision) VALUES('org_staff','active','local',9),('org_customer','active','local',7)`,
 		`INSERT INTO erased_subjects(subject,org_id,revision) VALUES('erased-before-restore','org_customer',3)`,
 		`INSERT INTO org_pool(org_id,seq,expires_at) VALUES('org_customer',9,'2099')`,
-		`INSERT INTO server_settings(key,value,updated_at) VALUES('org_poll_revision','100','t'),('erased_poll_revision','100','t'),('replica_config_fingerprint','old','t'),('blob_store_id','retained-store','t'),('blob_probe','expired-probe','t'),('blob_probe_prev','expired-previous-probe','t'),('blob_lineage','restored-lineage','t'),('blob_store_pending','','t')`,
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('org_feed_revision','100','t'),('erased_poll_revision','100','t'),('replica_config_fingerprint','old','t'),('blob_store_id','retained-store','t'),('blob_probe','expired-probe','t'),('blob_probe_prev','expired-previous-probe','t'),('blob_lineage','restored-lineage','t'),('blob_store_pending','','t')`,
 	} {
 		if _, err := a.Exec(q); err != nil {
 			t.Fatal(err)
@@ -84,7 +84,7 @@ func TestReplicaRestoreResetIsAtomicAndKeepsDeletionFences(t *testing.T) {
 	if err := a.QueryRow(`SELECT count(*) FROM server_settings WHERE key='blob_store_id' AND value='retained-store'`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("restore changed permanent store identity: %d %v", n, err)
 	}
-	if err := a.QueryRow(`SELECT count(*) FROM server_settings WHERE key IN ('org_poll_revision','erased_poll_revision','replica_config_fingerprint','blob_probe','blob_probe_prev','blob_lineage','blob_store_pending')`).Scan(&n); err != nil || n != 0 {
+	if err := a.QueryRow(`SELECT count(*) FROM server_settings WHERE key IN ('org_feed_revision','erased_poll_revision','replica_config_fingerprint','blob_probe','blob_probe_prev','blob_lineage','blob_store_pending')`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("restore retained old cursors/fingerprint: %d %v", n, err)
 	}
 }
@@ -98,7 +98,7 @@ func TestReplicaRestorePreparationLeavesSingleSQLiteUnchanged(t *testing.T) {
 	for _, q := range []string{
 		`INSERT INTO orgs(id,status,home_region,revision) VALUES('org_single_restore','active','local',7)`,
 		`INSERT INTO org_pool(org_id,seq,ceiling_bytes,expires_at) VALUES('org_single_restore',9,17,'2099')`,
-		`INSERT INTO server_settings(key,value,updated_at) VALUES('org_poll_revision','15','t'),('replica_config_fingerprint','retained','t')`,
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('org_feed_revision','15','t'),('replica_config_fingerprint','retained','t')`,
 	} {
 		if _, err := s.DB().Exec(q); err != nil {
 			t.Fatal(err)
@@ -120,7 +120,7 @@ func TestReplicaRestorePreparationLeavesSingleSQLiteUnchanged(t *testing.T) {
 	for _, q := range []string{
 		`SELECT count(*) FROM orgs WHERE id='org_single_restore' AND status='active' AND revision=7`,
 		`SELECT count(*) FROM org_pool WHERE org_id='org_single_restore' AND seq=9 AND ceiling_bytes=17`,
-		`SELECT count(*) FROM server_settings WHERE key='org_poll_revision' AND value='15'`,
+		`SELECT count(*) FROM server_settings WHERE key='org_feed_revision' AND value='15'`,
 		`SELECT count(*) FROM server_settings WHERE key='replica_config_fingerprint' AND value='retained'`,
 	} {
 		if err := s.DB().QueryRow(q).Scan(&n); err != nil || n != 1 {

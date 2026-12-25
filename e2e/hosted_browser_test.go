@@ -38,7 +38,7 @@ const (
 
 // browserOrgs are the customer organizations of the people the browsers sign in as. A subject is
 // "<name>.<org>".
-var browserOrgs = []string{"org_a", "org_b", "org_c"}
+var browserOrgs = []string{"org_a", "org_b", "org_c", "org_d"}
 
 // browserIdentity is KyIdentity as KyNotes and a browser see it: sign-in with the key handoff, the
 // confirmation of one action, the organizations and their storage. It asks nobody for a password.
@@ -48,14 +48,21 @@ type browserIdentity struct {
 	mu      sync.Mutex
 	claims  map[string]map[string]any // by code, each spent once
 	server  string                    // KyNotes, for the events KyIdentity sends it
-	leaving string                    // the organization whose deletion is scheduled: its people sign in only to export
+	stopped []map[string]any          // the listing of each organization whose people sign in only to export
 }
 
-// leave schedules the deletion of the organization in the "org" parameter.
-func (b *browserIdentity) leave(_ http.ResponseWriter, r *http.Request) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.leaving = r.URL.Query().Get("org")
+// stop pauses the plan of the organization in the "org" parameter, or schedules its deletion.
+func (b *browserIdentity) stop(status string) http.HandlerFunc {
+	return func(_ http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.stopped = append(b.stopped, map[string]any{"id": r.URL.Query().Get("org"), "status": status, "revision": len(browserOrgs) + 2 + len(b.stopped), "home_region": "test-region", "enabled": true, "export": true, "quotas": map[string]any{}})
+	}
+}
+
+// exporting: org is stopped. b.mu is held.
+func (b *browserIdentity) exporting(org string) bool {
+	return slices.ContainsFunc(b.stopped, func(o map[string]any) bool { return o["id"] == org })
 }
 
 // erase tells KyNotes that the person in the "as" parameter deleted everything of theirs.
@@ -116,16 +123,17 @@ func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		since, _ := strconv.Atoi(r.URL.Query().Get("since"))
 		orgs := []any{}
 		b.mu.Lock()
-		leaving := b.leaving
-		b.mu.Unlock()
-		if last := len(browserOrgs) + 2; leaving != "" && last > since {
-			orgs = append(orgs, map[string]any{"id": leaving, "status": "deletion_scheduled", "revision": last, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}})
-		}
 		for i, id := range append([]string{"org_staff"}, browserOrgs...) {
-			if i+1 > since && id != leaving {
+			if i+1 > since && !b.exporting(id) {
 				orgs = append(orgs, map[string]any{"id": id, "status": "active", "revision": i + 1, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}})
 			}
 		}
+		for _, org := range b.stopped {
+			if org["revision"].(int) > since {
+				orgs = append(orgs, org)
+			}
+		}
+		b.mu.Unlock()
 		answer(map[string]any{"orgs": orgs, "next": ""})
 	case "/api/suite/storage":
 		var in struct {
@@ -181,7 +189,7 @@ func (b *browserIdentity) authorize(w http.ResponseWriter, r *http.Request) {
 		fragment = "#" + url.Values{"kh": {sealed}, "kh_pk": {"xwing:1"}, "kh_kv": {"1"}, "kh_rv": {keyringVersion}}.Encode()
 	}
 	b.mu.Lock()
-	if org == b.leaving {
+	if b.exporting(org) {
 		claims["export_only"] = true
 	}
 	b.claims[code] = claims
@@ -227,7 +235,8 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/authorize", identity.authorize)
 	mux.HandleFunc("/erase", identity.erase)
-	mux.HandleFunc("/leave", identity.leave)
+	mux.HandleFunc("/leave", identity.stop("deletion_scheduled"))
+	mux.HandleFunc("/pause", identity.stop("suspended"))
 	authorize := httptest.NewServer(mux)
 	t.Cleanup(authorize.Close)
 

@@ -378,9 +378,10 @@ authorization is a join on `memberships` with the caller's user ID (for example
   non-serving org: both answer `403 org_not_active` and are kept (open question 14); a deleted
   org's session is deleted, and once its purge has begun its phones answer `401 device_revoked`.
   **One exception:** a session marked `export_only` is admitted while its org is
-  `deletion_scheduled` (and in no other non-serving state), and then only on the N11 allowlist.
+  `deletion_scheduled`, or `suspended` while KyIdentity lists it with `"export": true` (a paused plan; migration
+  0049), and then only on the N11 allowlist.
   Devices get no exception. `TestExportOnlySessionSurvives` makes ten allowed requests with such a
-  session and checks it still exists; the same session in a `suspended` org answers `403 org_not_active`.
+  session and checks it still exists; the same session in a `suspended` org without `export` answers `403 org_not_active`.
   The `Session` and `Device` carry `OrgID`. Every route already passes through one of them
   (`AGENTS.md:185-196`: every served route is classified, `TestEveryServedRouteIsClassified`).
 - **Request-chosen IDs** are the cross-org surface. A handler that takes a user, container,
@@ -467,7 +468,7 @@ In multi mode:
    `403 org_not_active`, except that a pending org (above) gets 503 `unavailable`, and so does an
    unmirrored org when its poll failed or the feed is not current.
    - An `export_only` token is the one exception: it is accepted while the org is
-     `deletion_scheduled`, and the session is marked `export_only` (N11).
+     `deletion_scheduled`, or `suspended` with `export`, and the session is marked `export_only` (N11).
 3. A new account is created with the token's `org_id`, in the same transaction as the user row.
 4. A known `sub` with another `org_id` is refused `403`, audited `auth.sso_refused
    reason=org_mismatch`, and nothing changes.
@@ -659,11 +660,11 @@ The org poll (N9) drives every transition, on the elected worker.
   envelopes are kept (owner decision, 23 Dec 2026, open question 14): every credential answers
   `403 org_not_active` while the org does not serve, and works again on a resume until it expires.
   An app never takes that answer for a revocation, so a phone keeps its data. A session marked
-  `export_only` is served during `deletion_scheduled` (Export).
+  `export_only` is served during `deletion_scheduled`, and while `suspended` with `export` (Export).
 - Share links of the org's owners answer `404`. Reminders are not sent. GC does not sweep the
   org's blobs.
 - Nothing is deleted.
-- **`deletion_scheduled` with `export_only`**: the only way in (N11, Export).
+- **`export_only`** during `deletion_scheduled` or a pause with `export`: the only way in (N11, Export).
 
 **Resumed**: everything above comes back.
 

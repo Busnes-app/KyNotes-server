@@ -995,6 +995,12 @@ produces no plaintext: the export runs in the browser, as before. A browser that
 keeps none from such a sign-in: the subkey and the identity stay in the page's memory (`openMemoryVault`), so
 a reload signs in again. One that already held the account's key keeps its rules.
 
+A paused plan exports the same way (migration 0049, `orgs.export_open`): KyIdentity lists the org as `suspended` with
+`"export": true`, which it never sends for one blocked for abuse. `storage.OrgExports` admits an enabled org that is
+`suspended` with it, or `deletion_scheduled`; the second also without it, for a KyIdentity older than the field, since a
+newer one lists such a closed org as not enabled. Closing ends a running export with its next request. Phones get no
+exception and keep their notes.
+
 ## Tenancy amendment, PR 4d (purging a deleted org)
 
 `storage.PurgeDeletedOrgs` deletes every row of an org KyIdentity reports `deleted`, in

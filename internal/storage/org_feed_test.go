@@ -69,12 +69,13 @@ func TestAnOldFeedMakesServingOrgsPendingNotStopped(t *testing.T) {
 		`INSERT INTO orgs(id,status,enabled,home_region) VALUES('org_staff','active',1,'eu'),('org_a','active',1,'eu'),('org_paused','suspended',1,'eu'),
 			('org_off','active',0,'eu'),('org_far','active',1,'us'),('org_gone','deleted',1,'eu'),('org_closing','deletion_scheduled',1,'eu'),
 			('org_stale','stale',1,'eu'),('org_stale_off','stale',0,'eu'),('org_stale_far','stale',1,'us')`,
+		`INSERT INTO orgs(id,status,enabled,home_region,export_open) VALUES('org_unpaid','suspended',1,'eu',1),('org_unpaid_off','suspended',0,'eu',1),('org_unpaid_far','suspended',1,'us',1),('org_closed','deletion_scheduled',0,'eu',0),('org_erased','deleted',1,'eu',1)`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	orgs := []string{"org_staff", "org_a", "org_paused", "org_off", "org_far", "org_gone", "org_closing", "org_missing", "org_stale", "org_stale_off", "org_stale_far"}
+	orgs := []string{"org_staff", "org_a", "org_paused", "org_off", "org_far", "org_gone", "org_closing", "org_missing", "org_stale", "org_stale_off", "org_stale_far", "org_unpaid", "org_unpaid_off", "org_unpaid_far", "org_closed", "org_erased"}
 	states := func() string {
 		t.Helper()
 		var out []string
@@ -95,12 +96,12 @@ func TestAnOldFeedMakesServingOrgsPendingNotStopped(t *testing.T) {
 		}
 	}
 	// Each org: serves, exports, pending, export pending.
-	const current = "org_staff=1000 org_a=1000 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0100 org_missing=0000 org_stale=0000 org_stale_off=0000 org_stale_far=0000"
+	const current = "org_staff=1000 org_a=1000 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0100 org_missing=0000 org_stale=0000 org_stale_off=0000 org_stale_far=0000 org_unpaid=0100 org_unpaid_off=0000 org_unpaid_far=0000 org_closed=0000 org_erased=0000"
 	if got := states(); got != current {
 		t.Fatalf("a current feed:\n got %s\nwant %s", got, current)
 	}
 	exec(`UPDATE server_settings SET value=CAST(unixepoch()-? AS TEXT) WHERE key=?`, int64(OrgFeedMaxAge.Seconds())+1, OrgFeedReadKey)
-	if got, want := states(), "org_staff=1000 org_a=0010 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0001 org_missing=0000 org_stale=0000 org_stale_off=0000 org_stale_far=0000"; got != want {
+	if got, want := states(), "org_staff=1000 org_a=0010 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0001 org_missing=0000 org_stale=0000 org_stale_off=0000 org_stale_far=0000 org_unpaid=0001 org_unpaid_off=0000 org_unpaid_far=0000 org_closed=0000 org_erased=0000"; got != want {
 		t.Fatalf("an old feed:\n got %s\nwant %s", got, want)
 	}
 	exec(`UPDATE server_settings SET value=CAST(unixepoch()-? AS TEXT) WHERE key=?`, int64(OrgFeedMaxAge.Seconds())-60, OrgFeedReadKey)
@@ -113,12 +114,12 @@ func TestAnOldFeedMakesServingOrgsPendingNotStopped(t *testing.T) {
 		t.Fatalf("a stamp 5 minutes ahead:\n got %s\nwant %s", got, current)
 	}
 	exec(`UPDATE server_settings SET value=CAST(unixepoch()+? AS TEXT) WHERE key=?`, int64(orgFeedMaxAhead.Seconds())+30, OrgFeedReadKey)
-	if got, want := states(), "org_staff=1000 org_a=0010 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0001 org_missing=0000 org_stale=0000 org_stale_off=0000 org_stale_far=0000"; got != want {
+	if got, want := states(), "org_staff=1000 org_a=0010 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0001 org_missing=0000 org_stale=0000 org_stale_off=0000 org_stale_far=0000 org_unpaid=0001 org_unpaid_off=0000 org_unpaid_far=0000 org_closed=0000 org_erased=0000"; got != want {
 		t.Fatalf("a stamp further ahead:\n got %s\nwant %s", got, want)
 	}
 	exec(`UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key=?`, OrgFeedReadKey)
 	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'pending','t')`, RestoreReplayKey)
-	if got, want := states(), "org_staff=1000 org_a=0010 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0001 org_missing=0000 org_stale=0010 org_stale_off=0000 org_stale_far=0000"; got != want {
+	if got, want := states(), "org_staff=1000 org_a=0010 org_paused=0000 org_off=0000 org_far=0000 org_gone=0000 org_closing=0001 org_missing=0000 org_stale=0010 org_stale_off=0000 org_stale_far=0000 org_unpaid=0001 org_unpaid_off=0000 org_unpaid_far=0000 org_closed=0000 org_erased=0000"; got != want {
 		t.Fatalf("during a restore replay:\n got %s\nwant %s", got, want)
 	}
 	exec(`DELETE FROM server_settings WHERE key=?`, RestoreReplayKey)

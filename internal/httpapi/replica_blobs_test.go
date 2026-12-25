@@ -411,19 +411,21 @@ func TestReplicaObjectRoutesUploadAndSaveOutsideWriterLock(t *testing.T) {
 		t.Fatalf("expired parts remain admitted: %s %v", status, err)
 	}
 	// KyNotes H4: an export_only session still reads the page and the attachment ciphertext
-	// while its org is deletion_scheduled.
+	// while its org is open for exports.
 	if _, err := u.db.Exec(`UPDATE sessions SET export_only=1`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := u.db.Exec(`UPDATE orgs SET status='deletion_scheduled' WHERE id=?`, storage.DefaultOrgID); err != nil {
-		t.Fatal(err)
-	}
-	for path, want := range map[string]string{"/api/v1/objects/" + object.ID: "page-ciphertext", "/api/v1/attachments/" + att.ID: "file"} {
-		res = u.do(t, "GET", path, nil, false)
-		answer, _ = io.ReadAll(res.Body)
-		res.Body.Close()
-		if res.StatusCode != 200 || string(answer) != want {
-			t.Fatalf("export read %s: %d %s", path, res.StatusCode, answer)
+	for _, state := range []string{`status='deletion_scheduled'`, `status='suspended',export_open=1`} {
+		if _, err := u.db.Exec(`UPDATE orgs SET `+state+` WHERE id=?`, storage.DefaultOrgID); err != nil {
+			t.Fatal(err)
+		}
+		for path, want := range map[string]string{"/api/v1/objects/" + object.ID: "page-ciphertext", "/api/v1/attachments/" + att.ID: "file"} {
+			res = u.do(t, "GET", path, nil, false)
+			answer, _ = io.ReadAll(res.Body)
+			res.Body.Close()
+			if res.StatusCode != 200 || string(answer) != want {
+				t.Fatalf("%s: export read %s: %d %s", state, path, res.StatusCode, answer)
+			}
 		}
 	}
 	// Creating a same-digest object in another org must address a different permanent key.
