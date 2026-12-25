@@ -171,6 +171,30 @@ describe("notebook export", () => {
     expect(worst.data.length + 200).toBeLessThan(notExportedRoom(50));
   });
 
+  it("exports everything beside names that hold half a character", async () => {
+    const half = "\ud83d", whole = "\u{1f600}";
+    const named = { ...input().attachments, open: async (ref: { id: string }) => ({ id: ref.id, name: `${half}${whole}.txt`, type: "", bytes: new Uint8Array() }) };
+    const plainly = await buildNotebookExport(input());
+    const canvas = input().notes.findIndex((note) => note.body.includes("kynotes.canvas.v1"));
+    const notebook = input({ name: `N${half}`, attachments: named });
+    notebook.notes[canvas] = { ...notebook.notes[canvas], title: `Sketch \udc00` };
+    notebook.sections = notebook.sections.map((section) => ({ ...section, title: `${section.title}${half}` }));
+    const result = await buildNotebookExport(notebook);
+    expect(result.missing).toEqual([]);
+    expect(result.entries).toHaveLength(plainly.entries.length);
+    const paths = new Set(result.entries.map((entry) => entry.path));
+    expect([...paths].join()).toContain(`_${whole}.txt`);
+    expect([...paths].join()).toContain("Sketch _.canvas.json");
+    let links = 0;
+    for (const { path, data } of result.entries.filter((entry) => entry.path.endsWith(".md"))) {
+      for (const [, link] of decode(data).matchAll(/\]\(((?:\.\.\/|\d{3}%20)[^)]*)\)/g)) {
+        links += 1;
+        expect(paths, link).toContain(decodeURIComponent(new URL(link, `x://x/${path.split("/").map(encodeURIComponent).join("/")}`).pathname.slice(1)));
+      }
+    }
+    expect(links).toBeGreaterThan(1);
+  });
+
   it("takes the folder it is given beside other notebooks", async () => {
     const result = await buildNotebookExport(input(), undefined, "My Notebook (2)");
     expect(result.entries.every((entry) => entry.path.startsWith("My Notebook (2)/"))).toBe(true);

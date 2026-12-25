@@ -38,10 +38,11 @@ export type NotebookInput<T extends { id: string }> = {
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f<>:"/\\|?*‎‏‪-‮⁦-⁩]/g;
 const RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i;
 
-/** One path segment that is safe on Windows, macOS and Linux and can never climb out of the export. */
+/** One path segment that is safe on Windows, macOS and Linux and can never climb out of the export. Half a character
+ * (an unpaired surrogate) is replaced too: no link can be made of it. */
 export function safeName(name: string, fallback: string): string {
   const trim = (value: string) => value.replace(/^[\s.]+|[\s.]+$/g, "");
-  const cleaned = trim(Array.from(trim(name.normalize("NFC").replace(UNSAFE, "_"))).slice(0, MAX_NAME).join(""));
+  const cleaned = trim(Array.from(trim(name.replace(/\p{Surrogate}/gu, "_").normalize("NFC").replace(UNSAFE, "_"))).slice(0, MAX_NAME).join(""));
   if (!cleaned) return fallback;
   return RESERVED.test(cleaned) ? `_${cleaned}` : cleaned;
 }
