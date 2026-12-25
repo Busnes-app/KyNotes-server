@@ -107,11 +107,14 @@ func ReserveLockout(ctx context.Context, db *sql.DB, namespace, key string, limi
 
 // DeviceCount is where the wrong secrets of one device from one address are counted. An org's devices share
 // PerOrg places and one device has PerDevice of them, so neither an org nor a single device can use up
-// the places by which another's guesses are counted.
+// the places by which another's guesses are counted: a device has devicePlacesInAnyCase even when the
+// org's are taken.
 type DeviceCount struct {
 	Org, Device, Address string
 	PerOrg, PerDevice    int
 }
+
+const devicePlacesInAnyCase = 2
 
 func (c DeviceCount) namespace() string { return "device/" + c.Org }
 
@@ -153,17 +156,25 @@ func CountAttempt(ctx context.Context, db *sql.DB, of DeviceCount, limit int, co
 	}
 	if !known {
 		// Both limits are soft: keys that race for the last places may overshoot them by their number.
-		if err := tx.QueryRowContext(ctx, `SELECT count(*)>=?,count(*) FILTER (WHERE left(key_hash,16)=?)>=? FROM replica_lockouts WHERE namespace=?`, of.PerOrg, of.device(), of.PerDevice, namespace).Scan(&full, &deviceFull); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*)>=? AND count(*) FILTER (WHERE left(key_hash,16)=?)>=?,count(*) FILTER (WHERE left(key_hash,16)=?)>=? FROM replica_lockouts WHERE namespace=?`, of.PerOrg, of.device(), devicePlacesInAnyCase, of.device(), of.PerDevice, namespace).Scan(&full, &deviceFull); err != nil {
 			return false, err
 		}
 		if full || deviceFull {
-			// Ended locks go first, never a live one, and only the device's own when just its places are
-			// taken. SKIP LOCKED: this transaction waits for no other key.
-			res, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE (namespace,key_hash) IN (SELECT namespace,key_hash FROM replica_lockouts WHERE namespace=? AND locked_until<=? AND (?=0 OR left(key_hash,16)=?) FOR UPDATE SKIP LOCKED)`, namespace, now, deviceFull, of.device())
-			if err != nil {
-				return false, err
+			// Ended locks go first; without any, the one running count with the fewest failures. Never a live
+			// lock, and only the device's own when just its places are taken. SKIP LOCKED: this transaction
+			// waits for no other key.
+			free := func(which string, args ...any) (int64, error) {
+				res, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE (namespace,key_hash) IN (SELECT namespace,key_hash FROM replica_lockouts WHERE namespace=? AND (?=0 OR left(key_hash,16)=?) AND `+which+` FOR UPDATE SKIP LOCKED)`, append([]any{namespace, deviceFull, of.device()}, args...)...)
+				if err != nil {
+					return 0, err
+				}
+				return res.RowsAffected()
 			}
-			if n, err := res.RowsAffected(); err != nil || n == 0 {
+			n, err := free(`locked_until>0 AND locked_until<=?`, now)
+			if err == nil && n == 0 {
+				n, err = free(`locked_until=0 ORDER BY failures LIMIT 1`)
+			}
+			if err != nil || n == 0 {
 				return false, err
 			}
 		}

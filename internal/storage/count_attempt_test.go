@@ -145,25 +145,38 @@ func TestCountAttemptWaitsForNobodyElse(t *testing.T) {
 	}
 }
 
-// An org's full share, or one device's, drops ended locks and counts, never a live lock, refuses nobody with
-// the right secret, and leaves everybody else's guesses counted.
+// An org's full share, or one device's, gives up ended locks, then one running count, never a live lock. It
+// refuses nobody with the right secret, and every device has two places in any case.
 func TestCountAttemptWithFullShares(t *testing.T) {
 	a, _ := sharedReplicas(t)
+	limit := 1
 	attempt := func(org, device, address string, right bool) bool {
 		t.Helper()
-		ok, err := CountAttempt(t.Context(), a, DeviceCount{org, device, address, 4, 2}, 1, time.Minute, right)
+		ok, err := CountAttempt(t.Context(), a, DeviceCount{org, device, address, 4, 3}, limit, time.Minute, right)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return ok
 	}
-	counted := func(org, device, address string) (n int) {
+	wrong := func(org, device string, addresses ...string) {
 		t.Helper()
-		of := DeviceCount{Org: org, Device: device, Address: address}
-		if err := a.QueryRow(`SELECT count(*) FROM replica_lockouts WHERE namespace=? AND key_hash=?`, of.namespace(), of.key()).Scan(&n); err != nil {
-			t.Fatal(err)
+		for _, address := range addresses {
+			attempt(org, device, address, false)
 		}
-		return n
+	}
+	// want compares the failures counted for each address of a device, 0 for one that has no place.
+	want := func(why, org, device string, failures map[string]int) {
+		t.Helper()
+		for address, n := range failures {
+			of := DeviceCount{Org: org, Device: device, Address: address}
+			var got int
+			if err := a.QueryRow(`SELECT COALESCE(max(failures),0) FROM replica_lockouts WHERE namespace=? AND key_hash=?`, of.namespace(), of.key()).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != n {
+				t.Fatalf("%s: %s from %s has %d failures counted, want %d", why, device, address, got, n)
+			}
+		}
 	}
 	end := func(org, device, address string) {
 		t.Helper()
@@ -172,33 +185,43 @@ func TestCountAttemptWithFullShares(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, address := range []string{"1", "2", "3"} {
-		attempt("org_a", "noisy", address, false)
-	}
-	if counted("org_a", "noisy", "2") != 1 || counted("org_a", "noisy", "3") != 0 {
-		t.Fatal("a device's places aren't limited")
-	}
-	if !attempt("org_a", "noisy", "3", true) || attempt("org_a", "noisy", "1", true) {
+
+	// Live locks.
+	wrong("org_a", "noisy", "1", "2", "3", "4")
+	want("a device's places", "org_a", "noisy", map[string]int{"1": 1, "2": 1, "3": 1, "4": 0})
+	if !attempt("org_a", "noisy", "4", true) || attempt("org_a", "noisy", "1", true) {
 		t.Fatal("a device's full share refuses only the locked addresses")
 	}
-	for _, device := range []string{"b", "c", "d"} {
-		attempt("org_a", device, "1", false)
-	}
-	if counted("org_a", "c", "1") != 1 || counted("org_a", "d", "1") != 0 {
-		t.Fatal("an org's places aren't limited, or one device took them all")
-	}
-	if attempt("org_b", "d", "1", false); counted("org_b", "d", "1") != 1 {
-		t.Fatal("one org's guesses switched off another's count")
-	}
-	end("org_a", "b", "1")
-	if attempt("org_a", "noisy", "3", false); counted("org_a", "noisy", "3") != 0 || counted("org_a", "b", "1") != 1 {
-		t.Fatal("a full device took another one's place")
-	}
-	if attempt("org_a", "d", "1", false); counted("org_a", "d", "1") != 1 || counted("org_a", "b", "1") != 0 || attempt("org_a", "noisy", "1", true) {
-		t.Fatal("an ended lock makes room, a live one stays")
-	}
+	wrong("org_a", "b", "1")
+	wrong("org_a", "c", "1", "2", "3")
+	want("two places in any case, the third only while the org has room", "org_a", "c", map[string]int{"1": 1, "2": 1, "3": 0})
+	wrong("org_b", "c", "3")
+	want("another org", "org_b", "c", map[string]int{"3": 1})
 	end("org_a", "noisy", "1")
-	if attempt("org_a", "noisy", "3", false); counted("org_a", "noisy", "3") != 1 || counted("org_a", "noisy", "1") != 0 {
-		t.Fatal("a device's own ended lock makes room for its next address")
+	wrong("org_a", "c", "3")
+	want("room made by an ended lock", "org_a", "c", map[string]int{"3": 1})
+	want("only the ended lock went", "org_a", "noisy", map[string]int{"1": 0, "2": 1, "3": 1})
+	end("org_a", "b", "1")
+	wrong("org_a", "c", "4")
+	want("a full device takes nobody else's place", "org_a", "c", map[string]int{"4": 0})
+	want("a full device takes nobody else's place", "org_a", "b", map[string]int{"1": 1})
+	end("org_a", "c", "1")
+	wrong("org_a", "c", "4")
+	want("a device's own ended lock", "org_a", "c", map[string]int{"1": 0, "2": 1, "3": 1, "4": 1})
+
+	// Running counts.
+	limit = 3
+	wrong("org_c", "victim", "1", "1")
+	wrong("org_c", "noisy", "1", "2", "2", "3", "3", "4")
+	want("a full device gives up its smallest count", "org_c", "noisy", map[string]int{"1": 0, "2": 2, "3": 2, "4": 1})
+	wrong("org_c", "d", "1", "1", "2", "2", "3")
+	want("a full org gives up its smallest count", "org_c", "noisy", map[string]int{"2": 2, "3": 2, "4": 0})
+	want("a full org gives up one count", "org_c", "d", map[string]int{"1": 2, "2": 2, "3": 1})
+	end("org_c", "d", "1")
+	wrong("org_c", "d", "4")
+	want("an ended lock goes before a running count", "org_c", "d", map[string]int{"1": 0, "2": 2, "3": 1, "4": 1})
+	want("the others go on counting", "org_c", "victim", map[string]int{"1": 2})
+	if wrong("org_c", "victim", "1"); attempt("org_c", "victim", "1", true) {
+		t.Fatal("the third wrong one didn't lock")
 	}
 }

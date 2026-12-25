@@ -446,7 +446,8 @@
   compared first and judged by `Lockout.Attempt` (`storage.CountAttempt`): attempts of one device and address take
   their turn at a lock of their own (`storage.KeyWrite`), right and wrong alike, so a burst gets no more guesses than the
   limit; a right one writes nothing and nobody waits for another key or for the writer gate. An org has 2,000
-  places for such counts and one device 50 (`storage.DeviceCount`): nobody's guesses switch off another org's count
+  places for such counts, one device 50 and two in any case (`storage.DeviceCount`). A full share gives up its ended
+  locks, else its smallest running count, never a live lock: nobody's guesses switch off another org's or device's count
   (`TestCountAttempt*`, `TestLockoutAttempt`).
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
   Reminders claim for two minutes before sending and delete only their own token; rescheduling

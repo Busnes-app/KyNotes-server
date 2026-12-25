@@ -129,11 +129,11 @@ func TestCheckDeviceDoesNotReserveSharedLockout(t *testing.T) {
 	}
 	if storage.OnPostgresTest() {
 		var rows int
-		if err := db.QueryRow(`SELECT count(*) FROM replica_lockouts WHERE namespace='device'`).Scan(&rows); err != nil {
+		if err := db.QueryRow(`SELECT count(*) FROM replica_lockouts WHERE namespace LIKE 'device/%'`).Scan(&rows); err != nil {
 			t.Fatal(err)
 		}
 		if rows != 0 {
-			t.Fatalf("CheckDevice left %d rows in replica_lockouts for namespace=device", rows)
+			t.Fatalf("CheckDevice left %d rows in replica_lockouts for devices", rows)
 		}
 	}
 
