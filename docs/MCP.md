@@ -109,8 +109,11 @@ If a pinned person's key changes, the bridge stops with a message that names the
 or account recovery changes it; so would a server substituting its own key. Check the new
 fingerprint with that person, then delete their entry under `pins` in `trust.json` to accept it.
 
-The bridge also remembers the highest key generation it has seen for the notebook. If the server
-later reports a lower one (a rollback), every tool refuses.
+The bridge also remembers the highest key generation it has opened a key for. If the server later
+reports a lower one (a rollback), every tool refuses. A higher number the server only reports is not
+remembered, but the bridge then writes nothing more with the key it has, also if the server takes the
+number back. It writes again once an owner or admin has opened the notebook in KyNotes and their
+browser has shared the next key.
 
 Pages are bound to their own ID (content v2). The bridge reads pages in the older, unbound format
 only until the notebook's name carries the migration marker the web app writes; it then remembers
