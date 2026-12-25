@@ -16,10 +16,25 @@ export function waitingChanges(userID: string): Promise<number | undefined> {
 }
 export const WAITING_READ_MS = 3000;
 
-/** What sign-out asks first, or undefined when nothing is waiting. An unknown count still asks, never blocks. */
-export function signOutQuestion(waiting: number | undefined): string | undefined {
-  if (waiting === 0) return undefined;
-  const later = "the next time you sign in here. Sign out anyway?";
+/**
+ * Whether anything of this account that only its key opens is left in this browser: every queued save and upload,
+ * also those Settings → Unsent edits lists. True when it could not be read: a hosted sign-out then keeps the key.
+ */
+export async function unsentHere(userID: string): Promise<boolean> {
+  const left = async () => (await pendingSaves()).some((item) => item.owner === userID) || (await pendingUploads(userID)).length > 0;
+  return (await within(left(), WAITING_READ_MS)) ?? true;
+}
+
+/**
+ * What sign-out asks first, or undefined when nothing is waiting. An unknown count still asks, never blocks.
+ * keyStays: why a hosted sign-out, which removes the key otherwise, leaves it here. "unsent": edits that only it opens.
+ * "locked": this page never saw KyIdentity deliver it, so this may be the last copy.
+ */
+export type KeyStays = "unsent" | "locked" | undefined;
+export function signOutQuestion(waiting: number | undefined, keyStays?: KeyStays): string | undefined {
+  if (waiting === 0 && keyStays === "locked") return "Your encryption key could not be checked at this sign-in, so it stays in this browser. Sign out anyway?";
+  if (waiting === 0) return keyStays ? "Edits that were not sent are still in this browser: Settings, under Unsent edits, lists them. They stay here, and so does your encryption key. Sign out anyway?" : undefined;
+  const later = `the next time you sign in here.${keyStays ? " Your encryption key stays in this browser too." : ""} Sign out anyway?`;
   if (waiting === undefined) return `Some changes may not have been saved to the server yet. Any that weren’t stay encrypted in this browser and are sent ${later}`;
   if (waiting === 1) return `1 change hasn’t been saved to the server yet. It stays encrypted in this browser and is sent ${later}`;
   return `${waiting} changes haven’t been saved to the server yet. They stay encrypted in this browser and are sent ${later}`;
@@ -104,16 +119,17 @@ export async function removed(remove: () => Promise<unknown>, ms = KEY_WIPE_MS):
 
 /**
  * A key this tab could not remove: an everyday account's device key ("Sign out anyway" after Forget
- * this device failed), or the hosted app key the signed-out page could not wipe. Kept in this tab's
+ * this device failed), the identity a hosted sign-out removes, or the hosted app key the signed-out page
+ * could not wipe. Kept in this tab's
  * sessionStorage, so the signed-out page it loads keeps saying the key is still here until a
  * removal succeeds or someone signs in. Storage blocked: only this page knows.
  */
-export type KeyKept = { kind: "device"; username: string } | { kind: "hosted" };
+export type KeyKept = { kind: "device" | "identity"; username: string } | { kind: "hosted" };
 const KEY_KEPT = "kynotes-key-kept";
 export function keyKept(): KeyKept | null {
   try {
     const kept = JSON.parse(sessionStorage.getItem(KEY_KEPT) ?? "null") as KeyKept | null;
-    if (kept?.kind === "hosted" || (kept?.kind === "device" && typeof kept.username === "string")) return kept;
+    if (kept?.kind === "hosted" || ((kept?.kind === "device" || kept?.kind === "identity") && typeof kept.username === "string")) return kept;
   } catch { /* unreadable: nothing was kept */ }
   return null;
 }

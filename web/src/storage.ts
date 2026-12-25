@@ -566,6 +566,18 @@ export async function clearDeviceKey(username: string): Promise<void> {
   await write("keys", (store) => store.delete(username));
 }
 
+/** Removes the identity from username's vault record. Everything else stays: the colleague pins and key states are no secret. */
+export async function clearIdentityKey(username: string): Promise<void> {
+  if (memoryVault?.username === username) closeMemoryVault();
+  await write("keys", (store) => {
+    const read = store.get(username);
+    read.onsuccess = guarded(store.transaction, () => {
+      const { identity, ...rest } = (read.result ?? {}) as VaultRecord;
+      if (identity) store.put(rest);
+    });
+  });
+}
+
 export async function clearAllDeviceKeys(): Promise<void> {
   closeMemoryVault();
   await write("keys", (store) => store.clear());

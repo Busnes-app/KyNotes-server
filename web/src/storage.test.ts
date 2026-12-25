@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { closeMemoryVault, openMemoryVault, clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
+import { closeMemoryVault, openMemoryVault, clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, clearIdentityKey, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
 import { generateIdentity } from "./teamKeys";
 import { confirmFingerprintChange, PinConfirmation } from "./pins";
 import type { KeyState } from "./keyring";
@@ -574,6 +574,22 @@ describe("the identity at rest", () => {
     await clearDeviceKey("me");
     expect(await vaultRow("me")).toBeUndefined();
     expect(await getIdentityKey("me", me)).toBeUndefined();
+  });
+
+  it("removes only the key at a hosted sign-out, and keeps what this browser remembers of others", async () => {
+    await storeIdentityKey("me", me, held());
+    await storePins("me", me, { usr_b: "key" });
+    await storeKeyState("me", me, "cnt_1", { mark: 3, digests: { 3: "d" } });
+    await clearIdentityKey("me");
+    expect(await vaultRow("me")).not.toHaveProperty("identity");
+    expect(await loadIdentityRecord("me", me)).toBeUndefined();
+    expect(await getPins("me", me)).toEqual({ usr_b: "key" });
+    expect(await getKeyState("me", me, "cnt_1")).toEqual({ mark: 3, digests: { 3: "d" } });
+    await clearIdentityKey("nobody"); // no record: nothing to remove, and none is made
+    expect(await vaultRow("nobody")).toBeUndefined();
+    const again = held();
+    expect(await storeIdentityKey("me", me, again, null)).toBe(true); // the next sign-in brings it back
+    expect(await loadIdentityRecord("me", me)).toEqual(again);
   });
 
   it("forget this device also deletes pins and key memory with the record", async () => {

@@ -87,7 +87,7 @@ import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from ".
 import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, unsentHere, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
 import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newTeamNotebook, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
@@ -135,6 +135,7 @@ import { beginKeyringSignIn, forgetKeyring, keyringIdentity, restartAfterRefusal
 import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
   clearDeviceKey,
+  clearIdentityKey,
   deleteNote as deleteCachedNote,
   getIdentityKey,
   getNote,
@@ -337,6 +338,8 @@ function noKeyHint(state: IdentityStatus | "unknown", sso: boolean): string {
   return "";
 }
 const FORGET_DEVICE = `Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. To get the key back here, link this browser from another one or enter your recovery code (or sign in with your password, if it still unlocks your key; accounts that use ${names.account} have no password copy). Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.`;
+/** A hosted account's key comes back with the next sign-in; only what this browser remembered of colleagues is lost. */
+const HOSTED_FORGET_DEVICE = "Forget this device and sign out? This browser's copy of your encryption key and your colleague key pins are removed. Your key comes back here the next time you sign in. Unsent edits stay on this browser until they are sent, or until you discard them under Unsent edits.";
 /** A password session's reset: its typed password gives the step-up and the new key's password copy (recovery.ts resetIdentity). */
 const passwordReset = (username: string) => ({
   derive: async (password: string) => { const params = await loginParams(username); return deriveLoginKeys(password, params.loginSalt, params.iterations, loginFloor(username)); },
@@ -514,7 +517,7 @@ function App() {
           // loaded, a wipe that fails again is said: the key is still in this browser.
           if (!pending.length && !signedOutPage) return void forgetKeyring();
           return void removed(wipeKeyring).then((ok) => {
-            if (!ok) keepKey({ kind: "hosted" });
+            if (!ok) keepKey(keyKept()?.kind === "identity" ? keyKept() : { kind: "hosted" });
             else if (keyKept()?.kind === "hosted") keepKey(null);
           });
         }
@@ -589,9 +592,15 @@ function App() {
   // Forget this device (forget: the username whose device key goes) deletes that key first, and only
   // a deletion that finished within KEY_WIPE_MS signs out. A failed or blocked one signs nothing out:
   // the page says so and offers Try again and Sign out anyway.
+  // A hosted sign-out also removes the account's key, which KyIdentity delivers again at the next sign-in,
+  // unless edits that only it opens are left here, or this page could not get it from there.
   const signOut = async (owner: string | undefined, forget?: string, asked = false) => {
+    const hosted = auth?.hosted && forget === undefined && !asked;
+    const keyStays: KeyStays = !hosted ? undefined
+      : auth.keyringLocked ? ((await within(loadIdentityRecord(auth.username, auth.user.id).then(Boolean), KEY_WIPE_MS)) ?? true ? "locked" : undefined)
+      : (await unsentHere(auth.user.id)) ? "unsent" : undefined;
     if (!asked) {
-      const question = signOutQuestion(owner ? await waitingChanges(owner) : 0);
+      const question = signOutQuestion(owner ? await waitingChanges(owner) : 0, keyStays);
       if (question && !confirm(question)) return;
     }
     if (forget !== undefined) {
@@ -602,7 +611,8 @@ function App() {
     leavePageSession(); // from here on no write of this page reloads it
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
-    const wipe = forgetKeyring();
+    const identityGone = hosted && !keyStays ? removed(() => clearIdentityKey(auth.username)).then((ok) => { if (!ok) keepKey({ kind: "identity", username: auth.username }); }) : undefined;
+    const wipe = Promise.all([forgetKeyring(), identityGone]);
     closeMemoryVault();
     await within(wipe, KEY_WIPE_MS);
     clearFloors();
@@ -626,7 +636,7 @@ function App() {
   const keptNotice = kept && (
     <KeyStillHere
       onRetry={async () => {
-        const ok = await removed(kept.kind === "device" ? () => clearDeviceKey(kept.username) : wipeKeyring);
+        const ok = await removed(kept.kind === "device" ? () => clearDeviceKey(kept.username) : kept.kind === "identity" ? () => Promise.all([clearIdentityKey(kept.username), wipeKeyring()]) : wipeKeyring);
         if (ok) keepKey(null);
       }}
     />
@@ -4533,13 +4543,13 @@ function SettingsView({
               : `This browser holds no encryption key for team notebooks.${noKeyHint(identityState, sso)}`}
           </p>
           {ownFingerprint && <p className="config-muted">{identityStorage() === "wrapped"
-            ? "This browser keeps it wrapped under a browser key that pages cannot export. That is not protection at rest: anyone who can read this browser's profile on disk can still recover it. Use \"Forget this device\" on shared computers."
+            ? `This browser keeps it wrapped under a browser key that pages cannot export. That is not protection at rest: anyone who can read this browser's profile on disk can still recover it. ${hosted ? "Signing out removes it, unless unsent edits still need it." : "Use \"Forget this device\" on shared computers."}`
             : "This site is not served over HTTPS, so this browser stores your key unwrapped in its site storage. Anyone who can read this browser's profile can copy it. Use \"Forget this device\" on shared computers."}</p>}
           {onForgetDevice && (
             <button
               type="button"
               className="secondary danger"
-              onClick={() => { if (confirm(FORGET_DEVICE)) onForgetDevice(); }}
+              onClick={() => { if (confirm(hosted ? HOSTED_FORGET_DEVICE : FORGET_DEVICE)) onForgetDevice(); }}
             >
               Forget this device & sign out
             </button>

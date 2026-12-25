@@ -164,7 +164,11 @@ it then upgrades in place with its password copy (`POST /auth/login-upgrade`). T
 bodies of local password login and step-up, never by `GET /me/identity`, so a
 session cookie alone yields no offline-guessing target. The browser caches it
 in the IndexedDB vault with the other device secrets; "Forget this device"
-clears it, and logout keeps it. The vault never holds the login verifier (`authSecret`): what a
+clears it. On a self-hosted server logout keeps it. On a hosted one, where the next sign-in brings the
+key back from KyIdentity, "Sign out" removes it from the vault, and keeps only what is no secret there
+(colleague key pins, key states). It stays, and sign-out says so first, while this browser holds edits or
+uploads that were not sent, or when this page could not get the key from KyIdentity, since the vault's
+may then be the last copy. A sign-in that is ended elsewhere or runs out removes nothing. The vault never holds the login verifier (`authSecret`): what a
 device keeps can open its notes but cannot sign in or step up, so a reopened tab asks for the
 password before its first step-up. In secure contexts the vault stores the private key
 encrypted under a non-extractable WebCrypto key kept in the same record; that is not

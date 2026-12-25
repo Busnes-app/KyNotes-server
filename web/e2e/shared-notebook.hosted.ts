@@ -512,6 +512,54 @@ test("people of an organization that is due for deletion read and export their n
   expect(await keptHere(ivy.page)).toContain("kynotes-web/keys");
 });
 
+test("signing out leaves no key in the browser, unless an edit that was not sent needs it", async ({ browser }) => {
+  const kim = await member(browser, "kim.org_b");
+  const { page } = kim;
+  /** What this browser remembers of the account that signed in. */
+  const vault = () => page.evaluate(() => new Promise<string[]>((resolve, reject) => {
+    const open = indexedDB.open("kynotes-web");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const read = open.result.transaction("keys").objectStore("keys").getAll();
+      read.onsuccess = () => { open.result.close(); resolve(read.result.flatMap((row: object) => Object.keys(row))); };
+    };
+  }));
+  const signOut = () => page.getByRole("button", { name: "Sign out", exact: true }).click();
+  const signedOut = () => expect(page.getByText("You signed out of", { exact: false })).toBeVisible();
+  await answering(kim, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await page.getByRole("button", { name: "New page" }).click();
+  await page.getByRole("button", { name: "Add text" }).click();
+  await write(page, "Keep this sentence.");
+  expect(await vault()).toContain("identity");
+
+  const refused = "**/api/v1/objects/**";
+  await page.route(refused, (route) => route.request().method() === "PUT" ? route.abort() : route.fallback());
+  await editor(page).click();
+  await page.keyboard.press("ControlOrMeta+End");
+  await page.keyboard.type(" And this one.");
+  await expect.poll(() => unsent(page)).toBe(1);
+  await answering(kim, [{ type: "confirm", text: /^1 change hasn’t been saved .*Your encryption key stays in this browser too\./ }], signOut);
+  await signedOut();
+  expect(await vault()).toContain("identity");
+
+  await page.unroute(refused);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(page)).toContainText("And this one.");
+  await expect.poll(() => unsent(page), ITSELF).toBe(0);
+  await signOut();
+  await signedOut();
+  const left = await vault();
+  expect(left).not.toContain("identity");
+  expect(left).toContain("keyStates");
+  expect((await keptHere(page)).filter((table) => table.startsWith("ky-kynotes-keyring"))).toEqual([]);
+
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(page)).toContainText("Keep this sentence. And this one.");
+  expect(kim.unexpected).toEqual([]);
+});
+
 test("a section another browser changed first shows that version, and nothing stays unsent", async ({ browser }) => {
   const first = await member(browser, "june.org_b"), second = await member(browser, "june.org_b");
   /** Shorter than the 15 seconds until the unsent edits are looked through again. */
