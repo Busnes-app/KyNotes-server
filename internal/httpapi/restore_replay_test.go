@@ -130,7 +130,7 @@ func TestRestoreAfterPurgeReplaysBeforeServing(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'pending','t')`, storage.RestoreReplayKey); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`DELETE FROM server_settings WHERE key='org_poll_revision'`); err != nil {
+	if _, err := db.Exec(`DELETE FROM server_settings WHERE key='org_feed_revision'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := FinishRestoreReplay(ctx, db, dir); err != nil || !gated() {

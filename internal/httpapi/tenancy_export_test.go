@@ -48,7 +48,8 @@ func TestExportOnlyAdmitsOnlyTheExportRoutes(t *testing.T) {
 }
 
 // An export_only session survives its org's deletion_scheduled state and keeps working on the
-// export routes; an ordinary session does not, and a suspended org admits neither.
+// export routes; an ordinary session does not. A suspended org admits neither, unless KyIdentity
+// opens it for exports. The session answer names the org's status.
 func TestExportOnlySessionSurvives(t *testing.T) {
 	p := newPairClient(t, strings.Repeat("p", 32))
 	var exporting string
@@ -108,5 +109,17 @@ func TestExportOnlySessionSurvives(t *testing.T) {
 	}
 	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusForbidden {
 		t.Fatalf("an export_only session in a suspended org: %d", code)
+	}
+	if _, err := p.db.Exec(`UPDATE orgs SET revision=7,export_revision=7 WHERE id=?`, storage.DefaultOrgID); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := status(t, p.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusOK {
+		t.Fatalf("an export_only session in a paused org that may export: %d", code)
+	}
+	if code, body := status(t, p.do(t, http.MethodGet, "/api/v1/auth/session", nil, false, false)); code != http.StatusOK || !strings.Contains(body, `"organizationStatus":"suspended"`) {
+		t.Fatalf("the session answer of a paused org: %d %s", code, body)
+	}
+	if code, _ := status(t, ordinary.do(t, http.MethodGet, "/api/v1/containers", nil, false, false)); code != http.StatusForbidden {
+		t.Fatalf("an ordinary session in a paused org that may export: %d", code)
 	}
 }

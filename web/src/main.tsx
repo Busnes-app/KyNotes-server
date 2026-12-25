@@ -26,6 +26,7 @@ import {
   deleteBlankContainer, deleteContainer,
   deleteComment,
   deleteObject,
+  accessEnded,
   downloadAttachment,
   fetchShareCiphertext,
   login,
@@ -214,7 +215,14 @@ import "./ky-ui/appearance-themes.css";
 const MAX_CHANGE_PAGES = 100;
 const MIGRATION_CONFLICTS = `This notebook's upgrade to the current encryption format is waiting on pages with conflicting versions saved by an older ${names.notes}. Open each page that says another device saved it first and choose Keep the other version as a copy; the upgrade finishes on a later visit. Until then, the notebook keeps working as it is.`;
 const VIEW_ONLY = "You can read this notebook but not change its pages: your role here is viewer or commenter.";
-const EXPORT_ONLY = "Your organization is due for deletion. Until then you can read your notes here and save them with Export notebook in each notebook's menu; nothing can be changed.";
+/** Says why this sign-in only exports, from the organization's status (Session.organizationStatus). */
+const exportOnlyText = (status?: string) => {
+  const how = "you can read your notes here and save them with Export notebook in each notebook's menu; nothing can be changed.";
+  if (status === "suspended") return `Your organization's plan is paused. Until it is active again, ${how}`;
+  if (status === "active") return `This sign-in is only for saving your notes: ${how} Sign out and in again to work on them.`;
+  return `Your organization is due for deletion. Until then ${how}`;
+};
+const EXPORT_ENDED = "Your access to these notes ended before the export was complete, so no file was saved. Sign in again to find out whether you can still export them.";
 const ROLE_LOST = "You can no longer edit the page an unsent edit belongs to, so it cannot be saved. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const ROLE_UNKNOWN = "Your role in this notebook could not be loaded, so it is read-only for now. Reopen the notebook to try again.";
 const structureTaken = (kind: "section" | "group", title: string) => `Another device changed ${kind === "section" ? "the section" : "the group"} "${title}" first, so its version is shown here. Make your change again if you still want it.`;
@@ -280,6 +288,8 @@ type AuthState = {
   hosted?: boolean;
   /** Signed in only to export (Session.exportOnly): the server refuses every write. */
   exportOnly?: boolean;
+  /** With exportOnly: Session.organizationStatus. */
+  organizationStatus?: string;
 };
 
 const hostedStart: StartDeps = { config: () => ssoConfig(), post: retryHostedSignIn, go: (url) => location.replace(url) };
@@ -556,12 +566,12 @@ function App() {
           const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
           if (keyringLocked === "restarting") return;
           if (await signedOutMeanwhile()) return follow();
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, keyringLocked: keyringLocked ?? undefined });
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, organizationStatus: res.organizationStatus, keyringLocked: keyringLocked ?? undefined });
           return;
         }
         if (res.sso) {
           await openVaultFor(res.user.username, res.user.id, res.exportOnly);
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, exportOnly: res.exportOnly });
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, exportOnly: res.exportOnly, organizationStatus: res.organizationStatus });
           return;
         }
         setSessionUser(res.user);
@@ -620,6 +630,17 @@ function App() {
     document.addEventListener("visibilitychange", onVisible);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [signedIn]);
+  // The organization's status may change under an export-only sign-in: its words are read again with the tab.
+  const exportOnly = auth?.exportOnly;
+  useEffect(() => {
+    if (!exportOnly) return;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      void session().then((now) => setAuth((value) => value?.exportOnly && now.exportOnly && now.user.id === value.user.id ? { ...value, organizationStatus: now.organizationStatus } : value), () => undefined);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [exportOnly]);
   // After a sign-out (finished or not), this page still listens: another tab's sign-in, or a session
   // found signed in when the tab comes back into view, reloads it as the account now signed in. A
   // waiting sign-out is left to Try again, and a page whose session is the one signing out stays put.
@@ -841,11 +862,11 @@ function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void
   return (
     <AuthScreen tagline={paused ? `Your organization isn’t active in ${names.notes} right now.` : `Can’t reach ${names.notes} right now.`}>
       <div className="ky-auth-card">
-        <p role="alert">{failed ? "Sign-in could not start. Try again." : <>{paused && "Ask your organization’s administrator. If it is being deleted, sign in again to export your notes. "}Your key and any unsent edits stay in this browser.</>}</p>
+        <p role="alert">{failed ? "Sign-in could not start. Try again." : <>{paused && "Ask your organization’s administrator. If its plan is paused or it is being deleted, sign in again to export your notes. "}Your key and any unsent edits stay in this browser.</>}</p>
         <button type="button" className="ky-auth-submit" onClick={onRetry}>
           Try again
         </button>
-        {/* This sign-in began before the deletion was scheduled; only a new one is let in, to export. */}
+        {/* This sign-in began before the pause or the planned deletion; only a new one is let in, to export. */}
         {paused && <button type="button" className="ky-auth-link" onClick={() => { setFailed(false); forgetSignedOut(); void restartKeyringSignIn().catch(() => setFailed(true)); }}>Sign in again</button>}
       </div>
     </AuthScreen>
@@ -1384,7 +1405,7 @@ function Workspace({
   const readOnly = () => {
     if (readOnlyForKeys()) return true;
     if (!selectedRef.current || writer(openRoleRef.current)) return false;
-    setError(auth.exportOnly ? EXPORT_ONLY : openRoleRef.current === "unknown" ? ROLE_UNKNOWN : VIEW_ONLY);
+    setError(auth.exportOnly ? exportOnlyText(auth.organizationStatus) : openRoleRef.current === "unknown" ? ROLE_UNKNOWN : VIEW_ONLY);
     return true;
   };
   const [keyNotice, setKeyNotice] = useState("");
@@ -2258,7 +2279,8 @@ function Workspace({
           // The server copy's format still decides migration.
           if (useCache && (await server(false).then(() => false, () => true))) legacy.add(change.id);
           add(change.id, payload, useCache ? cached!.version : object.version, useCache ? cached!.updatedAt : object.savedAt);
-        } catch {
+        } catch (error) {
+          if (mode === "read" && accessEnded(error)) throw error; // an export is whole or says so, never what was left
           try {
             const cached = await getNote(auth.user.id, change.id);
             if (!cached) throw new Error("no local copy");
@@ -2692,7 +2714,7 @@ function Workspace({
       downloadFile(`${safeName(name, "notebook")}.zip`, zip(result.entries), "application/zip");
       setError(`Exported ${result.pages} pages.${result.unreadable ? ` ${result.unreadable} items could not be read and are not in the file.` : ""}`);
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Unable to export notebook");
+      setError(accessEnded(error) ? EXPORT_ENDED : error instanceof Error ? error.message : "Unable to export notebook");
     } finally {
       setBusy(false);
     }
@@ -4207,7 +4229,7 @@ function Workspace({
           </section>
           <section className="editor">
             <div className="workspace-notices">
-              {auth.exportOnly && <div className="conflict-banner" role="status">{EXPORT_ONLY}</div>}
+              {auth.exportOnly && <div className="conflict-banner" role="status">{exportOnlyText(auth.organizationStatus)}</div>}
               {!queueMode && keyWait && (rollback || !keyUnverified) && selected && <div className={keyDeferred ? "conflict-banner" : "workspace-kind"} role="status">{rollback ? ROLLBACK : (() => {
                 const notice = waitingNotice({ steward: stewardHere(selected), held: identityState === "held", recoverable: recoverable(live), shared: Math.max(selected.sharedGeneration, floorFor(selected)?.shared ?? 0) > 0, deferred: keyDeferred, stewards: otherStewards(keyMembers?.containerID === selected.id ? keyMembers.members : undefined, auth.user.id), locked: locked(selected), gone: goneNotebook === selected.id, people: keyMembers?.containerID === selected.id ? keyMembers.waiting : [] });
                 const reset = goneNotebook !== selected.id && keyMembers?.containerID === selected.id ? resetNotice(keyMembers.members) : undefined;
