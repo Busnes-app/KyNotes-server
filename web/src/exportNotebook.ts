@@ -3,17 +3,20 @@ import type { Note } from "./api";
 import { CANVAS_FORMAT, isStructuredNoteBody, pageBlocks } from "./document";
 import { displayLevels, groupParents, groupPath, sectionGroup } from "./outline";
 import { compareOrdered, pagesInSection, QUICK_NOTES, sortedSections, type Group, type Section } from "./pages";
+import { exportReason, type Missing } from "./exportReasons";
 import type { ZipEntry } from "./zip";
 
 /** docs/EXPORT.md describes this layout; bump the version when it changes. */
-export const EXPORT_FORMAT = "kynotes.export.v1";
+export const EXPORT_FORMAT = "kynotes.export.v2";
 const ATTACHMENT_URL = "attachment://";
 const ATTACHMENTS = "attachments";
 // No fetch: browsers load no image from an unknown scheme.
 const PLACEHOLDER = "kynotes-export:";
 const MAX_NAME = 100;
+const NOT_EXPORTED = "Not exported";
 
 export type ExportedAttachment = { id: string; name: string; type: string; bytes: Uint8Array };
+export type ExportedComment = { id: string; author: string; section?: string; createdAt: string; text: string };
 /** Reads one page's attachments; open decrypts one, and is called once per attachment id. */
 export type AttachmentSource<T extends { id: string }> = {
   list: (pageID: string) => Promise<T[]>;
@@ -24,8 +27,11 @@ export type NotebookInput<T extends { id: string }> = {
   notes: Note[];
   sections: Section[];
   groups: Group[];
-  unreadable: number;
+  /** What the notebook's own reading left out. */
+  missing: Missing[];
   attachments: AttachmentSource<T>;
+  /** One page's comments, oldest first; missing: those that did not open. */
+  comments: (pageID: string) => Promise<{ found: ExportedComment[]; missing: Missing[] }>;
   toMarkdown: (blocks: PartialBlock[]) => string;
 };
 
@@ -40,8 +46,14 @@ export function safeName(name: string, fallback: string): string {
   return RESERVED.test(cleaned) ? `_${cleaned}` : cleaned;
 }
 
+/** The list of what an export leaves out, as a text file of its own. */
+export const notExported = (missing: Missing[], dir = ""): ZipEntry => ({
+  path: join(dir, `${NOT_EXPORTED}.txt`),
+  data: new TextEncoder().encode(`Not in this export:\n\n${missing.map((item) => `- ${item.what}${item.id ? ` (${item.id})` : ""}: ${item.reason}`).join("\n")}\n`),
+});
+
 /** Hands out names unique per directory, case-insensitively, as "Name (2)". */
-function namer() {
+export function namer() {
   const used = new Map<string, Set<string>>();
   return (dir: string, name: string, extension = "") => {
     const taken = used.get(dir) ?? new Set<string>();
@@ -92,17 +104,25 @@ function pageMarkdown(blocks: PartialBlock[], toMarkdown: (blocks: PartialBlock[
   return toMarkdown(hide(blocks)).replace(new RegExp(`${PLACEHOLDER}(\\d+)`, "g"), (_, index: string) => urls[Number(index)] ?? "");
 }
 
+/** Text of a person's own choosing on one line of Markdown, never as markup. */
+const plain = (value: string) => value.replace(/\s+/g, " ").trim().replace(/[\\`*_[\]<>#]/g, "\\$&");
+
+const commentMarkdown = (comment: ExportedComment) =>
+  `**${plain(comment.author)}**${comment.section ? ` · § ${plain(comment.section)}` : ""} · ${comment.createdAt}\n\n${legacyMarkdown(comment.text).split("\n").map((line) => `> ${line}`.trimEnd()).join("\n")}`;
+
 /**
  * Builds the plaintext export of one decrypted notebook: Markdown per page, canvas pages also as
  * their kynotes.canvas.v1 JSON, attachments as files, and manifest.json. Runs in the browser only.
+ * folder: the notebook's folder, where it shares a zip with others.
  */
-export async function buildNotebookExport<T extends { id: string }>(input: NotebookInput<T>, exportedAt = new Date()): Promise<{ entries: ZipEntry[]; pages: number; unreadable: number }> {
+export async function buildNotebookExport<T extends { id: string }>(input: NotebookInput<T>, exportedAt = new Date(), folder?: string): Promise<{ entries: ZipEntry[]; pages: number; missing: Missing[] }> {
   const encoder = new TextEncoder();
   const name = namer();
-  const root = safeName(input.name, "Notebook");
+  const root = folder ?? safeName(input.name, "Notebook");
   const entries: ZipEntry[] = [];
-  let unreadable = input.unreadable;
+  const missing = [...input.missing];
   name(root, "manifest", ".json");
+  name(root, NOT_EXPORTED, ".txt");
   name(root, ATTACHMENTS);
 
   const parents = groupParents(input.groups);
@@ -128,9 +148,9 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
   const attachmentPaths = new Map<string, string>();
   const attachmentMeta = new Map<string, { id: string; name: string; type: string; path: string }>();
   const failed = new Set<string>();
-  const pageAttachments = async (pageID: string) => {
+  const pageAttachments = async (pageID: string, title: string) => {
     let refs: T[];
-    try { refs = await input.attachments.list(pageID); } catch { unreadable += 1; return []; }
+    try { refs = await input.attachments.list(pageID); } catch (error) { missing.push({ what: `The attachments of “${title}”`, id: pageID, reason: exportReason(error) }); return []; }
     const found: Array<{ id: string; name: string; type: string; path: string }> = [];
     for (const ref of refs) {
       if (failed.has(ref.id) || found.some((entry) => entry.id === ref.id)) continue;
@@ -144,15 +164,27 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
           attachmentMeta.set(ref.id, meta);
           attachmentPaths.set(ref.id, path);
           entries.push({ path, data: opened.bytes });
-        } catch {
+        } catch (error) {
           failed.add(ref.id);
-          unreadable += 1;
+          const known = (error as { itemName?: string }).itemName;
+          missing.push({ what: known ? `The attachment “${known}” of “${title}”` : `An attachment of “${title}”`, id: ref.id, reason: exportReason(error) });
           continue;
         }
       }
       found.push(meta);
     }
     return found;
+  };
+
+  const pageComments = async (pageID: string, title: string) => {
+    try {
+      const read = await input.comments(pageID);
+      missing.push(...read.missing);
+      return read.found;
+    } catch (error) {
+      missing.push({ what: `The comments on “${title}”`, id: pageID, reason: exportReason(error) });
+      return [];
+    }
   };
 
   const manifestPages: unknown[] = [];
@@ -167,7 +199,8 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
       const title = page.title.trim() || "Untitled page";
       const base = name(dir, `${String(index + 1).padStart(3, "0")} ${safeName(title, "Untitled page")}`, ".md");
       const path = join(dir, `${base}.md`);
-      const attachments = await pageAttachments(page.id);
+      const attachments = await pageAttachments(page.id, title);
+      const comments = await pageComments(page.id, title);
       const canvas = isCanvas(page.body);
       // One malformed page (another client's, a newer build's blocks) never stops the export: its body
       // is kept as saved beside a note, and it counts as unreadable.
@@ -180,12 +213,13 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
         text = page.body && !isStructuredNoteBody(page.body) ? legacyMarkdown(page.body) : pageMarkdown(pageBlocks(page.body), input.toMarkdown, attachmentPaths, path).trim();
       } catch {
         converted = false;
-        unreadable += 1;
+        missing.push({ what: `The page “${title}” as Markdown`, id: page.id, reason: "it could not be converted; its content is in the export as saved" });
         text = `_This page could not be converted to Markdown. Its content is kept as saved in [${base}${canvas ? ".canvas" : ""}.json](${linkTo(path, raw)})._`;
       }
       let markdown = `# ${title.replace(/\s+/g, " ")}\n\n${text}\n`;
       if (canvas && converted) markdown += `\n_Canvas page: positions and ink are in [${base}.canvas.json](${linkTo(path, raw)})._\n`;
       if (attachments.length) markdown += `\n## Attachments\n\n${attachments.map((entry) => `- [${entry.name.replace(/[[\]\\]/g, "\\$&")}](${linkTo(path, entry.path)})`).join("\n")}\n`;
+      if (comments.length) markdown += `\n## Comments\n\n${comments.map(commentMarkdown).join("\n\n")}\n`;
       entries.push({ path, data: encoder.encode(markdown) });
       if (canvas || !converted) entries.push({ path: raw, data: encoder.encode(page.body) });
       manifestPages.push({
@@ -196,6 +230,7 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
         path: path.slice(root.length + 1),
         ...(canvas ? { canvas: join(dir, `${base}.canvas.json`).slice(root.length + 1) } : {}),
         attachments: attachments.map((entry) => ({ ...entry, path: entry.path.slice(root.length + 1) })),
+        comments,
       });
     }
   }
@@ -207,10 +242,12 @@ export async function buildNotebookExport<T extends { id: string }>(input: Noteb
     groups: input.groups.map((group) => ({ id: group.id, title: group.title, color: group.color, parent: parents.get(group.id) ?? null, path: groupDirs.get(group.id)!.slice(root.length + 1) })),
     sections: sections.map((section) => ({ id: section.id, title: section.title, color: section.color, group: sectionGroup(section, parents) ?? null, path: sectionDirs.get(section.id)!.slice(root.length + 1) })),
     pages: manifestPages,
-    unreadable,
+    unreadable: missing.length,
+    missing,
   };
   entries.unshift({ path: join(root, "manifest.json"), data: encoder.encode(`${JSON.stringify(manifest, null, 2)}\n`) });
-  return { entries, pages: manifestPages.length, unreadable };
+  if (missing.length) entries.push(notExported(missing, root));
+  return { entries, pages: manifestPages.length, missing };
 }
 
 /** A legacy body as Markdown: LF line ends, and every `<` that could open an HTML tag, comment or

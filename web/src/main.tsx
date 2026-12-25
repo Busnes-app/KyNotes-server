@@ -7,7 +7,8 @@ import { LegalFooter } from "./components/LegalFooter";
 import { setupProblem } from "./setup";
 import { PQUpgrade, IdentityReset, keySetupLabel, RECOVERY_MISSING, RECOVERY_RESTORED, RecoveryRestore, RecoverySetup, RESET_UNFINISHED } from "./components/RecoveryCode";
 import { downloadFile } from "./download";
-import { zip } from "./zip";
+import { ExportError, exportReason, NO_KEY, type Missing } from "./exportReasons";
+import { zip, zipFile } from "./zip";
 import { exportUnsent, retireWaiting } from "./stuckEdits";
 import React, { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -210,7 +211,7 @@ const MIGRATION_CONFLICTS = `This notebook's upgrade to the current encryption f
 const VIEW_ONLY = "You can read this notebook but not change its pages: your role here is viewer or commenter.";
 /** Says why this sign-in only exports, from the organization's status (Session.organizationStatus). */
 const exportOnlyText = (status?: string) => {
-  const how = "you can read your notes here and save them with Export notebook in each notebook's menu; nothing can be changed.";
+  const how = "you can read your notes here and save them with Export all notebooks below the notebook list, or with Export notebook in a notebook's menu; nothing can be changed.";
   if (status === "suspended") return `Your organization's plan is paused. Until it is active again, ${how}`;
   if (status === "active") return `This sign-in is only for saving your notes: ${how} Sign out and in again to work on them.`;
   return `Your organization is due for deletion. Until then ${how}`;
@@ -2143,9 +2144,10 @@ function Workspace({
    * legacy: objects whose server copy is v1, or not proven v2 (a newer local copy was shown). keyless: those of
    * unreadable that only wait for a key; the rest is damaged, or did not arrive.
    */
-  async function readContainerObjects(container: Container, mode: "recover" | "read" = "recover"): Promise<{ notes: Note[]; sections: Section[]; groups: Group[]; unreadable: number; keyless: number; legacy: Set<string> }> {
+  async function readContainerObjects(container: Container, mode: "recover" | "read" = "recover"): Promise<{ notes: Note[]; sections: Section[]; groups: Group[]; unreadable: number; keyless: number; legacy: Set<string>; missing: Missing[] }> {
     let unreadable = 0;
     let keyless = 0;
+    const missing: Missing[] = [];
     const legacy = new Set<string>();
     // Server copies: v1 only before the notebook's migration marker. Local copies: this browser sealed them.
     const v1 = !migrated.current.has(container.id);
@@ -2158,7 +2160,7 @@ function Workspace({
       else if (payload.type === "group") foundGroups.push({ ...payload, id, version });
       else loaded.push({ id, title: payload.title, body: payload.body, section: payload.section, order: payload.order, level: payload.level, legacy: payload.legacy, version, updatedAt });
     };
-    let since = 0;
+    let since = 0, complete = false;
     for (let page = 0; page < MAX_CHANGE_PAGES; page += 1) {
       const result = await changes(container.id, since);
       for (const change of result.changes.filter((entry) => entry.kind === "object" && !entry.deleted)) {
@@ -2178,7 +2180,7 @@ function Workspace({
           // The server copy's format still decides migration.
           if (useCache && (await server(false).then(() => false, () => true))) legacy.add(change.id);
           add(change.id, payload, useCache ? cached!.version : object.version, useCache ? cached!.updatedAt : object.savedAt);
-        } catch {
+        } catch (refused) {
           try {
             const cached = await getNote(auth.user.id, change.id);
             if (!cached) throw new Error("no local copy");
@@ -2187,15 +2189,18 @@ function Workspace({
           } catch {
             unreadable += 1;
             if (noKey) keyless += 1;
+            missing.push({ what: "A page, section or group", id: change.id, reason: noKey ? NO_KEY : exportReason(refused) });
           }
         }
       }
-      if (!result.hasMore) break;
+      complete = !result.hasMore;
+      if (complete) break;
       const next = Number(result.nextCursor);
       if (!Number.isSafeInteger(next) || next <= since) break;
       since = next;
     }
-    return { notes: loaded, sections: found, groups: foundGroups, unreadable, keyless, legacy };
+    if (!complete) missing.push({ what: "Whatever else the notebook holds", id: container.id, reason: "the list of its pages did not come to an end" });
+    return { notes: loaded, sections: found, groups: foundGroups, unreadable, keyless, legacy, missing };
   }
   /** only: as for selectContainer. */
   async function chooseNotebook(container: Container, only?: ReadonlySet<string>) {
@@ -2581,38 +2586,119 @@ function Workspace({
     }
     await reopen;
   }
-  /** Decrypts the notebook here and downloads it as a plaintext zip; nothing new is sent to the server. */
+  /** One notebook's plaintext export, built here; nothing new is sent to the server. Its keys are open already. */
+  async function exportFiles(container: Container, name: string, folder?: string) {
+    const { blockNoteMarkdown, buildNotebookExport } = await import("./exportNotebook");
+    const loaded = await readContainerObjects(container, "read");
+    const done = migrated.current.has(container.id);
+    const pageOf = (pageID: string) => loaded.notes.find((note) => note.id === pageID);
+    const keysOf = (generation: number | undefined) => {
+      const keys = readKeysFor(container, generation);
+      if (!keys.length) throw new ExportError(NO_KEY);
+      return keys;
+    };
+    return buildNotebookExport({
+      name, ...loaded, toMarkdown: await blockNoteMarkdown(),
+      attachments: {
+        list: async (pageID) => (await objectAttachments(pageID)).map((item) => ({ ...item, pageID })),
+        open: async (item) => {
+          const keys = keysOf(item.keyGeneration);
+          const meta = fromBase64(item.metadataCiphertext);
+          const metaV1 = await legacyChildOpens(pageOf(item.pageID), done, metaPin(item.id), meta);
+          const metadata = await openFirst(keys, (key) => decryptAttachmentMetadata(key, container.id, item.pageID, meta, metaV1));
+          try {
+            const encrypted = await downloadAttachment(item.id);
+            await checkAttachment(metadata, encrypted);
+            const v1 = await legacyChildOpens(pageOf(item.pageID), done, item.id, encrypted);
+            return { id: item.id, ...metadata, bytes: await openFirst(keys, (key) => decryptAttachment(key, container.id, item.pageID, encrypted, v1)) };
+          } catch (error) {
+            throw new ExportError(exportReason(error), metadata.name);
+          }
+        },
+      },
+      comments: async (pageID) => {
+        const found = [], missing: Missing[] = [];
+        for (const item of await comments(pageID)) {
+          try {
+            const keys = keysOf(item.keyGeneration);
+            const bytes = fromBase64(item.bodyCiphertext);
+            const v1 = await legacyChildOpens(pageOf(pageID), done, item.id, bytes);
+            const { body, section } = await openFirst(keys, (key) => decryptComment(key, container.id, pageID, bytes, v1));
+            found.push({ id: item.id, author: item.username, section: section || undefined, createdAt: item.createdAt, text: body });
+          } catch (error) {
+            missing.push({ what: `A comment by ${item.username} on “${pageOf(pageID)?.title.trim() || "Untitled page"}”`, id: item.id, reason: exportReason(error) });
+          }
+        }
+        return { found, missing };
+      },
+    }, undefined, folder);
+  }
   async function exportWorkspace() {
     if (!selected) return;
-    const container = selected;
-    const name = nameOf(container);
+    const name = nameOf(selected);
     if (!confirm(`${EXPORT_WARNING}\n\nExport "${name}"?`)) return;
     setBusy(true);
     try {
-      const { blockNoteMarkdown, buildNotebookExport, safeName } = await import("./exportNotebook");
-      const loaded = await readContainerObjects(container, "read");
-      const result = await buildNotebookExport({
-        name, ...loaded, toMarkdown: await blockNoteMarkdown(),
-        attachments: {
-          list: async (pageID) => (await objectAttachments(pageID)).map((item) => ({ ...item, pageID })),
-          open: async (item) => {
-            const keys = readKeysFor(container, item.keyGeneration);
-            const page = loaded.notes.find((note) => note.id === item.pageID);
-            const done = migrated.current.has(container.id);
-            const meta = fromBase64(item.metadataCiphertext);
-            const metaV1 = await legacyChildOpens(page, done, metaPin(item.id), meta);
-            const metadata = await openFirst(keys, (key) => decryptAttachmentMetadata(key, container.id, item.pageID, meta, metaV1));
-            const encrypted = await downloadAttachment(item.id);
-            await checkAttachment(metadata, encrypted);
-            const v1 = await legacyChildOpens(page, done, item.id, encrypted);
-            return { id: item.id, ...metadata, bytes: await openFirst(keys, (key) => decryptAttachment(key, container.id, item.pageID, encrypted, v1)) };
-          },
-        },
-      });
+      const { safeName } = await import("./exportNotebook");
+      const result = await exportFiles(selected, name);
       downloadFile(`${safeName(name, "notebook")}.zip`, zip(result.entries), "application/zip");
-      setError(`Exported ${result.pages} pages.${result.unreadable ? ` ${result.unreadable} items could not be read and are not in the file.` : ""}`);
+      setError(`Exported ${result.pages} pages.${result.missing.length ? ` ${result.missing.length} items could not be read. “Not exported.txt” in the file names them and says why.` : ""}`);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to export notebook");
+    } finally {
+      setBusy(false);
+    }
+  }
+  /** Why this browser can open nothing of a notebook whose key pass has just run, or "". */
+  function lockedOut(container: Container, pass: KeySync | undefined): string {
+    if (rolledBack(container)) return "the server reported an older state of its keys than this browser knows";
+    if (container.sharedGeneration === 0 || ringsRef.current[container.id]?.size) return "";
+    if (pass?.plan.kind === "untrusted" || (pass && declinedBy(pass).length)) return "its key comes from somebody whose encryption key you did not confirm";
+    return "you never got its key; ask one of its owners to share it with you";
+  }
+  /**
+   * Every notebook of the list in one zip, a folder each. Each gets the key pass that opening it runs, which may ask
+   * to compare a colleague's key, but gives nobody a key. One that can't be opened, or no longer fits, is named with
+   * the reason, on the page and in the file, and never stops the others.
+   */
+  async function exportAll() {
+    const all = [...personal, ...teams.flatMap((team) => [team, ...teamWorkspaces(team.id)])];
+    if (!confirm(`${EXPORT_WARNING}\n\nExport all ${all.length} notebooks?`)) return;
+    setBusy(true);
+    try {
+      const { namer, notExported, safeName } = await import("./exportNotebook");
+      const file = zipFile(), folderName = namer(), left: Missing[] = [];
+      folderName("", "Not exported", ".txt");
+      let notebooks = 0, pages = 0, items = 0;
+      for (const [at, listed] of all.entries()) {
+        setError(`Exporting notebook ${at + 1} of ${all.length}. Keep this page open.`);
+        let container = listed, name = nameOf(listed);
+        try {
+          let pass: KeySync | undefined;
+          container = await syncKeys(listed, false, undefined, false, new Set(), (result) => { pass = result; });
+          if ((await pinStore.loadKeyState(container.id)).objects === 2) migrated.current.add(container.id);
+          if (!notebookNames[container.id]) name = (await openName(container)).name || name;
+          const locked = lockedOut(container, pass);
+          if (locked) throw new ExportError(locked);
+          const result = await exportFiles(container, name, folderName("", safeName(name, "Notebook")));
+          try { file.add(result.entries); } catch { throw new ExportError("the file would get too large with it; open it and use Export notebook"); }
+          notebooks += 1;
+          pages += result.pages;
+          items += result.missing.length;
+        } catch (error) {
+          if (over()) return;
+          left.push({ what: `The notebook “${name}”`, id: listed.id, reason: exportReason(error) });
+        }
+      }
+      if (left.length) file.add([notExported(left)]);
+      if (notebooks) downloadFile(`${names.notes} export ${new Date().toISOString().slice(0, 10)}.zip`, file.finish(), "application/zip");
+      setError([
+        `Exported ${notebooks} of ${all.length} notebooks, ${pages} pages.`,
+        ...left.map((item) => `${item.what} is not in the file: ${item.reason}.`),
+        items ? `${items} items could not be read. “Not exported.txt” in the notebook's folder names them and says why.` : "",
+      ].filter(Boolean).join(" "));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Unable to export the notebooks");
     } finally {
       setBusy(false);
     }
@@ -3949,6 +4035,7 @@ function Workspace({
           {auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>
             <NavIcon name="plus" /> New team notebook
           </button>}
+          {items.length > 0 && <button className="new-workspace" disabled={busy} onClick={() => void exportAll()}><NavIcon name="backups" /> Export all notebooks</button>}
           {selected?.kind === "team" && membersForTeam.length > 0 && (
             <div className="member-list">
               <div className="section-label">People in {nameOf(selected)}</div>
@@ -4238,7 +4325,7 @@ function Workspace({
                     <div className="comment" key={comment.id}>
                       <div className="comment-head">
                         <strong>{comment.username}{comment.section ? ` · § ${comment.section}` : ""}</strong>
-                        {(comment.authorUserId === auth.user.id || openRole === "owner" || openRole === "admin") && <>
+                        {!auth.exportOnly && (comment.authorUserId === auth.user.id || openRole === "owner" || openRole === "admin") && <>
                           <button className="icon-button quiet menu-button" popoverTarget={`comment-menu-${comment.id}`} aria-label={`Comment options by ${comment.username}`} style={{ anchorName: `--comment-${comment.id}` }}><NavIcon name="more" /></button>
                           <div className="section-menu anchored-menu" id={`comment-menu-${comment.id}`} popover="auto" style={{ positionAnchor: `--comment-${comment.id}` } as React.CSSProperties}>
                             <button className="quiet danger" disabled={busy} onClick={() => { closeMenu(`comment-menu-${comment.id}`); void removeComment(comment); }}>Delete comment</button>
@@ -4251,7 +4338,7 @@ function Workspace({
                   <div className="comment-compose">
                     <input aria-label="Comment section (optional)" value={commentSection} onChange={(event) => setCommentSection(event.target.value)} placeholder="Section (optional)" />
                     <input aria-label="Comment" value={commentText} onChange={(event) => setCommentText(event.target.value)} placeholder="Add a comment…" />
-                    <button className="secondary" disabled={busy || keyWait} onClick={() => void addComment()}>
+                    <button className="secondary" disabled={busy || keyWait || auth.exportOnly} onClick={() => void addComment()}>
                       Comment
                     </button>
                   </div>

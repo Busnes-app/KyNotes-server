@@ -633,10 +633,12 @@
   group reparents its children first and stops before the delete on any failed write. An
   open group without sections shows no page list and disables new pages. "Move to section"
   labels sections with their group path (`sectionTargets`). Verify `outline.test.ts`.
-- `web/` notebook export (`exportNotebook.ts`, `zip.ts`, docs/EXPORT.md `kynotes.export.v1`): the browser reads the
+- `web/` notebook export (`exportNotebook.ts`, `zip.ts`, `exportReasons.ts`, docs/EXPORT.md `kynotes.export.v2`): the browser reads the
   notebook through `readContainerObjects` and attachments with `readKeysFor`, converts pages with BlockNote's
   `blocksToMarkdownLossy` (lazy-loaded) and downloads a stored zip; it sends nothing. Names pass `safeName`
-  (no path escapes or clashes); unreadable items are counted, not fatal. Verify `exportNotebook.test.ts`,
+  (no path escapes or clashes); unreadable items are named with a reason (`Missing`), never fatal and never dropped without a word. `exportAll` runs the key pass of each
+  listed notebook with an empty `only` (it may ask to compare a key, and writes none) and fills one `zipFile`, one folder each; one file, since browsers block a
+  page's second download without a word. Verify `exportNotebook.test.ts`,
   `zip.test.ts` and `web/e2e/export.e2e.ts` (real browser: GET-only requests, zip read back).
 - `web/` exposes a client-only work queue for open checklist items across
   personal notebooks; task parsing remains browser-side because the server

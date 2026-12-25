@@ -552,6 +552,18 @@ test("a paused organization's people save a shared notebook with its files in a 
   await answering(mona, [compare(theos.fingerprint)], () => share(mona.page).click());
   await expect(theo.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
 
+  await theo.page.locator(".note-row").first().click();
+  await theo.page.locator(".page-panel.comments summary").click();
+  await theo.page.getByLabel("Comment", { exact: true }).fill("Agreed by Theo");
+  await theo.page.getByRole("button", { name: "Comment", exact: true }).click();
+  await expect(theo.page.locator(".comment")).toContainText("Agreed by Theo");
+  // A second notebook whose key he never gets.
+  await openNotebooks(mona.page);
+  await answering(mona, [{ ...NAME, answer: "Locked plans" }, idPrompt(theos.id), { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
+    () => mona.page.getByRole("button", { name: "＋ New team notebook" }).click());
+  await join(theo, link);
+  await expect(theo.page.locator("#notebook-navigation .notebook-item")).toHaveCount(2);
+
   const answer = await fetch(`${authorize}/pause?org=org_d`);
   if (!answer.ok) throw new Error(await answer.text());
   await expect.poll(async () => (await theo.page.request.get("/api/v1/containers")).status(), { timeout: 100_000 }).toBe(403);
@@ -562,13 +574,13 @@ test("a paused organization's people save a shared notebook with its files in a 
 
   const again = await member(browser, "theo.org_d");
   await expect(again.page.getByText("Your organization's plan is paused.", { exact: false })).toBeVisible();
-  await expect(again.page.locator(".workspace-title")).toHaveText(NAME.answer!);
-  again.expected.push({ type: "confirm", text: /^The export is not encrypted/ });
+  await expect(again.page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
+  again.expected.push({ type: "confirm", text: /^The export is not encrypted.*Export all 2 notebooks\?$/s });
   const download = again.page.waitForEvent("download");
-  await again.page.getByRole("button", { name: "Notebook options" }).click();
-  await again.page.getByRole("button", { name: "Export notebook" }).click();
-  const zip = (await readFile(await (await download).path())).toString("latin1");
-  for (const text of ["Written by Mona", "the budget itself", '"unreadable": 0']) expect(zip).toContain(text);
+  await again.page.getByRole("button", { name: "Export all notebooks" }).click();
+  const zip = (await readFile(await (await download).path())).toString("utf8");
+  for (const text of ["Team plans/manifest.json", "Written by Mona", "the budget itself", "Agreed by Theo", '"unreadable": 0', "you never got its key"]) expect(zip).toContain(text);
+  await expect(again.page.getByText(/Exported 1 of 2 notebooks, 1 pages\. The notebook “Notebook \w+” is not in the file: you never got its key/)).toBeVisible();
   expect(await keptHere(again.page)).toEqual([]);
   expect([mona.unexpected, theo.unexpected, again.unexpected]).toEqual([[], [], []]);
 });

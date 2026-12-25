@@ -7,11 +7,25 @@ the same way opening it does and sends nothing to the server.
 **The zip is not encrypted.** Anyone who gets the file can read the notes. The browser says
 so and asks before it starts.
 
-## Layout (`kynotes.export.v1`)
+"Export all notebooks", below the notebook list, puts every notebook of the list in one zip, each in a
+folder of its own as below; a second notebook of the same name gets ` (2)`. It reads one notebook after
+the other. As when a notebook is opened, it may ask you to compare a colleague's key; it gives nobody a key.
+
+**What can't be opened is named, with the reason**, and never stops the rest:
+
+- a page, section, group, attachment or comment: in `Not exported.txt` in the notebook's folder and in
+  `missing` of its `manifest.json`. The title of a page that doesn't open isn't known; its ID is given.
+- a whole notebook, such as one whose key you never got: on the page and in `Not exported.txt` at the
+  top of the zip. So is one with which the zip would go past its limits; "Export notebook" saves it alone.
+
+**Not in the export:** earlier versions of a page, and who the members of a notebook are.
+
+## Layout (`kynotes.export.v2`)
 
 ```
 <Notebook>/
   manifest.json
+  Not exported.txt            (only if something is missing)
   <Group>/<Sub-group>/<Section>/001 <Page title>.md
   <Group>/<Section>/002 <Canvas page>.md
   <Group>/<Section>/002 <Canvas page>.canvas.json
@@ -32,6 +46,8 @@ so and asks before it starts.
 - **Attachments:** inline images link to their exported file. Every attachment is also listed
   under `## Attachments` at the end of its page. An attachment shared by several pages is
   stored once.
+- **Comments** are listed under `## Comments` at the end of their page, oldest first, with who wrote
+  each, its section and the time. HTML tags in them are exported as visible text.
 - **File and folder names:** characters invalid on Windows, macOS or Linux become `_`,
   as do control and bidirectional-override characters. Leading and trailing dots and spaces
   are removed. Names are capped at 100 characters. A name reserved on Windows gets a `_`
@@ -65,12 +81,13 @@ so and asks before it starts.
 
 | Field | Meaning |
 |---|---|
-| `format` | `"kynotes.export.v1"` |
+| `format` | `"kynotes.export.v2"`. Version 1 had no `comments` and no `missing`. |
 | `notebook` | The notebook name |
 | `exportedAt` | The time of the export, in RFC 3339 |
 | `groups[]` | `id`, `title`, `color`, `parent` (group id or `null`), `path` |
 | `sections[]` | `id`, `title`, `color`, `group` (group id or `null`), `path` |
-| `pages[]` | `id`, `title`, `section` (section id or `null` for Quick Notes), `level` (0–2 subpage depth), `path`, `canvas` (canvas pages only), `attachments[]` with `id`, `name`, `type`, `path` |
-| `unreadable` | How many notebook objects (pages, sections, groups) and attachments this browser could not decrypt or fetch. These are not in the zip. |
+| `pages[]` | `id`, `title`, `section` (section id or `null` for Quick Notes), `level` (0–2 subpage depth), `path`, `canvas` (canvas pages only), `attachments[]` with `id`, `name`, `type`, `path`; `comments[]` with `id`, `author`, `section` (if any), `createdAt`, `text` |
+| `unreadable` | How many entries `missing` has |
+| `missing[]` | `what` (in words), `id`, `reason`: what this browser could not decrypt or fetch |
 
 Every `path` is relative to the notebook folder.

@@ -681,7 +681,7 @@ these routes:
   the fetch and the approval ask an SSO session to confirm, and the confirmation keeps the
   session's `export_only` mark through verify and consume (KyNotes H4, 29 Nov);
 - `GET /containers`, `GET /containers/{id}/envelopes`, `GET /containers/{id}/changes`,
-  `GET /containers/{id}/objects`, `GET /objects/{id}`, `GET /objects/{id}/attachments`,
+  `GET /containers/{id}/objects`, `GET /objects/{id}`, `GET /objects/{id}/comments` (since the export holds them), `GET /objects/{id}/attachments`,
   `GET /attachments/{id}`.
 
 The browser export reads a notebook through `readContainerObjects` (`web/src/main.tsx:1475`),

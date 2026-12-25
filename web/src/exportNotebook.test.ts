@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Note } from "./api";
 import { stringifyCanvasPage, stringifyNoteDocument } from "./document";
 import { buildNotebookExport, EXPORT_FORMAT, safeName, type ExportedAttachment, type NotebookInput } from "./exportNotebook";
+import { ExportError, NO_KEY } from "./exportReasons";
 import type { Group, Section } from "./pages";
 
 const id = (prefix: string, c: string) => `${prefix}_${c.repeat(26)}`;
@@ -32,7 +33,8 @@ function input(overrides: Partial<NotebookInput<{ id: string }>> = {}, opened: s
   };
   return {
     name: "My Notebook",
-    notes, sections, groups, unreadable: 0, toMarkdown,
+    notes, sections, groups, missing: [], toMarkdown,
+    comments: async () => ({ found: [], missing: [] }),
     attachments: {
       list: async (pageID) => (pageID === id("obj", "1") ? [{ id: IMG }, { id: IMG }, { id: BAD }] : pageID === id("obj", "2") ? [{ id: IMG }, { id: PDF }, { id: BAD }] : []),
       open: async (ref) => { opened.push(ref.id); if (!files[ref.id]) throw new Error("wrong key"); return files[ref.id]; },
@@ -53,6 +55,7 @@ describe("notebook export", () => {
       "My Notebook/Work/Plans/001 Board.md",
       "My Notebook/Work/Plans/001 Board.canvas.json",
       "My Notebook/Quick Notes/001 Untitled page.md",
+      "My Notebook/Not exported.txt",
     ]);
     expect(result.pages).toBe(4);
     const manifest = JSON.parse(decode(result.entries[0].data));
@@ -79,7 +82,7 @@ describe("notebook export", () => {
     const second = decode(result.entries.find((entry) => entry.path.endsWith("002 Second.md"))!.data);
     expect(second).toContain(`- [report.pdf](../attachments/${PDF}/report.pdf)`);
     expect(result.entries.filter((entry) => entry.path.includes(IMG))).toHaveLength(1);
-    expect(result.unreadable).toBe(1);
+    expect(result.missing).toEqual([{ what: "An attachment of “First”", id: BAD, reason: "it could not be decrypted" }]);
   });
 
   it("keeps a canvas page as its kynotes.canvas.v1 body beside a Markdown reading copy", async () => {
@@ -92,10 +95,44 @@ describe("notebook export", () => {
     expect(markdown).toContain("[001 Board.canvas.json](001%20Board.canvas.json)");
   });
 
-  it("counts what it could not read instead of failing", async () => {
-    const result = await buildNotebookExport(input({ unreadable: 2, attachments: { list: async () => { throw new Error("offline"); }, open: async () => { throw new Error("unused"); } } }));
-    expect(result.unreadable).toBe(2 + 4);
-    expect(JSON.parse(decode(result.entries[0].data)).unreadable).toBe(6);
+  it("names what it could not read, with the reason, instead of failing", async () => {
+    const lost = { what: "A page, section or group", id: id("obj", "z"), reason: NO_KEY };
+    const result = await buildNotebookExport(input({ missing: [lost], attachments: { list: async () => { throw new TypeError("Failed to fetch"); }, open: async () => { throw new Error("unused"); } } }));
+    expect(result.missing).toHaveLength(1 + 4);
+    const manifest = JSON.parse(decode(result.entries[0].data));
+    expect(manifest.unreadable).toBe(5);
+    expect(manifest.missing[0]).toEqual(lost);
+    const list = decode(result.entries.find((entry) => entry.path === "My Notebook/Not exported.txt")!.data);
+    expect(list).toContain(`- A page, section or group (${lost.id}): ${NO_KEY}\n`);
+    expect(list).toContain(`- The attachments of “First” (${id("obj", "1")}): it could not be loaded`);
+  });
+
+  it("names an attachment whose name could be read, and leaves no list when nothing is missing", async () => {
+    const one = input({ attachments: { list: async (pageID) => (pageID === id("obj", "1") ? [{ id: BAD }] : []), open: async () => { throw new ExportError("the server did not give it out (404)", "plan.pdf"); } } });
+    expect((await buildNotebookExport(one)).missing).toEqual([{ what: "The attachment “plan.pdf” of “First”", id: BAD, reason: "the server did not give it out (404)" }]);
+    const whole = await buildNotebookExport(input({ attachments: { list: async () => [], open: async () => { throw new Error("unused"); } } }));
+    expect(whole.missing).toEqual([]);
+    expect(whole.entries.some((entry) => entry.path.endsWith("Not exported.txt"))).toBe(false);
+  });
+
+  it("puts a page's comments below it and in the manifest, as text", async () => {
+    const comment = { id: "cmt_1", author: "ben_*x*", section: "Budget\n# no heading", createdAt: "2026-12-25T10:00:00Z", text: "First line\n<img src=x>\n\nLast" };
+    const unread = { what: "A comment by mona on “First”", id: "cmt_2", reason: NO_KEY };
+    const result = await buildNotebookExport(input({ comments: async (pageID) => {
+      if (pageID === id("obj", "3")) throw Object.assign(new Error("x"), { name: "APIRequestError", status: 403 });
+      return pageID === id("obj", "1") ? { found: [comment], missing: [unread] } : { found: [], missing: [] };
+    } }));
+    const first = decode(result.entries.find((entry) => entry.path.endsWith("001 First.md"))!.data);
+    expect(first.endsWith("\n## Comments\n\n**ben\\_\\*x\\*** · § Budget \\# no heading · 2026-12-25T10:00:00Z\n\n> First line\n> \\<img src=x>\n>\n> Last\n")).toBe(true);
+    expect(decode(result.entries.find((entry) => entry.path.endsWith("002 Second.md"))!.data)).not.toContain("## Comments");
+    expect(result.missing).toContainEqual(unread);
+    expect(result.missing).toContainEqual({ what: "The comments on “Board”", id: id("obj", "3"), reason: "the server did not give it out (403)" });
+    expect(JSON.parse(decode(result.entries[0].data)).pages[0].comments).toEqual([comment]);
+  });
+
+  it("takes the folder it is given beside other notebooks", async () => {
+    const result = await buildNotebookExport(input(), undefined, "My Notebook (2)");
+    expect(result.entries.every((entry) => entry.path.startsWith("My Notebook (2)/"))).toBe(true);
   });
 
   it("never writes a path that leaves the export or collides, whatever the titles say", async () => {
