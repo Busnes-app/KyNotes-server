@@ -322,8 +322,8 @@ async function scenario(owner: Person, editor: Person, newcomer: Person, shared:
   for (const name of ["editor", "newcomer"]) await createUser(admin, name, TEMPORARY);
   await signIn(owner.page, OWNER.username, OWNER.password);
   await expect.poll(() => vaultOf(owner.page), { timeout: 30_000 }).toMatchObject({ identity: expect.anything() });
-  // The vault keeps the identity and nothing that can sign in.
-  const kept = ["identity", "keyStates", "pins", "resetSent", "updatedAt", "username"];
+  // The vault keeps the identity and nothing that can sign in (holders are user IDs, per notebook).
+  const kept = ["holders", "identity", "keyStates", "pins", "resetSent", "updatedAt", "username"];
   expect((await vaultOf(owner.page))!.fields.filter((field) => !kept.includes(field))).toEqual([]);
   teamID = await createTeamFor(admin, OWNER.username);
   // The owner's first open mints the key; the owner names the notebook.
@@ -450,7 +450,6 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   const ownerOwn = await ownSettings(owner.page);
   const editorOwn = await ownSettings(editor.page);
   const newcomerOwn = await ownSettings(newcomer.page);
-  const ownerDevice = (await vaultOf(owner.page))!.identity!.deviceId;
 
   // 1. A second team whose invitation carries its key: the editor reads it before any owner reopens it.
   const second = await createTeamFor(admin, OWNER.username);
@@ -479,9 +478,12 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   await openTeam(editor.page, SECOND, second);
   await expect(editor.page.getByText(WAITING)).toHaveCount(0);
   await readPage(editor.page, "Second page", ["second comment"]);
-  const fromInvitation = await editor.page.evaluate(async (id) => (await fetch(`/api/v1/containers/${id}/envelopes`)).json(), second) as Array<{ deviceId: string; alg: string; envelope: string }>;
+  // The key came with the invitation (no owner tab is open); the editor then keeps its own copy of it instead of the owner's.
   const editorDevice = (await vaultOf(editor.page))!.identity!.deviceId;
-  expect(fromInvitation.filter((row) => row.deviceId === editorDevice).map((row) => envelopeSender(row.alg, fromBase64(row.envelope)))).toEqual([ownerDevice]);
+  await expect.poll(async () => {
+    const rows = await editor.page.evaluate(async (id) => (await fetch(`/api/v1/containers/${id}/envelopes`)).json(), second) as Array<{ deviceId: string; alg: string; envelope: string }>;
+    return rows.filter((row) => row.deviceId === editorDevice).map((row) => envelopeSender(row.alg, fromBase64(row.envelope)));
+  }).toEqual([editorDevice]);
   expect((await heldKeys(editor.page, second, senders)).size).toBe(1);
   await openTeam(owner.page, SECOND, second);
   await expect(owner.page.locator(".member-row", { hasText: "editor" })).toContainText("has key");
@@ -601,6 +603,7 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   await readPage(newcomer.page, "Owner page", ["owner comment"]);
   // The steward re-shared for the new key only: the old key is gone from the server and opens none of it.
   const newIdentity = (await vaultOf(newcomer.page))!.identity!;
+  senders.set(newIdentity.deviceId, Uint8Array.from(newIdentity.publicKey)); // it keeps its own copies too
   const rows = await newcomer.page.evaluate(async (id) => (await fetch(`/api/v1/containers/${id}/envelopes`)).json(), cid) as Array<{ deviceId: string; keyGeneration: number; alg: string; envelope: string }>;
   expect(rows.filter((row) => row.deviceId === oldIdentity.deviceId)).toEqual([]);
   const reshared = rows.filter((row) => row.deviceId === newIdentity.deviceId);
