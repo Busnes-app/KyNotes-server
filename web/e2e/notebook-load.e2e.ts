@@ -168,6 +168,47 @@ test("an address opened just as its notebook finishes loading opens its page", a
   }
 });
 
+// The app renders while the browser is reporting the new address: here a letter is typed in that very moment.
+test("an address opened while the app renders opens its page", async ({ browser }) => {
+  const owner = await person(browser);
+  try {
+    await ensureSetup(browser);
+    await signIn(owner.page, OWNER.username, OWNER.password);
+    const { page } = owner;
+    const title = page.locator(".title-input"), saved = page.locator(".save-state .ky-status");
+    const at = () => page.evaluate(() => location.hash);
+    await create(owner, `Address render ${Date.now()}`);
+    const add = async (name: string) => {
+      const before = await at();
+      await page.getByRole("button", { name: "New page", exact: true }).click();
+      await expect.poll(at).not.toBe(before); // or the open page takes the name
+      await title.fill(name);
+      await expect(saved).toHaveText("Saved to server");
+      return at();
+    };
+    const address = await add("Target");
+    await add("Open");
+
+    // Listeners on the window run in the order they were added, so this one has to be there before the app's.
+    await page.addInitScript(() => window.addEventListener("hashchange", () => {
+      const input = document.querySelector<HTMLInputElement>(".title-input")!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Open, typed on");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, { once: true }));
+    await page.reload();
+    await expect(title).toHaveValue("Open");
+    await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
+    await page.evaluate((hash) => { location.hash = hash; }, address);
+    await expect(title).toHaveValue("Target");
+    expect(await at()).toBe(address);
+    await page.locator(".note-row").filter({ hasText: "Open, typed on" }).click(); // what was typed is kept
+    await expect(title).toHaveValue("Open, typed on");
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await owner.page.context().close();
+  }
+});
+
 // Every other address that can arrive during a load: Back and Forward, a page that is gone or was never
 // in this notebook, a notebook this person can't open, and another notebook.
 test("Back, Forward and unknown addresses during a load behave as they do after it", async ({ browser }) => {

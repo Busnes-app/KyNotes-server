@@ -402,6 +402,8 @@ async function openVaultFor(username: string, userID: string, exportOnly?: boole
  * sign-in was restarted with a fresh keyring_pk. Else why every encrypted surface stays locked.
  */
 const NOT_DELIVERED: ReadonlySet<LockReason> = new Set<LockReason>(["decrypt_failed", "legacy_key", "nothing_kept", "continued_without_key", "write_refused"]);
+/** How long a sign-in that this page started by itself may take to leave it, before the page offers to try again. */
+const RESTART_WAIT_MS = 20_000;
 let hostedOpening: Promise<LockReason | "restarting" | null> | undefined;
 /** One run per page load: the handoff's binding and fragment are single-use, so a repeated effect must not claim them again. */
 const openHostedKeyring = (username: string, userID: string, scope: string[], readOnly = false, borrowed = false) => (hostedOpening ??= unlockHosted(username, userID, scope, readOnly, borrowed));
@@ -414,7 +416,8 @@ async function unlockHosted(username: string, userID: string, scope: string[], r
     if (NOT_DELIVERED.has(reason)) await unmarkFromKeyring(userID).catch(() => undefined);
     return reason;
   };
-  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile });
+  // A sign-in that couldn't be started: the locked screen offers it again.
+  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile }).catch(() => ({ locked: "unavailable" as const }));
   if ("restarting" in unlocked) return "restarting";
   if ("locked" in unlocked) return locked(unlocked.locked);
   if ("none" in unlocked) return locked("continued_without_key"); // a member whose handoff was not expected stays locked
@@ -567,9 +570,11 @@ function App() {
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
           const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
           const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
-          if (keyringLocked === "restarting") return;
+          // The browser is on its way to sign in again. Ending here at once would show the sign-in page, which starts a
+          // second sign-in beside it and leaves the first one's temporary key in this browser.
+          if (keyringLocked === "restarting") await new Promise((resolve) => setTimeout(resolve, RESTART_WAIT_MS));
           if (await signedOutMeanwhile()) return follow();
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, organizationStatus: res.organizationStatus, keyringLocked: keyringLocked ?? undefined });
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, organizationStatus: res.organizationStatus, keyringLocked: keyringLocked === "restarting" ? "unavailable" : keyringLocked ?? undefined });
           return;
         }
         if (res.sso) {
@@ -870,6 +875,8 @@ function SharedNote() {
  * offer a retry, not the sign-in page. */
 function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void }) {
   const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const signIn = () => { setBusy(true); setFailed(false); forgetSignedOut(); void restartKeyringSignIn().catch(() => { setFailed(true); setBusy(false); }); };
   return (
     <AuthScreen tagline={paused ? `Your organization isn’t active in ${names.notes} right now.` : `Can’t reach ${names.notes} right now.`}>
       <div className="ky-auth-card">
@@ -878,7 +885,7 @@ function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void
           Try again
         </button>
         {/* This sign-in began before the pause or the planned deletion; only a new one is let in, to export. */}
-        {paused && <button type="button" className="ky-auth-link" onClick={() => { setFailed(false); forgetSignedOut(); void restartKeyringSignIn().catch(() => setFailed(true)); }}>Sign in again</button>}
+        {paused && <button type="button" className="ky-auth-link" disabled={busy} onClick={signIn}>Sign in again</button>}
       </div>
     </AuthScreen>
   );
@@ -1783,6 +1790,9 @@ function Workspace({
   const loadingContainerID = useRef<string | undefined>(undefined);
   // The address changed inside the notebook while it was loading: it is followed once the load is done.
   const lateHash = useRef(false);
+  // Every hashchange goes to the newest route follower through one listener that stays: a listener that a render
+  // takes out while the event is on its way is not called, nor is the one put in instead.
+  const followHash = useRef(() => {});
   // The address this app last read or wrote. Another notebook address is newer: its hashchange is still queued.
   const seenHash = useRef(location.hash);
   const loads = useMemo(loadGate, []);
@@ -2035,10 +2045,14 @@ function Workspace({
       if (page) { if (!(await selectNote(page))) stay(); }
       else if (!parseRoute(location.hash).page) setSelectedNote(null);
     })();
-    window.addEventListener("hashchange", follow);
+    followHash.current = follow;
     if (lateHash.current && !loadingContainer) { lateHash.current = false; follow(); }
-    return () => window.removeEventListener("hashchange", follow);
   }, [items, selected?.id, sectionID, selectedNote?.id, notes, sections, loadingContainer]);
+  useEffect(() => {
+    const follow = () => followHash.current();
+    window.addEventListener("hashchange", follow);
+    return () => window.removeEventListener("hashchange", follow);
+  }, []);
   useEffect(() => {
     if (!commitToastAt) return;
     const timer = window.setInterval(() => setCommitToastTick((value) => value + 1), 1000);
