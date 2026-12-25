@@ -539,6 +539,11 @@ func TestAQRPairedDeviceStillReadsOnlyItsSelection(t *testing.T) {
 			t.Errorf("%s: %d %s", path, code, body)
 		}
 	}
+	// It makes no keys, so there is no room for a large notebook's either.
+	req := nativeCreds{p.deviceID, p.deviceSecret, ""}.sign(newContentRequest("POST", "/api/v1/containers/"+cid+"/key-rotations", "", nil))
+	if _, verified, large, _, _ := checkAdmissionCaller(p.db, req, false); !verified || large {
+		t.Errorf("admitted %v, with room for keys %v", verified, large)
+	}
 }
 
 // With a phone's credential the cookie sent along decides nothing: neither whose notebook it is, nor
@@ -565,11 +570,20 @@ func TestAPhoneRequestIsThePhonesAlsoWithACookie(t *testing.T) {
 	// Admission charges the same person, and a cookie request with a dead credential stays its session's.
 	admitted := func(secret string) string {
 		req := withCookies(newContentRequest("POST", "/api/v1/containers", "", nil), bob.browser)
-		uid, _, _, _ := checkAdmissionCaller(f.db, nativeCreds{alice.ID, secret, ""}.sign(req), false)
+		uid, _, _, _, _ := checkAdmissionCaller(f.db, nativeCreds{alice.ID, secret, ""}.sign(req), false)
 		return uid
 	}
 	if live, dead := admitted(alice.Secret), admitted("wrong"); live != alice.UserID || dead != bob.UserID {
 		t.Fatalf("admitted as %s and %s, want %s and %s", live, dead, alice.UserID, bob.UserID)
+	}
+	// It may send the keys of a large notebook, the only route of its own with room for them.
+	large := func(path string) bool {
+		_, _, large, _, _ := checkAdmissionCaller(f.db, nativeCreds{alice.ID, alice.Secret, ""}.sign(newContentRequest("POST", path, "", nil)), false)
+		return large
+	}
+	rotations := "/api/v1/containers/" + made.ID + "/key-rotations"
+	if !large(rotations) || large("/api/v1/containers/"+made.ID+"/envelopes") || large("/api/v1/share-links") {
+		t.Fatal("a phone has room for large bodies elsewhere, or none for its keys")
 	}
 	if _, err := f.db.Exec(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), alice.ID); err != nil {
 		t.Fatal(err)
@@ -824,12 +838,18 @@ func TestAPhoneOfAViewerOnlyReads(t *testing.T) {
 	}
 }
 
-// racing holds org_a's writer lock until req, already admitted, waits for it; then it applies change and
-// lets go. It holds nothing else: with the gate every writer shares, a phone's request would wait at
-// its device check already, and find the change there.
+// racing is racingWriter for a request to f in org_a.
 func (f *logoutFixture) racing(t *testing.T, req *http.Request, change string) *httptest.ResponseRecorder {
 	t.Helper()
-	writer, err := f.db.BeginTx(storage.OrgWrite(t.Context(), "org_a"), nil)
+	return racingWriter(t, f.db, "org_a", func() *httptest.ResponseRecorder { return f.send(req) }, change)
+}
+
+// racingWriter holds org's writer lock until what send sends, already admitted, waits for it; then it applies
+// change and lets go. It holds nothing else: with the gate every writer shares, a phone's request would wait at
+// its device check already, and find the change there.
+func racingWriter[T any](t *testing.T, db *sql.DB, org string, send func() T, change string) T {
+	t.Helper()
+	writer, err := db.BeginTx(storage.OrgWrite(t.Context(), org), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +859,7 @@ func (f *logoutFixture) racing(t *testing.T, req *http.Request, change string) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx, err := f.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true}) // takes no lock of its own
+	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true}) // takes no lock of its own
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -851,13 +871,13 @@ func (f *logoutFixture) racing(t *testing.T, req *http.Request, change string) *
 	if err := tx.QueryRow(`SELECT pg_backend_pid() FROM (SELECT pg_advisory_xact_lock(CAST(CAST(CAST(? AS bigint) AS bit(32)) AS int),CAST(CAST(CAST(? AS bigint) AS bit(32)) AS int))) l`, hi, lo).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- f.send(req) }()
+	done := make(chan T, 1)
+	go func() { done <- send() }()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(2 * time.Millisecond) {
 		var waiting bool
-		err := f.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND CAST(? AS int)=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
+		err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND CAST(? AS int)=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
 		if err != nil || time.Now().After(deadline) || len(done) > 0 {
-			t.Fatalf("%s %s did not wait for the writer lock (%v)", req.Method, req.URL, err)
+			t.Fatalf("the request did not wait for the writer lock (%v)", err)
 		}
 		if waiting {
 			break

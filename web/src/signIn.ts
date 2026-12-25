@@ -1,5 +1,6 @@
 import { names } from "./brand";
 import { sessionStore } from "./invitations";
+import { forgetSignedOut } from "./signOut";
 
 const RETURN_PATH = "kynotes-sso-return";
 
@@ -38,6 +39,7 @@ export function clearSignInPath(): void {
 }
 
 export function startSignIn({ returnTo, email }: { returnTo: string; email?: string }): void {
+  forgetSignedOut();
   rememberSignInPath(returnTo);
   const query = new URLSearchParams({ return_to: returnTo });
   if (email) query.set("login_hint", email);

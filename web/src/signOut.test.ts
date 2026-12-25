@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearDeviceKey, clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, WAITING_READ_MS, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, STAYS_OUT_MS, staysSignedOut, WAITING_READ_MS, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -22,6 +22,7 @@ describe("waiting changes at sign-out", () => {
     await queueSave(save("obj_3", other));
     await queueSave(save("obj_4", me, { previousKey: true })); // sealed for a replaced key: Unsent edits lists it
     await queueSave(save("obj_5", me, { gone: true })); // its page was deleted elsewhere
+    await queueSave(save("obj_6", me, { conflicted: true })); // waits for the person to choose
     await putUpload(upload("upl_1", me));
     await putUpload(upload("upl_2", other));
     expect(await waitingChanges(me)).toBe(3);
@@ -56,6 +57,10 @@ describe("waiting changes at sign-out", () => {
   it("asks only when something is waiting, in plain words", () => {
     expect(signOutQuestion(0)).toBeUndefined();
     expect(signOutQuestion(1)).toBe("1 change hasn’t been saved to the server yet. It stays encrypted in this browser and is sent the next time you sign in here. Sign out anyway?");
+    expect(signOutQuestion(1, "unsent")).toBe("1 change hasn’t been saved to the server yet. It stays encrypted in this browser and is sent the next time you sign in here. Your encryption key stays in this browser too. Sign out anyway?");
+    expect(signOutQuestion(undefined, "unsent")).toContain("Your encryption key stays in this browser too.");
+    expect(signOutQuestion(0, "unsent")).toBe("Edits that were not sent are still in this browser. They stay here, and so does your encryption key. Sign out anyway?");
+    expect(signOutQuestion(0, "only-copy")).toBe("This browser may hold the only copy of your encryption key, so it stays here. Sign out anyway?");
     expect(signOutQuestion(3)).toBe("3 changes haven’t been saved to the server yet. They stay encrypted in this browser and are sent the next time you sign in here. Sign out anyway?");
   });
 });
@@ -236,6 +241,27 @@ describe("Forget this device's key removal", () => {
     }
   });
 
+  it("remembers a sign-out on purpose until the click on Sign in, at most fifteen minutes", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
+    try {
+      const at = Date.parse("2026-10-07T00:00:00Z");
+      expect(staysSignedOut(at)).toBe(false);
+      noteSignedOut(at);
+      for (const [later, stays] of [[0, true], [STAYS_OUT_MS - 1, true], [STAYS_OUT_MS, false], [-STAYS_OUT_MS, false]] as const) expect(staysSignedOut(at + later), String(later)).toBe(stays);
+      forgetSignedOut();
+      expect(staysSignedOut(at)).toBe(false);
+      store.set("kynotes-signed-out-at", "soon");
+      expect(staysSignedOut(at)).toBe(false);
+      vi.stubGlobal("localStorage", { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); }, removeItem: () => { throw new Error("blocked"); } });
+      noteSignedOut(at);
+      forgetSignedOut();
+      expect(staysSignedOut(at)).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("remembers a key left in this browser for the signed-out page, and forgets it on request", () => {
     const store = new Map<string, string>();
     vi.stubGlobal("sessionStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
@@ -243,6 +269,10 @@ describe("Forget this device's key removal", () => {
       expect(keyKept()).toBeNull();
       rememberKeyKept({ kind: "device", username: "alice" });
       expect(keyKept()).toEqual({ kind: "device", username: "alice" });
+      for (const kept of [{ kind: "identity", username: "alice", userID: me }, { kind: "stays", why: "unsent" }, { kind: "stays", why: "only-copy" }] as const) {
+        rememberKeyKept(kept);
+        expect(keyKept()).toEqual(kept);
+      }
       rememberKeyKept({ kind: "hosted" });
       expect(keyKept()).toEqual({ kind: "hosted" });
       rememberKeyKept(null);

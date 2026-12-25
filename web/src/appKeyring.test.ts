@@ -79,6 +79,26 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
     expect(await unlockKek(deps(fetcher, null))).toMatchObject({ kek: { key_version: 1 } });
     expect(fetcher).not.toHaveBeenCalled(); // reload: zero calls
   });
+  it("keeps a delivered subkey in memory only where the browser is a borrowed one, so a reload signs in again", async () => {
+    await ready();
+    const pk = await started();
+    const b = binding(pk);
+    expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), persistKek: false })).toMatchObject({ kek: { key_version: 1 } });
+    expect(await keyringStore.getKek()).toBeUndefined();
+    expect(await keyringStore.getSeed(pk)).toBeUndefined();
+    const restart = vi.fn(async () => undefined);
+    expect(await unlockKek({ ...deps(claims(null), null, restart), persistKek: false })).toEqual({ restarting: true });
+  });
+  it("keeps no subkey once this sign-in was signed out in another tab, before the write or during it", async () => {
+    for (const answers of [[true, true], [false, true]]) {
+      const pk = await started();
+      const b = binding(pk);
+      expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), ended: async () => answers.shift()! })).toEqual({ locked: "storage_unavailable" });
+      expect(answers).toEqual([]);
+      expect(await keyringStore.getKek()).toBeUndefined();
+      expect(await keyringStore.getSeed(pk)).toBeUndefined();
+    }
+  });
   it.each([
     ["a client the app is not", (b: Binding) => ({ ...b, client_id: "other" }), "decrypt_failed"],
     ["a tampered nonce", (b: Binding) => ({ ...b, nonce: "nonce-2" }), "decrypt_failed"],
@@ -182,6 +202,16 @@ describe("the keyring/1 identity (tests 1, 2, 12)", () => {
     const again = await keyringIdentity(kek, SCOPE, { get: async () => stored, put: async () => { throw new Error("must not write"); } });
     expect("identity" in first && "identity" in again && base64(first.identity.privateKey) === base64(again.identity.privateKey)).toBe(true);
     expect(recoverable(stored)).toBe(true);
+  });
+  it("opens the stored copy in an export-only session, and makes no key where there is none", async () => {
+    const kek = await ready();
+    let stored: PublicIdentity | undefined;
+    const put = vi.fn(async (b: Omit<PublicIdentity, "deviceId" | "fingerprint" | "orgId">) => { stored = { ...b, deviceId: "dev_1", fingerprint: "f", orgId: "org_a" }; return { deviceId: "dev_1", orgId: "org_a" }; });
+    expect(await keyringIdentity(kek, SCOPE, { get: async () => stored, put, readOnly: true })).toEqual({ locked: "nothing_kept" });
+    expect(put).not.toHaveBeenCalled();
+    await keyringIdentity(kek, SCOPE, { get: async () => stored, put });
+    expect(await keyringIdentity(kek, SCOPE, { get: async () => stored, put, readOnly: true })).toMatchObject({ identity: { deviceId: "dev_1" } });
+    expect(put).toHaveBeenCalledTimes(1);
   });
   it("opens the stored copy from a cached subkey with the encryption module not loaded (a reload)", async () => {
     const kek = await ready();

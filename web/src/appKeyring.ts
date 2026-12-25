@@ -20,10 +20,10 @@ export const xwingAdapter: ky.XWingAdapter = {
   async open(seed, info, aad, packet) { await loadPQ(); return result(pqReady().xwingOpen(seed, info, aad, packet)); },
 };
 
-export type LockReason = ky.KeyringErrorCode | "legacy_key" | "write_refused" | "unavailable";
+export type LockReason = ky.KeyringErrorCode | "legacy_key" | "write_refused" | "nothing_kept" | "unavailable";
 export type KeyringState =
   | { kind: "ready"; kek: ky.CachedKek; identity: HeldIdentity }
-  /** The server says no handoff is expected (administrator, staff, export-only): no encrypted surfaces. */
+  /** The server says no handoff is expected (administrator, staff): no encrypted surfaces. */
   | { kind: "none" }
   | { kind: "locked"; reason: LockReason };
 
@@ -78,6 +78,10 @@ export type UnlockDeps = {
   csrf: () => string;
   /** Restarts sign-in with a fresh keyring_pk. */
   restart: () => Promise<void>;
+  /** False: a delivered subkey stays in this page's memory; one this browser already held still opens it. */
+  persistKek?: boolean;
+  /** Signed out meanwhile in another tab: a delivered subkey is not kept, or goes again. */
+  ended?: () => boolean | Promise<boolean>;
   origin?: string;
   fetcher?: typeof fetch;
   /** Tests inject the captured fragment; the app reads it once at startup (takeKeyringFragment). */
@@ -114,7 +118,7 @@ export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek }
   }
   try {
     const kek = await ky.consumeHandoff({
-      fragment, binding, adapter: xwingAdapter, store: keyringStore,
+      fragment, binding, adapter: xwingAdapter, store: keptUnless(deps.ended), persistKek: deps.persistKek,
       expected: { issuer: deps.scope[0], clientId: deps.scope[3], redirectUri: `${deps.origin ?? location.origin}${CALLBACK_PATH}` },
     });
     ky.restoreReturnHash();
@@ -124,9 +128,20 @@ export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek }
   }
 }
 
+/** The store for one sign-in. A sign-out notes that the session ended, then deletes the subkey; so looking again after the write leaves none. */
+const keptUnless = (ended: NonNullable<UnlockDeps["ended"]> = () => false): ky.KeyringStore => ({
+  ...keyringStore,
+  async putKek(record) {
+    if (!(await ended())) await keyringStore.putKek(record);
+    if (await ended()) { await keyringStore.deleteKek(); throw new Error("signed out meanwhile"); }
+  },
+});
+
 const reason = (error: unknown): LockReason => (error instanceof ky.KeyringError ? error.code : "unavailable");
 
 export type IdentityDeps = {
+  /** An export-only sign-in: it opens the key the account has and never makes one. */
+  readOnly?: boolean;
   get: () => Promise<PublicIdentity | undefined>;
   /** A bare PUT: a 403 must stay an error here, never open the KySignOn confirmation. */
   put: (body: { publicKey: string; wrapAlg: string; wrappedPrivateKey: string }) => Promise<{ deviceId: string; orgId?: string } | "refused" | "exists">;
@@ -150,6 +165,7 @@ export async function keyringIdentity(kek: ky.CachedKek, scope: string[], deps: 
       return { locked: reason(error) };
     }
   }
+  if (deps.readOnly) return { locked: "nothing_kept" };
   const fresh = await generatePQIdentity();
   const envelope = await ky.sealEnvelope(kek.kek, ctx, fresh.privateKey);
   const sent = await deps.put({ publicKey: base64(fresh.publicKey), wrapAlg: KEYRING_WRAP, wrappedPrivateKey: base64(envelope) });

@@ -156,6 +156,19 @@ describe("outbound ciphertext gate", () => {
       await openSession();
     });
   });
+  it("sends many members' keys in requests the server takes, and stops where the person left", async () => {
+    ring.set(2, newContainerKey());
+    raiseFloorIn(cnt, { shared: 1, generation: 2 });
+    const rows = Array.from({ length: 2001 }, (_, index) => ({ ...row, deviceId: `dev_${index}`, envelope: "A".repeat(6300) }));
+    await sendEnvelopes(shared, rows);
+    const bodies = (fetches.mock.calls as unknown as [string, RequestInit][]).map(([, init]) => String(init.body));
+    expect(bodies.flatMap((body) => JSON.parse(body).envelopes)).toEqual(rows);
+    for (const body of bodies) expect(body.length).toBeLessThan(8 << 20);
+    fetches.mockClear();
+    let asked = 0;
+    await expect(sendEnvelopes(shared, rows, () => (asked += 1) > 1)).rejects.toThrow(SupersededError);
+    expect(fetches).toHaveBeenCalledTimes(1);
+  });
   it.each([
     ["sendEnvelopes", (left: () => boolean) => sendEnvelopes(shared, [row], left)],
     ["sendNextKey", (left: () => boolean) => sendNextKey(shared, [{ ...row, keyGeneration: 3 }], left)],

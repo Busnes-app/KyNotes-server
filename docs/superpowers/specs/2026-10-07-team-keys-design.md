@@ -195,7 +195,7 @@ Each phase can ship on its own.
   4. `/setup` no longer sends or accepts the plaintext password (400 without `authSecret`).
   5. Migration 0021 holds `user_identities` and `users.password_admin_known`; P2 tables go in 0022.
   6. `PUT /me/identity` is create-only (409 `identity_exists`); replacement waits for its first caller (P5).
-  7. The wrapped key is delivered only in local login and step-up bodies; `GET /me/identity` is public-only; the browser caches it in the IndexedDB vault (cleared by "Forget this device", kept on logout).
+  7. The wrapped key is delivered only in local login and step-up bodies; `GET /me/identity` is public-only; the browser caches it in the IndexedDB vault (cleared by "Forget this device", kept on logout; a hosted account's is removed at sign-out, see DESIGN.md).
   8. Password change must carry `identityDeviceId` and `wrappedIdentityKey` when an identity exists (409 `identity_rewrap_required`); recovery and admin reset delete the identity with an audit row. A silent step-up after login also opens the admin step-up window.
   9. No identity is created while an admin or the server knows the password (see "Admin-created accounts").
   10. Directory deactivation and SSO role changes revoke sessions and paired devices, never the identity row.

@@ -96,8 +96,15 @@ async function getRow(key: string[]): Promise<CachedNote | undefined> {
 
 export const getNote = (owner: string, id: string) => getRow([owner, id]);
 
+/** Everything this browser keeps of an object that was deleted: its copy and its queued edit, together. */
 export async function deleteNote(owner: string, id: string): Promise<void> {
-  await write(storeName, (store) => store.delete([owner, id]));
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction([storeName, "pending"], "readwrite");
+    const done = committed(tx, () => undefined);
+    for (const name of [storeName, "pending"]) tx.objectStore(name).delete([owner, id]);
+    await done;
+  } finally { db.close(); }
 }
 
 export async function queueSave(note: PendingSave): Promise<void> {
@@ -278,6 +285,17 @@ export async function openVault(username: string): Promise<void> {
   });
 }
 
+/** The record of a browser that keeps nothing: see openMemoryVault. */
+let memoryVault: VaultRecord | undefined;
+/**
+ * Keeps username's vault record in this page alone, for a browser that is only borrowed: nothing of it is
+ * written, and it is gone with the page.
+ */
+export function openMemoryVault(username: string): void {
+  memoryVault = { username, updatedAt: new Date().toISOString() };
+}
+export function closeMemoryVault(): void { memoryVault = undefined; }
+
 /** Runs the server call, then opens the vault and keeps the identity best-effort: the vault is a convenience and never fails a sign-in. */
 export async function rememberAfter<T>(call: () => Promise<T>, username: string, held?: { userID: string; identity: HeldIdentity }): Promise<T> {
   const result = await call();
@@ -295,10 +313,11 @@ export async function rememberAfter<T>(call: () => Promise<T>, username: string,
  * of the record's plain values: it is not at-rest protection (the browser writes deviceKey's bytes
  * to the same profile) and page script can call decrypt. Plain-HTTP origins have no WebCrypto and
  * keep the raw key, as before. deviceId "" marks an identity created here that the server has not
- * confirmed yet (settleSSOIdentity).
+ * confirmed yet (settleSSOIdentity). fromKeyring: this browser opened the server's copy of this very key with the subkey from KyIdentity, or the server took it,
+ * so the next one brings it back and a sign-out may remove it (releaseIdentityKey). Without it this may be the only copy.
  */
-type SealedIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; sealed: Uint8Array; deviceKey: CryptoKey };
-type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; privateKey: Uint8Array };
+type SealedIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; sealed: Uint8Array; deviceKey: CryptoKey };
+type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; privateKey: Uint8Array };
 type VaultIdentity = SealedIdentity | RawIdentity;
 /** resetSent: the public key a reset from this browser sent; cleared once this browser keeps that key. */
 /**
@@ -310,10 +329,10 @@ type StoredKeyState = KeyState & { generation?: number };
 /**
  * What this device holds retired, beside the key states because an older version rewrites a whole state and
  * leaves the rest of the record alone. used: the reported numbers of older versions that have retired a mark;
- * the same number never retires a later one.
+ * the same number never retires a later one. holders (KeyState) are beside them for the same reason.
  */
 type Retirement = { retired: number; used?: number[] };
-type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; retirements?: { userID: string; byContainer: Record<string, Retirement> }; resetSent?: { userID: string; publicKey: Uint8Array } };
+type VaultRecord = { username: string; updatedAt: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; retirements?: { userID: string; byContainer: Record<string, Retirement> }; holders?: { userID: string; byContainer: Record<string, string[]> }; resetSent?: { userID: string; publicKey: Uint8Array } };
 
 /**
  * How the vault stores the private key, not how well it is protected. "wrapped": sealed under a
@@ -361,17 +380,65 @@ const holds = (record: VaultRecord, userID: string, expected: HeldIdentity | nul
  * transaction): another tab's key is never overwritten. False: nothing was kept (no record, no
  * IndexedDB, or the record no longer holds expected).
  */
-export async function storeIdentityKey(username: string, userID: string, identity: HeldIdentity, expected?: HeldIdentity | null): Promise<boolean> {
-  const stored = await sealForDevice(userID, identity).catch(() => undefined);
+export async function storeIdentityKey(username: string, userID: string, identity: HeldIdentity, expected?: HeldIdentity | null, keyring?: FromKeyring): Promise<boolean> {
+  const plain = await sealForDevice(userID, identity).catch(() => undefined);
+  const stored = plain && keyring ? { ...plain, fromKeyring: true as const } : plain;
   // Only in an opened vault record: updateRecord never creates one.
   const kept = stored ? await updateRecord(username, (record) => {
-    if (expected !== undefined && !holds(record, userID, expected)) return undefined;
+    if (keyring?.ended() || (expected !== undefined && !holds(record, userID, expected))) return undefined;
     const { resetSent, ...rest } = record;
     // Keeping the key a reset sent finishes that reset here.
     return resetSent && resetSent.userID === userID && sameBytes(resetSent.publicKey, identity.publicKey) ? { ...rest, identity: stored } : { ...record, identity: stored };
-  }) : false;
-  if (kept) void keepStorage();
+  }, keyring?.mark) : false;
+  if (kept && !memoryVault) void keepStorage();
   return kept;
+}
+
+/**
+ * The key came with, or was taken at, a hosted sign-in. ended: that sign-in was signed out meanwhile in another tab.
+ * It is asked inside the write's transaction, and so is the list of ended sessions for mark, the sign-in's session:
+ * the sign-out writes that in the transaction that removes the key, so whichever is second sees the other, and no
+ * key comes back after it was removed, however late the write comes.
+ */
+export type FromKeyring = { ended: () => boolean; mark?: string };
+/**
+ * The sessions this browser signed out of, by their marks, in a row of their own beside the vault records: neither
+ * "Forget this device" nor a new username loses it. A mark is no secret (signOut.ts names a cookie by it).
+ */
+const ENDED = "", ENDED_KEPT = 16;
+const endedIn = (row: unknown): string[] => (row as { ended?: string[] } | undefined)?.ended ?? [];
+/** Adds mark within the caller's transaction. A page of an older server has none (""). */
+const putEnded = (keys: IDBObjectStore, mark: string) => {
+  if (!mark) return;
+  const read = keys.get(ENDED);
+  read.onsuccess = guarded(keys.transaction, () => keys.put({ username: ENDED, ended: [...endedIn(read.result).filter((each) => each !== mark), mark].slice(-ENDED_KEPT) }));
+};
+export const noteSessionEnded = (mark: string): Promise<void> => write("keys", (keys) => putEnded(keys, mark));
+/** Whether this browser signed out of mark's session. false too when its storage can't be read: then nothing is kept in it either. */
+export async function sessionEnded(mark: string): Promise<boolean> {
+  return mark !== "" && endedIn(await readRow(ENDED).catch(() => undefined)).includes(mark);
+}
+/** Marks the key this browser already holds as one a hosted sign-in delivers. False: it holds another, or keeps nothing. */
+export async function markFromKeyring(username: string, userID: string, publicKey: Uint8Array, { ended, mark }: FromKeyring): Promise<boolean> {
+  return updateRecord(username, (record) => (!ended() && record.identity?.userID === userID && sameBytes(record.identity.publicKey, publicKey) ? { ...record, identity: { ...record.identity, fromKeyring: true } } : undefined), mark);
+}
+/** KyIdentity or this server just showed that it can't give userID's key back: what this browser holds may be the only copy. */
+export async function unmarkFromKeyring(userID: string): Promise<void> {
+  await write("keys", (keys) => eachRecord(keys, (record, row) => {
+    if (record.identity?.userID !== userID || !record.identity.fromKeyring) return;
+    const { fromKeyring: _, ...identity } = record.identity;
+    row.update({ ...record, identity });
+  }));
+}
+/** Every vault record, then end. */
+function eachRecord(keys: IDBObjectStore, each: (record: VaultRecord, row: IDBCursorWithValue) => void, end = () => {}): void {
+  const rows = keys.openCursor();
+  rows.onsuccess = guarded(keys.transaction, () => {
+    const row = rows.result;
+    if (!row) return end();
+    each(row.value as VaultRecord, row);
+    row.continue();
+  });
 }
 
 /** Records, before a reset is sent, the new public key; best-effort (M4: an unanswered reset is explained on the next load). */
@@ -393,7 +460,7 @@ export async function loadIdentityRecord(username: string, userID: string): Prom
   if (held && "privateKey" in stored && identityStorage() === "wrapped") {
     // Written raw by an earlier version: sealed now, only while the record still holds that copy.
     const upgraded = await sealForDevice(userID, held).catch(() => undefined);
-    if (upgraded) await updateRecord(username, (record) => (record.identity && "privateKey" in record.identity && sameBytes(record.identity.privateKey, stored.privateKey) ? { ...record, identity: upgraded } : undefined));
+    if (upgraded) await updateRecord(username, (record) => (record.identity && "privateKey" in record.identity && sameBytes(record.identity.privateKey, stored.privateKey) ? { ...record, identity: { ...upgraded, ...(record.identity.fromKeyring ? { fromKeyring: true as const } : {}) } } : undefined));
   }
   return held;
 }
@@ -410,6 +477,9 @@ export async function vaultReady(username: string): Promise<boolean> {
 }
 
 async function readRecord(username: string): Promise<VaultRecord | undefined> {
+  return memoryVault?.username === username ? memoryVault : readRow(username);
+}
+async function readRow(username: string): Promise<VaultRecord | undefined> {
   const db = await openDatabase();
   const record = await new Promise<VaultRecord | undefined>((resolve, reject) => {
     const request = db.transaction("keys").objectStore("keys").get(username);
@@ -421,17 +491,27 @@ async function readRecord(username: string): Promise<VaultRecord | undefined> {
 }
 
 /** Read-modify-write of an existing vault record in one transaction. False: nothing kept (no record, no IndexedDB). */
-/** change returning undefined leaves the record as it is, and the result is false. */
-async function updateRecord(username: string, change: (record: VaultRecord) => VaultRecord | undefined): Promise<boolean> {
+/** change returning undefined leaves the record as it is, and the result is false. So does a session this browser signed out of. */
+async function updateRecord(username: string, change: (record: VaultRecord) => VaultRecord | undefined, session = ""): Promise<boolean> {
   let found = false;
   try {
+    if (memoryVault?.username === username) {
+      const next = change(memoryVault);
+      if (next) memoryVault = next;
+      return next !== undefined;
+    }
     await write("keys", (store) => {
-      const read = store.get(username);
-      read.onsuccess = guarded(store.transaction, () => {
-        const record = read.result as VaultRecord | undefined;
-        const next = record && change(record);
-        if (next) { store.put(next); found = true; }
-      });
+      const apply = () => {
+        const read = store.get(username);
+        read.onsuccess = guarded(store.transaction, () => {
+          const record = read.result as VaultRecord | undefined;
+          const next = record && change(record);
+          if (next) { store.put(next); found = true; }
+        });
+      };
+      if (!session) return apply();
+      const row = store.get(ENDED);
+      row.onsuccess = guarded(store.transaction, () => { if (!endedIn(row.result).includes(session)) apply(); });
     });
     return found;
   } catch {
@@ -453,27 +533,25 @@ export async function getPins(username: string, userID: string): Promise<Pins> {
  * pass won; the caller must not wrap for them), and is empty when pins are not kept at all.
  */
 export type PinsStored = { ok: true } | { ok: false; conflicts: string[] };
+/** moved: another tab learned a key of the notebook since the pass read this device's memory (storeKeyPass). */
+export type KeysKept = { ok: true } | { ok: false; conflicts: string[]; moved?: true };
 
 /** Adds first-contact pins, compared with the stored pins in the same transaction; never overwrites. */
 export async function storePins(username: string, userID: string, keys: Pins): Promise<PinsStored> {
-  let outcome: PinsStored = { ok: false, conflicts: [] };
-  try {
-    await write("keys", (store) => {
-      const read = store.get(username);
-      read.onsuccess = guarded(store.transaction, () => {
-        const record = read.result as VaultRecord | undefined;
-        if (!record) return;
-        const stored = pinsOf(record, userID);
-        const conflicts = Object.keys(keys).filter((member) => stored[member] !== undefined && stored[member] !== keys[member] && !sameKey(stored[member], keys[member]));
-        if (conflicts.length) { outcome = { ok: false, conflicts }; return; }
-        store.put({ ...record, pins: { userID, keys: { ...keys, ...stored } } });
-        outcome = { ok: true };
-      });
-    });
-    return outcome;
-  } catch {
-    return { ok: false, conflicts: [] };
-  }
+  let conflicts: string[] = [];
+  const kept = await updateRecord(username, (record) => {
+    const next = withPins(record, userID, keys);
+    if (!Array.isArray(next)) return next;
+    conflicts = next;
+    return undefined;
+  });
+  return kept ? { ok: true } : { ok: false, conflicts };
+}
+/** The record with these pins added, or the members pinned to another key. */
+function withPins(record: VaultRecord, userID: string, keys: Pins): VaultRecord | string[] {
+  const stored = pinsOf(record, userID);
+  const conflicts = Object.keys(keys).filter((member) => stored[member] !== undefined && stored[member] !== keys[member] && !sameKey(stored[member], keys[member]));
+  return conflicts.length ? conflicts : { ...record, pins: { userID, keys: { ...keys, ...stored } } };
 }
 
 /**
@@ -507,6 +585,7 @@ const retirementOf = (record: VaultRecord, userID: string, containerID: string):
   const past = retirementsOf(record, userID)[containerID];
   return { ...past, retired: Math.max(past?.retired ?? 0, statesOf(record, userID)[containerID]?.retired ?? 0) };
 };
+const holdersOf = (record: VaultRecord, userID: string): Record<string, string[]> => (record.holders?.userID === userID ? record.holders.byContainer : {});
 /** Numbers kept in used: an older version can only write one of the last few back. */
 const usedClaims = 32;
 /** The number in state an older version was told that hasn't retired anything yet. Without a key it waits for the first one. */
@@ -522,36 +601,116 @@ export async function getKeyState(username: string, userID: string, containerID:
   const retired = Math.max(past.retired, claim ? state.mark : 0);
   // Used up now, at this mark: the next key is not retired by it.
   if (claim) await storeKeyState(username, userID, containerID, { mark: 0, digests: {}, retired });
+  const holders = holdersOf(record, userID)[containerID];
   // Only the current fields: what else an older build stored (a closure) is ignored.
-  return { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}) };
+  return { mark: state.mark, digests: state.digests, ...(state.objects === 2 ? { objects: 2 } : {}), ...(retired ? { retired } : {}), ...(holders ? { holders } : {}) };
 }
 
-/** Merges key memory: the mark and the retired generation only rise and a stored digest is never replaced. False means it is not kept. */
-export async function storeKeyState(username: string, userID: string, containerID: string, state: KeyState): Promise<boolean> {
-  return updateRecord(username, (record) => {
-    const byContainer = statesOf(record, userID);
-    const prior: StoredKeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
-    const past = retirementOf(record, userID, containerID);
-    const claim = claimOf(prior, past);
-    const retired = Math.max(past.retired, claim ? prior.mark : 0, state.retired ?? 0);
-    const waiting = prior.mark ? 0 : prior.generation ?? 0;
-    const used = [...(past.used ?? []), ...(claim ? [claim] : [])].slice(-usedClaims);
-    const next: StoredKeyState = {
-      mark: Math.max(prior.mark, state.mark),
-      ...(retired || waiting ? { generation: Math.max(retired && retired + 1, waiting) } : {}),
-      digests: { ...state.digests, ...prior.digests },
-      // The migration marker, once seen, stays.
-      ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),
-    };
-    const retirements = retired ? { retirements: { userID, byContainer: { ...retirementsOf(record, userID), [containerID]: { retired, ...(used.length ? { used } : {}) } } } } : {};
-    return { ...record, ...retirements, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
+/** Merges key memory: the mark and the retired generation only rise, holders are only added and a stored digest is never replaced. False means it is not kept. */
+export const storeKeyState = (username: string, userID: string, containerID: string, state: KeyState): Promise<boolean> =>
+  updateRecord(username, (record) => withKeyState(record, userID, containerID, state));
+
+/**
+ * What a key pass learned, with the keys of whom it met first, in one write: only while the mark and the digests
+ * are still those it started from. Otherwise (moved) another tab learned more meanwhile, and nothing is kept.
+ */
+export async function storeKeyPass(username: string, userID: string, containerID: string, state: KeyState, from: KeyState, keys: Pins = {}): Promise<KeysKept> {
+  let refused: { conflicts: string[]; moved?: true } = { conflicts: [] };
+  const kept = await updateRecord(username, (record) => {
+    const now = statesOf(record, userID)[containerID] ?? { mark: 0, digests: {} };
+    if (!sameKeys(now, from)) { refused = { conflicts: [], moved: true }; return undefined; }
+    const next = withPins(record, userID, keys);
+    if (Array.isArray(next)) { refused = { conflicts: next }; return undefined; }
+    return withKeyState(next, userID, containerID, state);
+  });
+  return kept ? { ok: true } : { ok: false, ...refused };
+}
+
+/** The same mark and the same accepted keys. */
+const sameKeys = (a: Pick<KeyState, "mark" | "digests">, b: Pick<KeyState, "mark" | "digests">): boolean => {
+  const kept = Object.entries(a.digests);
+  return a.mark === b.mark && kept.length === Object.keys(b.digests).length && kept.every(([generation, digest]) => b.digests[Number(generation)] === digest);
+};
+
+function withKeyState(record: VaultRecord, userID: string, containerID: string, state: KeyState): VaultRecord {
+  const byContainer = statesOf(record, userID);
+  const prior: StoredKeyState = byContainer[containerID] ?? { mark: 0, digests: {} };
+  const past = retirementOf(record, userID, containerID);
+  const claim = claimOf(prior, past);
+  const retired = Math.max(past.retired, claim ? prior.mark : 0, state.retired ?? 0);
+  const waiting = prior.mark ? 0 : prior.generation ?? 0;
+  const used = [...(past.used ?? []), ...(claim ? [claim] : [])].slice(-usedClaims);
+  const next: StoredKeyState = {
+    mark: Math.max(prior.mark, state.mark),
+    ...(retired || waiting ? { generation: Math.max(retired && retired + 1, waiting) } : {}),
+    digests: { ...state.digests, ...prior.digests },
+    // The migration marker, once seen, stays.
+    ...(prior.objects === 2 || state.objects === 2 ? { objects: 2 as const } : {}),
+  };
+  const retirements = retired ? { retirements: { userID, byContainer: { ...retirementsOf(record, userID), [containerID]: { retired, ...(used.length ? { used } : {}) } } } } : {};
+  const known = holdersOf(record, userID);
+  const holders = state.holders ? { holders: { userID, byContainer: { ...known, [containerID]: [...new Set([...(known[containerID] ?? []), ...state.holders])] } } } : {};
+  return { ...record, ...retirements, ...holders, keyStates: { userID, byContainer: { ...byContainer, [containerID]: next } } };
+}
+
+/** Deletes username's vault record, and with userID that person's under an earlier username. mark: the session it ends. */
+export async function clearDeviceKey(username: string, userID?: string, mark = ""): Promise<void> {
+  if (memoryVault?.username === username) closeMemoryVault();
+  await write("keys", (store) => {
+    putEnded(store, mark);
+    store.delete(username);
+    if (userID) eachRecord(store, (record, row) => { if (record.identity?.userID === userID) row.delete(); });
   });
 }
 
-export async function clearDeviceKey(username: string): Promise<void> {
-  await write("keys", (store) => store.delete(username));
+/** What a hosted sign-out does with this person's key: "removed" (or none was here), or why it stays. */
+export type KeyFate = "removed" | "unsent" | "only-copy";
+/**
+ * Removes userID's identity from every vault record that holds it, also one under an earlier username, only if
+ * KyIdentity has it too (fromKeyring) and nothing unsent of theirs, which only it opens, is in this browser. One
+ * transaction over all four stores, so no other tab writes in between; without opening the key, so it works offline
+ * too. The same transaction notes that mark's session has ended. remove false: only says what it would do.
+ * Everything else stays: the colleague pins and key states are no secret. Somebody else's key under the same
+ * username is not touched, and is none of theirs.
+ */
+export async function releaseIdentityKey(username: string, userID: string, remove: boolean, mark = ""): Promise<KeyFate> {
+  // An export-only sign-in works from memory, also where a key is stored that didn't open: the record below decides.
+  if (remove && memoryVault?.username === username) closeMemoryVault();
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction(["keys", storeName, "pending", "uploads"], remove ? "readwrite" : "readonly");
+    let fate: KeyFate = "removed";
+    const done = committed(tx, () => fate);
+    const mine = IDBKeyRange.bound([userID], [userID, []]);
+    /** Reads rows until one is unsent, then stops; next runs when none is. */
+    const unless = (name: string, range: IDBKeyRange | undefined, unsent: (row: unknown) => boolean, next: () => void) => {
+      const rows = tx.objectStore(name).openCursor(range);
+      rows.onsuccess = guarded(tx, () => {
+        const row = rows.result;
+        if (!row) return next();
+        if (unsent(row.value)) { if (fate === "removed") fate = "unsent"; return; }
+        row.continue();
+      });
+    };
+    guarded(tx, () => {
+      const keys = tx.objectStore("keys");
+      if (remove) putEnded(keys, mark);
+      const copies: Array<VaultRecord & { identity: VaultIdentity }> = [];
+      eachRecord(keys, (record) => { if (record.identity?.userID === userID) copies.push({ ...record, identity: record.identity }); }, () => {
+        const going = copies.filter((copy) => copies.some(({ identity }) => identity.fromKeyring && sameBytes(identity.publicKey, copy.identity.publicKey)));
+        if (going.length < copies.length) fate = "only-copy";
+        if (!going.length) return;
+        unless("pending", mine, () => true, () =>
+          unless("uploads", undefined, (row) => (row as PendingUpload).owner === userID, () =>
+            // Also a page in conflict, and what was typed before it was queued.
+            unless(storeName, mine, (row) => (row as CachedNote).unsent === true, () => { if (remove) for (const { identity: _, ...rest } of going) keys.put(rest); })));
+      });
+    })();
+    return await done;
+  } finally { db.close(); }
 }
 
 export async function clearAllDeviceKeys(): Promise<void> {
+  closeMemoryVault();
   await write("keys", (store) => store.clear());
 }

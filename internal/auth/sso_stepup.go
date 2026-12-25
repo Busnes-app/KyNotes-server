@@ -41,12 +41,15 @@ func stepUpReason(r *http.Request, scope string) string {
 	return "scope=" + scope
 }
 
+// MaxKeyBody is the largest body that shares a notebook's keys, about 1,300 members' at once.
+const MaxKeyBody = 8 << 20
+
 // The digest binds the exact attempted operation without storing its potentially secret body.
 func stepUpAction(w http.ResponseWriter, r *http.Request) (string, error) {
 	// PQ rotations are atomic: allow a bounded multi-member envelope set in one confirmation.
 	limit := int64(64 << 10)
 	if strings.HasPrefix(r.URL.Path, "/api/v1/containers/") && (strings.HasSuffix(r.URL.Path, "/key-rotations") || strings.HasSuffix(r.URL.Path, "/envelopes")) {
-		limit = 8 << 20
+		limit = MaxKeyBody
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {

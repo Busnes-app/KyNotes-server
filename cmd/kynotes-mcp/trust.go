@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 
 	"github.com/Busnes-app/kynotes-server/internal/teamkeys"
@@ -42,13 +43,15 @@ type envelopeRow struct {
 
 func isSteward(role string) bool { return role == "owner" || role == "admin" }
 
-// keyState is what the bridge remembers per notebook; every field only rises (keyring.ts KeyState).
+// keyState is what the bridge remembers per notebook; every field only rises (keyring.ts KeyState). A generation the
+// server merely reports is never a floor: one that is too high would close the notebook for good. It costs one key.
 type keyState struct {
-	Mark       int64             `json:"mark"`              // highest generation accepted from itself or a current steward
-	Shared     int64             `json:"shared"`            // highest sharedGeneration seen
-	Generation int64             `json:"generation"`        // highest keyGeneration seen
-	Digests    map[string]string `json:"digests"`           // generation → SHA-256 of the key accepted for it
-	Objects    int64             `json:"objects,omitempty"` // 2 once the migration marker was seen
+	Mark    int64             `json:"mark"`              // highest generation accepted from itself or a current steward
+	Retired int64             `json:"retired,omitempty"` // the mark when the server last reported a higher generation; nothing new is sealed with it or an older one
+	Claimed int64             `json:"claimed,omitempty"` // highest generation reported while there is no key; used up by the first one (settle)
+	Digests map[string]string `json:"digests"`           // generation → SHA-256 of the key accepted for it
+	Objects int64             `json:"objects,omitempty"` // 2 once the migration marker was seen
+	Holders []string          `json:"holders"`           // user IDs whose keys were accepted for this notebook; null in a file from before it
 }
 
 // trustState is state-dir/trust.json: TOFU pins (user ID → identity public key, base64) and key
@@ -76,6 +79,20 @@ func loadTrust(path string) (*trustState, error) {
 	}
 	if err := json.Unmarshal(b, t); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// A file from before Retired has the highest generation reported, proven or not: here it is one more report.
+	var before struct {
+		Containers map[string]struct {
+			Generation int64 `json:"generation"`
+		} `json:"containers"`
+	}
+	if err := json.Unmarshal(b, &before); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for id, k := range t.Containers {
+		if k != nil {
+			k.hear(before.Containers[id].Generation)
+		}
 	}
 	if t.Pins == nil {
 		t.Pins = map[string]string{}
@@ -109,8 +126,8 @@ func (t *trustState) save(path string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// errRollback: the server reports an older sharing state than this bridge has seen.
-var errRollback = errors.New("the server reports an older notebook key state than this bridge has seen (possible rollback); refusing")
+// errRollback: the server reports an older sharing state than this bridge has a key for.
+var errRollback = errors.New("the server reports an older notebook key state than this bridge has a key for (possible rollback); refusing")
 
 // pinChangedError: a current owner or admin's identity key differs from its pin.
 type pinChangedError struct{ userID, username, pinned, now string }
@@ -122,14 +139,32 @@ func (e *pinChangedError) Error() string {
 		clean(e.userID), clean(e.username), fingerprint(old), fingerprint(cur))
 }
 
-// raise is keyring.ts guardContainer plus raiseFloor: a server reporting a lower generation
-// than this bridge has seen is refused outright, for reads too.
-func (k *keyState) raise(c container) error {
-	if c.SharedGeneration < k.Shared || c.KeyGeneration < k.Generation {
+// check is keyring.ts guardContainer: a server reporting a lower generation than this bridge accepted a key
+// for, or none at all after one, is refused outright, for reads too.
+func (k *keyState) check(c container) error {
+	if floor := max(k.Mark, k.Retired); floor > 0 && (c.SharedGeneration < 1 || c.KeyGeneration < floor) {
 		return errRollback
 	}
-	k.Shared, k.Generation = c.SharedGeneration, c.KeyGeneration
 	return nil
+}
+
+// hear is floors.ts reportedTo: a higher generation retires the mark, since the notebook has moved on from it.
+// Without a mark it is remembered for the first key.
+func (k *keyState) hear(reported int64) {
+	switch {
+	case k.Mark == 0:
+		k.Claimed = max(k.Claimed, reported)
+	case reported > k.Mark:
+		k.Retired = max(k.Retired, k.Mark)
+	}
+}
+
+// settle is floors.ts useClaim: the first key may be older than what was reported before it, and is retired then.
+func (k *keyState) settle() {
+	if k.Mark > 0 {
+		k.hear(k.Claimed)
+		k.Claimed = 0
+	}
 }
 
 // self is the bridge's own identity.
@@ -142,25 +177,35 @@ type self struct {
 
 type openedRing struct {
 	ring  map[int64][]byte
-	fresh []member // stewards pinned on first contact
+	fresh []member // stewards whose key was taken in this notebook for the first time
 	known keyState
+	// proven is the highest generation accepted from this identity or a steward who was a holder before this call.
+	proven int64
 }
 
 // openKeyring ports web/src/keyring.ts openKeyring: a key is accepted only from this identity, a
 // current owner or admin whose identity key matches its pin (first contact pins it), or, below
-// this bridge's own mark, any identity pinned before this call. The first key per generation
+// this bridge's own mark (at it when the key is known), a holder of this notebook pinned before this call. The first key per generation
 // wins, across runs through the stored digest. A changed steward key is an error, never trusted.
+// A pin may come from another notebook: a steward who isn't among this one's holders is surfaced as fresh.
+// ponytail: sender notes aren't read here, so a bridge that starts anew doesn't open what somebody who has left
+// shared; it says which keys are missing. Port readSenderNote when that matters.
 func openKeyring(containerID string, rows []envelopeRow, me self, members []member, pins map[string]string, known keyState) (openedRing, error) {
 	out := openedRing{ring: map[int64][]byte{}, known: known}
 	out.known.Digests = map[string]string{}
 	for g, d := range known.Digests {
 		out.known.Digests[g] = d
 	}
-	var pinnedKeys [][]byte
-	for _, k := range pins {
+	pinnedKeys := map[string][]byte{}
+	for id, k := range pins {
 		if raw, err := base64.StdEncoding.DecodeString(k); err == nil && teamkeys.ValidatePublicIdentity(raw) == nil {
-			pinnedKeys = append(pinnedKeys, raw)
+			pinnedKeys[id] = raw
 		}
+	}
+	established := known.Mark > 0
+	digested := func(generation int64) bool {
+		_, ok := out.known.Digests[strconv.FormatInt(generation, 10)]
+		return ok
 	}
 	accept := func(generation int64, key []byte) bool {
 		sum := sha256.Sum256(key)
@@ -176,9 +221,6 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 		return true
 	}
 	open := func(alg string, envelope []byte, generation int64, sender []byte) []byte {
-		if len(me.raw) == teamkeys.PQPrivateBytes && alg != teamkeys.PQEnvelopeAlg && generation >= known.Generation {
-			return nil
-		}
 		if generation < 1 || generation > math.MaxUint32 {
 			return nil
 		}
@@ -192,6 +234,11 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 		}
 		return key
 	}
+	holders := append([]string{}, known.Holders...)
+	if known.Holders == nil && established { // a file from before the list
+		holders = provenHolders(rows, me.deviceID, pinnedKeys, known.Digests, open)
+	}
+	before := slices.Clone(holders)
 	newPins := map[string]string{}
 	type row struct {
 		alg        string
@@ -199,9 +246,24 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 		generation int64
 	}
 	var deferred []row
+	// A PQ identity opens classical rows only as history: one at the write generation would let a future break of the
+	// retained classical key downgrade new writes. Below the mark it can never be the write key, whatever generation
+	// the server reports, so the PQ rows, which raise the mark, go first.
+	pq := len(me.raw) == teamkeys.PQPrivateBytes
+	classical := func(r envelopeRow) int {
+		if pq && r.Alg != teamkeys.PQEnvelopeAlg {
+			return 1
+		}
+		return 0
+	}
+	rows = slices.Clone(rows)
+	slices.SortStableFunc(rows, func(a, b envelopeRow) int { return classical(a) - classical(b) })
 	for _, r := range rows {
 		// v3 is sealed today; v2 rows written before it still open.
 		if r.DeviceID != me.deviceID || (r.Alg != teamkeys.PQEnvelopeAlg && r.Alg != teamkeys.EnvelopeAlg && r.Alg != teamkeys.LegacyEnvelopeAlg) {
+			continue
+		}
+		if classical(r) == 1 && r.KeyGeneration >= out.known.Mark {
 			continue
 		}
 		envelope, err := base64.StdEncoding.DecodeString(r.Envelope)
@@ -247,32 +309,75 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 			deferred = append(deferred, row{r.Alg, envelope, r.KeyGeneration})
 			continue
 		}
+		newHolder := steward != nil && !slices.Contains(holders, steward.UserID) && (!established || !digested(r.KeyGeneration))
 		if !accept(r.KeyGeneration, key) {
 			continue
 		}
 		out.known.Mark = max(out.known.Mark, r.KeyGeneration)
-		if steward != nil {
-			if _, ok := pins[steward.UserID]; !ok {
-				if _, ok := newPins[steward.UserID]; !ok {
-					newPins[steward.UserID] = steward.identity.PublicKey
-					out.fresh = append(out.fresh, *steward)
-				}
+		if steward == nil {
+			out.proven = max(out.proven, r.KeyGeneration)
+			continue
+		}
+		_, pinned := pins[steward.UserID]
+		_, met := newPins[steward.UserID]
+		if pinned && slices.Contains(before, steward.UserID) {
+			out.proven = max(out.proven, r.KeyGeneration)
+		}
+		if !pinned && !met {
+			newPins[steward.UserID] = steward.identity.PublicKey
+		}
+		if !pinned && !met || newHolder {
+			out.fresh = append(out.fresh, *steward)
+			if !slices.Contains(holders, steward.UserID) {
+				holders = append(holders, steward.UserID)
 			}
 		}
 	}
-	// History from identities pinned before this call, strictly below the mark.
+	// History from identities pinned before this call, below the mark. At the mark only a key this bridge knows:
+	// whoever sent it may have left before the next one is here.
 	for _, d := range deferred {
-		if d.generation >= out.known.Mark {
+		if d.generation > out.known.Mark || d.generation == out.known.Mark && !digested(d.generation) {
 			continue
 		}
-		for _, sender := range pinnedKeys {
+		for id, sender := range pinnedKeys {
+			if !slices.Contains(holders, id) && !digested(d.generation) {
+				continue
+			}
 			if key := open(d.alg, d.envelope, d.generation, sender); key != nil {
 				accept(d.generation, key)
 				break
 			}
 		}
 	}
+	out.known.Holders = holders
 	return out, nil
+}
+
+// provenHolders is whose envelope opens to a key this bridge already accepted: they have given it one in this
+// notebook. The server's roles prove nothing.
+func provenHolders(rows []envelopeRow, me string, pinned map[string][]byte, digests map[string]string, open func(alg string, envelope []byte, generation int64, sender []byte) []byte) []string {
+	holders := []string{}
+	for _, r := range rows {
+		digest, ok := digests[strconv.FormatInt(r.KeyGeneration, 10)]
+		envelope, err := base64.StdEncoding.DecodeString(r.Envelope)
+		if !ok || err != nil || r.DeviceID != me {
+			continue
+		}
+		if sender, err := teamkeys.EnvelopeSender(r.Alg, envelope); err != nil || sender == me {
+			continue
+		}
+		for id, public := range pinned {
+			key := open(r.Alg, envelope, r.KeyGeneration, public)
+			if sum := sha256.Sum256(key); key == nil || hex.EncodeToString(sum[:]) != digest {
+				continue
+			}
+			if !slices.Contains(holders, id) {
+				holders = append(holders, id)
+			}
+			break
+		}
+	}
+	return holders
 }
 
 func sameKey(a, b string) bool {
@@ -284,7 +389,7 @@ func sameKey(a, b string) bool {
 // readKey is keyring.ts readKeys: a row opens only with its own generation's key, at or above
 // the first keyed generation.
 func readKey(ring map[int64][]byte, shared, generation int64) []byte {
-	if shared == 0 || generation < shared {
+	if shared < 1 || generation < shared {
 		return nil
 	}
 	return ring[generation]

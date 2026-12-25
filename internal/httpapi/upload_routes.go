@@ -759,9 +759,12 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
-		if writeTeamKeyError(w, r, requestOrgTx(db, r, func(tx *sql.Tx) error {
+		err := requestOrgTx(db, r, func(tx *sql.Tx) error {
 			cid, e := checkPage(tx, r.PathValue("id"), s.UserID, canEdit)
 			if e != nil {
+				return e
+			}
+			if e := reviveAttachment(db, tx, blobs, cfg.Limits, in.AttachmentID, cid); e != nil {
 				return e
 			}
 			result, e := tx.Exec(`INSERT INTO attachment_refs(attachment_id,object_id,object_version,created_at) SELECT a.id,o.id,?,? FROM attachments a JOIN objects o ON o.id=? AND o.container_id=a.container_id AND o.deleted_at='' WHERE a.id=? AND a.container_id=? AND a.deleted_at=''
@@ -773,18 +776,30 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 				return sql.ErrNoRows
 			}
 			return nil
-		})) {
+		})
+		if writeQuota(w, r, false, err) || writeTeamKeyError(w, r, err) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
+	// With ?objectVersion=N the page's version N is the save that removed the attachment, and gone from its last
+	// page the attachment goes too, until its file does (blob retention) if it is linked again. A page that is no
+	// longer at N or has an open conflict still shows it, perhaps: 409, nothing changed. Apps that name no version
+	// only end the link.
 	mux.Handle("DELETE /api/v1/objects/{id}/attachments/{attachmentId}", auth.RequireSessionOrNative(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
 			return
 		}
 		s, _ := auth.CallerFromContext(r)
-		if ids.Validate("obj", r.PathValue("id")) != nil || ids.Validate("att", r.PathValue("attachmentId")) != nil {
+		version := int64(0)
+		var badVersion error
+		if r.URL.Query().Has("objectVersion") {
+			if version, badVersion = strconv.ParseInt(r.URL.Query().Get("objectVersion"), 10, 64); version < 1 {
+				badVersion = strconv.ErrRange
+			}
+		}
+		if badVersion != nil || ids.Validate("obj", r.PathValue("id")) != nil || ids.Validate("att", r.PathValue("attachmentId")) != nil {
 			WriteError(w, r, 400, "invalid_request", "invalid request")
 			return
 		}
@@ -792,13 +807,61 @@ func UploadRoutes(mux RouteMux, db *sql.DB, blobs blobstore.Backend, cfg config.
 			if _, e := checkPage(tx, r.PathValue("id"), s.UserID, canEdit); e != nil {
 				return e
 			}
-			_, e := tx.Exec(`DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), r.PathValue("attachmentId"))
+			att := r.PathValue("attachmentId")
+			result, e := tx.Exec(`DELETE FROM attachment_refs WHERE object_id=? AND attachment_id=?`, r.PathValue("id"), att)
+			if e != nil {
+				return e
+			}
+			if n, _ := result.RowsAffected(); n == 0 || version == 0 { // not on this page: perhaps an upload about to be linked
+				return nil
+			}
+			var stale bool
+			if e := tx.QueryRow(`SELECT current_version<>? OR EXISTS(SELECT 1 FROM conflicts c WHERE c.object_id=objects.id AND c.resolved_at='') FROM objects WHERE id=?`, version, r.PathValue("id")).Scan(&stale); e != nil {
+				return e
+			}
+			if stale {
+				return errVersionConflict // rolls the removal above back
+			}
+			// Gone from its last page, it goes as with a deleted page: out of the quota now, its file with GC.
+			_, e = tx.Exec(`UPDATE attachments SET deleted_at=? WHERE id=? AND deleted_at='' AND NOT EXISTS(SELECT 1 FROM attachment_refs r WHERE r.attachment_id=attachments.id)`, time.Now().UTC().Format(time.RFC3339), att)
 			return e
 		})) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})))
+}
+
+// reviveAttachment takes back the removal of an attachment of cid whose file GC has not deleted yet; one that is
+// not removed, or not there, stays as it is. It counts towards the quota again.
+func reviveAttachment(db *sql.DB, tx *sql.Tx, blobs blobstore.Backend, limits config.Limits, att, cid string) error {
+	var digest string
+	var size int64
+	err := tx.QueryRow(`SELECT blob_digest,ciphertext_bytes FROM attachments WHERE id=? AND container_id=? AND deleted_at<>''`, att, cid).Scan(&digest, &size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// GC deletes the row together with the file; only a crash in a server's own folder can leave a row without one.
+	if store, local := blobs.(*blobstore.Store); local {
+		if _, ok, err := store.Stat(digest); err != nil {
+			return err
+		} else if !ok {
+			return sql.ErrNoRows
+		}
+	}
+	if over, err := quotaExceeded(db, tx, limits, cid, "", size); err != nil {
+		return err
+	} else if over {
+		return errQuota
+	}
+	if _, err := tx.Exec(`UPDATE attachments SET deleted_at='' WHERE id=?`, att); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE blobs SET unreferenced_since='' WHERE digest=? AND org_id=(SELECT org_id FROM containers WHERE id=?)`, digest, cid)
+	return err
 }
 
 func writeUploadConflict(w http.ResponseWriter, r *http.Request, next int64) {

@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect as shortly, test, type Browser, type Page } from "@playwright/test";
 import { backToNotes, openNotebooks, openSettings, person, saved, type Dialog, type Person } from "./people";
 
@@ -22,9 +23,13 @@ async function member(browser: Browser, subject: string, viewport?: { width: num
     if (!answer.ok) throw new Error(location);
     await route.fulfill({ status: 302, headers: { location } });
   });
-  // KyIdentity confirms each step that sets up or shares keys, in a window of its own.
+  // KyIdentity confirms each step that sets up or shares keys, in a window of its own. The next step may follow at once.
   const confirmation = confirming(who.page);
-  await who.page.addLocatorHandler(confirmation, async () => { await confirmation.getByRole("button", { name: /^Continue to/ }).click(); await expect(confirmation).toBeHidden({ timeout: 30_000 }); });
+  await who.page.addLocatorHandler(confirmation, async () => {
+    const one = who.page.locator(`dialog[aria-labelledby="${await confirmation.getAttribute("aria-labelledby")}"]`);
+    await one.getByRole("button", { name: /^Continue to/ }).click();
+    await expect(one).toBeHidden({ timeout: 30_000 });
+  }, { noWaitAfter: true });
   await who.page.goto("/");
   await expect(who.page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
   return who;
@@ -107,6 +112,33 @@ async function write(page: Page, text: string) {
   await page.keyboard.type(text);
   await saved(page);
 }
+
+/** How many edits this browser still holds for the server. */
+const unsent = (page: Page) => page.evaluate(() => new Promise<number>((resolve, reject) => {
+  const open = indexedDB.open("kynotes-web");
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const read = open.result.transaction("pending").objectStore("pending").count();
+    read.onsuccess = () => { open.result.close(); resolve(read.result); };
+  };
+}));
+
+/** Every table of every database of this browser that holds something. */
+const keptHere = (page: Page) => page.evaluate(async () => {
+  const kept: string[] = [];
+  for (const { name } of await indexedDB.databases()) await new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open(name!);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const stores = [...open.result.objectStoreNames];
+      if (!stores.length) { open.result.close(); return resolve(); }
+      const tx = open.result.transaction(stores);
+      for (const store of stores) { const rows = tx.objectStore(store).count(); rows.onsuccess = () => { if (rows.result) kept.push(`${name}/${store}`); }; }
+      tx.oncomplete = () => { open.result.close(); resolve(); };
+    };
+  });
+  return kept;
+});
 
 test.use({ actionTimeout: 12_000 });
 test("members of one organization share a notebook that one of them started", async ({ browser }) => {
@@ -238,7 +270,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   /** What the next owner finds on coming back: one step of their own, and nobody to wait for. */
   const takeOver = async (who: Person, dialogs: Dialog[], text: string) => {
     await open(who.page, cid, /^Notebook /);
-    await expect(who.page.getByText("You can read and write in this notebook once you set up its key.")).toBeVisible();
+    await expect(who.page.getByText("This notebook is read-only until you set up its key.")).toBeVisible();
     await expect(who.page.getByText(/another owner|Waiting for/)).toHaveCount(0);
     await expect(who.page.getByRole("button", { name: "Ask an owner" })).toHaveCount(0);
     await answering(who, dialogs, () => setUp(who.page).click());
@@ -246,31 +278,46 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
     await expect(who.page.locator(".workspace-title")).toHaveText(NAME.answer!);
     const page = who.page.locator(".note-row", { hasText: "Written by Eva." });
     await expect(who.page.locator(".note-row", { hasText: "Nobody edits this one." })).toBeVisible();
-    await expect(who.page.getByText(/could not be read or decrypted/)).toHaveCount(0);
+    await expect(who.page.getByText(/could not be read or decrypted|older key/)).toHaveCount(0);
     await page.click();
     await expect(editor(who.page)).toContainText("Written by Eva.");
     await write(who.page, text);
   };
-  // Two are left. Finn, the longer-standing one, owns it now; Gina waits for Finn, not for Eva.
+  // Two are left. Finn, the longer-standing one, owns it now; Gina waits for Finn, not for Eva, and goes on
+  // reading meanwhile: this browser took Eva's keys while Eva was here.
   await erase("eva.org_a");
   await open(gina.page, cid, /^Notebook /);
-  await expect(gina.page.getByText(waitingFor("finn"))).toBeVisible();
+  await expect(gina.page.getByText("Waiting for finn to open KyNotes. You can read this notebook; you can write again once they share its new key.")).toBeVisible();
+  await gina.page.locator(".note-row", { hasText: "Nobody edits this one." }).click();
+  await expect(editor(gina.page)).toContainText("Nobody edits this one.");
   await takeOver(finn, [compare(ginas.fingerprint)], " Finn goes on.");
   // Finn hands out keys for the first time: Gina compares before accepting them, and may say no first.
-  const comparing = gina.page.locator(".conflict-banner", { hasText: "finn changed or is not verified." }).getByRole("button", { name: "Compare fingerprints" });
+  const comparing = gina.page.locator(".conflict-banner", { hasText: "finn changed, is not verified or is new in this notebook." }).getByRole("button", { name: "Compare fingerprints" });
   await expect(comparing).toBeVisible(ITSELF);
   await expect(gina.page.getByText(/^Waiting for/)).toHaveCount(0);
-  await answering(gina, [{ ...compare(finns.fingerprint), decline: true }], () => comparing.click());
-  await expect(gina.page.getByText("you did not confirm their new encryption key", { exact: false })).toBeVisible();
+  // Whether Finn manages the notebook is asked by itself, before Finn's fingerprint.
+  const manages: Dialog = { type: "confirm", text: new RegExp(`The server says ${finns.id} · finn now manages the notebook “.*” and gives you its key`) };
   const again = gina.page.getByRole("button", { name: "Compare fingerprints" });
-  await answering(gina, [compare(finns.fingerprint)], () => again.click());
+  await answering(gina, [{ ...manages, decline: true }], () => comparing.click());
+  await expect(gina.page.getByText("you did not confirm them", { exact: false })).toBeVisible();
+  await answering(gina, [manages, { ...compare(finns.fingerprint), decline: true }], () => again.click());
+  await expect(gina.page.getByText("you did not confirm them", { exact: false })).toBeVisible();
+  await answering(gina, [manages, compare(finns.fingerprint)], () => again.click());
   await expect(again).toHaveCount(0);
   await expect(gina.page.locator(".workspace-title")).toHaveText(NAME.answer!);
   // One is left.
   await erase("finn.org_a");
   await takeOver(gina, [], " Gina alone.");
   await expect(editor(gina.page)).toContainText("Finn goes on.");
-  expect([eva.unexpected, finn.unexpected, gina.unexpected]).toEqual([[], [], []]);
+  // A browser of Gina's that never met Eva or Finn reads what both of them shared, and asks about nobody.
+  const elsewhereGina = await member(browser, "gina.org_a");
+  await open(elsewhereGina.page, cid, NAME.answer!);
+  await expect(elsewhereGina.page.getByText(/could not be read or decrypted|older key/)).toHaveCount(0);
+  await elsewhereGina.page.locator(".note-row", { hasText: "Nobody edits this one." }).click();
+  await expect(editor(elsewhereGina.page)).toContainText("Nobody edits this one.");
+  await elsewhereGina.page.locator(".note-row", { hasText: "Written by Eva." }).click();
+  await expect(editor(elsewhereGina.page)).toContainText("Written by Eva. Finn goes on. Gina alone.");
+  expect([eva.unexpected, finn.unexpected, gina.unexpected, elsewhereGina.unexpected]).toEqual([[], [], [], []]);
 });
 
 test("opening another notebook ends a step under way, and keys that arrive leave the person where they are", async ({ browser }) => {
@@ -475,4 +522,353 @@ test("a phone and the keyboard start one, and an interrupted start goes on later
   expect(await count()).toBe(before);
   await page.screenshot({ path: "test-results/phone.png" });
   expect(anna.unexpected).toEqual([]);
+});
+
+test("people of an organization that is due for deletion read and export their notes in a new browser", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const ivy = await member(browser, "ivy.org_c");
+  await answering(ivy, [NAME], () => ivy.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await ivy.page.getByRole("button", { name: "New page" }).click();
+  await ivy.page.getByRole("button", { name: "Add text" }).click();
+  await write(ivy.page, "Keep this sentence");
+  const answer = await fetch(`${authorize}/leave?org=org_c`);
+  if (!answer.ok) throw new Error(await answer.text());
+  // KyNotes reads the list of organizations by itself; from then on the old sign-in is over.
+  await expect.poll(async () => (await ivy.page.request.get("/api/v1/containers")).status(), { timeout: 100_000 }).toBe(403);
+
+  const again = await member(browser, "ivy.org_c");
+  await expect(again.page.getByText("Your organization is due for deletion.", { exact: false })).toBeVisible();
+  const written: string[] = [];
+  again.page.on("request", (request) => { if (request.method() !== "GET") written.push(`${request.method()} ${new URL(request.url()).pathname}`); });
+  await again.page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(again.page)).toContainText("Keep this sentence");
+  await expect(editor(again.page)).toHaveAttribute("contenteditable", "false");
+  for (const name of ["New page", "＋ New notebook", "＋ New team notebook"]) await expect(again.page.getByRole("button", { name, exact: true })).toBeDisabled();
+  again.expected.push({ type: "confirm", text: /^The export is not encrypted/ });
+  const download = again.page.waitForEvent("download");
+  await again.page.getByRole("button", { name: "Notebook options" }).click();
+  await again.page.getByRole("button", { name: "Export notebook" }).click();
+  expect((await readFile(await (await download).path())).toString("latin1")).toContain("Keep this sentence");
+  expect(written).toEqual([]);
+
+  // Nothing of it stays in a browser that may be borrowed; a reload signs in again by itself.
+  expect(await keptHere(again.page)).toEqual([]);
+  await again.page.reload();
+  await again.page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(again.page)).toContainText("Keep this sentence");
+  expect(await keptHere(again.page)).toEqual([]);
+
+  // The browser that was signed in before gets there with a new sign-in, and keeps its key.
+  await ivy.page.reload();
+  await ivy.page.getByRole("button", { name: "Sign in again" }).click();
+  await expect(ivy.page.getByText("Your organization is due for deletion.", { exact: false })).toBeVisible();
+  await ivy.page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(ivy.page)).toContainText("Keep this sentence");
+  expect(await keptHere(ivy.page)).toContain("kynotes-web/keys");
+});
+
+/** What this browser remembers of the account that signed in. forgetMark: as an earlier version left it, not known to come from KyIdentity. */
+const vault = (page: Page, forgetMark = false) => page.evaluate((forgetMark) => new Promise<string[]>((resolve, reject) => {
+  const open = indexedDB.open("kynotes-web");
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const tx = open.result.transaction("keys", "readwrite"), keys = tx.objectStore("keys"), read = keys.getAll();
+    read.onsuccess = () => { if (forgetMark) for (const row of read.result) { delete row.identity.fromKeyring; keys.put(row); } };
+    tx.oncomplete = () => { open.result.close(); resolve(read.result.flatMap((row: object) => Object.keys(row))); };
+  };
+}), forgetMark);
+const appKey = async (page: Page) => (await keptHere(page)).filter((table) => table.startsWith("ky-kynotes-keyring"));
+const signOut = (page: Page) => page.getByRole("button", { name: "Sign out", exact: true }).click();
+const signedOut = (page: Page) => expect(page.getByText("You signed out of", { exact: false })).toBeVisible();
+
+test("signing out leaves no key in the browser, unless an edit that was not sent needs it", async ({ browser }) => {
+  const nora = await member(browser, "nora.org_b");
+  const { page } = nora;
+  await answering(nora, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await page.getByRole("button", { name: "New page" }).click();
+  await page.getByRole("button", { name: "Add text" }).click();
+  await write(page, "Keep this sentence.");
+  expect(await vault(page)).toContain("identity");
+
+  const refused = "**/api/v1/objects/**";
+  await page.route(refused, (route) => route.request().method() === "PUT" ? route.abort() : route.fallback());
+  await editor(page).click();
+  await page.keyboard.press("ControlOrMeta+End");
+  await page.keyboard.type(" And this one.");
+  await expect.poll(() => unsent(page)).toBe(1);
+  await answering(nora, [{ type: "confirm", text: /^1 change hasn’t been saved .*Your encryption key stays in this browser too\./ }], () => signOut(page));
+  await signedOut(page);
+  expect(await vault(page)).toContain("identity");
+
+  await page.unroute(refused);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(page)).toContainText("And this one.");
+  await expect.poll(() => unsent(page), ITSELF).toBe(0);
+  await signOut(page);
+  await signedOut(page);
+  const left = await vault(page);
+  expect(left).not.toContain("identity");
+  expect(left).toContain("keyStates");
+  expect(await appKey(page)).toEqual([]);
+
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(page)).toContainText("Keep this sentence. And this one.");
+  expect(nora.unexpected).toEqual([]);
+});
+
+test("a key that may be the only copy stays at sign-out, also when the page can't open it", async ({ browser }) => {
+  const omar = await member(browser, "omar.org_b");
+  const { page } = omar;
+  const signIns: string[] = [];
+  page.on("request", (request) => { if (request.url().endsWith("/api/v1/auth/oidc/login")) signIns.push(request.method()); });
+  // "Forget this device" removes the key in any case, so it says what becomes of it. Nobody confirms it here.
+  const forget = page.getByRole("button", { name: "Forget this device & sign out" });
+  await openSettings(page);
+  await answering(omar, [{ type: "confirm", text: /^Forget this device and sign out\? .*Your key comes back here the next time you sign in\./, decline: true }], () => forget.click());
+  await vault(page, true);
+  await forget.click();
+  const warning = page.getByRole("dialog", { name: "Forget this device?" });
+  await expect(warning).toContainText("This browser may hold the only copy of an encryption key of yours.");
+  await expect(warning.getByRole("button", { name: "Forget anyway" })).toBeVisible();
+  await expect(warning.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(warning).toHaveCount(0);
+  await forget.click();
+  await expect(warning).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(warning).toHaveCount(0);
+  expect(await vault(page)).toContain("identity");
+  await backToNotes(page);
+  // Without its subkey and the crypto program this page can open nothing, and can't tell what it holds.
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    sessionStorage.setItem("kynotes-keyring-restart", "1");
+    const open = indexedDB.open("ky-kynotes-keyring");
+    open.onsuccess = () => { const tx = open.result.transaction("kek", "readwrite"); tx.objectStore("kek").clear(); tx.oncomplete = () => { open.result.close(); resolve(); }; };
+  }));
+  await page.route("**/assets/pq/**", (route) => route.abort());
+  await page.route("**/api/v1/auth/sso/keyring-binding", (route) => route.fulfill({ status: 404, json: {} }));
+  await page.reload();
+  await expect(page.getByText("This browser lost track of your sign-in", { exact: false })).toBeVisible();
+  await answering(omar, [{ type: "confirm", text: /^This browser may hold the only copy of your encryption key, so it stays here\./ }], () => signOut(page));
+  await signedOut(page);
+  expect(await vault(page)).toContain("identity");
+  // It says so, also after a reload, and doesn't sign in again by itself.
+  const stays = page.getByText("This browser may hold the only copy of your encryption key", { exact: false });
+  await expect(stays).toBeVisible();
+  await page.reload();
+  await expect(stays).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  expect(signIns).toEqual([]);
+
+  // The next sign-in delivers the same key, so from then on it is not the only copy.
+  await page.unrouteAll();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+  await signOut(page);
+  await signedOut(page);
+  await expect(stays).toHaveCount(0);
+  expect(await vault(page)).not.toContain("identity");
+  expect(omar.unexpected).toEqual([]);
+});
+
+test("a tab that is just opening brings no key back after another one signed out", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // over: the server has ended the session, and its cookie is gone, before the opening tab writes. It hears nothing either.
+  for (const [name, heard, over] of [["pia", true, true], ["piet", false, false], ["pola", false, true]] as const) {
+    const pia = await member(browser, `${name}.org_b`);
+    const { page } = pia;
+    const opening = await page.context().newPage();
+    // Without the channel only the sign-out's cookie can tell it, while the server hasn't answered yet.
+    if (!heard) await opening.addInitScript(() => { Reflect.deleteProperty(window, "BroadcastChannel"); });
+    const gate = () => { let open = () => {}; const opened = new Promise<void>((resolve) => { open = resolve; }); return { open, opened }; };
+    const identity = gate(), server = gate();
+    let asked = false;
+    await opening.route("**/api/v1/me/identity", async (route) => { asked = true; await identity.opened; await route.continue().catch(() => undefined); });
+    if (!over) await page.route("**/api/v1/auth/logout", async (route) => { await server.opened; await route.continue().catch(() => undefined); });
+    await opening.goto("/");
+    await expect.poll(() => asked).toBe(true);
+    await signOut(page);
+    if (over) await signedOut(page);
+    else await expect(page.getByText("Signing out of", { exact: false })).toBeVisible();
+    expect(await vault(page)).not.toContain("identity");
+    identity.open();
+    await signedOut(opening);
+    server.open();
+    await signedOut(page);
+    expect(await vault(page)).not.toContain("identity");
+    expect(await appKey(page)).toEqual([]);
+    expect(pia.unexpected).toEqual([]);
+  }
+});
+
+/** How often this browser starts a sign-in. */
+function signInsOf(page: Page): string[] {
+  const started: string[] = [];
+  page.context().on("request", (request) => { if (request.url().endsWith("/api/v1/auth/oidc/login")) started.push(request.method()); });
+  return started;
+}
+
+test("who signed out stays signed out in every tab until they click Sign in", async ({ browser }) => {
+  const quin = await member(browser, "quin.org_b");
+  const { page } = quin;
+  const other = await page.context().newPage();
+  await other.goto("/");
+  await expect(other.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+  const shared = await page.context().newPage();
+  await shared.goto("/share/shr_none#the-key");
+  await expect(shared.getByText("Encrypted link unavailable")).toBeVisible();
+  const signIns = signInsOf(page);
+
+  // The other tab's next page is slow: what it showed is gone all the same. It says so itself, as it leaves:
+  // Playwright reads nothing of a page that waits for its next address.
+  await other.evaluate(() => addEventListener("pagehide", () => localStorage.setItem("left-with", document.body.innerText)));
+  await other.route("**/?signedOut", async (route) => { await new Promise((resolve) => setTimeout(resolve, 1_500)); await route.continue().catch(() => undefined); });
+  await signOut(page);
+  await signedOut(page);
+  await signedOut(other);
+  expect(await other.evaluate(() => localStorage.getItem("left-with"))).toMatch(/^Signing out of/);
+  // A shared link's page keeps its address, which holds the link's key.
+  await expect(shared).toHaveURL(/\/share\/shr_none#the-key$/);
+
+  // A tab of an earlier version only reloads itself, at whatever address it had.
+  await other.goto("about:blank");
+  await other.goto("/");
+  await signedOut(other);
+  // Try again under the notice removes the key, and signs nobody in.
+  await page.evaluate(() => sessionStorage.setItem("kynotes-key-kept", JSON.stringify({ kind: "hosted" })));
+  await page.reload();
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  await signedOut(page);
+  expect(signIns).toEqual([]);
+
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+  expect(signIns).toEqual(["POST"]);
+  expect(quin.unexpected).toEqual([]);
+});
+
+test("a key that this sign-in couldn't deliver again is not removed", async ({ browser }) => {
+  const rita = await member(browser, "rita.org_b");
+  const { page } = rita;
+  await page.route("**/api/v1/me/identity", async (route) => {
+    const answer = await route.fetch();
+    await route.fulfill({ response: answer, json: { ...(await answer.json()), wrapAlg: "older" } });
+  });
+  await page.reload();
+  await expect(page.getByText("Unlock with your", { exact: false }).first()).toBeVisible();
+  await answering(rita, [{ type: "confirm", text: /^This browser may hold the only copy of your encryption key, so it stays here\./ }], () => signOut(page));
+  await signedOut(page);
+  expect(await vault(page)).toContain("identity");
+  expect(rita.unexpected).toEqual([]);
+});
+
+test("a section another browser changed first shows that version, and nothing stays unsent", async ({ browser }) => {
+  const first = await member(browser, "june.org_b"), second = await member(browser, "june.org_b");
+  /** Shorter than the 15 seconds until the unsent edits are looked through again. */
+  const AT_ONCE = 8_000;
+  const options = (page: Page, title: string) => page.getByRole("button", { name: `Section options for ${title}` });
+  const rename = async (who: Person, from: string, to: string) => {
+    await options(who.page, from).click();
+    await answering(who, [{ type: "prompt", text: "Section name", answer: to }], () => who.page.getByRole("button", { name: "Rename", exact: true }).click());
+  };
+  await answering(first, [NAME], () => first.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await first.page.getByRole("button", { name: "Notebook options" }).click();
+  /** The first browser's changes are on the server before the second one goes on. */
+  const kept = async (change: () => Promise<unknown>) => {
+    const answer = first.page.waitForResponse((response) => response.request().method() === "PUT" && response.url().includes("/api/v1/objects/"));
+    await change();
+    expect((await answer).status()).toBe(200);
+  };
+  await kept(() => first.page.getByRole("button", { name: "New section", exact: true }).click());
+  await expect(options(first.page, "New section")).toBeVisible();
+  await second.page.reload();
+  await expect(options(second.page, "New section")).toBeVisible();
+  await kept(() => rename(first, "New section", "Budget"));
+  await expect(options(first.page, "Budget")).toBeVisible();
+
+  await rename(second, "New section", "Travel");
+  await expect(second.page.getByText('Another device changed the section "Travel" first', { exact: false })).toBeVisible({ timeout: AT_ONCE });
+  await expect(options(second.page, "Budget")).toBeVisible();
+  expect(await unsent(second.page)).toBe(0);
+  await rename(second, "Budget", "Travel");
+  await expect(options(second.page, "Travel")).toBeVisible();
+  await expect.poll(() => unsent(second.page)).toBe(0);
+  await first.page.reload();
+  await expect(options(first.page, "Travel")).toBeVisible();
+
+  // The same for a change made offline, and for one an earlier version already kept as refused.
+  for (const [theirs, refused] of [["Costs", false], ["Income", true]] as const) {
+    const before = theirs === "Costs" ? "Travel" : "Costs";
+    await second.page.context().setOffline(true);
+    await rename(second, before, "Offline");
+    await expect.poll(() => unsent(second.page)).toBe(1);
+    if (refused) await second.page.evaluate(() => new Promise<void>((resolve, reject) => {
+      const open = indexedDB.open("kynotes-web");
+      open.onsuccess = () => {
+        const tx = open.result.transaction("pending", "readwrite"), rows = tx.objectStore("pending").getAll();
+        rows.onsuccess = () => tx.objectStore("pending").put({ ...rows.result[0], conflicted: true });
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+    }));
+    await kept(() => rename(first, before, theirs));
+    await second.page.context().setOffline(false);
+    await expect(options(second.page, theirs)).toBeVisible({ timeout: AT_ONCE });
+    await expect.poll(() => unsent(second.page)).toBe(0);
+  }
+});
+
+test("a change to a section that another browser deleted says so and leaves nothing unsent", async ({ browser }) => {
+  const first = await member(browser, "lou.org_b"), second = await member(browser, "lou.org_b");
+  const options = (page: Page, title: string) => page.getByRole("button", { name: `Section options for ${title}` });
+  await answering(first, [NAME], () => first.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await first.page.getByRole("button", { name: "Notebook options" }).click();
+  await first.page.getByRole("button", { name: "New section", exact: true }).click();
+  await expect(options(first.page, "New section")).toBeVisible();
+  await expect.poll(() => unsent(first.page)).toBe(0);
+  await second.page.reload();
+  await expect(options(second.page, "New section")).toBeVisible();
+  // Refused once, as after a change of the first browser, and kept until the server's version can be read.
+  await second.page.context().setOffline(true);
+  await options(second.page, "New section").click();
+  await answering(second, [{ type: "prompt", text: "Section name", answer: "Travel" }], () => second.page.getByRole("button", { name: "Rename", exact: true }).click());
+  await expect.poll(() => unsent(second.page)).toBe(1);
+  await second.page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open("kynotes-web");
+    open.onsuccess = () => {
+      const tx = open.result.transaction("pending", "readwrite"), rows = tx.objectStore("pending").getAll();
+      rows.onsuccess = () => tx.objectStore("pending").put({ ...rows.result[0], conflicted: true });
+      tx.oncomplete = () => { open.result.close(); resolve(); };
+      tx.onerror = () => reject(tx.error);
+    };
+  }));
+  await options(first.page, "New section").click();
+  await answering(first, [{ type: "confirm", text: /^Delete section "New section"/ }], () => first.page.getByRole("button", { name: "Delete section" }).click());
+  await expect(options(first.page, "New section")).toBeHidden();
+  await second.page.context().setOffline(false);
+  await expect(second.page.getByText('The section "Travel" was deleted on another device', { exact: false })).toBeVisible({ timeout: 30_000 });
+  await expect(options(second.page, "Travel")).toBeHidden();
+  await expect.poll(() => unsent(second.page)).toBe(0);
+});
+
+test("a page deleted with a conflict leaves nothing unsent behind", async ({ browser }) => {
+  const first = await member(browser, "kim.org_b"), second = await member(browser, "kim.org_b");
+  await answering(first, [NAME], () => first.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await first.page.getByRole("button", { name: "New page" }).click();
+  await first.page.getByRole("button", { name: "Add text" }).click();
+  await write(first.page, "One");
+  await second.page.reload();
+  await second.page.getByRole("button", { name: /Untitled page/ }).click();
+  await expect(editor(second.page)).toContainText("One");
+  await write(first.page, " and two");
+  await editor(second.page).click();
+  await second.page.keyboard.type("Three and ");
+  await expect(second.page.getByText("Another device saved this page first", { exact: false })).toBeVisible({ timeout: 30_000 });
+  await second.page.getByRole("button", { name: "Page options" }).click();
+  await answering(second, [{ type: "confirm", text: "Delete this page?" }], () => second.page.getByRole("button", { name: "Delete page" }).click());
+  await expect(second.page.getByRole("button", { name: /Untitled page/ })).toBeHidden();
+  await expect.poll(() => unsent(second.page)).toBe(0);
 });

@@ -127,7 +127,7 @@ describe("recovery code wiring (P5 Task 8)", () => {
 
   it("never asks a single sign-on session for a password; a refused password lets no one in (I1)", () => {
     expect(main).toContain("if (res.user.accountKind === \"admin\" || res.passwordChangeRequired) {");
-    expect(main).toContain("if (res.sso) {\n          await openVault(res.user.username).catch(() => undefined); // no IndexedDB: the identity cannot be kept\n          setAuth({ username: res.user.username, authSecret: \"\", user: res.user, sso: true });\n          return;\n        }\n        setSessionUser(res.user);");
+    expect(main).toContain("if (res.sso) {\n          await openVaultFor(res.user.username, res.user.id, res.exportOnly);\n          setAuth({ username: res.user.username, authSecret: \"\", user: res.user, sso: true, exportOnly: res.exportOnly });\n          return;\n        }\n        setSessionUser(res.user);");
     expect(main.indexOf("res.passwordChangeRequired) {")).toBeLessThan(main.indexOf("if (res.sso) {"));
     expect(main).not.toMatch(/master password|Master Password|note-encryption keys|storeDeviceKey|getDeviceKey/);
     const submit = block("  async function submit(");
@@ -152,15 +152,15 @@ describe("recovery code wiring (P5 Task 8)", () => {
   });
 
   it("shows member management and team notebooks only to stewards, from the server's member list (M1)", () => {
-    expect(main).toContain("const teamSteward = stewardOf(membersForTeam, auth.user.id) === true;");
+    expect(main).toContain("const teamSteward = !auth.exportOnly && stewardOf(membersForTeam, auth.user.id) === true;");
     expect(main).toContain('{selected.kind === "team" && teamSteward && <button className="quiet" onClick={() => { closeMenu("notebook-menu"); void invite(selected); }}>Add person</button>}');
     expect(main).toContain('{selected.kind === "team" && teamSteward && <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void newTeamWorkspace(selected); }}>Create team notebook</button>}');
     expect(main).toContain("{teamSteward && member.userId !== auth.user.id && (");
   });
 
   it("offers a new team notebook on hosted only, and says when it has one member", () => {
-    expect(main).toContain('{auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy} onClick={() => void newTeam()}>');
-    expect(main).toContain('{!selected && !queueMode && auth.hosted && (\n                  <button className="secondary" disabled={busy} onClick={() => void newTeam()}>New team notebook</button>');
+    expect(main).toContain('{auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>');
+    expect(main).toContain('{!selected && !queueMode && auth.hosted && (\n                  <button className="secondary" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>New team notebook</button>');
     expect(main).toContain('{auth.hosted && selected?.kind === "team" && teamSteward && membersForTeam.length === 1 && selected.metaVersion > 0 && (');
   });
 
@@ -209,7 +209,8 @@ describe("save queue wiring", () => {
     const load = block("  async function loadContainer(");
     // While a shared notebook's keys are missing the read-only notice explains what waits for them; what is damaged is reported all the same.
     expect(load).toContain("setUnread(objects.keyless);");
-    expect(load).toContain("const reported = keyed.sharedGeneration === 0 || writeKeyFor(keyed) ? objects.unreadable : objects.unreadable - objects.keyless;\n      if (reported) setError(unreadableNotice(reported));");
+    expect(load).toContain("const damaged = objects.unreadable - (keyed.sharedGeneration === 0 ? 0 : objects.keyless);");
+    expect(load).toContain("const older = keyed.sharedGeneration > 0 && writeKeyFor(keyed) ? objects.keyless : 0;");
     expect(read).toContain("noKey = keyMissing(container, ringsRef.current[container.id] ?? noKeys, object.keyGeneration, floorFor(container) ?? NO_FLOOR);");
     expect(read).toContain("if (noKey) keyless += 1;");
   });
@@ -244,10 +245,11 @@ describe("sharing keys after somebody joined", () => {
     expect(said).not.toContain("await");
     expect(pass).toContain("await keyNoticeFor(result, fresh, !background, share)");
     expect(click).toContain("if (!(superseded() || err instanceof SupersededError || err instanceof PageGoneError)) setIdentityRefusal(");
-    // Asked again right before each of the two dialogs, after the fingerprints were computed; both name the notebook.
+    // Asked again right before each dialog, after the fingerprints were computed; all name the notebook.
     const ask = block("  function confirmChangedKeys(");
     expect(ask.match(/if \(left\(\)\) return false;\n\s*const \w+ = confirm\(`[^`]*\$\{notebook\}/g)).toHaveLength(2);
-    expect(ask.match(/confirm\(/g)).toHaveLength(2);
+    expect(ask).toMatch(/if \(left\(\)\) return false;\n\s*if \(confirm\(newHolderQuestion\(change\.member, notebook\)\)\) continue;/);
+    expect(ask.match(/confirm\(/g)).toHaveLength(3);
     // Comparing shares only where the button says so.
     expect(main).toContain("onClick={() => void shareKeysNow(compareShares)}>{compareLabel(Boolean(auth.sso), compareShares)}</button>");
   });
@@ -256,7 +258,7 @@ describe("sharing keys after somebody joined", () => {
     const opened = block("  async function openUnlocked(");
     expect(opened).not.toContain("loadContainers(");
     expect(opened).toContain("await selectContainer(listed, { container: listed.id, section: sectionID, page: selectedNoteRef.current?.id }, false, true);");
-    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only)");
+    expect(block("  async function loadContainer(")).toContain("const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only, (");
   });
 
   it("what is queued starts a full key pass only when one can bring the key", () => {
@@ -321,12 +323,22 @@ describe("hostile-review pass 2 wiring", () => {
     expect(create.indexOf("(loadingContainerID.current ?? selectedRef.current?.id) !== selected.id")).toBeLessThan(create.indexOf("patchNotes("));
   });
 
+  it("says saved after a section's conflict only when nothing else waits", () => {
+    expect(block("  async function writeObject(")).toContain('if (payload.type !== "page" && await takeServerStructure(held)) await savedIfNothingWaits().catch(() => undefined);');
+    expect(block("  async function savedIfNothingWaits(")).toContain("if (!(await pendingSaves()).filter((item) => item.owner === auth.user.id).length) setSyncStatus(\"saved\");");
+  });
+  it("queues nothing and sends nothing in an export-only session", () => {
+    expect(main).toContain("const writer = (role: string) => !auth.exportOnly && (");
+    expect(block("  function drainQueue(")).toContain("if (draining.current || auth.exportOnly) return;");
+    expect(block("  async function resumeUploads(")).toContain("if (drainingUploads.current || auth.exportOnly) return;");
+  });
+
   it("never retries forever an edit this user may no longer make", () => {
     expect(main).toContain('(error.code === "not_found" || error.code === "forbidden")');
   });
 
   it("never reports a drain with a gone edit as saved", () => {
-    expect(main).toContain("if (queuedItem.gone || queuedItem.conflicted || sameDraft(heldConflicts.current.get(queuedItem.id), queuedItem)) { attention = true; continue; }");
+    expect(main).toContain("if (queuedItem.gone || queuedItem.conflicted || sameDraft(heldConflicts.current.get(queuedItem.id), queuedItem)) {\n          if (queuedItem.gone || !(await takeServerStructure(queuedItem))) attention = true;\n          continue;");
   });
 
   it("refuses page and section writes for a role that cannot make them", () => {

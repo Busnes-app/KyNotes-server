@@ -234,7 +234,8 @@
   past `OrgDeleteFeedMaxAge` (serving starts, nothing is deleted before the first poll:
   `TestAFirstStartDeletesNothingBeforeKyIdentityAnswers`), and never refreshes it. Workers keep `OrgServes`, so they wait. Object GC and the orphan sweep, the
   jobs that clean up content for good, carry `storage.OrgDeletes` instead, in the list and again in each delete's
-  transaction: the same on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
+  transaction: the same but for this app's switch (an erasure must finish while the app is off:
+  `TestObjectGCFinishesAnErasureWhileTheAppIsOff`) and on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
   org since (`TestObjectGCWaitsForARecentDirectoryRead`, `TestObjectGCChecksTheReadAgainAtTheDelete`). `PurgeOrg`
   needs that read and status `deleted` too. `deleted` is final: `orgsync` lets no later listing change it, only a
   restored `stale` org asks again. `checkPurgeable` runs in
@@ -251,7 +252,11 @@
   surface an export-only session reaches; `refuseExportOnly` runs in `RequireAccount` and `RequireEither`,
   before any kind or handler check. Adding a route the browser export needs means adding it there;
   `TestExportOnlyAdmitsOnlyTheExportRoutes` drives every served session route and fails on a stale or
-  missing entry. The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
+  missing entry. Such a session claims KyIdentity's key handoff like any other, but never the first-key
+  allowance (`TestKeyringExportOnlySessionOnlyOpensItsKey`), so a new browser opens the key the account has,
+  in memory only unless it held the account's key before (`openVaultFor` in `web/src/main.tsx`);
+  `Session.exportOnly` makes the whole page read-only (`writer`, `drainQueue`, `resumeUploads` in
+  `web/src/main.tsx`; the browser check "people of an organization that is due for deletion …"). The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
   confirmation keeps the session's server-recorded `export_only` through verify and consume, so
   an SSO export session can fetch its recovery copy; the blob reads (`replica_blobs.go`) admit
   `storage.OrgExports` for an export_only session (KyNotes H4). Verify that test,
@@ -1158,7 +1163,12 @@
   is re-wrap only (stewards or an accepted invitation write it first). Members wrap for their own
   devices, stewards for any member; recipients must be live devices or identities of active members.
   `PUT .../envelopes` and `POST .../key-rotations` use `auth.RequireUserActionStepUp` plus
-  `RecheckUserActionTx` (SSO stewards confirm each request with KySignOn; invitation envelopes stay local-password). Rotation compares and increments `key_generation`, sets
+  `RecheckUserActionTx` (SSO stewards confirm each request with KySignOn; invitation envelopes stay local-password).
+  `PUT .../sender-notes` (`putSenderNotes`, at most `maxSenderNotes`) needs no step-up: it keeps who sealed the caller's
+  own identity envelopes (`key_envelopes.sender_note`, migration 0048), each note signed by that identity for exactly that
+  envelope, once (a generation named twice is refused, an envelope with a note isn't checked again); it never changes an
+  envelope or a note, and `GET .../envelopes` shows a note to its person only. A
+  re-wrap clears it. Verify `sender_notes_test.go`. Rotation compares and increments `key_generation`, sets
   `containers.shared_generation` (migration 0022) once, and requires the caller and every active
   member identity. `checkWriteGate` serves object saves, comment create and attachment
   finalize, before streaming and inside the transaction (object saves also recheck role there):
@@ -1189,8 +1199,10 @@
   record, local fingerprints; trust rules in the next bullet). Hosted (`tenancy` multi, owner D8): the
   caller's `KeyVerifier` (`confirmedPins` over `storage.getVerified`, the keys the user confirmed) must
   vouch for every recipient before `sealAll`/`inviteWithKeys` seal (`UnverifiedRecipientError`), and
-  `openKeyring({strict})` refuses an unpinned steward once `known.mark > 0`; both go to the confirm
-  prompt (`PinChange.pinned` undefined for first contact). The D7 KT proof is a second verifier. Single
+  `openKeyring({strict})` refuses a steward once `known.mark > 0` who is unpinned or not among the notebook's
+  `KeyState.holders`; both go to the confirm
+  prompt (`PinChange.pinned` undefined for first contact, `PinChange.holder` for one pinned elsewhere). Only a yes to a
+  sender makes a holder, never one to a recipient. The D7 KT proof is a second verifier. Single
   mode passes no verifier (unchanged). The session's `tenancy: multi` comes from the process's
   `KYNOTES_TENANCY` or the recorded mode (`hostedClient`), so a database writer cannot drop the
   rules (`TestSessionReportsHostedFromTheProcessNotOnlyTheDatabase`). `web/src/pq.ts` loads `pq.wasm`/`wasm_exec.js` only at the
@@ -1252,14 +1264,18 @@
   `main.tsx` imports a raw container fetcher; the in-memory floor is one tab-wide store
   (`web/src/floors.ts`, add-only, cleared on sign-out) that every component and key decision reads at
   decision time, with no per-component floor map; each raise is broadcast on the `kynotes-floors-2`
-  BroadcastChannel (`{userID, containerID, shared, generation, retired}`, no secret) and other tabs merge it add-only
+  BroadcastChannel (`{userID, containerID, shared, generation, retired}`, no secret; `generation` only once its key is
+  stored (`told`), else `alone`, which is nobody's floor and only decides what a higher report retires) and other tabs merge it add-only
   (and on `kynotes-floors`, as a generation marked `relayed`, for tabs of the version before; what such a tab
   says there itself counts as a server's report, once per number, never as a floor)
   into a floor they already hold after validating the ID pattern and non-negative safe integers; what is news to
-  them they store at once (`setFloorKeeper`, `keepNews`: a generation another tab accepted is this device's mark), a
-  message names the account and another account's is ignored, and `observe.ts` stores at each listing whatever the tab
-  holds above storage; and `syncContainerKeys` passes it through `onFloor` before any
-  envelope fetch, again once a minted key is opened, and with what an attempt accepted when it ends or throws; the post-mint ring opens from the accepted
+  them about retired generations they store at once (`setFloorKeeper`, `keepNews`; never a mark, which needs its digest), a
+  message names the account and another account's is ignored, and `observe.ts` stores at each listing what the tab
+  knows retired above storage; and `syncContainerKeys` passes it through `onFloor` before any
+  envelope fetch and right after each save, with whether it worked; `PinStore.keepPass` (`storeKeyPass`) saves pins and
+  key memory in one write before a note is sent, a key sealed or returned, compares the stored mark and digests with
+  what the pass started from, and on `moved` the pass runs again (at most twice); held keys and the floor count as
+  known in `openKeyring`; the post-mint ring opens from the accepted
   rows, never a re-fetch, so a pass that later throws still pauses writes), and a lower report is plan
   `rollback`: writes paused. `kind`/`teamId` are server claims for layout only and
   decide no key; every notebook gets a key pass. `keyring.test.ts` fails if a key module reads them.
@@ -1311,9 +1327,14 @@
 - Team keys P3a client trust (`web/src/keyring.ts`, `web/src/pins.ts`): envelopes are sender-authenticated
   v4, or stored v2/v3 (`docs/PQC.md`); `openKeyring` and `sealFor` are async (PQ crypto runs on the shared WASM); `openKeyring` accepts a key only from this identity or a current
   owner/admin whose key matches its pin (first contact pins and is surfaced, mismatch refused), or,
-  below this device's vault high-water mark (`getKeyState`/`storeKeyState`, never from the server), an
-  identity already pinned here; the first key per generation wins, across reloads via stored key
-  digests (`conflicts`); pins are only added (`storePins` merges) or replaced with a
+  below this device's vault high-water mark (`getKeyState`/`storeKeyState`, never from the server), a pinned
+  identity among this notebook's `KeyState.holders` (whose keys it took here; add-only, beside the key states in the vault so
+  an older version keeps them; `undefined` is started once by `provenHolders`, from whose envelopes open to a stored key, never from roles; `[]` never; a refused or rolled-back pass stores none) or one that brings a key
+  whose digest is stored; the first key per generation wins, across reloads via stored key
+  digests (`conflicts`); a pass whose pins were kept then notes who sealed each key it accepted from somebody else
+  (`OpenedKeyring.senders`, `KeyAPI.noteSenders`; best effort, never on a rollback), so a new browser opens it after the
+  sender left. A note counts only in a browser without a mark here, or for a key whose digest is stored; never let one
+  raise what a browser that knows the notebook trusts; pins are only added (`storePins` merges) or replaced with a
   `PinConfirmation` (`storeConfirmedPin`);
   `sealFor` pins first-seen recipients and throws `FingerprintChangedError` until
   `confirmFingerprintChange`; `readKeys` opens rows at or above `sharedGeneration` only with their own
@@ -1521,8 +1542,8 @@
 - `cmd/kynotes-mcp` is the local stdio MCP bridge (`docs/MCP.md`, go-sdk `v1.8.0`, allowlisted for it
   only): one notebook (`--notebook`), signed in as the agent's own everyday account with its
   password-wrapped identity; no device pairing, no stored session, re-login once on 401. Key trust
-  ports `openKeyring` (own identity, or a current owner/admin matching its TOFU pin; pinned history
-  below the mark; first key per generation wins); a changed pin stops the bridge, a lower reported
+  ports `openKeyring` without sender notes (own identity, or a current owner/admin matching its TOFU pin; history of the notebook's
+  `holders` below the mark; a new holder is logged with the fingerprint, older generations without a key once; first key per generation wins); a changed pin stops the bridge, a lower reported
   generation (`keyState.raise`) refuses every tool. State dir `0700`: `trust.json` (pins, floor,
   digests) and `audit.jsonl` (tool, page IDs, outcome, code; never titles or text), both `0600`.
   Tools: `list_pages`, `read_page`, `search`; `create_page`, `append_to_page` only for owner/admin/editor

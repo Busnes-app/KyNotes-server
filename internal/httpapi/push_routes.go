@@ -29,7 +29,7 @@ func PushPayload(containerID string, changeSeq int64) []byte {
 func PushRoutes(mux RouteMux, db *sql.DB) {
 	mux.Handle("GET /api/v1/notifications", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := auth.SessionFromContext(r)
-		rows, err := db.Query(`SELECT c.id,c.object_id,c.author_user_id,c.created_at FROM mentions n JOIN comments c ON c.id=n.comment_id WHERE n.mentioned_user_id=? AND c.deleted_at='' ORDER BY c.created_at DESC LIMIT 100`, s.UserID)
+		rows, err := db.Query(`SELECT c.id,c.object_id,c.author_user_id,c.created_at FROM mentions n JOIN comments c ON c.id=n.comment_id JOIN memberships m ON m.container_id=c.container_id AND m.user_id=n.mentioned_user_id AND m.revoked_at='' WHERE n.mentioned_user_id=? AND c.deleted_at='' ORDER BY c.created_at DESC LIMIT 100`, s.UserID)
 		if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return

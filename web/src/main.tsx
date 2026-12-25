@@ -43,6 +43,7 @@ import {
   objectConflicts,
   conflictCiphertext,
   containerEnvelopes,
+  putSenderNotes,
   stepUp,
   userIdentity,
   resolveConflict,
@@ -89,9 +90,10 @@ import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from ".
 import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile } from "./brand";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, type KeyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, waitingChanges, within } from "./signOut";
+import { askForgetDevice } from "./forgetDevice";
+import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keyKept, type KeyKept, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
-import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newTeamNotebook, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
+import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
   decryptComment,
   decryptAttachment,
@@ -137,6 +139,11 @@ import { beginKeyringSignIn, forgetKeyring, keyringIdentity, restartAfterRefusal
 import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
   clearDeviceKey,
+  markFromKeyring,
+  releaseIdentityKey,
+  noteSessionEnded,
+  sessionEnded,
+  unmarkFromKeyring,
   deleteNote as deleteCachedNote,
   getIdentityKey,
   getNote,
@@ -162,9 +169,12 @@ import {
   replaceQueuedSave,
   noteResetSent,
   resetSentKey,
+  closeMemoryVault,
+  openMemoryVault,
   openVault,
   storeIdentityKey,
   storeConfirmedPin,
+  storeKeyPass,
   storeKeyState,
   storePins,
   type PendingSave,
@@ -206,8 +216,11 @@ import "./ky-ui/appearance-themes.css";
 const MAX_CHANGE_PAGES = 100;
 const MIGRATION_CONFLICTS = `This notebook's upgrade to the current encryption format is waiting on pages with conflicting versions saved by an older ${names.notes}. Open each page that says another device saved it first and choose Keep the other version as a copy; the upgrade finishes on a later visit. Until then, the notebook keeps working as it is.`;
 const VIEW_ONLY = "You can read this notebook but not change its pages: your role here is viewer or commenter.";
+const EXPORT_ONLY = "Your organization is due for deletion. Until then you can read your notes here and save them with Export notebook in each notebook's menu; nothing can be changed.";
 const ROLE_LOST = "You can no longer edit the page an unsent edit belongs to, so it cannot be saved. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const ROLE_UNKNOWN = "Your role in this notebook could not be loaded, so it is read-only for now. Reopen the notebook to try again.";
+const structureTaken = (kind: "section" | "group", title: string) => `Another device changed ${kind === "section" ? "the section" : "the group"} "${title}" first, so its version is shown here. Make your change again if you still want it.`;
+const structureDeleted = (kind: "section" | "group", title: string) => `${kind === "section" ? "The section" : "The group"} "${title}" was deleted on another device, so your change to it was not kept.${kind === "section" ? " Its pages are in Quick Notes." : ""}`;
 const PAGE_GONE = "A page you edited was deleted elsewhere, so the edit cannot be saved to it. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const FLUSH_ROUNDS = 5;
 const EXPORT_WARNING = "The export is not encrypted: anyone who gets the file can read these notes and attachments.";
@@ -267,6 +280,8 @@ type AuthState = {
   keyringLocked?: LockReason;
   /** A hosted member: the account's identity is a keyring/1 copy, so there is no recovery code or reset to offer. */
   hosted?: boolean;
+  /** Signed in only to export (Session.exportOnly): the server refuses every write. */
+  exportOnly?: boolean;
 };
 
 const hostedStart: StartDeps = { config: () => ssoConfig(), post: retryHostedSignIn, go: (url) => location.replace(url) };
@@ -285,6 +300,7 @@ const LOCKED_TEXT: Record<LockReason, string> = {
   invalid_authorize_url: "Sign-in could not start safely. Retry sign-in.",
   legacy_key: "This account holds an older encryption key that hosted sign-in cannot open, so your notebooks stay locked.",
   write_refused: "Your encryption key could not be saved yet. Retry sign-in.",
+  nothing_kept: "You have no notes here to export: this account never saved any.",
   unavailable: "Your encryption key is not available right now. Retry sign-in.",
 };
 
@@ -303,7 +319,7 @@ function KeyringLocked({ reason, onLogout }: { reason: LockReason; onLogout: () 
     <AuthScreen tagline={`Unlock with your ${names.account}.`} notice>
       <div className="ky-auth-card">
         <p role="alert">{failed ? "Sign-in could not start. Try again." : LOCKED_TEXT[reason]}</p>
-        {reason !== "legacy_key" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
+        {reason !== "legacy_key" && reason !== "nothing_kept" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
         <button type="button" className="ky-auth-link" onClick={onLogout}>Sign out</button>
       </div>
     </AuthScreen>
@@ -357,34 +373,80 @@ const INVITE_WITHOUT_KEYS: Record<Exclude<InviteKeys, "sealed">, string> = {
 };
 
 /**
+ * Opens the vault, or for an export-only sign-in in a browser that holds no key of this account one in this page's
+ * memory: people export from any browser, also a borrowed one, and nothing may stay there. True for the latter.
+ */
+async function openVaultFor(username: string, userID: string, exportOnly?: boolean): Promise<boolean> {
+  if (exportOnly && !(await loadIdentityRecord(username, userID).catch(() => undefined))) {
+    openMemoryVault(username);
+    return true;
+  }
+  await openVault(username).catch(() => undefined); // no IndexedDB: the identity cannot be kept
+  return false;
+}
+
+/**
  * Unlocks a hosted member: the subkey (cached, or delivered by the handoff), then the account's keyring/1
  * identity, made silently on a first open and kept in this browser's vault. Null: unlocked. "restarting":
  * sign-in was restarted with a fresh keyring_pk. Else why every encrypted surface stays locked.
  */
+const NOT_DELIVERED: ReadonlySet<LockReason> = new Set<LockReason>(["decrypt_failed", "legacy_key", "nothing_kept", "continued_without_key", "write_refused"]);
 let hostedOpening: Promise<LockReason | "restarting" | null> | undefined;
 /** One run per page load: the handoff's binding and fragment are single-use, so a repeated effect must not claim them again. */
-const openHostedKeyring = (username: string, userID: string, scope: string[]) => (hostedOpening ??= unlockHosted(username, userID, scope));
-async function unlockHosted(username: string, userID: string, scope: string[]): Promise<LockReason | "restarting" | null> {
-  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart: restartKeyringSignIn });
+const openHostedKeyring = (username: string, userID: string, scope: string[], readOnly = false, borrowed = false) => (hostedOpening ??= unlockHosted(username, userID, scope, readOnly, borrowed));
+async function unlockHosted(username: string, userID: string, scope: string[], readOnly: boolean, borrowed: boolean): Promise<LockReason | "restarting" | null> {
+  const keyring = { ended: signedOutElsewhere, mark: pageSessionMark() };
+  // Signed out meanwhile, nothing starts a sign-in by itself.
+  const restart = async () => (await signedOutMeanwhile()) ? followSignOut() : restartKeyringSignIn();
+  /** Why it stays locked. If no sign-in brings the key back as things are, a sign-out may not remove this browser's copy. */
+  const locked = async (reason: LockReason) => {
+    if (NOT_DELIVERED.has(reason)) await unmarkFromKeyring(userID).catch(() => undefined);
+    return reason;
+  };
+  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile });
   if ("restarting" in unlocked) return "restarting";
-  if ("locked" in unlocked) return unlocked.locked;
-  if ("none" in unlocked) return "continued_without_key"; // a member whose handoff was not expected stays locked
-  const opened = await keyringIdentity(unlocked.kek, scope, { get: myIdentity, put: putKeyringIdentity }).catch(() => ({ locked: "unavailable" as const }));
+  if ("locked" in unlocked) return locked(unlocked.locked);
+  if ("none" in unlocked) return locked("continued_without_key"); // a member whose handoff was not expected stays locked
+  const opened = await keyringIdentity(unlocked.kek, scope, { get: myIdentity, put: putKeyringIdentity, readOnly }).catch(() => ({ locked: "unavailable" as const }));
   if ("locked" in opened) {
+    const why = await locked(opened.locked);
     // A refused first write (no delivery proof, spent allowance): restart sign-in once, then a retry screen.
-    if (opened.locked === "write_refused" && (await restartAfterRefusal(restartKeyringSignIn).catch(() => false))) return "restarting";
-    return opened.locked;
+    if (why === "write_refused" && (await restartAfterRefusal(restart).catch(() => false))) return "restarting";
+    return why;
   }
   const local = await loadIdentityRecord(username, userID).catch(() => undefined);
   if (!local || !sameBytes(local.publicKey, opened.identity.publicKey) || local.deviceId !== opened.identity.deviceId) {
-    if (!(await storeIdentityKey(username, userID, opened.identity, local ?? null).catch(() => false))) return "storage_unavailable";
-  }
+    if (!(await storeIdentityKey(username, userID, opened.identity, local ?? null, keyring).catch(() => false))) return "storage_unavailable";
+  } else await markFromKeyring(username, userID, local.publicKey, keyring);
   return null;
 }
 
 // Whether this is the fresh page a confirmed sign-out loaded (leaveSignedOut). Anyone can send that
 // address, so it only opens the early listener below and lets a 401 say "You signed out": no wipe.
 const signedOutPage = new URLSearchParams(location.search).has(SIGNED_OUT_PARAM);
+
+/** A shared link's page: its address holds the key, and it shows nothing of an account, so it goes nowhere at a sign-out. */
+const sharedLink = location.pathname.startsWith("/share/");
+
+/** Another tab signed out while this page was starting: this page heard it. */
+let heardSignOut = false;
+/**
+ * Another tab signed out: this one goes to the signed-out page too, which finishes that sign-out if need be. A plain
+ * reload would sign a hosted member in again by itself once the server has ended the session.
+ */
+const followSignOut = () => {
+  heardSignOut = true;
+  if (!sharedLink) location.replace(`${location.pathname}?${SIGNED_OUT_PARAM}`);
+};
+/** Heard, or its cookie names this page's session: from then on this page keeps no key. */
+const signedOutElsewhere = () => heardSignOut || signOutsPending().includes(pageSessionMark() || NO_MARK);
+/** Or it says so in this browser's storage, which goes on after the server ended the session and the cookie went. */
+const signedOutMeanwhile = async () => signedOutElsewhere() || sessionEnded(pageSessionMark());
+/**
+ * The subkey goes at once, and again once this browser's storage says that mark's session is over: a starting tab
+ * that kept it in between looks there afterwards (appKeyring.ts keptUnless).
+ */
+const wipeKek = (mark: string): Promise<unknown> => Promise.all([forgetKeyring(), noteSessionEnded(mark).catch(() => undefined).then(forgetKeyring)]);
 
 function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
@@ -412,7 +474,7 @@ function App() {
   // Ended, the page is replaced by a fresh one that checks the session before saying "You signed out".
   // flag: the waiting sign-out this one settles, when that is not the session's own mark (NO_MARK).
   // again: the person's Try again, which ends this account's session even when the page can't tell it is its own.
-  const finishSignOut = (mark: string, wipe = forgetKeyring(), flag = mark, again = false) => {
+  const finishSignOut = (mark: string, wipe = wipeKek(mark), flag = mark, again = false) => {
     leavePageSession();
     setEnding("pending");
     void within(dropPushSubscription(), PUSH_CLEANUP_MS).then(() => endServerSession(mark, again)).then((ended) => {
@@ -420,10 +482,10 @@ function App() {
       // The browser now holds another sign-in, which the server kept: show that account, never "You signed out".
       if (ended === "changed") return recheck();
       clearSignOutPending(flag);
-      return leaveSignedOut(wipe, (url) => location.replace(url));
+      return leaveSignedOut(wipe, (url) => { if (!sharedLink) location.replace(url); });
     }, () => setEnding("failed"));
   };
-  // The fresh page's listener from before its session check, until the usual one takes over.
+  // This page's listener from before its session check, until the usual one takes over.
   const early = useRef<BroadcastChannel | null>(null);
   const recheck = () => {
     setEnding(null);
@@ -431,16 +493,38 @@ function App() {
     setChecking(true);
     location.reload();
   };
+  /** Another tab signed out. What this one shows and holds goes first: the server may be slow to send the next page. */
+  const follow = () => {
+    leavePageSession();
+    closeMemoryVault();
+    clearFloors();
+    setAuth(null);
+    setSessionUser(null);
+    setEnding("pending");
+    followSignOut();
+  };
+  // A page the browser kept whole for Back shows what was open then, also after a sign-out.
+  useEffect(() => {
+    const shown = (event: PageTransitionEvent) => { if (event.persisted) location.reload(); };
+    window.addEventListener("pageshow", shown);
+    return () => window.removeEventListener("pageshow", shown);
+  }, []);
   useEffect(() => {
     applyStoredTheme();
     // A sign-out this browser started and the server has not confirmed: finish it, never reopen that
     // session. Another sign-in is opened and the flags dropped; an answer that can't tell keeps the notes closed.
     const pending = signOutsPending();
-    // The page a sign-out loaded listens before it checks the session, so a sign-in in another tab
-    // meanwhile is never covered by "You signed out"; a session it opens hands over to the usual listener.
+    // Every page listens before it checks the session, so a sign-out in another tab is never missed while this one
+    // is starting, and would write the key back. The page a sign-out loaded also listens for a sign-in in another
+    // tab until its check is answered, so that is never covered by "You signed out".
+    let checked = !signedOutPage;
     early.current?.close();
-    early.current = signedOutPage && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kynotes-account") : null;
-    if (early.current) early.current.onmessage = (event) => { if (event.data) location.reload(); };
+    early.current = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kynotes-account") : null;
+    if (early.current) early.current.onmessage = (event) => {
+      if (!event.data) follow();
+      else if (!checked) location.reload();
+    };
+    const listened = () => { early.current?.close(); early.current = null; };
     if (signedOutPage) {
       const url = new URL(location.href);
       url.searchParams.delete(SIGNED_OUT_PARAM);
@@ -448,9 +532,10 @@ function App() {
     }
     openSession()
       .then(async (res) => {
-        early.current?.close();
+        checked = true;
         if (pending.length) {
           const step = pendingSignOutStep(pending, res);
+          if (step !== "open") listened();
           if (step === "closed") return void setEnding("failed");
           const finishing = step === "finish" ? (res.sessionMark as string) : "";
           // Every other flag names a session this browser no longer holds.
@@ -458,7 +543,7 @@ function App() {
           if (finishing) return void finishSignOut(finishing);
           setEnding(null);
         }
-        if (!res.user?.username) return;
+        if (!res.user?.username) return listened();
         keepKey(null);
         clearSignInPath();
         // An administrator browser keeps no vault record, and a password someone else set unlocks nothing.
@@ -469,33 +554,35 @@ function App() {
         // A single sign-on session never asks for a password: nothing it unlocks comes from one (I1).
         if (res.sso && res.keyringScope) {
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
-          await openVault(res.user.username).catch(() => undefined);
-          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope);
+          const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
+          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
           if (keyringLocked === "restarting") return;
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, keyringLocked: keyringLocked ?? undefined });
+          if (await signedOutMeanwhile()) return follow();
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, keyringLocked: keyringLocked ?? undefined });
           return;
         }
         if (res.sso) {
-          await openVault(res.user.username).catch(() => undefined); // no IndexedDB: the identity cannot be kept
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true });
+          await openVaultFor(res.user.username, res.user.id, res.exportOnly);
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, exportOnly: res.exportOnly });
           return;
         }
         setSessionUser(res.user);
         // The vault keeps no login secret: this session reopens, and a step-up asks for the password.
         if (await vaultReady(res.user.username)) setAuth({ username: res.user.username, authSecret: "", user: res.user });
       }, (error) => {
+        if (!signedOutPage) listened();
         // Signed out here (back-channel logout, expiry): the cached app key goes with the session.
         if (error instanceof APIRequestError && error.status === 401) {
           if (pending.length) {
             for (const mark of pending) clearSignOutPending(mark);
             setEnding(null);
           }
-          if (pending.length || signedOutPage) setSignedOut(true);
+          if (pending.length || signedOutPage || staysSignedOut()) setSignedOut(true);
           // Also what finishes a sign-out's wipe that its page left running. On the page a sign-out
           // loaded, a wipe that fails again is said: the key is still in this browser.
           if (!pending.length && !signedOutPage) return void forgetKeyring();
           return void removed(wipeKeyring).then((ok) => {
-            if (!ok) keepKey({ kind: "hosted" });
+            if (!ok) keepKey(keyKept() ?? { kind: "hosted" });
             else if (keyKept()?.kind === "hosted") keepKey(null);
           });
         }
@@ -510,13 +597,15 @@ function App() {
   }, [attempt]);
   // Every tab shares the session cookie: once another tab signs in as someone else, this tab's
   // requests would act as that account under this one's name and keys. It reloads as the account now signed in.
-  // A sign-out posts "" here, so every other tab drops its notes too (it reloads and finishes the sign-out).
+  // A sign-out posts "" here, so every other tab drops its notes too: it goes to the signed-out page, where no sign-in starts by itself.
   const signedIn = auth?.user.id;
   const account = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
     if (!signedIn || typeof BroadcastChannel === "undefined") return;
+    early.current?.close(); // it would hear this page
+    early.current = null;
     const channel = new BroadcastChannel("kynotes-account");
-    channel.onmessage = (event) => { if (event.data !== signedIn) location.reload(); };
+    channel.onmessage = (event) => { if (!event.data) follow(); else if (event.data !== signedIn) location.reload(); };
     channel.postMessage(signedIn);
     account.current = channel;
     return () => { account.current = null; channel.close(); };
@@ -552,7 +641,7 @@ function App() {
     return () => { channel?.close(); document.removeEventListener("visibilitychange", onVisible); };
   }, [afterSignOut]);
   if (checking) return profile !== "ky" ? <LoginLoader /> : <main className="center">Loading {names.notes}…</main>;
-  if (location.pathname.startsWith("/share/")) return <SharedNote />;
+  if (sharedLink) return <SharedNote />;
   // While a flag is set, Try again checks which session this is first; without one (a browser that
   // keeps no cookie) this page's session is the one. A sign-out without a mark names none: this click
   // signs out the session the browser holds, unless that is another account's.
@@ -562,7 +651,7 @@ function App() {
     setChecking(true);
     setAttempt((n) => n + 1);
   };
-  if (ending) return <SignOutUnfinished pending={ending === "pending"} onRetry={retrySignOut} />;
+  if (ending) return <SignOutUnfinished pending={ending === "pending"} keyHere={kept !== null} onRetry={retrySignOut} />;
   if (unreachable) return <Unreachable paused={unreachable === "paused"} onRetry={() => { setUnreachable(false); setChecking(true); setAttempt((n) => n + 1); }} />;
   // Keys first: someone leaving a shared computer loses the cached key, the open notes and every other
   // tab's view at once, even when the server can't be reached. Waiting changes are never dropped
@@ -570,9 +659,18 @@ function App() {
   // Forget this device (forget: the username whose device key goes) deletes that key first, and only
   // a deletion that finished within KEY_WIPE_MS signs out. A failed or blocked one signs nothing out:
   // the page says so and offers Try again and Sign out anyway.
+  // A hosted sign-out also removes the account's key, which KyIdentity delivers again at the next sign-in,
+  // unless edits that only it opens are left here, or it may be the only copy. The question says what is so now;
+  // what counts is the removal itself, and the signed-out page says what stayed.
+  const releaseKey = async (key: { username: string; userID: string }, mark = "") => {
+    const fate = await within(releaseIdentityKey(key.username, key.userID, true, mark), KEY_WIPE_MS);
+    keepKey(fate === "removed" ? null : fate ? { kind: "stays", why: fate } : { kind: "identity", ...key });
+  };
   const signOut = async (owner: string | undefined, forget?: string, asked = false) => {
+    const key = auth?.hosted && forget === undefined && !asked ? { username: auth.username, userID: auth.user.id } : undefined;
     if (!asked) {
-      const question = signOutQuestion(owner ? await waitingChanges(owner) : 0);
+      const stays = key && ((await within(releaseIdentityKey(key.username, key.userID, false), KEY_WIPE_MS)) ?? "unsent");
+      const question = signOutQuestion(owner ? await waitingChanges(owner) : 0, stays === "removed" ? undefined : stays);
       if (question && !confirm(question)) return;
     }
     if (forget !== undefined) {
@@ -581,9 +679,13 @@ function App() {
     }
     const mark = pageSessionMark();
     leavePageSession(); // from here on no write of this page reloads it
+    if (auth?.sso) noteSignedOut();
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
-    const wipe = forgetKeyring();
+    // Told now, no other tab writes a key back: what one wrote since the deletion above goes with this one.
+    const again = forget !== undefined && removed(() => clearDeviceKey(forget, auth?.user.id ?? sessionUser?.id, mark)).then((ok) => { if (!ok) keepKey({ kind: "device", username: forget }); });
+    const wipe = Promise.all([wipeKek(mark), key && releaseKey(key, mark), again]);
+    closeMemoryVault();
     await within(wipe, KEY_WIPE_MS);
     clearFloors();
     setAuth(null);
@@ -605,9 +707,11 @@ function App() {
   // The signed-out page's notice while a key could not be removed; Try again removes it.
   const keptNotice = kept && (
     <KeyStillHere
+      why={kept.kind === "stays" ? kept.why : undefined}
       onRetry={async () => {
-        const ok = await removed(kept.kind === "device" ? () => clearDeviceKey(kept.username) : wipeKeyring);
-        if (ok) keepKey(null);
+        if (!(await removed(wipeKeyring))) return;
+        if (kept.kind === "identity") return releaseKey(kept);
+        if (kept.kind !== "device" || (await removed(() => clearDeviceKey(kept.username)))) keepKey(null);
       }}
     />
   );
@@ -655,9 +759,10 @@ function KeyNotRemoved({ onRetry, onSignOut }: { onRetry: () => Promise<void>; o
   );
 }
 
-/** On the signed-out page: a key this browser could not remove is still here, until Try again removes it. */
-function KeyStillHere({ onRetry }: { onRetry: () => Promise<void> }) {
+/** On the signed-out page: a key this browser could not remove is still here, until Try again removes it; or why it stays. */
+function KeyStillHere({ why, onRetry }: { why?: KeyStays; onRetry: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
+  if (why) return <div className="conflict-banner" role="status">{why === "only-copy" ? ONLY_COPY : "Edits that were not sent are still in this browser, so your encryption key stays here too. Sign in to go on with them."}</div>;
   return (
     <div className="conflict-banner" role="alert">
       {KEY_NOT_REMOVED} It is still stored in this browser.{" "}
@@ -669,12 +774,12 @@ function KeyStillHere({ onRetry }: { onRetry: () => Promise<void> }) {
 }
 
 /** The keys are gone but the server has not ended the session yet (still asking, or 503 and offline). */
-function SignOutUnfinished({ pending, onRetry }: { pending: boolean; onRetry: () => void }) {
+function SignOutUnfinished({ pending, keyHere, onRetry }: { pending: boolean; keyHere: boolean; onRetry: () => void }) {
   if (pending) return <main className="center" role="status">Signing out of {names.notes}…</main>;
   return (
     <AuthScreen tagline="Not signed out yet.">
       <div className="ky-auth-card">
-        <p role="alert">{names.notes} can’t be reached right now, so this browser’s session is still open. The key and your notes are already closed here.</p>
+        <p role="alert">{names.notes} can’t be reached right now, so this browser’s session is still open. {keyHere ? "Your notes are already closed here, but your encryption key is still in this browser." : "The key and your notes are already closed here."}</p>
         <button type="button" className="ky-auth-submit" onClick={onRetry}>
           Try again
         </button>
@@ -734,13 +839,16 @@ function SharedNote() {
 /** The start-up session check got no answer, or the organization is paused: nothing is signed out, so
  * offer a retry, not the sign-in page. */
 function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void }) {
+  const [failed, setFailed] = useState(false);
   return (
     <AuthScreen tagline={paused ? `Your organization isn’t active in ${names.notes} right now.` : `Can’t reach ${names.notes} right now.`}>
       <div className="ky-auth-card">
-        <p role="alert">{paused && "Ask your organization’s administrator. "}Your key and any unsent edits stay in this browser.</p>
+        <p role="alert">{failed ? "Sign-in could not start. Try again." : <>{paused && "Ask your organization’s administrator. If it is being deleted, sign in again to export your notes. "}Your key and any unsent edits stay in this browser.</>}</p>
         <button type="button" className="ky-auth-submit" onClick={onRetry}>
           Try again
         </button>
+        {/* This sign-in began before the deletion was scheduled; only a new one is let in, to export. */}
+        {paused && <button type="button" className="ky-auth-link" onClick={() => { setFailed(false); forgetSignedOut(); void restartKeyringSignIn().catch(() => setFailed(true)); }}>Sign in again</button>}
       </div>
     </AuthScreen>
   );
@@ -748,7 +856,13 @@ function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void
 
 function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: React.ReactNode }) {
   const [autoFailed, setAutoFailed] = useState(false);
-  const stopped = signedOut || signInFailed() || autoFailed;
+  // A key that is still here after this tab's sign-out is said first: signing in by itself would take the notice away.
+  const failed = signInFailed() || autoFailed;
+  // Said once, it stays: "Try again" in the notice removes the key and signs nobody in.
+  const said = useRef(false);
+  said.current ||= signedOut || (Boolean(notice) && !failed);
+  const out = said.current;
+  const stopped = out || failed;
   const [busy, setBusy] = useState(false);
   const [retryFailed, setRetryFailed] = useState(false);
   const launched = useRef(false);
@@ -762,6 +876,7 @@ function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: Reac
   async function retry() {
     setBusy(true);
     setRetryFailed(false);
+    forgetSignedOut();
     try {
       rememberSignInPath(returnTo);
       await beginKeyringSignIn(returnTo, hostedStart);
@@ -775,9 +890,9 @@ function HostedSignIn({ signedOut, notice }: { signedOut: boolean; notice?: Reac
     <AuthScreen tagline={`Sign in with your ${names.account}.`}>
       {notice}
       <div className="ky-auth-card">
-        <p role={signedOut && !retryFailed ? "status" : "alert"}>{signedOut && !retryFailed ? `You signed out of ${names.notes}.` : signInFailure(`${names.notes} couldn’t complete sign-in.`)}</p>
+        <p role={out && !retryFailed ? "status" : "alert"}>{out && !retryFailed ? `You signed out of ${names.notes}.` : signInFailure(`${names.notes} couldn’t complete sign-in.`)}</p>
         <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void retry()}>
-          {signedOut && !retryFailed ? "Sign in" : "Try again"}
+          {out && !retryFailed ? "Sign in" : "Try again"}
         </button>
       </div>
     </AuthScreen>
@@ -1168,7 +1283,7 @@ function Workspace({
   useEffect(() => { closed.current = false; return () => { closed.current = true; }; }, []);
   const over = () => closed.current || pageSessionLeaving();
   /** raiseFloorIn for key passes. */
-  const raiseHere = (containerID: string, floor: KeyFloor): KeyFloor => over() ? floor : raiseFloorIn(containerID, floor);
+  const raiseHere = (containerID: string, floor: KeyFloor, saved = true): KeyFloor => over() ? floor : raiseFloorIn(containerID, floor, saved);
   const ringsRef = useRef<Record<string, Keyring>>({});
   const [rings, setRings] = useState(ringsRef.current);
   const putRing = (containerID: string, ring: Keyring) => { ringsRef.current = { ...ringsRef.current, [containerID]: ring }; setRings(ringsRef.current); };
@@ -1248,12 +1363,12 @@ function Workspace({
   // putRing and the floor store re-render this component, so this is recomputed when either changes.
   const keyWait = Boolean(selected && !writeKeyFor(selected));
   // Viewers and commenters read pages; the server refuses their page writes.
-  // Until the load says otherwise the role is unknown, which is read-only too.
-  const writer = (role: string) => role === "owner" || role === "admin" || role === "editor";
+  // Until the load says otherwise the role is unknown, which is read-only too. Nobody writes in an export-only session.
+  const writer = (role: string) => !auth.exportOnly && (role === "owner" || role === "admin" || role === "editor");
   const viewOnly = !writer(openRole);
   /** Whether this user is an owner or admin of the container, from its loaded member list (keyNotices.ts). */
   // Member management and team notebooks: the server's member list says whether this user is a steward of the open team (M1).
-  const teamSteward = stewardOf(membersForTeam, auth.user.id) === true;
+  const teamSteward = !auth.exportOnly && stewardOf(membersForTeam, auth.user.id) === true;
   // How much of the open notebook its last load could not read for want of a key.
   const [unread, setUnread] = useState(0);
   /** Read-only for want of keys, and not readable either: none are here, or not the ones its pages were sealed with. */
@@ -1271,7 +1386,7 @@ function Workspace({
   const readOnly = () => {
     if (readOnlyForKeys()) return true;
     if (!selectedRef.current || writer(openRoleRef.current)) return false;
-    setError(openRoleRef.current === "unknown" ? ROLE_UNKNOWN : VIEW_ONLY);
+    setError(auth.exportOnly ? EXPORT_ONLY : openRoleRef.current === "unknown" ? ROLE_UNKNOWN : VIEW_ONLY);
     return true;
   };
   const [keyNotice, setKeyNotice] = useState("");
@@ -1282,9 +1397,9 @@ function Workspace({
   // Who waits for this steward in which notebook, so that it is seen whichever one is open.
   const [sharesDue, setSharesDue] = useState<Array<{ containerID: string; people: MemberKey[] }>>([]);
   /** Those waiting whose key this person said no to: they are offered for comparison again, never as an ordinary "Share keys". */
-  const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declinedKeys.current.has(declineID(change))).map((change) => change.member) : [];
+  const declinedBy = (result: KeySync) => result.deferred ? result.toCompare.filter((change) => declined(change, result.container.id)).map((change) => change.member) : [];
   const shareDue = (id: string, result: KeySync) =>
-    result.deferred && result.waiting.length && !declinedBy(result).length ? [{ containerID: id, people: result.waiting }] : [];
+    !auth.exportOnly && result.deferred && result.waiting.length && !declinedBy(result).length ? [{ containerID: id, people: result.waiting }] : [];
   // The open notebook, once the server said it is gone or no longer this person's; a key pass that works says otherwise.
   const [goneNotebook, setGoneNotebook] = useState("");
   /** The notebook is gone, or no longer this person's: nobody waits for keys there, nor for it. */
@@ -1420,6 +1535,8 @@ function Workspace({
     },
     wrap: (container, envelopes) => sendEnvelopes(container, envelopes, over),
     rotate: (container, envelopes) => sendNextKey(container, envelopes, over),
+    // The server refuses it to an export-only sign-in; the keys are open all the same.
+    noteSenders: async (containerID, notes) => { if (!auth.exportOnly) await putSenderNotes(containerID, notes); },
   }, over);
   // Reads are not caught: empty pins or key memory would make a swapped key look first-seen.
   const pinStore: PinStore = whileThere<PinStore>({
@@ -1428,6 +1545,7 @@ function Workspace({
     confirm: (confirmation, expected) => storeConfirmedPin(auth.username, auth.user.id, confirmation, expected),
     loadKeyState: (containerID) => getKeyState(auth.username, auth.user.id, containerID),
     saveKeyState: (containerID, state) => storeKeyState(auth.username, auth.user.id, containerID, state),
+    keepPass: (containerID, state, from, pins) => storeKeyPass(auth.username, auth.user.id, containerID, state, from, pins),
   }, over);
   // Hosted (owner D8): keys move only with colleagues whose fingerprint this user compared. ponytail:
   // confirmed pins only; the D7 key-transparency proof plugs in here as a second KeyVerifier.
@@ -1437,6 +1555,10 @@ function Workspace({
   const fingerprintOf = (publicKey: string) => fingerprint(publicKey).catch(() => "unreadable key");
   // Pins are per user, so a decline covers every notebook; a different new key asks again.
   const declineID = (change: PinChange) => `${change.member.userId}:${change.member.identity?.publicKey ?? ""}`;
+  /** A no to somebody as a key holder is for that notebook alone. */
+  const holderID = (change: PinChange, containerID: string) => `${declineID(change)}:${containerID}`;
+  const declined = (change: PinChange, containerID: string) =>
+    (change.holder && declinedKeys.current.has(holderID(change, containerID))) || (!change.keyKnown && declinedKeys.current.has(declineID(change)));
   /**
    * The only path to a pin replacement: an explicit yes in a dialog that shows the fingerprints and names the
    * notebook. left: the person opened another notebook or signed out meanwhile, so nothing is asked any more.
@@ -1444,18 +1566,26 @@ function Workspace({
    */
   function confirmChangedKeys(containerID: string, left: () => boolean = over, again = false) {
     return async (changes: PinChange[]) => {
-      if (left() || (!again && changes.some((change) => declinedKeys.current.has(declineID(change))))) return false;
-      const notebook = `“${shortName(namesRef.current[containerID] ?? "", `Notebook ${containerID.slice(-6)}`)}”`;
+      if (left() || (!again && changes.some((change) => declined(change, containerID)))) return false;
+      const notebook = `“${shortName(namesRef.current[containerID] ?? "", `Notebook ${containerID.slice(4, 10)}`)}”`;
+      for (const change of changes.filter((entry) => entry.holder)) {
+        if (left()) return false;
+        if (confirm(newHolderQuestion(change.member, notebook))) continue;
+        declinedKeys.current.add(holderID(change, containerID));
+        return false;
+      }
+      const keys = changes.filter((change) => !change.keyKnown);
+      if (!keys.length) return !left();
       // Hosted: a key this browser never verified is checked before any key is exchanged with it (owner D8).
-      const unseen = changes.filter((change) => change.pinned === undefined || sameKey(change.pinned, change.member.identity!.publicKey));
+      const unseen = keys.filter((change) => change.pinned === undefined || sameKey(change.pinned, change.member.identity!.publicKey));
       if (unseen.length) {
         const prints = await Promise.all(unseen.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)}`));
         if (left()) return false;
         const verified = confirm(`Notebook ${notebook}\n\n${VERIFY_KEYS}\n\n${prints.join("\n")}\n\nDo these match what each person's Settings shows?`);
         if (!verified) for (const change of unseen) declinedKeys.current.add(declineID(change));
-        if (!verified || unseen.length === changes.length) return verified;
+        if (!verified || unseen.length === keys.length) return verified;
       }
-      const moved = changes.filter((change) => !unseen.includes(change));
+      const moved = keys.filter((change) => !unseen.includes(change));
       const lines = await Promise.all(moved.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)} (was ${await fingerprintOf(change.pinned!)})`));
       if (left()) return false;
       const accepted = confirm(`The encryption key of ${moved.map((change) => displayName(change.member.username, change.member.userId)).join(", ")} changed since this browser last saw it. A password reset or account recovery does this; so would a server substituting its own key. Compare these fingerprints with the person (Settings shows theirs) before continuing:\n\n${lines.join("\n")}\n\nTrust the new key and exchange the keys of the notebook ${notebook} with it?`);
@@ -1504,7 +1634,7 @@ function Workspace({
       else ownOpened.current.set(container.id, opened);
       putRing(container.id, result.ring);
       for (const member of result.members) colleagueNames.current[member.userId] = member.username;
-      raiseHere(container.id, provenFloor(result.known));
+      raiseHere(container.id, provenFloor(result.known), result.keyStateSaved);
       let next = { ...container, keyGeneration: result.container.keyGeneration, sharedGeneration: result.container.sharedGeneration };
       setItems((value) => value.map((entry) => (entry.id === next.id ? { ...entry, keyGeneration: next.keyGeneration, sharedGeneration: next.sharedGeneration } : entry)));
       let renamed = "";
@@ -1519,9 +1649,9 @@ function Workspace({
         delete unannounced.current[container.id];
         // A rolled-back server's generations would mislabel every member; the rollback notice explains the pause.
         setKeyMembers({ containerID: container.id, members: result.members, status: result.plan.kind === "rollback" ? {} : memberKeyStatus(result.container, result.members, result.envelopes), waiting: result.waiting });
-        const declined = declinedBy(result).length > 0;
-        setKeyDeferred(result.deferred && !declined);
-        setKeyUnverified(result.plan.kind === "untrusted" || declined);
+        const refused = declinedBy(result).length > 0;
+        setKeyDeferred(!auth.exportOnly && result.deferred && !refused);
+        setKeyUnverified(result.plan.kind === "untrusted" || refused);
         setKeyNotice(notice);
       } else {
         unannounced.current[container.id] = fresh;
@@ -1886,7 +2016,7 @@ function Workspace({
     return () => { window.clearInterval(timer); window.clearTimeout(expiry); };
   }, [commitToastAt]);
   useEffect(() => {
-    if (!selected) return;
+    if (!selected || auth.exportOnly) return;
     void updatePresence(
       selected.id,
       selectedNote ? "editing" : "viewing",
@@ -2060,7 +2190,7 @@ function Workspace({
               const pass = await syncContainerKeys(listed, item.id, { userId: auth.user.id, identity, canWrap: false, recoverable: false, verify }, pinStore, () => false, ringsRef.current[item.id], raiseHere);
               putRing(item.id, pass.ring);
               for (const member of pass.members) colleagueNames.current[member.userId] = member.username;
-              raiseHere(item.id, provenFloor(pass.known));
+              raiseHere(item.id, provenFloor(pass.known), pass.keyStateSaved);
               return pass;
             });
             if (result.plan.kind !== "pins-unsaved" && result.fresh.length) unannounced.current[item.id] = [...(unannounced.current[item.id] ?? []), ...result.fresh];
@@ -2210,7 +2340,8 @@ function Workspace({
     }
     try {
       // Keys first: an owner may mint or re-mint here, and reads need the current generation.
-      const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only).catch((error) => {
+      let people: readonly MemberKey[] | undefined = keyMembers?.containerID === container.id ? keyMembers.members : undefined;
+      const keyed = keysHere ? container : await syncKeys(container, false, superseded, false, only, (result) => { people = result.members; }).catch((error) => {
         if (!superseded()) setError(error instanceof Error ? `Unable to share this notebook's keys: ${error.message}` : "Unable to share this notebook's keys");
         return container;
       });
@@ -2221,8 +2352,9 @@ function Workspace({
       if (superseded()) return [];
       setUnread(objects.keyless);
       // While its keys are missing the read-only notice says so for what waits for them. What is damaged is reported all the same.
-      const reported = keyed.sharedGeneration === 0 || writeKeyFor(keyed) ? objects.unreadable : objects.unreadable - objects.keyless;
-      if (reported) setError(unreadableNotice(reported));
+      const damaged = objects.unreadable - (keyed.sharedGeneration === 0 ? 0 : objects.keyless);
+      const older = keyed.sharedGeneration > 0 && writeKeyFor(keyed) ? objects.keyless : 0;
+      if (damaged || older) setError([damaged ? unreadableNotice(damaged) : "", older ? olderKeyNotice(older, otherStewards(people, auth.user.id)) : ""].filter(Boolean).join(" "));
       const loaded = carryAll(objects.notes, loadCarried.current);
       const loadedSections = carryVersions(objects.sections, loadCarried.current);
       patchSections(() => loadedSections);
@@ -2242,7 +2374,7 @@ function Workspace({
       if (!superseded()) setOpenRole(role);
       if (!superseded() && role === "unknown") setError(ROLE_UNKNOWN);
       if (!superseded() && writer(role)) await markRecoveredDraftDirty(superseded);
-      if (!superseded() && (role === "owner" || role === "admin" || role === "editor")) {
+      if (!superseded() && writer(role)) {
         const kinds = [...loaded.map((note) => ({ id: note.id, type: "page" as const, legacy: note.legacy })), ...loadedSections.map(({ id }) => ({ id, type: "section" as const })), ...objects.groups.map(({ id }) => ({ id, type: "group" as const }))];
         migrationDue.current = { containerID: keyed.id, unreadable: objects.unreadable, objects: kinds.map((object) => ({ ...object, v1: objects.legacy.has(object.id) })) };
         setMigrationTick((value) => value + 1);
@@ -2717,7 +2849,7 @@ function Workspace({
 
   /** Queues one drain behind pending saves; a drain already waiting there sees new entries. */
   function drainQueue() {
-    if (draining.current) return;
+    if (draining.current || auth.exportOnly) return;
     draining.current = true;
     void chained(drainNow);
   }
@@ -2734,7 +2866,10 @@ function Workspace({
       const synced = new Map<string, Promise<Container | undefined>>();
       for (const queuedItem of queued) {
         // gone: its page was deleted elsewhere; listed under Unsent edits, never sent, and never "saved".
-        if (queuedItem.gone || queuedItem.conflicted || sameDraft(heldConflicts.current.get(queuedItem.id), queuedItem)) { attention = true; continue; }
+        if (queuedItem.gone || queuedItem.conflicted || sameDraft(heldConflicts.current.get(queuedItem.id), queuedItem)) {
+          if (queuedItem.gone || !(await takeServerStructure(queuedItem))) attention = true;
+          continue;
+        }
         let item = queuedItem;
         try {
           // Only ciphertext sealed for the current write key ever leaves: anything else is re-sealed
@@ -2772,10 +2907,12 @@ function Workspace({
         } catch (error) {
           if (error instanceof APIRequestError && error.code === "version_conflict") {
             heldConflicts.current.set(item.id, item);
+            const held = { ...item, conflicted: true as const };
+            await replaceQueuedSave(item, held).catch(() => undefined);
+            if (await takeServerStructure(held)) continue;
             setConflicted((value) => new Set(value).add(item.id));
             attention = true;
             setError(noteConflictMessage(false));
-            await replaceQueuedSave(item, { ...item, conflicted: true }).catch(() => undefined);
           } else {
             if (error instanceof APIRequestError && (error.code === "not_found" || error.code === "forbidden")) {
               // Its page was deleted elsewhere, or this user may no longer edit it (now a viewer or
@@ -2833,13 +2970,61 @@ function Workspace({
     if (readOnly() || !confirm("Delete this page?")) return;
     try {
       await deleteObject(note.id);
-      await deleteCachedNote(auth.user.id, note.id);
+      if (selectedNoteRef.current?.id === note.id) { selectedNoteRef.current = null; markDirty(false); }
       patchNotes((value) => value.filter((entry) => entry.id !== note.id));
       setSelectedNote(null);
+      await forgetDeleted(note.id);
     } catch (error) {
       setError(
         error instanceof Error ? error.message : "Unable to delete note",
       );
+    }
+  }
+  /** After deleting an object here: its unsent edits go with it, those that saves under way still leave included. */
+  async function forgetDeleted(id: string) {
+    await chained(async () => {
+      await cacheChain.current;
+      await deleteCachedNote(auth.user.id, id);
+      await savedIfNothingWaits();
+    }).catch(() => undefined); // left behind, it is listed under Unsent edits after the next drain
+    unheldConflict(id);
+  }
+  /** Another edit may still wait for the server: only the last one ends "Needs attention" or "Saved locally". */
+  async function savedIfNothingWaits() {
+    if (!(await pendingSaves()).filter((item) => item.owner === auth.user.id).length) setSyncStatus("saved");
+  }
+  function unheldConflict(id: string) {
+    heldConflicts.current.delete(id);
+    setConflicted((value) => { if (!value.has(id)) return value; const next = new Set(value); next.delete(id); return next; });
+  }
+  /**
+   * A change to a section or group that another device changed first: unlike a page it has no copy to keep, so the
+   * server's version is taken and the person told. False, and the edit stays queued, for a page or while the server's
+   * version cannot be read.
+   */
+  async function takeServerStructure(item: PendingSave): Promise<boolean> {
+    const container = selectedRef.current?.id === item.containerID ? selectedRef.current : await currentContainer(item.containerID).catch(() => undefined);
+    if (!container) return false;
+    const mine = await openFirst(ownCopyKeysFor(container, item.keyGeneration), (key) => decryptObject(key, item.containerID, item.id, item.payload, true)).catch(() => undefined);
+    if (mine?.type !== "section" && mine?.type !== "group") return false;
+    try {
+      const server = await readObject(item.id).catch((error: unknown) => {
+        if (error instanceof APIRequestError && error.code === "not_found") return undefined; // deleted there
+        throw error;
+      });
+      const theirs = server && await openFirst(readKeysFor(container, server.keyGeneration), (key) => decryptObject(key, item.containerID, item.id, server.bytes, !migrated.current.has(item.containerID)));
+      if (server && theirs?.type !== mine.type) return false;
+      await settleDraft(item);
+      unheldConflict(item.id);
+      if ((loadingContainerID.current ?? selectedRef.current?.id) === item.containerID) {
+        const taken = <T extends Section | Group>(value: T[]) => value.flatMap((entry) => entry.id !== item.id ? [entry] : server && theirs ? [{ ...entry, ...theirs, id: item.id, version: server.version } as T] : []);
+        patchSections(taken);
+        patchGroups(taken);
+      }
+      setError((server ? structureTaken : structureDeleted)(mine.type, mine.title));
+      return true;
+    } catch {
+      return false;
     }
   }
   function persistDraft(note: Note) {
@@ -2883,7 +3068,9 @@ function Workspace({
         setConflicted((value) => new Set(value).add(id));
         setSyncStatus("attention");
         setError("This item changed on another device. Reopen the notebook before changing it again.");
-        await replaceQueuedSave(item, { ...item, conflicted: true }).catch(() => undefined);
+        const held = { ...item, conflicted: true as const };
+        await replaceQueuedSave(item, held).catch(() => undefined);
+        if (payload.type !== "page" && await takeServerStructure(held)) await savedIfNothingWaits().catch(() => undefined);
       } else {
         await queueSave(item).catch(notSaved);
         syncChannel.current?.postMessage({ type: "queued", id });
@@ -3091,9 +3278,9 @@ function Workspace({
     if (!confirm(`Delete section "${section.title}"? Its ${count} page${count === 1 ? "" : "s"} will move to Quick Notes.`)) return;
     try {
       await deleteObject(section.id);
-      await deleteCachedNote(auth.user.id, section.id);
       patchSections((value) => value.filter((entry) => entry.id !== section.id));
       showSection(QUICK_NOTES);
+      await forgetDeleted(section.id);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to delete section");
     }
@@ -3113,9 +3300,9 @@ function Workspace({
         }
       }
       await deleteObject(group.id);
-      await deleteCachedNote(auth.user.id, group.id);
       patchGroups((value) => value.filter((entry) => entry.id !== group.id));
       setGroupID((value) => (value === group.id ? parent : value));
+      await forgetDeleted(group.id);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to delete group");
     } finally {
@@ -3420,7 +3607,7 @@ function Workspace({
     setUploadProgress((value) => { const rest = { ...value }; delete rest[uploadId]; return rest; });
   }
   async function resumeUploads() {
-    if (drainingUploads.current) return;
+    if (drainingUploads.current || auth.exportOnly) return;
     drainingUploads.current = true;
     try {
       const kept = await pendingUploads(auth.user.id);
@@ -3756,13 +3943,13 @@ function Workspace({
           {row}
           <button className="icon-button quiet menu-button" popoverTarget="notebook-menu" aria-label="Notebook options" style={{ anchorName: "--notebook-menu" }}><NavIcon name="more" /></button>
           <div className="section-menu anchored-menu" id="notebook-menu" popover="auto" style={{ positionAnchor: "--notebook-menu" } as React.CSSProperties}>
-            <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void renameWorkspace(); }}>Rename notebook</button>
+            <button className="quiet" disabled={busy || auth.exportOnly} onClick={() => { closeMenu("notebook-menu"); void renameWorkspace(); }}>Rename notebook</button>
             <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void exportWorkspace(); }}>Export notebook</button>
             <button className="quiet" disabled={busy || keyWait || viewOnly} onClick={() => { closeMenu("notebook-menu"); void newStructure("section"); }}>New section</button>
             <button className="quiet" disabled={busy || keyWait || viewOnly || groupPath(groupID, parents).length >= MAX_GROUP_DEPTH} onClick={() => { closeMenu("notebook-menu"); void newStructure("group"); }}>New section group</button>
             {selected.kind === "team" && teamSteward && <button className="quiet" onClick={() => { closeMenu("notebook-menu"); void invite(selected); }}>Add person</button>}
             {selected.kind === "team" && teamSteward && <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void newTeamWorkspace(selected); }}>Create team notebook</button>}
-            {openRole === "owner" && <button className="quiet danger" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void deleteWorkspace(); }}>Delete notebook</button>}
+            {openRole === "owner" && !auth.exportOnly && <button className="quiet danger" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void deleteWorkspace(); }}>Delete notebook</button>}
           </div>
         </div>
         <div className="notebook-sections">
@@ -3842,10 +4029,10 @@ function Workspace({
               {teamWorkspaces(container.id).map((workspace) => notebookItem(workspace, "notebook", true))}
             </React.Fragment>
           ))}
-          <button className="new-workspace personal-create" aria-label="＋ New notebook" disabled={busy} onClick={() => void newWorkspace()}>
+          <button className="new-workspace personal-create" aria-label="＋ New notebook" disabled={busy || auth.exportOnly} onClick={() => void newWorkspace()}>
             <NavIcon name="plus" /> New notebook
           </button>
-          {auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy} onClick={() => void newTeam()}>
+          {auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>
             <NavIcon name="plus" /> New team notebook
           </button>}
           {selected?.kind === "team" && membersForTeam.length > 0 && (
@@ -4026,6 +4213,7 @@ function Workspace({
           </section>
           <section className="editor">
             <div className="workspace-notices">
+              {auth.exportOnly && <div className="conflict-banner" role="status">{EXPORT_ONLY}</div>}
               {!queueMode && keyWait && (rollback || !keyUnverified) && selected && <div className={keyDeferred ? "conflict-banner" : "workspace-kind"} role="status">{rollback ? ROLLBACK : (() => {
                 const notice = waitingNotice({ steward: stewardHere(selected), held: identityState === "held", recoverable: recoverable(live), shared: Math.max(selected.sharedGeneration, floorFor(selected)?.shared ?? 0) > 0, deferred: keyDeferred, stewards: otherStewards(keyMembers?.containerID === selected.id ? keyMembers.members : undefined, auth.user.id), locked: locked(selected), gone: goneNotebook === selected.id, people: keyMembers?.containerID === selected.id ? keyMembers.waiting : [] });
                 const reset = goneNotebook !== selected.id && keyMembers?.containerID === selected.id ? resetNotice(keyMembers.members) : undefined;
@@ -4040,7 +4228,7 @@ function Workspace({
               {resetUnfinished && <div className="conflict-banner" role="status">{RESET_UNFINISHED} <button className="secondary" onClick={() => { if (confirm(FORGET_DEVICE)) onForgetDevice?.(); }}>Forget this device</button></div>}
               {identityState === "link" && !resetUnfinished && <div className="conflict-banner" role="status">This browser does not hold your encryption key, so your notebooks are read-only here. <button className="secondary" onClick={() => openSettings("devices")}>Link this browser</button></div>}
               {auth.sso && !auth.hosted && identityState === "create" && <div className="conflict-banner" role="status">Set up your encryption key so you can write in your notebooks and team owners can share theirs with you. <button className="secondary" onClick={() => void setUpSSOIdentity(false)}>Set up encryption key</button></div>}
-              {auth.sso && identityState === "orphaned" && <div className="conflict-banner" role="status">The server no longer lists the encryption key this browser holds (a reset from another browser replaced it). <button className="secondary" onClick={() => void setUpSSOIdentity(true)}>Replace encryption key</button></div>}
+              {auth.sso && !auth.hosted && identityState === "orphaned" && <div className="conflict-banner" role="status">The server no longer lists the encryption key this browser holds (a reset from another browser replaced it). <button className="secondary" onClick={() => void setUpSSOIdentity(true)}>Replace encryption key</button></div>}
               {(!selectedNote || (phone && phoneList)) && recoveryNudge}
               {selected && teamSteward && selected.metaVersion === 0 && writeKeyFor(selected) && (
                 <div className="conflict-banner" role="status">{auth.hosted ? UNNAMED_OWN_TEAM : UNNAMED_TEAM} <button className="secondary" onClick={() => void renameWorkspace()}>Name notebook</button></div>
@@ -4184,10 +4372,10 @@ function Workspace({
                   {!selected && !queueMode ? "Start with a notebook to keep your notes together." : "Select a page or create one."} The server receives ciphertext only.
                 </p>
                 {!selected && !queueMode && (
-                  <button disabled={busy} onClick={() => void newWorkspace()}>New notebook</button>
+                  <button disabled={busy || auth.exportOnly} onClick={() => void newWorkspace()}>New notebook</button>
                 )}
                 {!selected && !queueMode && auth.hosted && (
-                  <button className="secondary" disabled={busy} onClick={() => void newTeam()}>New team notebook</button>
+                  <button className="secondary" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>New team notebook</button>
                 )}
                 {selected && (
                   <button disabled={keyWait || viewOnly} onClick={() => void newNote()}>Create a note</button>
@@ -4458,13 +4646,13 @@ function SettingsView({
               : `This browser holds no encryption key for team notebooks.${noKeyHint(identityState, sso)}`}
           </p>
           {ownFingerprint && <p className="config-muted">{identityStorage() === "wrapped"
-            ? "This browser keeps it wrapped under a browser key that pages cannot export. That is not protection at rest: anyone who can read this browser's profile on disk can still recover it. Use \"Forget this device\" on shared computers."
+            ? `This browser keeps it wrapped under a browser key that pages cannot export. That is not protection at rest: anyone who can read this browser's profile on disk can still recover it. ${hosted ? "Signing out removes it, unless unsent edits still need it or this may be the only copy." : "Use \"Forget this device\" on shared computers."}`
             : "This site is not served over HTTPS, so this browser stores your key unwrapped in its site storage. Anyone who can read this browser's profile can copy it. Use \"Forget this device\" on shared computers."}</p>}
           {onForgetDevice && (
             <button
               type="button"
               className="secondary danger"
-              onClick={() => { if (confirm(FORGET_DEVICE)) onForgetDevice(); }}
+              onClick={async () => { if (hosted ? await askForgetDevice(username, userID) : confirm(FORGET_DEVICE)) onForgetDevice(); }}
             >
               Forget this device & sign out
             </button>
