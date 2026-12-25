@@ -294,18 +294,22 @@ func TestLargeBodiesLeaveRoomForSmallOnes(t *testing.T) {
 				<-body.reading
 			}
 			body, r := large(most)
-			out := httptest.NewRecorder()
-			h.ServeHTTP(out, r)
+			refused := make(chan int, 1)
+			go func() {
+				out := httptest.NewRecorder()
+				h.ServeHTTP(out, r)
+				refused <- out.Code
+			}()
 			select {
 			case <-body.reading:
-				t.Errorf("large body %d was read", most+1)
-			default:
-			}
-			if out.Code != http.StatusServiceUnavailable {
-				t.Errorf("large body %d: %d %s", most+1, out.Code, out.Body)
+				t.Fatalf("large body %d was read", most+1)
+			case code := <-refused:
+				if code != http.StatusServiceUnavailable {
+					t.Errorf("large body %d: %d", most+1, code)
+				}
 			}
 			cookie, csrf := mintAdmissionUser(t, s, "usr_small", "small")
-			out = httptest.NewRecorder()
+			out := httptest.NewRecorder()
 			h.ServeHTTP(out, newAuthedWriteRequest("/api/v1/share-links", cookie, csrf, `{}`))
 			if out.Code != http.StatusBadRequest {
 				t.Errorf("a small request meanwhile: %d %s", out.Code, out.Body)
