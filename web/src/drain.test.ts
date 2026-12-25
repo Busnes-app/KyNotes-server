@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { APIRequestError } from "./api";
-import { base64, decryptAttachment, decryptObject, encryptAttachment, encryptAttachmentMetadata, encryptNote, hkdfSha256, type KeyRef } from "./crypto";
-import { attachmentStep, liveUploadRows, NOT_SAVED, noteConflictMessage, notSaved, queuedSaveStep, readyToSend, uploadOver, uploadRefusal } from "./drain";
+import { base64, checkAttachment, decryptAttachment, decryptAttachmentMetadata, decryptObject, digestSha256Hex, fromBase64, encryptAttachment, encryptAttachmentMetadata, encryptNote, hkdfSha256, type KeyRef } from "./crypto";
+import { attachmentStep, liveUploadRows, NOT_SAVED, noteConflictMessage, notSaved, queuedSaveStep, readyToSend, uploadOver, uploadRefusal, sealAttachment } from "./drain";
 import { newContainerKey, WAITING_GENERATION, waitingKey, writeKey, type KeyFloor, type KeyedContainer, type Keyring } from "./keyring";
 import type { PendingSave, PendingUpload } from "./storage";
 import { generateIdentity } from "./teamKeys";
@@ -137,6 +137,34 @@ describe("a failed upload", () => {
     for (const error of [answer(400), answer(403, "forbidden"), answer(404), answer(410), answer(413, "payload_too_large"), answer(422, "digest_mismatch")]) expect(uploadRefusal(error)).toBeTruthy();
     expect(uploadRefusal(answer(413, "quota_exceeded"))).toMatch(/storage/);
     for (const error of [new TypeError("Failed to fetch"), new Error("keys"), answer(401, "unauthenticated"), answer(403, "org_not_active"), answer(403, "csrf_failed"), answer(409), answer(429), answer(500), answer(503, "unavailable")]) expect(uploadRefusal(error)).toBeUndefined();
+  });
+});
+
+describe("an attachment's digest", () => {
+  const write = { key: newContainerKey(), generation: 2 };
+  const seal = (bytes: number[], file = { name: "a.png", type: "image/png", size: bytes.length }) => sealAttachment(write, cnt, "obj", new Uint8Array(bytes), file);
+  const metaOf = (sealed: { metadataCiphertext: string }) => decryptAttachmentMetadata(write.key, cnt, "obj", fromBase64(sealed.metadataCiphertext), false);
+
+  it("names the sealed bytes, so another attachment of the same page is refused", async () => {
+    const [one, two] = [await seal([1]), await seal([2])];
+    const metadata = await metaOf(one);
+    expect(metadata).toEqual({ name: "a.png", type: "image/png", size: 1, ciphertextDigest: await digestSha256Hex(one.payload) });
+    await expect(checkAttachment(metadata, one.payload)).resolves.toBeUndefined();
+    await expect(checkAttachment(metadata, two.payload)).rejects.toThrow("another file");
+  });
+
+  it("is missing in older attachments, which stay readable, and is written anew when an upload is sealed again", async () => {
+    await expect(checkAttachment({}, (await seal([1])).payload)).resolves.toBeUndefined();
+    const again = await seal([1], await metaOf(await seal([1])));
+    await expect(checkAttachment(await metaOf(again), again.payload)).resolves.toBeUndefined();
+  });
+
+  it("is checked before a downloaded file is opened, here and in the export", () => {
+    const main = import.meta.glob<string>("./main.tsx", { query: "?raw", import: "default", eager: true })["./main.tsx"];
+    // The third download only hashes what an older attachment holds (childPins).
+    expect(main.match(/= await downloadAttachment\(/g)).toHaveLength(3);
+    expect(main).toMatch(/await downloadAttachment\(attachment\.id\);\n\s*await checkAttachment\(attachment, encrypted\);/);
+    expect(main).toMatch(/await downloadAttachment\(item\.id\);\n\s*await checkAttachment\(metadata, encrypted\);/);
   });
 });
 

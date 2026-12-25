@@ -1,5 +1,5 @@
 import { APIRequestError } from "./api";
-import { base64, decryptAttachment, decryptAttachmentMetadata, encryptAttachment, encryptAttachmentMetadata, encryptNote, fromBase64, openObject, type KeyRef } from "./crypto";
+import { base64, decryptAttachment, decryptAttachmentMetadata, digestSha256Hex, encryptAttachment, encryptAttachmentMetadata, encryptNote, fromBase64, openObject, type KeyRef } from "./crypto";
 import { openFirst, ownCopyKeys, type KeyedContainer, type KeyFloor, type Keyring, type WriteKey } from "./keyring";
 import type { PendingSave, PendingUpload } from "./storage";
 
@@ -25,9 +25,11 @@ export async function readyToSend(item: PendingSave, container: KeyedContainer, 
 }
 
 export type AttachmentFile = { name: string; type: string; size: number };
-/** An attachment for pageID sealed for write: its payload, encrypted metadata and generation. */
+/** An attachment for pageID sealed for write: its payload, encrypted metadata (with the payload's digest) and generation. */
 export async function sealAttachment(write: WriteKey, containerID: string, pageID: string, plaintext: Uint8Array, file: AttachmentFile) {
-  return { payload: await encryptAttachment(write.key, containerID, pageID, plaintext), metadataCiphertext: base64(await encryptAttachmentMetadata(write.key, containerID, pageID, file)), keyGeneration: write.generation };
+  const payload = await encryptAttachment(write.key, containerID, pageID, plaintext);
+  const metadata = { name: file.name, type: file.type, size: file.size, ciphertextDigest: await digestSha256Hex(payload) };
+  return { payload, metadataCiphertext: base64(await encryptAttachmentMetadata(write.key, containerID, pageID, metadata)), keyGeneration: write.generation };
 }
 
 /**

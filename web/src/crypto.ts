@@ -210,12 +210,15 @@ export const encryptShareLabel = (key: KeyRef, containerID: string, linkID: stri
 export const decryptShareLabel = (key: KeyRef, containerID: string, linkID: string, bytes: Uint8Array) =>
   openJSON(key, containerID, linkID, "share-label", "kynotes/share-label/v1", bytes, false) as Promise<ShareLabel>;
 
+/** ciphertextDigest: SHA-256 (lowercase hex) of the sealed bytes, so they can't be swapped for another attachment's of the page; missing in older ones. */
+export type AttachmentMetadata = { name: string; type: string; size: number; ciphertextDigest?: string };
+
 /** Attachments are bound to the page they are uploaded for (PendingUpload.objectID). */
-export const encryptAttachmentMetadata = (key: KeyRef, containerID: string, pageID: string, metadata: { name: string; type: string; size: number }) =>
+export const encryptAttachmentMetadata = (key: KeyRef, containerID: string, pageID: string, metadata: AttachmentMetadata) =>
   sealContent(key, containerID, pageID, "attachment-meta", encoder.encode(JSON.stringify(metadata)));
 
-export async function decryptAttachmentMetadata(key: KeyRef, containerID: string, pageID: string, bytes: Uint8Array, v1: boolean): Promise<{ name: string; type: string; size: number }> {
-  return openJSON(key, containerID, pageID, "attachment-meta", "kynotes/attachment-meta/v1", bytes, v1) as Promise<{ name: string; type: string; size: number }>;
+export async function decryptAttachmentMetadata(key: KeyRef, containerID: string, pageID: string, bytes: Uint8Array, v1: boolean): Promise<AttachmentMetadata> {
+  return openJSON(key, containerID, pageID, "attachment-meta", "kynotes/attachment-meta/v1", bytes, v1) as Promise<AttachmentMetadata>;
 }
 
 export const encryptAttachment = (key: KeyRef, containerID: string, pageID: string, plaintext: Uint8Array) =>
@@ -224,6 +227,11 @@ export const encryptAttachment = (key: KeyRef, containerID: string, pageID: stri
 export async function decryptAttachment(key: KeyRef, containerID: string, pageID: string, bytes: Uint8Array, v1: boolean): Promise<Uint8Array> {
   // v1 attachment bytes shared the object label.
   return (await openContent(key, containerID, pageID, "attachment", "kynotes/object/v1", bytes, v1)).plaintext;
+}
+
+/** Refuses downloaded bytes other than those their metadata was sealed for. */
+export async function checkAttachment(metadata: Pick<AttachmentMetadata, "ciphertextDigest">, encrypted: Uint8Array): Promise<void> {
+  if (metadata.ciphertextDigest !== undefined && metadata.ciphertextDigest !== (await digestSha256Hex(encrypted))) throw new Error("The server sent another file than the one attached here.");
 }
 
 export type NotePayload = { title: string; body: string };

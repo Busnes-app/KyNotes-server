@@ -94,6 +94,8 @@ import {
   decryptComment,
   decryptAttachment,
   decryptAttachmentMetadata,
+  checkAttachment,
+  type AttachmentMetadata,
   decryptContainerMeta,
   decryptObject,
   decryptSharePayload,
@@ -314,7 +316,7 @@ type PlainComment = {
   createdAt: string;
 };
 /** page: the page it was listed for and is bound to. */
-type PlainAttachment = { id: string; name: string; type: string; size: number; keyGeneration?: number; page: string };
+type PlainAttachment = AttachmentMetadata & { id: string; keyGeneration?: number; page: string };
 type QueueEntry = { note: Note; container: Container };
 const OLDER_META = "The server sent an older copy of a notebook's encrypted name than this device has seen (from before its encryption upgrade); it is not shown. Rename the notebook to replace it.";
 const NOT_KEYED = "The notebook was created, but its key is not set up yet. Open it again to finish.";
@@ -1224,6 +1226,13 @@ function Workspace({
   /** legacyChildOpens for a child of pageID as this tab holds the page. */
   const v1ChildOpens = (containerID: string, pageID: string, childID: string, ciphertext: Uint8Array) =>
     legacyChildOpens(notesRef.current.find((note) => note.id === pageID), migrated.current.has(containerID), childID, ciphertext);
+  /** The file itself, downloaded and opened: only the one its metadata names. */
+  async function attachmentBytes(container: Container, attachment: PlainAttachment): Promise<Uint8Array> {
+    const encrypted = await downloadAttachment(attachment.id);
+    await checkAttachment(attachment, encrypted);
+    const v1 = await v1ChildOpens(container.id, attachment.page, attachment.id, encrypted);
+    return openFirst(readKeysFor(container, attachment.keyGeneration), (key) => decryptAttachment(key, container.id, attachment.page, encrypted, v1));
+  }
   /**
    * Local copies: the write key, or the identity's waiting seal at generation 0 that only this device sends
    * later. Never the login key: with no identity held here, there is no local copy (undefined).
@@ -1668,14 +1677,11 @@ function Workspace({
     let cancelled = false;
     const urls: string[] = [];
     void Promise.all(
-      attachmentsForNote
+      (selected ? attachmentsForNote : [])
         .filter((attachment) => attachment.type.startsWith("image/"))
         .map(async (attachment) => {
           try {
-            const encrypted = await downloadAttachment(attachment.id);
-            const containerID = selected?.id ?? "";
-            const v1 = await v1ChildOpens(containerID, attachment.page, attachment.id, encrypted);
-            const plaintext = await openFirst(selected ? readKeysFor(selected, attachment.keyGeneration) : [], (key) => decryptAttachment(key, containerID, attachment.page, encrypted, v1));
+            const plaintext = await attachmentBytes(selected!, attachment);
             const url = URL.createObjectURL(new Blob([plaintext.slice().buffer as ArrayBuffer], { type: attachment.type }));
             urls.push(url);
             return [attachment.id, url] as const;
@@ -2545,6 +2551,7 @@ function Workspace({
             const metaV1 = await legacyChildOpens(page, done, metaPin(item.id), meta);
             const metadata = await openFirst(keys, (key) => decryptAttachmentMetadata(key, container.id, item.pageID, meta, metaV1));
             const encrypted = await downloadAttachment(item.id);
+            await checkAttachment(metadata, encrypted);
             const v1 = await legacyChildOpens(page, done, item.id, encrypted);
             return { id: item.id, ...metadata, bytes: await openFirst(keys, (key) => decryptAttachment(key, container.id, item.pageID, encrypted, v1)) };
           },
@@ -3365,7 +3372,7 @@ function Workspace({
     }
     return sendUploadFinal(sealed, job.uploadId, job.metadataCiphertext);
   }
-  async function uploadPending(job: PendingUpload, tries = 0, restarted = false): Promise<{ id: string; keyGeneration: number }> {
+  async function uploadPending(job: PendingUpload, tries = 0, restarted = false): Promise<{ id: string; keyGeneration: number; ciphertextDigest: string }> {
     // Only this account's own upload: another's could be finalized, misattributed, in a notebook both share.
     if (job.owner !== auth.user.id) throw new Error("This upload belongs to another account.");
     sendingUploads.current.add(job.uploadId);
@@ -3389,7 +3396,7 @@ function Workspace({
       await attachToObject(job.objectID, finalized.attachmentId, job.objectVersion);
       await clearUpload(auth.user.id, job.uploadId);
       dropUploadRow(job.uploadId);
-      return { id: finalized.attachmentId, keyGeneration: job.keyGeneration };
+      return { id: finalized.attachmentId, keyGeneration: job.keyGeneration, ciphertextDigest: await digestSha256Hex(job.payload) };
     } catch (error) {
       await uploadFailed(job, error);
       throw error;
@@ -3449,7 +3456,7 @@ function Workspace({
       const job = await sealUpload(selected, selectedNote.id, selectedNote.version, new Uint8Array(await file.arrayBuffer()), { name: file.name, type: file.type, size: file.size });
       // A re-sealed upload reports the generation it was actually sent under.
       const uploaded = await uploadPending(job);
-      return { id: uploaded.id, name: file.name, type: file.type, size: file.size, keyGeneration: uploaded.keyGeneration, page: job.objectID };
+      return { ...uploaded, name: file.name, type: file.type, size: file.size, page: job.objectID };
   }
   async function addAttachment(file: File) {
     if (!selected || !selectedNote || readOnly()) return;
@@ -3496,10 +3503,7 @@ function Workspace({
     if (!find() && page.noteID === selectedNoteRef.current?.id) await page.ready;
     const attachment = find();
     if (!attachment) return url;
-    const encrypted = await downloadAttachment(attachment.id);
-    const containerID = selected.id;
-    const v1 = await v1ChildOpens(containerID, attachment.page, attachment.id, encrypted);
-    const plaintext = await openFirst(readKeysFor(selected, attachment.keyGeneration), (key) => decryptAttachment(key, containerID, attachment.page, encrypted, v1));
+    const plaintext = await attachmentBytes(selected, attachment);
     const objectURL = URL.createObjectURL(new Blob([plaintext.slice().buffer as ArrayBuffer], { type: attachment.type }));
     resolvedURLs.current.push(objectURL);
     return objectURL;
@@ -3507,10 +3511,7 @@ function Workspace({
   async function openAttachment(attachment: PlainAttachment) {
     if (!selected) return;
     try {
-      const encrypted = await downloadAttachment(attachment.id);
-      const containerID = selected.id;
-      const v1 = await v1ChildOpens(containerID, attachment.page, attachment.id, encrypted);
-      const plaintext = await openFirst(readKeysFor(selected, attachment.keyGeneration), (key) => decryptAttachment(key, containerID, attachment.page, encrypted, v1));
+      const plaintext = await attachmentBytes(selected, attachment);
       const url = URL.createObjectURL(new Blob([plaintext.slice().buffer as ArrayBuffer], { type: attachment.type || "application/octet-stream" }));
       const link = document.createElement("a");
       link.href = url; link.download = attachment.name; link.click();

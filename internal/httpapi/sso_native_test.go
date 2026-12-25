@@ -206,6 +206,34 @@ func TestNativeStartAndExchange(t *testing.T) {
 	}
 }
 
+// The app shows the name the account has here, which need not be the one KyIdentity sent just now.
+func TestNativeExchangeNamesTheAccount(t *testing.T) {
+	f := nativeFixture(t)
+	named := func() (id, name string) {
+		t.Helper()
+		res := f.nativeFinish(t, f.nativeBegin(t, ""), "subject-1", delivered(true), func(proof, _ map[string]any) { proof["preferred_username"] = "alice" })
+		var out struct {
+			UserID   string `json:"user_id"`
+			Username string `json:"username"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &out); res.Code != 200 || err != nil {
+			t.Fatalf("exchange: %d %s", res.Code, res.Body)
+		}
+		return out.UserID, out.Username
+	}
+	id, name := named()
+	if name != "alice" {
+		t.Errorf("username %q, want alice", name)
+	}
+	if _, err := f.db.Exec(`UPDATE users SET username='alice.renamed' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if _, name = named(); f.db.QueryRow(`SELECT username FROM users WHERE id=?`, id).Scan(&stored) != nil || name != stored {
+		t.Errorf("username %q, the account has %q", name, stored)
+	}
+}
+
 // Test 11: single-use 60 s binding, keyring_pk_hash, PKCE and code_expired.
 func TestNativeExchangeVerification(t *testing.T) {
 	f := nativeFixture(t)
