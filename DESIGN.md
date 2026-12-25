@@ -166,9 +166,12 @@ session cookie alone yields no offline-guessing target. The browser caches it
 in the IndexedDB vault with the other device secrets; "Forget this device"
 clears it. On a self-hosted server logout keeps it. On a hosted one, where the next sign-in brings the
 key back from KyIdentity, "Sign out" removes it from the vault, and keeps only what is no secret there
-(colleague key pins, key states). It stays, and sign-out says so first, while this browser holds edits or
-uploads that were not sent, or when this page could not get the key from KyIdentity, since the vault's
-may then be the last copy. A sign-in that is ended elsewhere or runs out removes nothing. The vault never holds the login verifier (`authSecret`): what a
+(colleague key pins, key states). The key itself says whether it may go: the vault marks it once this
+browser opened the server's copy with the subkey from KyIdentity, or the server took a new one (`fromKeyring`). One transaction over keys, pages, queue and uploads removes it only if it is
+this person's, carries the mark, and nothing unsent of theirs is here (`releaseIdentityKey`). It needs no
+crypto program and no network. Otherwise the key stays, sign-out asks first, and the signed-out page says why and
+starts no sign-in by itself. A page that is just starting hears a sign-out in another tab, or finds its cookie inside
+the write's own transaction, and brings no key back. A sign-in that is ended elsewhere or runs out removes nothing. The vault never holds the login verifier (`authSecret`): what a
 device keeps can open its notes but cannot sign in or step up, so a reopened tab asks for the
 password before its first step-up. In secure contexts the vault stores the private key
 encrypted under a non-extractable WebCrypto key kept in the same record; that is not

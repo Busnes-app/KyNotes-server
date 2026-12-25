@@ -313,10 +313,11 @@ export async function rememberAfter<T>(call: () => Promise<T>, username: string,
  * of the record's plain values: it is not at-rest protection (the browser writes deviceKey's bytes
  * to the same profile) and page script can call decrypt. Plain-HTTP origins have no WebCrypto and
  * keep the raw key, as before. deviceId "" marks an identity created here that the server has not
- * confirmed yet (settleSSOIdentity).
+ * confirmed yet (settleSSOIdentity). fromKeyring: this browser opened the server's copy of this very key with the subkey from KyIdentity, or the server took it,
+ * so the next one brings it back and a sign-out may remove it (releaseIdentityKey). Without it this may be the only copy.
  */
-type SealedIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; sealed: Uint8Array; deviceKey: CryptoKey };
-type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; privateKey: Uint8Array };
+type SealedIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; sealed: Uint8Array; deviceKey: CryptoKey };
+type RawIdentity = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; fromKeyring?: true; privateKey: Uint8Array };
 type VaultIdentity = SealedIdentity | RawIdentity;
 /** resetSent: the public key a reset from this browser sent; cleared once this browser keeps that key. */
 /**
@@ -379,17 +380,29 @@ const holds = (record: VaultRecord, userID: string, expected: HeldIdentity | nul
  * transaction): another tab's key is never overwritten. False: nothing was kept (no record, no
  * IndexedDB, or the record no longer holds expected).
  */
-export async function storeIdentityKey(username: string, userID: string, identity: HeldIdentity, expected?: HeldIdentity | null): Promise<boolean> {
-  const stored = await sealForDevice(userID, identity).catch(() => undefined);
+export async function storeIdentityKey(username: string, userID: string, identity: HeldIdentity, expected?: HeldIdentity | null, keyring?: FromKeyring): Promise<boolean> {
+  const plain = await sealForDevice(userID, identity).catch(() => undefined);
+  const stored = plain && keyring ? { ...plain, fromKeyring: true as const } : plain;
   // Only in an opened vault record: updateRecord never creates one.
   const kept = stored ? await updateRecord(username, (record) => {
-    if (expected !== undefined && !holds(record, userID, expected)) return undefined;
+    if (keyring?.ended() || (expected !== undefined && !holds(record, userID, expected))) return undefined;
     const { resetSent, ...rest } = record;
     // Keeping the key a reset sent finishes that reset here.
     return resetSent && resetSent.userID === userID && sameBytes(resetSent.publicKey, identity.publicKey) ? { ...rest, identity: stored } : { ...record, identity: stored };
   }) : false;
   if (kept && !memoryVault) void keepStorage();
   return kept;
+}
+
+/**
+ * The key came with, or was taken at, a hosted sign-in. ended: that sign-in was signed out meanwhile in another tab.
+ * It is asked inside the write's transaction: the sign-out says so before it starts its own, so whichever is
+ * second sees the other, and no key comes back after it was removed.
+ */
+export type FromKeyring = { ended: () => boolean };
+/** Marks the key this browser already holds as one a hosted sign-in delivers. False: it holds another, or keeps nothing. */
+export async function markFromKeyring(username: string, userID: string, publicKey: Uint8Array, { ended }: FromKeyring): Promise<boolean> {
+  return updateRecord(username, (record) => (!ended() && record.identity?.userID === userID && sameBytes(record.identity.publicKey, publicKey) ? { ...record, identity: { ...record.identity, fromKeyring: true } } : undefined));
 }
 
 /** Records, before a reset is sent, the new public key; best-effort (M4: an unanswered reset is explained on the next load). */
@@ -411,7 +424,7 @@ export async function loadIdentityRecord(username: string, userID: string): Prom
   if (held && "privateKey" in stored && identityStorage() === "wrapped") {
     // Written raw by an earlier version: sealed now, only while the record still holds that copy.
     const upgraded = await sealForDevice(userID, held).catch(() => undefined);
-    if (upgraded) await updateRecord(username, (record) => (record.identity && "privateKey" in record.identity && sameBytes(record.identity.privateKey, stored.privateKey) ? { ...record, identity: upgraded } : undefined));
+    if (upgraded) await updateRecord(username, (record) => (record.identity && "privateKey" in record.identity && sameBytes(record.identity.privateKey, stored.privateKey) ? { ...record, identity: { ...upgraded, ...(record.identity.fromKeyring ? { fromKeyring: true as const } : {}) } } : undefined));
   }
   return held;
 }
@@ -566,16 +579,51 @@ export async function clearDeviceKey(username: string): Promise<void> {
   await write("keys", (store) => store.delete(username));
 }
 
-/** Removes the identity from username's vault record. Everything else stays: the colleague pins and key states are no secret. */
-export async function clearIdentityKey(username: string): Promise<void> {
-  if (memoryVault?.username === username) closeMemoryVault();
-  await write("keys", (store) => {
-    const read = store.get(username);
-    read.onsuccess = guarded(store.transaction, () => {
-      const { identity, ...rest } = (read.result ?? {}) as VaultRecord;
-      if (identity) store.put(rest);
-    });
-  });
+/** What a hosted sign-out does with this person's key: "removed" (or none was here), or why it stays. */
+export type KeyFate = "removed" | "unsent" | "only-copy";
+/**
+ * Removes userID's identity from username's vault record, only if KyIdentity has it too (fromKeyring) and nothing
+ * unsent of theirs, which only it opens, is in this browser. One transaction over all four stores, so no other tab
+ * writes in between; without opening the key, so it works offline too. remove false: only says what it would do.
+ * Everything else stays: the colleague pins and key states are no secret. Somebody else's key under the same
+ * username is not touched, and is none of theirs.
+ */
+export async function releaseIdentityKey(username: string, userID: string, remove: boolean): Promise<KeyFate> {
+  if (memoryVault?.username === username) {
+    if (remove) closeMemoryVault();
+    return "removed";
+  }
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction(["keys", storeName, "pending", "uploads"], remove ? "readwrite" : "readonly");
+    let fate: KeyFate = "removed";
+    const done = committed(tx, () => fate);
+    const mine = IDBKeyRange.bound([userID], [userID, []]);
+    /** Reads rows until one is unsent, then stops; next runs when none is. */
+    const unless = (name: string, range: IDBKeyRange | undefined, unsent: (row: unknown) => boolean, next: () => void) => {
+      const rows = tx.objectStore(name).openCursor(range);
+      rows.onsuccess = guarded(tx, () => {
+        const row = rows.result;
+        if (!row) return next();
+        if (unsent(row.value)) { fate = "unsent"; return; }
+        row.continue();
+      });
+    };
+    guarded(tx, () => {
+      const keys = tx.objectStore("keys");
+      const read = keys.get(username);
+      read.onsuccess = guarded(tx, () => {
+        const { identity, ...rest } = (read.result ?? {}) as VaultRecord;
+        if (identity?.userID !== userID) return;
+        if (!identity.fromKeyring) { fate = "only-copy"; return; }
+        unless("pending", mine, () => true, () =>
+          unless("uploads", undefined, (row) => (row as PendingUpload).owner === userID, () =>
+            // Also a page in conflict, and what was typed before it was queued.
+            unless(storeName, mine, (row) => (row as CachedNote).unsent === true, () => { if (remove) keys.put(rest); })));
+      });
+    })();
+    return await done;
+  } finally { db.close(); }
 }
 
 export async function clearAllDeviceKeys(): Promise<void> {

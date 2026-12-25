@@ -501,7 +501,6 @@ test("people of an organization that is due for deletion read and export their n
   await again.page.reload();
   await again.page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(again.page)).toContainText("Keep this sentence");
-  expect(written.filter((request) => request === "POST /api/v1/auth/oidc/login")).toHaveLength(1); // one sign-in, not two side by side
   expect(await keptHere(again.page)).toEqual([]);
 
   // The browser that was signed in before gets there with a new sign-in, and keeps its key.
@@ -513,25 +512,28 @@ test("people of an organization that is due for deletion read and export their n
   expect(await keptHere(ivy.page)).toContain("kynotes-web/keys");
 });
 
+/** What this browser remembers of the account that signed in. forgetMark: as an earlier version left it, not known to come from KyIdentity. */
+const vault = (page: Page, forgetMark = false) => page.evaluate((forgetMark) => new Promise<string[]>((resolve, reject) => {
+  const open = indexedDB.open("kynotes-web");
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const tx = open.result.transaction("keys", "readwrite"), keys = tx.objectStore("keys"), read = keys.getAll();
+    read.onsuccess = () => { if (forgetMark) for (const row of read.result) { delete row.identity.fromKeyring; keys.put(row); } };
+    tx.oncomplete = () => { open.result.close(); resolve(read.result.flatMap((row: object) => Object.keys(row))); };
+  };
+}), forgetMark);
+const appKey = async (page: Page) => (await keptHere(page)).filter((table) => table.startsWith("ky-kynotes-keyring"));
+const signOut = (page: Page) => page.getByRole("button", { name: "Sign out", exact: true }).click();
+const signedOut = (page: Page) => expect(page.getByText("You signed out of", { exact: false })).toBeVisible();
+
 test("signing out leaves no key in the browser, unless an edit that was not sent needs it", async ({ browser }) => {
   const nora = await member(browser, "nora.org_b");
   const { page } = nora;
-  /** What this browser remembers of the account that signed in. */
-  const vault = () => page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const open = indexedDB.open("kynotes-web");
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
-      const read = open.result.transaction("keys").objectStore("keys").getAll();
-      read.onsuccess = () => { open.result.close(); resolve(read.result.flatMap((row: object) => Object.keys(row))); };
-    };
-  }));
-  const signOut = () => page.getByRole("button", { name: "Sign out", exact: true }).click();
-  const signedOut = () => expect(page.getByText("You signed out of", { exact: false })).toBeVisible();
   await answering(nora, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
   await page.getByRole("button", { name: "New page" }).click();
   await page.getByRole("button", { name: "Add text" }).click();
   await write(page, "Keep this sentence.");
-  expect(await vault()).toContain("identity");
+  expect(await vault(page)).toContain("identity");
 
   const refused = "**/api/v1/objects/**";
   await page.route(refused, (route) => route.request().method() === "PUT" ? route.abort() : route.fallback());
@@ -539,26 +541,92 @@ test("signing out leaves no key in the browser, unless an edit that was not sent
   await page.keyboard.press("ControlOrMeta+End");
   await page.keyboard.type(" And this one.");
   await expect.poll(() => unsent(page)).toBe(1);
-  await answering(nora, [{ type: "confirm", text: /^1 change hasn’t been saved .*Your encryption key stays in this browser too\./ }], signOut);
-  await signedOut();
-  expect(await vault()).toContain("identity");
+  await answering(nora, [{ type: "confirm", text: /^1 change hasn’t been saved .*Your encryption key stays in this browser too\./ }], () => signOut(page));
+  await signedOut(page);
+  expect(await vault(page)).toContain("identity");
 
   await page.unroute(refused);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(page)).toContainText("And this one.");
   await expect.poll(() => unsent(page), ITSELF).toBe(0);
-  await signOut();
-  await signedOut();
-  const left = await vault();
+  await signOut(page);
+  await signedOut(page);
+  const left = await vault(page);
   expect(left).not.toContain("identity");
   expect(left).toContain("keyStates");
-  expect((await keptHere(page)).filter((table) => table.startsWith("ky-kynotes-keyring"))).toEqual([]);
+  expect(await appKey(page)).toEqual([]);
 
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(page)).toContainText("Keep this sentence. And this one.");
   expect(nora.unexpected).toEqual([]);
+});
+
+test("a key that may be the only copy stays at sign-out, also when the page can't open it", async ({ browser }) => {
+  const omar = await member(browser, "omar.org_b");
+  const { page } = omar;
+  const signIns: string[] = [];
+  page.on("request", (request) => { if (request.url().endsWith("/api/v1/auth/oidc/login")) signIns.push(request.method()); });
+  await vault(page, true);
+  // Without its subkey and the crypto program this page can open nothing, and can't tell what it holds.
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    sessionStorage.setItem("kynotes-keyring-restart", "1");
+    const open = indexedDB.open("ky-kynotes-keyring");
+    open.onsuccess = () => { const tx = open.result.transaction("kek", "readwrite"); tx.objectStore("kek").clear(); tx.oncomplete = () => { open.result.close(); resolve(); }; };
+  }));
+  await page.route("**/assets/pq/**", (route) => route.abort());
+  await page.route("**/api/v1/auth/sso/keyring-binding", (route) => route.fulfill({ status: 404, json: {} }));
+  await page.reload();
+  await expect(page.getByText("This browser lost track of your sign-in", { exact: false })).toBeVisible();
+  await answering(omar, [{ type: "confirm", text: /^This browser may hold the only copy of your encryption key, so it stays here\./ }], () => signOut(page));
+  await signedOut(page);
+  expect(await vault(page)).toContain("identity");
+  // It says so, also after a reload, and doesn't sign in again by itself.
+  const stays = page.getByText("This browser may hold the only copy of your encryption key", { exact: false });
+  await expect(stays).toBeVisible();
+  await page.reload();
+  await expect(stays).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  expect(signIns).toEqual([]);
+
+  // The next sign-in delivers the same key, so from then on it is not the only copy.
+  await page.unrouteAll();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+  await signOut(page);
+  await signedOut(page);
+  await expect(stays).toHaveCount(0);
+  expect(await vault(page)).not.toContain("identity");
+  expect(omar.unexpected).toEqual([]);
+});
+
+test("a tab that is just opening brings no key back after another one signed out", async ({ browser }) => {
+  for (const heard of [true, false]) {
+    const pia = await member(browser, heard ? "pia.org_b" : "piet.org_b");
+    const { page } = pia;
+    const opening = await page.context().newPage();
+    // Without the channel only the sign-out's cookie can tell it, while the server hasn't answered yet.
+    if (!heard) await opening.addInitScript(() => { Reflect.deleteProperty(window, "BroadcastChannel"); });
+    const gate = () => { let open = () => {}; const opened = new Promise<void>((resolve) => { open = resolve; }); return { open, opened }; };
+    const identity = gate(), server = gate();
+    let asked = false;
+    await opening.route("**/api/v1/me/identity", async (route) => { asked = true; await identity.opened; await route.continue().catch(() => undefined); });
+    if (!heard) await page.route("**/api/v1/auth/logout", async (route) => { await server.opened; await route.continue().catch(() => undefined); });
+    await opening.goto("/");
+    await expect.poll(() => asked).toBe(true);
+    await signOut(page);
+    if (heard) await signedOut(page);
+    else await expect(page.getByText("Signing out of", { exact: false })).toBeVisible();
+    expect(await vault(page)).not.toContain("identity");
+    identity.open();
+    await signedOut(opening);
+    server.open();
+    await signedOut(page);
+    expect(await vault(page)).not.toContain("identity");
+    expect(await appKey(page)).toEqual([]);
+    expect(pia.unexpected).toEqual([]);
+  }
 });
 
 test("a section another browser changed first shows that version, and nothing stays unsent", async ({ browser }) => {

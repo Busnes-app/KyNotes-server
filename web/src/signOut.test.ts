@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearDeviceKey, clearUpload, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, type PendingUpload } from "./storage";
-import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, unsentHere, WAITING_READ_MS, waitingChanges, within } from "./signOut";
+import { clearSignOutPending, KEY_WIPE_MS, keyKept, leaveSignedOut, markSignOutPending, NO_MARK, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, signOutQuestion, signOutsPending, WAITING_READ_MS, waitingChanges, within } from "./signOut";
 
 const me = "usr_0123456789abcdefghjkmnpqrs";
 const other = "usr_zzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -22,25 +22,11 @@ describe("waiting changes at sign-out", () => {
     await queueSave(save("obj_3", other));
     await queueSave(save("obj_4", me, { previousKey: true })); // sealed for a replaced key: Unsent edits lists it
     await queueSave(save("obj_5", me, { gone: true })); // its page was deleted elsewhere
+    await queueSave(save("obj_6", me, { conflicted: true })); // waits for the person to choose
     await putUpload(upload("upl_1", me));
     await putUpload(upload("upl_2", other));
     expect(await waitingChanges(me)).toBe(3);
     expect(await waitingChanges(other)).toBe(2);
-  });
-
-  it("knows of everything of this account that only its key opens, also what no sign-in sends", async () => {
-    expect(await unsentHere(me)).toBe(false);
-    await queueSave(save("obj_3", other));
-    await putUpload(upload("upl_2", other));
-    expect(await unsentHere(me)).toBe(false);
-    await queueSave(save("obj_4", me, { previousKey: true }));
-    expect(await waitingChanges(me)).toBe(0);
-    expect(await unsentHere(me)).toBe(true);
-    for (const entry of await pendingSaves()) await replaceQueuedSave(entry);
-    await putUpload(upload("upl_1", me));
-    expect(await unsentHere(me)).toBe(true);
-    vi.stubGlobal("indexedDB", { open: () => { throw new Error("storage disabled"); } });
-    try { expect(await unsentHere(me)).toBe(true); } finally { vi.unstubAllGlobals(); }
   });
 
   it("never blocks a sign-out when the count can't be read", async () => {
@@ -73,8 +59,8 @@ describe("waiting changes at sign-out", () => {
     expect(signOutQuestion(1)).toBe("1 change hasn’t been saved to the server yet. It stays encrypted in this browser and is sent the next time you sign in here. Sign out anyway?");
     expect(signOutQuestion(1, "unsent")).toBe("1 change hasn’t been saved to the server yet. It stays encrypted in this browser and is sent the next time you sign in here. Your encryption key stays in this browser too. Sign out anyway?");
     expect(signOutQuestion(undefined, "unsent")).toContain("Your encryption key stays in this browser too.");
-    expect(signOutQuestion(0, "unsent")).toMatch(/^Edits that were not sent are still in this browser: .*so does your encryption key\. Sign out anyway\?$/);
-    expect(signOutQuestion(0, "locked")).toMatch(/^Your encryption key could not be checked at this sign-in, so it stays in this browser\./);
+    expect(signOutQuestion(0, "unsent")).toBe("Edits that were not sent are still in this browser. They stay here, and so does your encryption key. Sign out anyway?");
+    expect(signOutQuestion(0, "only-copy")).toBe("This browser may hold the only copy of your encryption key, so it stays here. Sign out anyway?");
     expect(signOutQuestion(3)).toBe("3 changes haven’t been saved to the server yet. They stay encrypted in this browser and are sent the next time you sign in here. Sign out anyway?");
   });
 });
@@ -262,8 +248,10 @@ describe("Forget this device's key removal", () => {
       expect(keyKept()).toBeNull();
       rememberKeyKept({ kind: "device", username: "alice" });
       expect(keyKept()).toEqual({ kind: "device", username: "alice" });
-      rememberKeyKept({ kind: "identity", username: "alice" });
-      expect(keyKept()).toEqual({ kind: "identity", username: "alice" });
+      for (const kept of [{ kind: "identity", username: "alice", userID: me }, { kind: "stays", why: "unsent" }, { kind: "stays", why: "only-copy" }] as const) {
+        rememberKeyKept(kept);
+        expect(keyKept()).toEqual(kept);
+      }
       rememberKeyKept({ kind: "hosted" });
       expect(keyKept()).toEqual({ kind: "hosted" });
       rememberKeyKept(null);
