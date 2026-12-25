@@ -591,10 +591,11 @@ func SSORoutes(mux RouteMux, db *sql.DB, cfg config.Config, ssoStore *sso.Store,
 		}
 		if transaction.KeyringPK != "" {
 			// handoff_expected is this server's reading of the signed token, never the browser's: only an
-			// everyday member's authorization carries the claim. delivered is KyIdentity's own verdict.
-			expected := claims.Keyring != nil && !claims.ExportOnly && !claims.AppAdmin && kind != auth.KindAdmin
+			// everyday member's authorization carries the claim. delivered is KyIdentity's own verdict, and
+			// never counts for an export_only session, which opens the key it has and makes none.
+			expected := claims.Keyring != nil && !claims.AppAdmin && kind != auth.KindAdmin
 			binding := keyringhandoff.Binding{HandoffExpected: expected, Issuer: settings.IssuerURL, OrgID: claims.OrgID, UserID: claims.Subject, ClientID: settings.ClientID, RedirectURI: redirectURI, Code: code, Nonce: transaction.Nonce, KeyringPK: transaction.KeyringPK}
-			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered, time.Now().UTC()); storage.WriteBusy(err) {
+			if err := recordKeyringBinding(r.Context(), db, claims.OrgID, minted.ID, binding, expected && claims.Keyring.Delivered && !claims.ExportOnly, time.Now().UTC()); storage.WriteBusy(err) {
 				writeSignInRestart(w, r, cfg, "sso.keyring_binding", err)
 				return
 			} else if err != nil {

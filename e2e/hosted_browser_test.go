@@ -38,16 +38,24 @@ const (
 
 // browserOrgs are the customer organizations of the people the browsers sign in as. A subject is
 // "<name>.<org>".
-var browserOrgs = []string{"org_a", "org_b"}
+var browserOrgs = []string{"org_a", "org_b", "org_c"}
 
 // browserIdentity is KyIdentity as KyNotes and a browser see it: sign-in with the key handoff, the
 // confirmation of one action, the organizations and their storage. It asks nobody for a password.
 type browserIdentity struct {
-	t      *testing.T
-	key    *rsa.PrivateKey
-	mu     sync.Mutex
-	claims map[string]map[string]any // by code, each spent once
-	server string                    // KyNotes, for the events KyIdentity sends it
+	t       *testing.T
+	key     *rsa.PrivateKey
+	mu      sync.Mutex
+	claims  map[string]map[string]any // by code, each spent once
+	server  string                    // KyNotes, for the events KyIdentity sends it
+	leaving string                    // the organization whose deletion is scheduled: its people sign in only to export
+}
+
+// leave schedules the deletion of the organization in the "org" parameter.
+func (b *browserIdentity) leave(_ http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.leaving = r.URL.Query().Get("org")
 }
 
 // erase tells KyNotes that the person in the "as" parameter deleted everything of theirs.
@@ -107,8 +115,14 @@ func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/suite/orgs":
 		since, _ := strconv.Atoi(r.URL.Query().Get("since"))
 		orgs := []any{}
+		b.mu.Lock()
+		leaving := b.leaving
+		b.mu.Unlock()
+		if last := len(browserOrgs) + 2; leaving != "" && last > since {
+			orgs = append(orgs, map[string]any{"id": leaving, "status": "deletion_scheduled", "revision": last, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}})
+		}
 		for i, id := range append([]string{"org_staff"}, browserOrgs...) {
-			if i+1 > since {
+			if i+1 > since && id != leaving {
 				orgs = append(orgs, map[string]any{"id": id, "status": "active", "revision": i + 1, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}})
 			}
 		}
@@ -167,6 +181,9 @@ func (b *browserIdentity) authorize(w http.ResponseWriter, r *http.Request) {
 		fragment = "#" + url.Values{"kh": {sealed}, "kh_pk": {"xwing:1"}, "kh_kv": {"1"}, "kh_rv": {keyringVersion}}.Encode()
 	}
 	b.mu.Lock()
+	if org == b.leaving {
+		claims["export_only"] = true
+	}
 	b.claims[code] = claims
 	b.mu.Unlock()
 	back.RawQuery = url.Values{"code": {code}, "state": {q.Get("state")}}.Encode()
@@ -210,6 +227,7 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/authorize", identity.authorize)
 	mux.HandleFunc("/erase", identity.erase)
+	mux.HandleFunc("/leave", identity.leave)
 	authorize := httptest.NewServer(mux)
 	t.Cleanup(authorize.Close)
 

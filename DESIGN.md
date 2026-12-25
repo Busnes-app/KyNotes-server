@@ -368,7 +368,10 @@ include a client-generated preview, stored as a separately encrypted blob.
 Attachment access inherits the permissions of the containing project. When a
 note is deleted, all current and historical versions are deleted and their
 attachment references are released; only attachments that note referenced and
-nothing else links are deleted. A blob is deleted when no note references
+nothing else links are deleted. An app that removes an attachment from a page names the version that no longer
+shows it; while that is the page's current version and no conflict of it is open, the attachment is deleted
+once nothing links it, otherwise nothing changes. Without a version only the link ends. Linking a deleted attachment again
+brings it back, within the quota, until its file is gone. A blob is deleted when no note references
 it and the garbage-collection retention period has elapsed. The sweep re-checks
 references in the transaction that deletes the blob, and a save that reuses a
 blob restarts its retention period. Garbage collection
@@ -939,7 +942,8 @@ every replica and read on the database clock, so a replica's clock step changes 
 it once, so an upgrade does not lock anyone out before the first poll, but with a time just past the
 hour below: orgs serve for the other 23 hours, and nothing is deleted before KyIdentity has answered. The jobs
 that clean up or purge content for good, object GC and the purge of a deleted organisation, need a read within
-the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects, and a later
+the last hour (`storage.OrgDeleteFeedMaxAge`): an organisation stopped since keeps its objects (one that only switched this app off does not keep what
+nothing refers to any more: an erasure finishes there too), and a later
 listing can take a deletion back. The purge checks both in every transaction and before each stored file, and a
 stopped one goes on after the next complete read. GC checks in the transaction that removes a file's record;
 the file itself then goes without another check, since nothing can reach it any more and keeping it would only
@@ -964,10 +968,12 @@ staff org and single mode never age.
 Migration 0034 adds `sessions.export_only`. In multi mode a sign-in whose ID token carries
 `export_only` is admitted while its org is `deletion_scheduled`, and its session is marked. A
 marked session reaches only the routes the browser export needs (`auth.ExportRoutes`: its own
-session and sign-out, its identity and recovery-code fetch, browser linking, and the notebook,
+session and sign-out, its identity, KyIdentity's key handoff and the recovery-code fetch, browser linking, and the notebook,
 page and attachment reads); every other route answers `403 export_only`. When an org moves to
 `deletion_scheduled` its export-only sessions go on; the others answer 403 `org_not_active`. The server
-produces no plaintext: the export runs in the browser, as before.
+produces no plaintext: the export runs in the browser, as before. A browser that holds no key of the account
+keeps none from such a sign-in: the subkey and the identity stay in the page's memory (`openMemoryVault`), so
+a reload signs in again. One that already held the account's key keeps its rules.
 
 ## Tenancy amendment, PR 4d (purging a deleted org)
 
@@ -1004,7 +1010,8 @@ devices answer `session_expired` then, and the app keeps its copy and asks for a
 In multi mode a `user.erased` event for the account's own org runs, in its transaction, the
 account's erasure: access ends, the account is marked `erased`, its pending invitations go, each
 notebook it owns that has another approved member passes to the longest-standing approved
-admin, else editor, else any approved member, and it leaves every other notebook with the same
+admin, else editor, else any approved member (somebody disabled or deleted only if nobody else is
+left), and it leaves every other notebook with the same
 key rotation a removal makes. `storage.EraseMembers` then deletes, in resumable batches, the
 notebooks it still owned alone, its comments, reminders, push subscriptions, sealed links and
 pending uploads, and the account. Pages it wrote in notebooks others keep stay.

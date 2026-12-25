@@ -96,8 +96,15 @@ async function getRow(key: string[]): Promise<CachedNote | undefined> {
 
 export const getNote = (owner: string, id: string) => getRow([owner, id]);
 
+/** Everything this browser keeps of an object that was deleted: its copy and its queued edit, together. */
 export async function deleteNote(owner: string, id: string): Promise<void> {
-  await write(storeName, (store) => store.delete([owner, id]));
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction([storeName, "pending"], "readwrite");
+    const done = committed(tx, () => undefined);
+    for (const name of [storeName, "pending"]) tx.objectStore(name).delete([owner, id]);
+    await done;
+  } finally { db.close(); }
 }
 
 export async function queueSave(note: PendingSave): Promise<void> {
@@ -278,6 +285,17 @@ export async function openVault(username: string): Promise<void> {
   });
 }
 
+/** The record of a browser that keeps nothing: see openMemoryVault. */
+let memoryVault: VaultRecord | undefined;
+/**
+ * Keeps username's vault record in this page alone, for a browser that is only borrowed: nothing of it is
+ * written, and it is gone with the page.
+ */
+export function openMemoryVault(username: string): void {
+  memoryVault = { username, updatedAt: new Date().toISOString() };
+}
+export function closeMemoryVault(): void { memoryVault = undefined; }
+
 /** Runs the server call, then opens the vault and keeps the identity best-effort: the vault is a convenience and never fails a sign-in. */
 export async function rememberAfter<T>(call: () => Promise<T>, username: string, held?: { userID: string; identity: HeldIdentity }): Promise<T> {
   const result = await call();
@@ -370,7 +388,7 @@ export async function storeIdentityKey(username: string, userID: string, identit
     // Keeping the key a reset sent finishes that reset here.
     return resetSent && resetSent.userID === userID && sameBytes(resetSent.publicKey, identity.publicKey) ? { ...rest, identity: stored } : { ...record, identity: stored };
   }) : false;
-  if (kept) void keepStorage();
+  if (kept && !memoryVault) void keepStorage();
   return kept;
 }
 
@@ -410,6 +428,7 @@ export async function vaultReady(username: string): Promise<boolean> {
 }
 
 async function readRecord(username: string): Promise<VaultRecord | undefined> {
+  if (memoryVault?.username === username) return memoryVault;
   const db = await openDatabase();
   const record = await new Promise<VaultRecord | undefined>((resolve, reject) => {
     const request = db.transaction("keys").objectStore("keys").get(username);
@@ -425,6 +444,11 @@ async function readRecord(username: string): Promise<VaultRecord | undefined> {
 async function updateRecord(username: string, change: (record: VaultRecord) => VaultRecord | undefined): Promise<boolean> {
   let found = false;
   try {
+    if (memoryVault?.username === username) {
+      const next = change(memoryVault);
+      if (next) memoryVault = next;
+      return next !== undefined;
+    }
     await write("keys", (store) => {
       const read = store.get(username);
       read.onsuccess = guarded(store.transaction, () => {
@@ -456,24 +480,13 @@ export type PinsStored = { ok: true } | { ok: false; conflicts: string[] };
 
 /** Adds first-contact pins, compared with the stored pins in the same transaction; never overwrites. */
 export async function storePins(username: string, userID: string, keys: Pins): Promise<PinsStored> {
-  let outcome: PinsStored = { ok: false, conflicts: [] };
-  try {
-    await write("keys", (store) => {
-      const read = store.get(username);
-      read.onsuccess = guarded(store.transaction, () => {
-        const record = read.result as VaultRecord | undefined;
-        if (!record) return;
-        const stored = pinsOf(record, userID);
-        const conflicts = Object.keys(keys).filter((member) => stored[member] !== undefined && stored[member] !== keys[member] && !sameKey(stored[member], keys[member]));
-        if (conflicts.length) { outcome = { ok: false, conflicts }; return; }
-        store.put({ ...record, pins: { userID, keys: { ...keys, ...stored } } });
-        outcome = { ok: true };
-      });
-    });
-    return outcome;
-  } catch {
-    return { ok: false, conflicts: [] };
-  }
+  let conflicts: string[] = [];
+  const kept = await updateRecord(username, (record) => {
+    const stored = pinsOf(record, userID);
+    conflicts = Object.keys(keys).filter((member) => stored[member] !== undefined && stored[member] !== keys[member] && !sameKey(stored[member], keys[member]));
+    return conflicts.length ? undefined : { ...record, pins: { userID, keys: { ...keys, ...stored } } };
+  });
+  return kept ? { ok: true } : { ok: false, conflicts };
 }
 
 /**
@@ -553,9 +566,11 @@ export async function storeKeyState(username: string, userID: string, containerI
 }
 
 export async function clearDeviceKey(username: string): Promise<void> {
+  if (memoryVault?.username === username) closeMemoryVault();
   await write("keys", (store) => store.delete(username));
 }
 
 export async function clearAllDeviceKeys(): Promise<void> {
+  closeMemoryVault();
   await write("keys", (store) => store.clear());
 }

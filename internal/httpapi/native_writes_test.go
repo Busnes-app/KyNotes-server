@@ -539,6 +539,11 @@ func TestAQRPairedDeviceStillReadsOnlyItsSelection(t *testing.T) {
 			t.Errorf("%s: %d %s", path, code, body)
 		}
 	}
+	// It makes no keys, so there is no room for a large notebook's either.
+	req := nativeCreds{p.deviceID, p.deviceSecret, ""}.sign(newContentRequest("POST", "/api/v1/containers/"+cid+"/key-rotations", "", nil))
+	if _, verified, large, _, _ := checkAdmissionCaller(p.db, req, false); !verified || large {
+		t.Errorf("admitted %v, with room for keys %v", verified, large)
+	}
 }
 
 // With a phone's credential the cookie sent along decides nothing: neither whose notebook it is, nor
@@ -565,11 +570,20 @@ func TestAPhoneRequestIsThePhonesAlsoWithACookie(t *testing.T) {
 	// Admission charges the same person, and a cookie request with a dead credential stays its session's.
 	admitted := func(secret string) string {
 		req := withCookies(newContentRequest("POST", "/api/v1/containers", "", nil), bob.browser)
-		uid, _, _, _ := checkAdmissionCaller(f.db, nativeCreds{alice.ID, secret, ""}.sign(req), false)
+		uid, _, _, _, _ := checkAdmissionCaller(f.db, nativeCreds{alice.ID, secret, ""}.sign(req), false)
 		return uid
 	}
 	if live, dead := admitted(alice.Secret), admitted("wrong"); live != alice.UserID || dead != bob.UserID {
 		t.Fatalf("admitted as %s and %s, want %s and %s", live, dead, alice.UserID, bob.UserID)
+	}
+	// It may send the keys of a large notebook, the only route of its own with room for them.
+	large := func(path string) bool {
+		_, _, large, _, _ := checkAdmissionCaller(f.db, nativeCreds{alice.ID, alice.Secret, ""}.sign(newContentRequest("POST", path, "", nil)), false)
+		return large
+	}
+	rotations := "/api/v1/containers/" + made.ID + "/key-rotations"
+	if !large(rotations) || large("/api/v1/containers/"+made.ID+"/envelopes") || large("/api/v1/share-links") {
+		t.Fatal("a phone has room for large bodies elsewhere, or none for its keys")
 	}
 	if _, err := f.db.Exec(`UPDATE devices SET revoked_at=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), alice.ID); err != nil {
 		t.Fatal(err)

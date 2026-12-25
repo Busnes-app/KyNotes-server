@@ -160,6 +160,8 @@ import {
   replaceQueuedSave,
   noteResetSent,
   resetSentKey,
+  closeMemoryVault,
+  openMemoryVault,
   openVault,
   storeIdentityKey,
   storeConfirmedPin,
@@ -204,8 +206,11 @@ import "./ky-ui/appearance-themes.css";
 const MAX_CHANGE_PAGES = 100;
 const MIGRATION_CONFLICTS = `This notebook's upgrade to the current encryption format is waiting on pages with conflicting versions saved by an older ${names.notes}. Open each page that says another device saved it first and choose Keep the other version as a copy; the upgrade finishes on a later visit. Until then, the notebook keeps working as it is.`;
 const VIEW_ONLY = "You can read this notebook but not change its pages: your role here is viewer or commenter.";
+const EXPORT_ONLY = "Your organization is due for deletion. Until then you can read your notes here and save them with Export notebook in each notebook's menu; nothing can be changed.";
 const ROLE_LOST = "You can no longer edit the page an unsent edit belongs to, so it cannot be saved. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const ROLE_UNKNOWN = "Your role in this notebook could not be loaded, so it is read-only for now. Reopen the notebook to try again.";
+const structureTaken = (kind: "section" | "group", title: string) => `Another device changed ${kind === "section" ? "the section" : "the group"} "${title}" first, so its version is shown here. Make your change again if you still want it.`;
+const structureDeleted = (kind: "section" | "group", title: string) => `${kind === "section" ? "The section" : "The group"} "${title}" was deleted on another device, so your change to it was not kept.${kind === "section" ? " Its pages are in Quick Notes." : ""}`;
 const PAGE_GONE = "A page you edited was deleted elsewhere, so the edit cannot be saved to it. It is kept under Settings → Unsent edits, where you can export or discard it.";
 const FLUSH_ROUNDS = 5;
 const EXPORT_WARNING = "The export is not encrypted: anyone who gets the file can read these notes and attachments.";
@@ -265,6 +270,8 @@ type AuthState = {
   keyringLocked?: LockReason;
   /** A hosted member: the account's identity is a keyring/1 copy, so there is no recovery code or reset to offer. */
   hosted?: boolean;
+  /** Signed in only to export (Session.exportOnly): the server refuses every write. */
+  exportOnly?: boolean;
 };
 
 const hostedStart: StartDeps = { config: () => ssoConfig(), post: retryHostedSignIn, go: (url) => location.replace(url) };
@@ -283,6 +290,7 @@ const LOCKED_TEXT: Record<LockReason, string> = {
   invalid_authorize_url: "Sign-in could not start safely. Retry sign-in.",
   legacy_key: "This account holds an older encryption key that hosted sign-in cannot open, so your notebooks stay locked.",
   write_refused: "Your encryption key could not be saved yet. Retry sign-in.",
+  nothing_kept: "You have no notes here to export: this account never saved any.",
   unavailable: "Your encryption key is not available right now. Retry sign-in.",
 };
 
@@ -301,7 +309,7 @@ function KeyringLocked({ reason, onLogout }: { reason: LockReason; onLogout: () 
     <AuthScreen tagline={`Unlock with your ${names.account}.`} notice>
       <div className="ky-auth-card">
         <p role="alert">{failed ? "Sign-in could not start. Try again." : LOCKED_TEXT[reason]}</p>
-        {reason !== "legacy_key" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
+        {reason !== "legacy_key" && reason !== "nothing_kept" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
         <button type="button" className="ky-auth-link" onClick={onLogout}>Sign out</button>
       </div>
     </AuthScreen>
@@ -355,19 +363,32 @@ const INVITE_WITHOUT_KEYS: Record<Exclude<InviteKeys, "sealed">, string> = {
 };
 
 /**
+ * Opens the vault, or for an export-only sign-in in a browser that holds no key of this account one in this page's
+ * memory: people export from any browser, also a borrowed one, and nothing may stay there. True for the latter.
+ */
+async function openVaultFor(username: string, userID: string, exportOnly?: boolean): Promise<boolean> {
+  if (exportOnly && !(await loadIdentityRecord(username, userID).catch(() => undefined))) {
+    openMemoryVault(username);
+    return true;
+  }
+  await openVault(username).catch(() => undefined); // no IndexedDB: the identity cannot be kept
+  return false;
+}
+
+/**
  * Unlocks a hosted member: the subkey (cached, or delivered by the handoff), then the account's keyring/1
  * identity, made silently on a first open and kept in this browser's vault. Null: unlocked. "restarting":
  * sign-in was restarted with a fresh keyring_pk. Else why every encrypted surface stays locked.
  */
 let hostedOpening: Promise<LockReason | "restarting" | null> | undefined;
 /** One run per page load: the handoff's binding and fragment are single-use, so a repeated effect must not claim them again. */
-const openHostedKeyring = (username: string, userID: string, scope: string[]) => (hostedOpening ??= unlockHosted(username, userID, scope));
-async function unlockHosted(username: string, userID: string, scope: string[]): Promise<LockReason | "restarting" | null> {
-  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart: restartKeyringSignIn });
+const openHostedKeyring = (username: string, userID: string, scope: string[], readOnly = false, borrowed = false) => (hostedOpening ??= unlockHosted(username, userID, scope, readOnly, borrowed));
+async function unlockHosted(username: string, userID: string, scope: string[], readOnly: boolean, borrowed: boolean): Promise<LockReason | "restarting" | null> {
+  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart: restartKeyringSignIn, persistKek: !borrowed });
   if ("restarting" in unlocked) return "restarting";
   if ("locked" in unlocked) return unlocked.locked;
   if ("none" in unlocked) return "continued_without_key"; // a member whose handoff was not expected stays locked
-  const opened = await keyringIdentity(unlocked.kek, scope, { get: myIdentity, put: putKeyringIdentity }).catch(() => ({ locked: "unavailable" as const }));
+  const opened = await keyringIdentity(unlocked.kek, scope, { get: myIdentity, put: putKeyringIdentity, readOnly }).catch(() => ({ locked: "unavailable" as const }));
   if ("locked" in opened) {
     // A refused first write (no delivery proof, spent allowance): restart sign-in once, then a retry screen.
     if (opened.locked === "write_refused" && (await restartAfterRefusal(restartKeyringSignIn).catch(() => false))) return "restarting";
@@ -467,15 +488,15 @@ function App() {
         // A single sign-on session never asks for a password: nothing it unlocks comes from one (I1).
         if (res.sso && res.keyringScope) {
           // A hosted member's key comes from KyIdentity; without it every encrypted surface stays locked.
-          await openVault(res.user.username).catch(() => undefined);
-          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope);
+          const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);
+          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);
           if (keyringLocked === "restarting") return;
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, keyringLocked: keyringLocked ?? undefined });
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, hosted: true, exportOnly: res.exportOnly, keyringLocked: keyringLocked ?? undefined });
           return;
         }
         if (res.sso) {
-          await openVault(res.user.username).catch(() => undefined); // no IndexedDB: the identity cannot be kept
-          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true });
+          await openVaultFor(res.user.username, res.user.id, res.exportOnly);
+          setAuth({ username: res.user.username, authSecret: "", user: res.user, sso: true, exportOnly: res.exportOnly });
           return;
         }
         setSessionUser(res.user);
@@ -582,6 +603,7 @@ function App() {
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
     const wipe = forgetKeyring();
+    closeMemoryVault();
     await within(wipe, KEY_WIPE_MS);
     clearFloors();
     setAuth(null);
@@ -732,13 +754,16 @@ function SharedNote() {
 /** The start-up session check got no answer, or the organization is paused: nothing is signed out, so
  * offer a retry, not the sign-in page. */
 function Unreachable({ paused, onRetry }: { paused: boolean; onRetry: () => void }) {
+  const [failed, setFailed] = useState(false);
   return (
     <AuthScreen tagline={paused ? `Your organization isn’t active in ${names.notes} right now.` : `Can’t reach ${names.notes} right now.`}>
       <div className="ky-auth-card">
-        <p role="alert">{paused && "Ask your organization’s administrator. "}Your key and any unsent edits stay in this browser.</p>
+        <p role="alert">{failed ? "Sign-in could not start. Try again." : <>{paused && "Ask your organization’s administrator. If it is being deleted, sign in again to export your notes. "}Your key and any unsent edits stay in this browser.</>}</p>
         <button type="button" className="ky-auth-submit" onClick={onRetry}>
           Try again
         </button>
+        {/* This sign-in began before the deletion was scheduled; only a new one is let in, to export. */}
+        {paused && <button type="button" className="ky-auth-link" onClick={() => { setFailed(false); void restartKeyringSignIn().catch(() => setFailed(true)); }}>Sign in again</button>}
       </div>
     </AuthScreen>
   );
@@ -1246,12 +1271,12 @@ function Workspace({
   // putRing and the floor store re-render this component, so this is recomputed when either changes.
   const keyWait = Boolean(selected && !writeKeyFor(selected));
   // Viewers and commenters read pages; the server refuses their page writes.
-  // Until the load says otherwise the role is unknown, which is read-only too.
-  const writer = (role: string) => role === "owner" || role === "admin" || role === "editor";
+  // Until the load says otherwise the role is unknown, which is read-only too. Nobody writes in an export-only session.
+  const writer = (role: string) => !auth.exportOnly && (role === "owner" || role === "admin" || role === "editor");
   const viewOnly = !writer(openRole);
   /** Whether this user is an owner or admin of the container, from its loaded member list (keyNotices.ts). */
   // Member management and team notebooks: the server's member list says whether this user is a steward of the open team (M1).
-  const teamSteward = stewardOf(membersForTeam, auth.user.id) === true;
+  const teamSteward = !auth.exportOnly && stewardOf(membersForTeam, auth.user.id) === true;
   // How much of the open notebook its last load could not read for want of a key.
   const [unread, setUnread] = useState(0);
   /** Read-only for want of keys, and not readable either: none are here, or not the ones its pages were sealed with. */
@@ -1269,7 +1294,7 @@ function Workspace({
   const readOnly = () => {
     if (readOnlyForKeys()) return true;
     if (!selectedRef.current || writer(openRoleRef.current)) return false;
-    setError(openRoleRef.current === "unknown" ? ROLE_UNKNOWN : VIEW_ONLY);
+    setError(auth.exportOnly ? EXPORT_ONLY : openRoleRef.current === "unknown" ? ROLE_UNKNOWN : VIEW_ONLY);
     return true;
   };
   const [keyNotice, setKeyNotice] = useState("");
@@ -1284,7 +1309,7 @@ function Workspace({
   /** Whoever only gets older keys again can read the notebook: that is offered in the notebook itself, not beside others. */
   const shareDue = (id: string, result: KeySync) => {
     const people = result.waiting.filter((member) => !result.again.includes(member.userId));
-    return result.deferred && people.length && !declinedBy(result).length ? [{ containerID: id, people }] : [];
+    return !auth.exportOnly && result.deferred && people.length && !declinedBy(result).length ? [{ containerID: id, people }] : [];
   };
   // The open notebook, once the server said it is gone or no longer this person's; a key pass that works says otherwise.
   const [goneNotebook, setGoneNotebook] = useState("");
@@ -1421,7 +1446,8 @@ function Workspace({
     },
     wrap: (container, envelopes) => sendEnvelopes(container, envelopes, over),
     rotate: (container, envelopes) => sendNextKey(container, envelopes, over),
-    keepOwn: (container, envelopes) => sendOwnCopies(container, envelopes, over),
+    // The server refuses it to an export-only sign-in; the keys are open all the same.
+    keepOwn: async (container, envelopes) => { if (!auth.exportOnly) await sendOwnCopies(container, envelopes, over); },
   }, over);
   // Reads are not caught: empty pins or key memory would make a swapped key look first-seen.
   const pinStore: PinStore = whileThere<PinStore>({
@@ -1523,7 +1549,7 @@ function Workspace({
         // A rolled-back server's generations would mislabel every member; the rollback notice explains the pause.
         setKeyMembers({ containerID: container.id, members: result.members, status: result.plan.kind === "rollback" ? {} : memberKeyStatus(result.container, result.members, result.envelopes), waiting: result.waiting, again: result.again });
         const declined = declinedBy(result).length > 0;
-        setKeyDeferred(result.deferred && !declined);
+        setKeyDeferred(!auth.exportOnly && result.deferred && !declined);
         setKeyUnverified(result.plan.kind === "untrusted" || declined);
         setKeyNotice(notice);
       } else {
@@ -1889,7 +1915,7 @@ function Workspace({
     return () => { window.clearInterval(timer); window.clearTimeout(expiry); };
   }, [commitToastAt]);
   useEffect(() => {
-    if (!selected) return;
+    if (!selected || auth.exportOnly) return;
     void updatePresence(
       selected.id,
       selectedNote ? "editing" : "viewing",
@@ -2247,7 +2273,7 @@ function Workspace({
       if (!superseded()) setOpenRole(role);
       if (!superseded() && role === "unknown") setError(ROLE_UNKNOWN);
       if (!superseded() && writer(role)) await markRecoveredDraftDirty(superseded);
-      if (!superseded() && (role === "owner" || role === "admin" || role === "editor")) {
+      if (!superseded() && writer(role)) {
         const kinds = [...loaded.map((note) => ({ id: note.id, type: "page" as const, legacy: note.legacy })), ...loadedSections.map(({ id }) => ({ id, type: "section" as const })), ...objects.groups.map(({ id }) => ({ id, type: "group" as const }))];
         migrationDue.current = { containerID: keyed.id, unreadable: objects.unreadable, objects: kinds.map((object) => ({ ...object, v1: objects.legacy.has(object.id) })) };
         setMigrationTick((value) => value + 1);
@@ -2722,7 +2748,7 @@ function Workspace({
 
   /** Queues one drain behind pending saves; a drain already waiting there sees new entries. */
   function drainQueue() {
-    if (draining.current) return;
+    if (draining.current || auth.exportOnly) return;
     draining.current = true;
     void chained(drainNow);
   }
@@ -2739,7 +2765,10 @@ function Workspace({
       const synced = new Map<string, Promise<Container | undefined>>();
       for (const queuedItem of queued) {
         // gone: its page was deleted elsewhere; listed under Unsent edits, never sent, and never "saved".
-        if (queuedItem.gone || queuedItem.conflicted || sameDraft(heldConflicts.current.get(queuedItem.id), queuedItem)) { attention = true; continue; }
+        if (queuedItem.gone || queuedItem.conflicted || sameDraft(heldConflicts.current.get(queuedItem.id), queuedItem)) {
+          if (queuedItem.gone || !(await takeServerStructure(queuedItem))) attention = true;
+          continue;
+        }
         let item = queuedItem;
         try {
           // Only ciphertext sealed for the current write key ever leaves: anything else is re-sealed
@@ -2777,10 +2806,12 @@ function Workspace({
         } catch (error) {
           if (error instanceof APIRequestError && error.code === "version_conflict") {
             heldConflicts.current.set(item.id, item);
+            const held = { ...item, conflicted: true as const };
+            await replaceQueuedSave(item, held).catch(() => undefined);
+            if (await takeServerStructure(held)) continue;
             setConflicted((value) => new Set(value).add(item.id));
             attention = true;
             setError(noteConflictMessage(false));
-            await replaceQueuedSave(item, { ...item, conflicted: true }).catch(() => undefined);
           } else {
             if (error instanceof APIRequestError && (error.code === "not_found" || error.code === "forbidden")) {
               // Its page was deleted elsewhere, or this user may no longer edit it (now a viewer or
@@ -2838,13 +2869,61 @@ function Workspace({
     if (readOnly() || !confirm("Delete this page?")) return;
     try {
       await deleteObject(note.id);
-      await deleteCachedNote(auth.user.id, note.id);
+      if (selectedNoteRef.current?.id === note.id) { selectedNoteRef.current = null; markDirty(false); }
       patchNotes((value) => value.filter((entry) => entry.id !== note.id));
       setSelectedNote(null);
+      await forgetDeleted(note.id);
     } catch (error) {
       setError(
         error instanceof Error ? error.message : "Unable to delete note",
       );
+    }
+  }
+  /** After deleting an object here: its unsent edits go with it, those that saves under way still leave included. */
+  async function forgetDeleted(id: string) {
+    await chained(async () => {
+      await cacheChain.current;
+      await deleteCachedNote(auth.user.id, id);
+      await savedIfNothingWaits();
+    }).catch(() => undefined); // left behind, it is listed under Unsent edits after the next drain
+    unheldConflict(id);
+  }
+  /** Another edit may still wait for the server: only the last one ends "Needs attention" or "Saved locally". */
+  async function savedIfNothingWaits() {
+    if (!(await pendingSaves()).filter((item) => item.owner === auth.user.id).length) setSyncStatus("saved");
+  }
+  function unheldConflict(id: string) {
+    heldConflicts.current.delete(id);
+    setConflicted((value) => { if (!value.has(id)) return value; const next = new Set(value); next.delete(id); return next; });
+  }
+  /**
+   * A change to a section or group that another device changed first: unlike a page it has no copy to keep, so the
+   * server's version is taken and the person told. False, and the edit stays queued, for a page or while the server's
+   * version cannot be read.
+   */
+  async function takeServerStructure(item: PendingSave): Promise<boolean> {
+    const container = selectedRef.current?.id === item.containerID ? selectedRef.current : await currentContainer(item.containerID).catch(() => undefined);
+    if (!container) return false;
+    const mine = await openFirst(ownCopyKeysFor(container, item.keyGeneration), (key) => decryptObject(key, item.containerID, item.id, item.payload, true)).catch(() => undefined);
+    if (mine?.type !== "section" && mine?.type !== "group") return false;
+    try {
+      const server = await readObject(item.id).catch((error: unknown) => {
+        if (error instanceof APIRequestError && error.code === "not_found") return undefined; // deleted there
+        throw error;
+      });
+      const theirs = server && await openFirst(readKeysFor(container, server.keyGeneration), (key) => decryptObject(key, item.containerID, item.id, server.bytes, !migrated.current.has(item.containerID)));
+      if (server && theirs?.type !== mine.type) return false;
+      await settleDraft(item);
+      unheldConflict(item.id);
+      if ((loadingContainerID.current ?? selectedRef.current?.id) === item.containerID) {
+        const taken = <T extends Section | Group>(value: T[]) => value.flatMap((entry) => entry.id !== item.id ? [entry] : server && theirs ? [{ ...entry, ...theirs, id: item.id, version: server.version } as T] : []);
+        patchSections(taken);
+        patchGroups(taken);
+      }
+      setError((server ? structureTaken : structureDeleted)(mine.type, mine.title));
+      return true;
+    } catch {
+      return false;
     }
   }
   function persistDraft(note: Note) {
@@ -2888,7 +2967,9 @@ function Workspace({
         setConflicted((value) => new Set(value).add(id));
         setSyncStatus("attention");
         setError("This item changed on another device. Reopen the notebook before changing it again.");
-        await replaceQueuedSave(item, { ...item, conflicted: true }).catch(() => undefined);
+        const held = { ...item, conflicted: true as const };
+        await replaceQueuedSave(item, held).catch(() => undefined);
+        if (payload.type !== "page" && await takeServerStructure(held)) await savedIfNothingWaits().catch(() => undefined);
       } else {
         await queueSave(item).catch(notSaved);
         syncChannel.current?.postMessage({ type: "queued", id });
@@ -3096,9 +3177,9 @@ function Workspace({
     if (!confirm(`Delete section "${section.title}"? Its ${count} page${count === 1 ? "" : "s"} will move to Quick Notes.`)) return;
     try {
       await deleteObject(section.id);
-      await deleteCachedNote(auth.user.id, section.id);
       patchSections((value) => value.filter((entry) => entry.id !== section.id));
       showSection(QUICK_NOTES);
+      await forgetDeleted(section.id);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to delete section");
     }
@@ -3118,9 +3199,9 @@ function Workspace({
         }
       }
       await deleteObject(group.id);
-      await deleteCachedNote(auth.user.id, group.id);
       patchGroups((value) => value.filter((entry) => entry.id !== group.id));
       setGroupID((value) => (value === group.id ? parent : value));
+      await forgetDeleted(group.id);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to delete group");
     } finally {
@@ -3425,7 +3506,7 @@ function Workspace({
     setUploadProgress((value) => { const rest = { ...value }; delete rest[uploadId]; return rest; });
   }
   async function resumeUploads() {
-    if (drainingUploads.current) return;
+    if (drainingUploads.current || auth.exportOnly) return;
     drainingUploads.current = true;
     try {
       const kept = await pendingUploads(auth.user.id);
@@ -3757,13 +3838,13 @@ function Workspace({
           {row}
           <button className="icon-button quiet menu-button" popoverTarget="notebook-menu" aria-label="Notebook options" style={{ anchorName: "--notebook-menu" }}><NavIcon name="more" /></button>
           <div className="section-menu anchored-menu" id="notebook-menu" popover="auto" style={{ positionAnchor: "--notebook-menu" } as React.CSSProperties}>
-            <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void renameWorkspace(); }}>Rename notebook</button>
+            <button className="quiet" disabled={busy || auth.exportOnly} onClick={() => { closeMenu("notebook-menu"); void renameWorkspace(); }}>Rename notebook</button>
             <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void exportWorkspace(); }}>Export notebook</button>
             <button className="quiet" disabled={busy || keyWait || viewOnly} onClick={() => { closeMenu("notebook-menu"); void newStructure("section"); }}>New section</button>
             <button className="quiet" disabled={busy || keyWait || viewOnly || groupPath(groupID, parents).length >= MAX_GROUP_DEPTH} onClick={() => { closeMenu("notebook-menu"); void newStructure("group"); }}>New section group</button>
             {selected.kind === "team" && teamSteward && <button className="quiet" onClick={() => { closeMenu("notebook-menu"); void invite(selected); }}>Add person</button>}
             {selected.kind === "team" && teamSteward && <button className="quiet" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void newTeamWorkspace(selected); }}>Create team notebook</button>}
-            {openRole === "owner" && <button className="quiet danger" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void deleteWorkspace(); }}>Delete notebook</button>}
+            {openRole === "owner" && !auth.exportOnly && <button className="quiet danger" disabled={busy} onClick={() => { closeMenu("notebook-menu"); void deleteWorkspace(); }}>Delete notebook</button>}
           </div>
         </div>
         <div className="notebook-sections">
@@ -3843,10 +3924,10 @@ function Workspace({
               {teamWorkspaces(container.id).map((workspace) => notebookItem(workspace, "notebook", true))}
             </React.Fragment>
           ))}
-          <button className="new-workspace personal-create" aria-label="＋ New notebook" disabled={busy} onClick={() => void newWorkspace()}>
+          <button className="new-workspace personal-create" aria-label="＋ New notebook" disabled={busy || auth.exportOnly} onClick={() => void newWorkspace()}>
             <NavIcon name="plus" /> New notebook
           </button>
-          {auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy} onClick={() => void newTeam()}>
+          {auth.hosted && <button className="new-workspace personal-create" aria-label="＋ New team notebook" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>
             <NavIcon name="plus" /> New team notebook
           </button>}
           {selected?.kind === "team" && membersForTeam.length > 0 && (
@@ -4027,6 +4108,7 @@ function Workspace({
           </section>
           <section className="editor">
             <div className="workspace-notices">
+              {auth.exportOnly && <div className="conflict-banner" role="status">{EXPORT_ONLY}</div>}
               {!queueMode && keyWait && (rollback || !keyUnverified) && selected && <div className={keyDeferred ? "conflict-banner" : "workspace-kind"} role="status">{rollback ? ROLLBACK : (() => {
                 const notice = waitingNotice({ steward: stewardHere(selected), held: identityState === "held", recoverable: recoverable(live), shared: Math.max(selected.sharedGeneration, floorFor(selected)?.shared ?? 0) > 0, deferred: keyDeferred, stewards: otherStewards(keyMembers?.containerID === selected.id ? keyMembers.members : undefined, auth.user.id), locked: locked(selected), gone: goneNotebook === selected.id, people: keyMembers?.containerID === selected.id ? keyMembers.waiting : [] });
                 const reset = goneNotebook !== selected.id && keyMembers?.containerID === selected.id ? resetNotice(keyMembers.members) : undefined;
@@ -4185,10 +4267,10 @@ function Workspace({
                   {!selected && !queueMode ? "Start with a notebook to keep your notes together." : "Select a page or create one."} The server receives ciphertext only.
                 </p>
                 {!selected && !queueMode && (
-                  <button disabled={busy} onClick={() => void newWorkspace()}>New notebook</button>
+                  <button disabled={busy || auth.exportOnly} onClick={() => void newWorkspace()}>New notebook</button>
                 )}
                 {!selected && !queueMode && auth.hosted && (
-                  <button className="secondary" disabled={busy} onClick={() => void newTeam()}>New team notebook</button>
+                  <button className="secondary" disabled={busy || auth.exportOnly} onClick={() => void newTeam()}>New team notebook</button>
                 )}
                 {selected && (
                   <button disabled={keyWait || viewOnly} onClick={() => void newNote()}>Create a note</button>

@@ -234,7 +234,8 @@
   past `OrgDeleteFeedMaxAge` (serving starts, nothing is deleted before the first poll:
   `TestAFirstStartDeletesNothingBeforeKyIdentityAnswers`), and never refreshes it. Workers keep `OrgServes`, so they wait. Object GC and the orphan sweep, the
   jobs that clean up content for good, carry `storage.OrgDeletes` instead, in the list and again in each delete's
-  transaction: the same on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
+  transaction: the same but for this app's switch (an erasure must finish while the app is off:
+  `TestObjectGCFinishesAnErasureWhileTheAppIsOff`) and on a read within `OrgDeleteFeedMaxAge` (1 h), since KyIdentity may have stopped the
   org since (`TestObjectGCWaitsForARecentDirectoryRead`, `TestObjectGCChecksTheReadAgainAtTheDelete`). `PurgeOrg`
   needs that read and status `deleted` too. `deleted` is final: `orgsync` lets no later listing change it, only a
   restored `stale` org asks again. `checkPurgeable` runs in
@@ -251,7 +252,11 @@
   surface an export-only session reaches; `refuseExportOnly` runs in `RequireAccount` and `RequireEither`,
   before any kind or handler check. Adding a route the browser export needs means adding it there;
   `TestExportOnlyAdmitsOnlyTheExportRoutes` drives every served session route and fails on a stale or
-  missing entry. The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
+  missing entry. Such a session claims KyIdentity's key handoff like any other, but never the first-key
+  allowance (`TestKeyringExportOnlySessionOnlyOpensItsKey`), so a new browser opens the key the account has,
+  in memory only unless it held the account's key before (`openVaultFor` in `web/src/main.tsx`);
+  `Session.exportOnly` makes the whole page read-only (`writer`, `drainQueue`, `resumeUploads` in
+  `web/src/main.tsx`; the browser check "people of an organization that is due for deletion …"). The KySignOn confirmation routes (`/api/v1/auth/oidc/step-up*`) are on it, and a
   confirmation keeps the session's server-recorded `export_only` through verify and consume, so
   an SSO export session can fetch its recovery copy; the blob reads (`replica_blobs.go`) admit
   `storage.OrgExports` for an export_only session (KyNotes H4). Verify that test,

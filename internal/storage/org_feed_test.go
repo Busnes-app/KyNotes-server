@@ -122,12 +122,12 @@ func TestAnOldFeedMakesServingOrgsPendingNotStopped(t *testing.T) {
 		t.Fatalf("during a restore replay:\n got %s\nwant %s", got, want)
 	}
 	exec(`DELETE FROM server_settings WHERE key=?`, RestoreReplayKey)
-	// Deleting for good takes a read within the hour, for a customer org that would serve.
+	// Deleting for good takes a read within the hour, for a customer org that would serve but for the app's switch.
 	for _, c := range []struct {
 		age   time.Duration
 		wants string
 	}{
-		{0, "org_staff org_a"}, {OrgDeleteFeedMaxAge - time.Minute, "org_staff org_a"}, {OrgDeleteFeedMaxAge + time.Second, "org_staff"},
+		{0, "org_staff org_a org_off"}, {OrgDeleteFeedMaxAge - time.Minute, "org_staff org_a org_off"}, {OrgDeleteFeedMaxAge + time.Second, "org_staff"},
 		{-orgFeedMaxAhead - 30*time.Second, "org_staff"},
 	} {
 		exec(`UPDATE server_settings SET value=CAST(unixepoch()-? AS TEXT) WHERE key=?`, int64(c.age.Seconds()), OrgFeedReadKey)

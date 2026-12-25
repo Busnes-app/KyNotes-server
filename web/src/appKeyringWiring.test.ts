@@ -20,8 +20,15 @@ describe("hosted keyring wiring", () => {
   });
   it("wipes the cached app key on sign-out and on a 401, never on a network error", () => {
     // A stalled wipe holds the sign-out at most KEY_WIPE_MS; the fresh page wipes again.
-    expect(main).toContain("    const wipe = forgetKeyring();\n    await within(wipe, KEY_WIPE_MS);\n    clearFloors();\n    setAuth(null);");
+    expect(main).toContain("    const wipe = forgetKeyring();\n    closeMemoryVault();\n    await within(wipe, KEY_WIPE_MS);\n    clearFloors();\n    setAuth(null);");
     expect(main).toContain("error instanceof APIRequestError && error.status === 401) {\n          if (pending.length) {\n            for (const mark of pending) clearSignOutPending(mark);\n            setEnding(null);\n          }\n          if (pending.length || signedOutPage) setSignedOut(true);\n          // Also what finishes a sign-out's wipe that its page left running. On the page a sign-out\n          // loaded, a wipe that fails again is said: the key is still in this browser.\n          if (!pending.length && !signedOutPage) return void forgetKeyring();\n          return void removed(wipeKeyring).then((ok) => {\n            if (!ok) keepKey({ kind: \"hosted\" });\n            else if (keyKept()?.kind === \"hosted\") keepKey(null);\n          });\n        }");
+  });
+  it("keeps nothing of an export-only sign-in in a browser that held no key of the account", () => {
+    const vault = main.slice(main.indexOf("async function openVaultFor("), main.indexOf("let hostedOpening"));
+    expect(vault).toContain("if (exportOnly && !(await loadIdentityRecord(username, userID).catch(() => undefined))) {\n    openMemoryVault(username);\n    return true;");
+    expect(main).toContain("const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);\n          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);");
+    expect(main).toContain("unlockKek({ scope, csrf: csrfToken, restart: restartKeyringSignIn, persistKek: !borrowed })");
+    expect(main.match(/[^y]openVault\(/g)).toHaveLength(1); // only there
   });
   it("signs out keys first, asks before leaving waiting changes, and never reports a sign-out the server did not finish", () => {
     const out = main.slice(main.indexOf("const signOut = async"), main.indexOf("const signOutHere"));
