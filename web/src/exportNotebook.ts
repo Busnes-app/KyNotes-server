@@ -111,7 +111,7 @@ function pageMarkdown(blocks: PartialBlock[], toMarkdown: (blocks: PartialBlock[
 }
 
 /** Text of a person's own choosing on one line of Markdown, never as markup, nor as an address that a viewer makes a link. */
-const plain = (value: string) => oneLine(value).replace(/[\\`*_[\]<>#&~|@]|:(?=\/\/)|(?<=\bwww)\./gi, "\\$&");
+const plain = (value: string) => oneLine(value).replace(/[\\`*_[\]<>#&~|@]|:(?=\/\/)|(?<=www)\./gi, "\\$&");
 /** Text of several lines as it was typed, in a code block, where nothing is markup or a link. */
 const verbatim = (value: string) => {
   const fence = "`".repeat((value.match(/`+/g) ?? []).reduce((most, run) => Math.max(most, run.length), 2) + 1);

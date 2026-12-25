@@ -1466,7 +1466,13 @@
   Hosted has no administrator who creates teams, so there every member starts one with New team notebook
   (`newTeam` in `main.tsx`: `createNamed` with kind `team`, then the invitation of the first person; a
   closed step leaves a named notebook with one member and a banner with Add person). Self-hosted keeps the
-  administrator's way. An owner whose browser would set up the new key itself is told so
+  administrator's way. Hosted, `invite` asks for the person in `choosePerson` (`web/src/choosePerson.ts`): a name or address,
+  looked up through `GET /api/v1/suite/people?q=` (`suite_routes.go`, everyday sessions, 60 a minute per account), or a user ID.
+  The server asks KyIdentity as the session's own subject, so KyIdentity decides whom the caller may find, and adds
+  the account of each (same issuer, same org, everyday, active); without one the person is named but can't be chosen,
+  and an administrator's account or another org's is left out. A username is never in the answer: it may be the address somebody
+  signs in with. The call to KyIdentity holds no database slot. It answers 503 when KyIdentity can't, never an empty list,
+  and logs no search. Verify `TestSuitePeople`, `TestSuitePeopleOfAPausedOrganization`, the browser check "members of one organization share a notebook …". An owner whose browser would set up the new key itself is told so
   (`STEWARD_DEFERRED`), with the button in the same notice, never sent to another owner, and a browser that
   holds none of a shared notebook's keys shows only the read-only notice. `readContainerObjects` counts what only
   waits for a key (`keyMissing`) apart from what is damaged; the damaged part is reported in every state.

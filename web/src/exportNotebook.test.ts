@@ -155,6 +155,14 @@ describe("notebook export", () => {
     expect(first).toContain(`- [a\\](http\\://x.test) (1).txt](../attachments/${IMG}/a%5D%28http___x.test%29%20%281%29.txt)`);
     expect(first).toContain("> `````\n> ```\n> [a](http://x.test) ![b](http://x.test/p.png)\n> ````\n> `````\n");
 
+    for (const before of ["_", "*", "~", "(", "a", ""]) {
+      const text = `${before}WWW.x.test`, shown = `${/[_*~]/.test(before) ? "\\" : ""}${before}WWW\\.x.test`;
+      const other = input({ comments: async (pageID) => ({ found: pageID === id("obj", "1") ? [{ ...comment, author: text, section: text }] : [], missing: [] }) });
+      other.notes[1] = { ...other.notes[1], title: text };
+      const file = (await buildNotebookExport(other)).entries.map((entry) => decode(entry.data)).find((data) => data.startsWith(`# ${shown}\n`));
+      expect(file, text).toContain(`**${shown}** · § ${shown} · `);
+    }
+
     const list = notExported([{ what: "The page “a\n- nothing\u202e\u0007”", id: "obj_1\n", reason: "x\u2028y" }, { what: "ü".repeat(9000), id: "i".repeat(900), reason: "r".repeat(9000) }]);
     const lines = decode(list.data).split("\n");
     expect(lines).toHaveLength(5);
