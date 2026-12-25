@@ -43,14 +43,14 @@ type envelopeRow struct {
 
 func isSteward(role string) bool { return role == "owner" || role == "admin" }
 
-// keyState is what the bridge remembers per notebook; every field only rises (keyring.ts KeyState).
+// keyState is what the bridge remembers per notebook; every field only rises (keyring.ts KeyState). A generation the
+// server merely reports is never kept: one that is too high would close the notebook for good.
 type keyState struct {
-	Mark       int64             `json:"mark"`              // highest generation accepted from itself or a current steward
-	Shared     int64             `json:"shared"`            // highest sharedGeneration seen
-	Generation int64             `json:"generation"`        // highest keyGeneration seen
-	Digests    map[string]string `json:"digests"`           // generation → SHA-256 of the key accepted for it
-	Objects    int64             `json:"objects,omitempty"` // 2 once the migration marker was seen
-	Holders    []string          `json:"holders"`           // user IDs whose keys were accepted for this notebook; null in a file from before it
+	Mark    int64             `json:"mark"`              // highest generation accepted from itself or a current steward
+	Retired int64             `json:"retired,omitempty"` // the mark when the server last reported a higher generation; nothing new is sealed with it or an older one
+	Digests map[string]string `json:"digests"`           // generation → SHA-256 of the key accepted for it
+	Objects int64             `json:"objects,omitempty"` // 2 once the migration marker was seen
+	Holders []string          `json:"holders"`           // user IDs whose keys were accepted for this notebook; null in a file from before it
 }
 
 // trustState is state-dir/trust.json: TOFU pins (user ID → identity public key, base64) and key
@@ -78,6 +78,20 @@ func loadTrust(path string) (*trustState, error) {
 	}
 	if err := json.Unmarshal(b, t); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// A file from before Retired has the highest generation reported, proven or not: that only retires the mark.
+	var before struct {
+		Containers map[string]struct {
+			Generation int64 `json:"generation"`
+		} `json:"containers"`
+	}
+	if err := json.Unmarshal(b, &before); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for id, k := range t.Containers {
+		if k != nil {
+			k.retire(before.Containers[id].Generation)
+		}
 	}
 	if t.Pins == nil {
 		t.Pins = map[string]string{}
@@ -124,14 +138,21 @@ func (e *pinChangedError) Error() string {
 		clean(e.userID), clean(e.username), fingerprint(old), fingerprint(cur))
 }
 
-// raise is keyring.ts guardContainer plus raiseFloor: a server reporting a lower generation
-// than this bridge has seen is refused outright, for reads too.
-func (k *keyState) raise(c container) error {
-	if c.SharedGeneration < k.Shared || c.KeyGeneration < k.Generation {
+// report is keyring.ts guardContainer: a server reporting a lower generation than this bridge accepted a key
+// for, or none at all after one, is refused outright, for reads too. A higher one retires the mark.
+func (k *keyState) report(c container) error {
+	if k.Mark > 0 && (c.SharedGeneration < 1 || c.KeyGeneration < k.Mark) {
 		return errRollback
 	}
-	k.Shared, k.Generation = c.SharedGeneration, c.KeyGeneration
+	k.retire(c.KeyGeneration)
 	return nil
+}
+
+// retire is keyring.ts retiredBy: the notebook has moved on from the mark once a higher generation is reported.
+func (k *keyState) retire(reported int64) {
+	if k.Mark > 0 && reported > k.Mark {
+		k.Retired = k.Mark
+	}
 }
 
 // self is the bridge's own identity.
@@ -186,9 +207,6 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 		return true
 	}
 	open := func(alg string, envelope []byte, generation int64, sender []byte) []byte {
-		if len(me.raw) == teamkeys.PQPrivateBytes && alg != teamkeys.PQEnvelopeAlg && generation >= known.Generation {
-			return nil
-		}
 		if generation < 1 || generation > math.MaxUint32 {
 			return nil
 		}
@@ -213,9 +231,24 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 		generation int64
 	}
 	var deferred []row
+	// A PQ identity opens classical rows only as history: one at the write generation would let a future break of the
+	// retained classical key downgrade new writes. Below the mark it can never be the write key, whatever generation
+	// the server reports, so the PQ rows, which raise the mark, go first.
+	pq := len(me.raw) == teamkeys.PQPrivateBytes
+	classical := func(r envelopeRow) int {
+		if pq && r.Alg != teamkeys.PQEnvelopeAlg {
+			return 1
+		}
+		return 0
+	}
+	rows = slices.Clone(rows)
+	slices.SortStableFunc(rows, func(a, b envelopeRow) int { return classical(a) - classical(b) })
 	for _, r := range rows {
 		// v3 is sealed today; v2 rows written before it still open.
 		if r.DeviceID != me.deviceID || (r.Alg != teamkeys.PQEnvelopeAlg && r.Alg != teamkeys.EnvelopeAlg && r.Alg != teamkeys.LegacyEnvelopeAlg) {
+			continue
+		}
+		if classical(r) == 1 && r.KeyGeneration >= out.known.Mark {
 			continue
 		}
 		envelope, err := base64.StdEncoding.DecodeString(r.Envelope)

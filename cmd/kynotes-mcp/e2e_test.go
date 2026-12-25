@@ -510,8 +510,63 @@ func TestOneBridgePerStateDirectory(t *testing.T) {
 	if again.nb.trust.Pins[owner.userID] == "" {
 		t.Fatalf("the owner's pin did not survive a restart: %+v", again.nb.trust.Pins)
 	}
-	if k := again.nb.trust.Containers[cid]; k == nil || k.Generation < 2 || k.Mark < 2 {
+	if k := again.nb.trust.Containers[cid]; k == nil || k.Mark < 2 {
 		t.Fatalf("the generation floor did not survive a restart: %+v", k)
+	}
+}
+
+// A server that names a generation nobody made a key for, and then the real one again: the bridge keeps reading,
+// also after a restart, and writes again once there is a new key. A generation below one it has a key for is refused.
+func TestAReportedGenerationDoesNotCloseTheNotebook(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newStack(t)
+	owner := s.browser(t, "owner-high", "owner password")
+	agent := s.browser(t, "agent-high", "agent password")
+	cid, k2 := owner.team(t, agent, "editor")
+	page := owner.put(t, cid, k2, 2, notecrypto.Payload{Type: "page", Title: "Plan"})
+	report := func(generation int64) {
+		t.Helper()
+		_, err := s.db.Exec(`UPDATE containers SET key_generation=? WHERE id=?`, generation, cid)
+		must(t, err)
+	}
+	c := config{server: s.url, username: "agent-high", password: "agent password", notebook: cid, stateDir: privateDir(t)}
+	start := func() *bridge {
+		t.Helper()
+		b, err := newBridge(ctx, c, io.Discard)
+		must(t, err)
+		return b
+	}
+	reads := func(b *bridge) {
+		t.Helper()
+		p, err := b.nb.open(ctx, page)
+		if err != nil || p.Title != "Plan" {
+			t.Fatalf("%+v %v", p, err)
+		}
+	}
+
+	report(9)
+	b := start()
+	reads(b)
+	report(2)
+	must(t, b.nb.refresh(ctx))
+	reads(b)
+	b.close()
+	b = start()
+	defer func() { b.close() }()
+	reads(b)
+	if _, _, err := b.nb.writeKey(); err == nil {
+		t.Fatal("wrote with a key the server had said was replaced")
+	}
+	owner.rotate(t, cid, 2, owner.client, agent.client)
+	must(t, b.nb.refresh(ctx))
+	reads(b)
+	if _, g, err := b.nb.writeKey(); err != nil || g != 3 {
+		t.Fatalf("generation %d: %v", g, err)
+	}
+	report(2)
+	if err := b.nb.refresh(ctx); !errors.Is(err, errRollback) {
+		t.Fatal("a real rollback:", err)
 	}
 }
 

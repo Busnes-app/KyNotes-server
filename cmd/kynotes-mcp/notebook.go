@@ -24,7 +24,8 @@ type notebook struct {
 	log       io.Writer // first-contact pins are reported here
 
 	role                   string
-	keyGeneration, shared  int64 // as reported, raised to the stored floor
+	keyGeneration, shared  int64 // as last reported
+	retired                int64 // keyState.Retired: no write with this generation or an older one
 	migrated               bool  // the notebook's migration marker was seen: v1 objects are refused
 	ring                   map[int64][]byte
 	closed                 string            // the older generations without an accepted key, as last reported
@@ -56,7 +57,7 @@ var (
 )
 
 // refresh re-reads the notebook's key state, members and envelopes and opens the keys this
-// identity accepts. Nothing is used before the raised floor and new pins are stored.
+// identity accepts. Nothing is used before what they prove and new pins are stored.
 func (n *notebook) refresh(ctx context.Context) error {
 	var list []container
 	if err := n.c.call(ctx, http.MethodGet, "/api/v1/containers", nil, &list, true); err != nil {
@@ -72,7 +73,7 @@ func (n *notebook) refresh(ctx context.Context) error {
 		known = &keyState{}
 		n.trust.Containers[n.id] = known
 	}
-	if err := known.raise(reported); err != nil {
+	if err := known.report(reported); err != nil {
 		return err
 	}
 	if err := n.trust.save(n.trustPath); err != nil {
@@ -120,6 +121,8 @@ func (n *notebook) refresh(ctx context.Context) error {
 		n.trust.Pins[m.UserID] = m.identity.PublicKey
 	}
 	*known = opened.known
+	known.retire(reported.KeyGeneration) // the first key can be an old one
+	n.retired = known.Retired
 	// The migration marker (a v2 name carrying objects: 2) is pinned in trust.json. After it, a
 	// name without it (v1, which then fails to open, or v2 unmarked) is a rollback. Without the
 	// name's key nothing is decided.
@@ -166,6 +169,9 @@ func (n *notebook) canWrite() bool {
 
 // writeKey is keyring.ts writeKey: the current generation's key, or none.
 func (n *notebook) writeKey() ([]byte, int64, error) {
+	if n.keyGeneration <= n.retired {
+		return nil, 0, errors.New("the notebook has already moved on from the newest key this bridge has, so it writes nothing with it; an owner or admin must open the notebook in KyNotes so their browser makes and shares the next one")
+	}
 	if key := n.ring[n.keyGeneration]; n.shared > 0 && key != nil {
 		return key, n.keyGeneration, nil
 	}

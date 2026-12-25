@@ -122,7 +122,7 @@ func TestTrustRules(t *testing.T) {
 		pins := map[string]string{owner.userID: owner.pub(), editor.userID: editor.pub(), admin.userID: admin.pub()}
 		here := append(slices.Clone(members), admin.as("admin"))
 		sum := sha256Sum(k2)
-		known := keyState{Mark: 2, Generation: 2, Digests: map[string]string{"2": hex.EncodeToString(sum[:])}}
+		known := keyState{Mark: 2, Digests: map[string]string{"2": hex.EncodeToString(sum[:])}}
 		// The editor was an owner when they shared generation 2; the server says the others are now.
 		rows := []envelopeRow{seal(t, cid, 2, k2, editor, agent), seal(t, cid, 1, k1, editor, agent), seal(t, cid, 1, k0, admin, agent)}
 		got, err := openKeyring(cid, rows, me, here, pins, known)
@@ -141,7 +141,7 @@ func TestTrustRules(t *testing.T) {
 		pins := map[string]string{stranger.userID: stranger.pub()}
 		rows := []envelopeRow{seal(t, cid, 2, k2, stranger, agent)}
 		sum := sha256Sum(k2)
-		known := keyState{Mark: 2, Generation: 2, Digests: map[string]string{"2": hex.EncodeToString(sum[:])}, Holders: []string{stranger.userID}}
+		known := keyState{Mark: 2, Digests: map[string]string{"2": hex.EncodeToString(sum[:])}, Holders: []string{stranger.userID}}
 		if got, err := openKeyring(cid, rows, me, members, pins, known); err != nil || !bytes.Equal(got.ring[2], k2) {
 			t.Fatalf("%+v %v", got, err)
 		}
@@ -215,17 +215,87 @@ func TestTrustRules(t *testing.T) {
 }
 
 func TestGenerationRollbackRefused(t *testing.T) {
-	k := keyState{}
-	if err := k.raise(container{KeyGeneration: 3, SharedGeneration: 2}); err != nil || k.Generation != 3 || k.Shared != 2 {
-		t.Fatalf("%+v %v", k, err)
-	}
-	for _, c := range []container{{KeyGeneration: 2, SharedGeneration: 2}, {KeyGeneration: 3, SharedGeneration: 1}} {
-		if err := k.raise(c); !errors.Is(err, errRollback) {
+	k := keyState{Mark: 3}
+	for _, c := range []container{{KeyGeneration: 2, SharedGeneration: 2}, {KeyGeneration: 3}, {}} {
+		if err := k.report(c); !errors.Is(err, errRollback) {
 			t.Fatalf("%+v: %v", c, err)
 		}
 	}
-	if k.Generation != 3 || k.Shared != 2 {
-		t.Fatalf("a refused report lowered the floor: %+v", k)
+	if k.Mark != 3 || k.Retired != 0 {
+		t.Fatalf("a refused report changed the memory: %+v", k)
+	}
+	if err := k.report(container{KeyGeneration: 3, SharedGeneration: 1}); err != nil || k.Retired != 0 {
+		t.Fatalf("%+v %v", k, err)
+	}
+}
+
+// Only an accepted key is a floor: a number the server reported is replaced by the next one.
+func TestAReportedGenerationIsNoFloor(t *testing.T) {
+	cid, _ := ids.Mint("cnt")
+	agent, owner := newPerson(t), newPerson(t)
+	me := self{userID: agent.userID, deviceID: agent.deviceID, key: agent.key}
+	members, pins := []member{agent.as("editor"), owner.as("owner")}, map[string]string{owner.userID: owner.pub()}
+	rows := []envelopeRow{seal(t, cid, 2, randomKey(), owner, agent)}
+
+	k := keyState{}
+	if err := k.report(container{KeyGeneration: 9, SharedGeneration: 9}); err != nil || k.Mark != 0 || k.Retired != 0 {
+		t.Fatalf("a report before any key: %+v %v", k, err)
+	}
+	if err := k.report(container{KeyGeneration: 2, SharedGeneration: 1}); err != nil {
+		t.Fatal("the real generation after one that was too high:", err)
+	}
+	got, err := openKeyring(cid, rows, me, members, pins, k)
+	if err != nil || got.ring[2] == nil || got.known.Mark != 2 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	k = got.known
+	// A server restored to before the next key was made: what the bridge has stays readable, and it writes nothing with it.
+	n := notebook{ring: got.ring, shared: 1, keyGeneration: 2}
+	if _, _, err := n.writeKey(); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.report(container{KeyGeneration: 3, SharedGeneration: 1}); err != nil || k.Mark != 2 || k.Retired != 2 {
+		t.Fatalf("%+v %v", k, err)
+	}
+	if err := k.report(container{KeyGeneration: 2, SharedGeneration: 1}); err != nil || k.Retired != 2 {
+		t.Fatalf("%+v %v", k, err)
+	}
+	n.retired = k.Retired
+	if _, _, err := n.writeKey(); err == nil || readKey(n.ring, n.shared, 2) == nil {
+		t.Fatal("wrote with a retired key, or could not read with it:", err)
+	}
+	// The next key ends that.
+	got, err = openKeyring(cid, append(rows, seal(t, cid, 3, randomKey(), owner, agent)), me, members, pins, k)
+	n.ring, n.keyGeneration, n.retired = got.ring, 3, got.known.Retired
+	if _, g, werr := n.writeKey(); err != nil || werr != nil || g != 3 || got.known.Mark != 3 {
+		t.Fatalf("%+v %v %v", got.known, err, werr)
+	}
+	k = got.known
+	if err := k.report(container{KeyGeneration: 2, SharedGeneration: 1}); !errors.Is(err, errRollback) {
+		t.Fatal("a real rollback:", err)
+	}
+}
+
+func TestAnOlderTrustFileRetiresItsMarkOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trust.json")
+	if err := os.WriteFile(path, []byte(`{"pins":{},"containers":{
+		"high":{"mark":2,"shared":9,"generation":9,"digests":{},"holders":[]},
+		"same":{"mark":2,"shared":1,"generation":2,"digests":{},"holders":[]},
+		"none":{"mark":0,"shared":9,"generation":9,"digests":{},"holders":null}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := loadTrust(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, retired := range map[string]int64{"high": 2, "same": 0, "none": 0} {
+		k := st.Containers[id]
+		if k.Retired != retired {
+			t.Fatalf("%s: %+v", id, k)
+		}
+		if err := k.report(container{KeyGeneration: 2, SharedGeneration: 1}); err != nil {
+			t.Fatalf("%s: the real generation: %v", id, err)
+		}
 	}
 }
 
@@ -336,7 +406,7 @@ func TestPQIdentityRefusesClassicalWriteGeneration(t *testing.T) {
 		}
 		return b
 	}
-	priv, _, err := teamkeys.GeneratePQIdentity(dec(v.RecipientPrivateKey))
+	priv, own, err := teamkeys.GeneratePQIdentity(dec(v.RecipientPrivateKey))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,13 +417,24 @@ func TestPQIdentityRefusesClassicalWriteGeneration(t *testing.T) {
 	me := self{userID: "usr_00000000000000000000000000", deviceID: v.RecipientDeviceID, raw: priv}
 	members := []member{{UserID: "usr_11111111111111111111111111", Username: "owner", Role: "owner", identity: &publicIdentity{v.SenderDeviceID, base64.StdEncoding.EncodeToString(pub)}}}
 	rows := []envelopeRow{{DeviceID: v.RecipientDeviceID, KeyGeneration: v.KeyGeneration, Alg: teamkeys.LegacyEnvelopeAlg, Envelope: base64.StdEncoding.EncodeToString(dec(v.Envelope))}}
-	for _, g := range []int64{v.KeyGeneration, v.KeyGeneration + 1} {
-		out, err := openKeyring(v.ContainerID, rows, me, members, map[string]string{}, keyState{Generation: g})
+	// What decides is this bridge's own mark, never a generation the server reports.
+	for _, mark := range []int64{0, v.KeyGeneration, v.KeyGeneration + 1} {
+		out, err := openKeyring(v.ContainerID, rows, me, members, map[string]string{}, keyState{Mark: mark})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (len(out.ring) > 0) != (g > v.KeyGeneration) {
-			t.Fatal("classical generation policy", g)
+		if (len(out.ring) > 0) != (mark > v.KeyGeneration) {
+			t.Fatal("classical generation policy", mark)
 		}
+	}
+	// A PQ key above it raises the mark first, wherever its row stands.
+	newer, err := teamkeys.SealPQEnvelope(randomKey(), own, me.orgID, v.ContainerID, uint32(v.KeyGeneration+1), me.deviceID, priv, me.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows = append(rows, envelopeRow{DeviceID: me.deviceID, KeyGeneration: v.KeyGeneration + 1, Alg: teamkeys.PQEnvelopeAlg, Envelope: base64.StdEncoding.EncodeToString(newer)})
+	out, err := openKeyring(v.ContainerID, rows, me, members, map[string]string{}, keyState{})
+	if err != nil || len(out.ring) != 2 || out.known.Mark != v.KeyGeneration+1 {
+		t.Fatalf("classical history under a PQ key: %+v %v", out, err)
 	}
 }
