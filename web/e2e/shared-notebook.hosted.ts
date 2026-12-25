@@ -593,6 +593,7 @@ test("a paused organization's people save a shared notebook with its files in a 
   await expect(again.page.getByText("Your organization's plan is paused.", { exact: false })).toBeHidden();
   expect(await keptHere(again.page)).toEqual([]);
   expect([vera.unexpected, walt.unexpected, again.unexpected]).toEqual([[], [], []]);
+});
 
 /** What this browser remembers of the account that signed in. forgetMark: as an earlier version left it, not known to come from KyIdentity. */
 const vault = (page: Page, forgetMark = false) => page.evaluate((forgetMark) => new Promise<string[]>((resolve, reject) => {
