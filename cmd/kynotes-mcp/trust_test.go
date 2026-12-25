@@ -104,6 +104,24 @@ func TestTrustRules(t *testing.T) {
 			t.Fatalf("%+v %v", again, err)
 		}
 	})
+	t.Run("a key proves its generation only from a holder of this notebook", func(t *testing.T) {
+		other := newPerson(t)
+		pins := map[string]string{owner.userID: owner.pub(), other.userID: other.pub()}
+		here := append(slices.Clone(members), other.as("admin"))
+		known := keyState{Mark: 1, Digests: map[string]string{}, Holders: []string{owner.userID}}
+		for _, c := range []struct {
+			rows []envelopeRow
+			want int64
+		}{
+			{[]envelopeRow{seal(t, cid, 2, k2, owner, agent)}, 2},
+			{[]envelopeRow{seal(t, cid, 2, k2, agent, agent)}, 2},
+			{[]envelopeRow{seal(t, cid, 2, k2, other, agent), seal(t, cid, 3, randomKey(), other, agent)}, 0},
+		} {
+			if got, err := openKeyring(cid, c.rows, me, here, pins, known); err != nil || got.proven != c.want {
+				t.Fatalf("proven %d, want %d: %v", got.proven, c.want, err)
+			}
+		}
+	})
 	t.Run("history opens from a holder of this notebook only", func(t *testing.T) {
 		pins := map[string]string{owner.userID: owner.pub(), editor.userID: editor.pub()}
 		known := keyState{Mark: 2, Digests: map[string]string{}, Holders: []string{owner.userID}}

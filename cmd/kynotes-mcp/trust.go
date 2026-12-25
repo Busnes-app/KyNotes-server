@@ -179,7 +179,7 @@ type openedRing struct {
 	ring  map[int64][]byte
 	fresh []member // stewards whose key was taken in this notebook for the first time
 	known keyState
-	// proven is the highest generation accepted from this identity or a steward pinned before this call.
+	// proven is the highest generation accepted from this identity or a steward who was a holder before this call.
 	proven int64
 }
 
@@ -238,6 +238,7 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 	if known.Holders == nil && established { // a file from before the list
 		holders = provenHolders(rows, me.deviceID, pinnedKeys, known.Digests, open)
 	}
+	before := slices.Clone(holders)
 	newPins := map[string]string{}
 	type row struct {
 		alg        string
@@ -319,7 +320,7 @@ func openKeyring(containerID string, rows []envelopeRow, me self, members []memb
 		}
 		_, pinned := pins[steward.UserID]
 		_, met := newPins[steward.UserID]
-		if pinned {
+		if pinned && slices.Contains(before, steward.UserID) {
 			out.proven = max(out.proven, r.KeyGeneration)
 		}
 		if !pinned && !met {

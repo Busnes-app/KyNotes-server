@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Busnes-app/kynotes-server/internal/notecrypto"
@@ -140,10 +141,14 @@ func (n *notebook) refresh(ctx context.Context) error {
 	next := opened.known
 	next.settle()
 	// The keys just opened may prove more than the server reported. The mark is kept then, so that it can't
-	// leave the newer key out next time, but only one that needs no new pin.
+	// leave the newer key out next time, and the digest, so that the key opens after its sender left. Not for
+	// somebody new in this notebook: they are to be pinned and reported by a pass that isn't refused.
 	if err := next.check(reported); err != nil {
 		if opened.proven > known.Mark {
-			known.Mark = opened.proven
+			g := strconv.FormatInt(opened.proven, 10)
+			digests := map[string]string{g: opened.known.Digests[g]}
+			maps.Copy(digests, known.Digests)
+			known.Mark, known.Digests = opened.proven, digests
 			known.settle()
 			if serr := n.keep(known, nil); serr != nil {
 				return errors.Join(err, serr)

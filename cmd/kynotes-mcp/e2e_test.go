@@ -650,6 +650,29 @@ func TestANewerKeyThanReportedIsARollback(t *testing.T) {
 	writes(t, k.start(t, io.Discard), 3)
 }
 
+// The person who made the newer key leaves before the server reports it: the key a refused answer proved still opens.
+func TestAKeyFromARefusedAnswerOpensAfterItsSenderLeft(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	k := newKeyedNotebook(t, "gone")
+	b := k.start(t, io.Discard)
+	before := b.nb.state()
+	k.owner.rotate(t, k.cid, 2, k.owner.client, k.agent.client)
+	k.report(t, 2)
+	if err := b.nb.refresh(ctx); !errors.Is(err, errRollback) {
+		t.Fatal(err)
+	}
+	if st := b.nb.state(); st.Mark != 3 || st.Digests["3"] == "" || st.Digests["2"] != before.Digests["2"] || before.Digests["3"] != "" {
+		t.Fatalf("%+v, before %+v", st, before)
+	}
+	k.exec(t, `UPDATE memberships SET role='editor' WHERE container_id=? AND user_id=?`, k.cid, k.owner.userID)
+	k.report(t, 3)
+	must(t, b.nb.refresh(ctx))
+	writes(t, b, 3)
+	b.close()
+	writes(t, k.start(t, io.Discard), 3)
+}
+
 // The same, where the reported generation's key is from somebody who has left and the next one from an owner
 // this bridge meets for the first time.
 func TestARemovedPersonsKeyIsNotWrittenWith(t *testing.T) {
