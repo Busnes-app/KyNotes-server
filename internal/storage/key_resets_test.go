@@ -10,7 +10,7 @@ func TestKeyResetsAreFilledFromTheAuditRecords(t *testing.T) {
 	s := openContract(t)
 	db := s.DB()
 	for _, id := range []string{"usr_many", "usr_one", "usr_none"} {
-		if _, err := db.Exec(`INSERT INTO users(id,username,password_hash,role,status,created_at) VALUES(?,?,'x','user','active','2026-01-01T00:00:00Z')`, id, id); err != nil {
+		if _, err := db.Exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES(?,?,'h','s',1,'now','now')`, id, id); err != nil {
 			t.Fatal(err)
 		}
 	}
