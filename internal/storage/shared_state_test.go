@@ -98,7 +98,7 @@ func TestReplicaSecurityStateIsSharedAndAtomic(t *testing.T) {
 		t.Fatalf("new generation: %q %v %v", fresh, ok, err)
 	}
 	for _, success := range []bool{false, true} {
-		if err := ReleaseLockout(ctx, a, "login", "user\x00ip", old, 3, success); err != nil {
+		if err := ReleaseLockout(ctx, a, "login", old, 3, success); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -106,7 +106,7 @@ func TestReplicaSecurityStateIsSharedAndAtomic(t *testing.T) {
 	if err := a.QueryRow(`SELECT failures FROM replica_lockouts WHERE generation=?`, fresh).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("old release changed fresh window: %d %v", n, err)
 	}
-	if err := ReleaseLockout(ctx, a, "login", "user\x00ip", fresh, 3, false); err != nil {
+	if err := ReleaseLockout(ctx, a, "login", fresh, 3, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.QueryRow(`SELECT count(*) FROM replica_lockouts`).Scan(&n); err != nil || n != 0 {

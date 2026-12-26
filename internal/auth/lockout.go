@@ -257,7 +257,7 @@ func (l *Lockout) releaseShared(key string, success bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	// A failed release leaves the strike in place; it can never grant another attempt.
-	_ = storage.ReleaseLockout(ctx, l.db, l.namespace, key, l.generation, l.limit, success)
+	_ = storage.ReleaseLockout(ctx, l.db, l.namespace, l.generation, l.limit, success)
 }
 
 // Locked reports whether key is currently locked out without reserving a failure.
