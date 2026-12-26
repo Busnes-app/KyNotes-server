@@ -220,16 +220,24 @@ test("a notebook picked just after another one opened stays picked", async ({ br
     const first = `Picked first ${Date.now()}`, second = `Picked second ${Date.now()}`;
     await create(owner, first);
     await create(owner, second);
-    await page.evaluate((name) => new Promise<void>((resolve) => {
-      const row = (text: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("#notebook-tree .notebook-item")).find((item) => item.innerText.trim() === text)!;
+    // Listeners on the window run in the order they were added, so this one has to be there before the app's.
+    await page.addInitScript((name) => {
+      const row = () => Array.from(document.querySelectorAll<HTMLButtonElement>("#notebook-tree .notebook-item")).find((item) => item.innerText.trim() === name)!;
       window.addEventListener("hashchange", (event) => {
         event.stopImmediatePropagation();
-        row(name.second).click();
+        row().click();
         // Rendered as the one that loads by now, while the address is still the first one's.
-        setTimeout(() => { window.dispatchEvent(new HashChangeEvent("hashchange", { newURL: event.newURL, oldURL: event.oldURL })); resolve(); });
-      }, { capture: true, once: true });
-      row(name.first).click();
-    }), { first, second });
+        setTimeout(() => {
+          window.dispatchEvent(new HashChangeEvent("hashchange", { newURL: event.newURL, oldURL: event.oldURL }));
+          document.documentElement.dataset.picked = "";
+        });
+      }, { once: true });
+    }, second);
+    await page.reload();
+    await expect(page.locator(".workspace-title")).toHaveText(second);
+    await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
+    await page.locator("#notebook-tree .notebook-item").filter({ hasText: first }).click();
+    await page.waitForFunction(() => document.documentElement.dataset.picked === "");
     await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
     await expect(page.locator(".workspace-title")).toHaveText(second);
     // The first one's load would have won by now.
