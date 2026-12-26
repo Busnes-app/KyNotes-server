@@ -184,6 +184,43 @@ func TestReleaseFollowsALockoutToItsNewName(t *testing.T) {
 	}
 }
 
+// A right password that is being recorded while the next attempt is reserved ends the count it reads.
+func TestReservationCountsNothingAReleaseEnded(t *testing.T) {
+	a, b := sharedReplicas(t)
+	ctx := t.Context()
+	generation, _, err := ReserveLockout(ctx, a, "login", "user", 3, 100, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := a.BeginTx(KeyWrite(ctx, "test"), nil) // ReleaseLockout, not yet committed; outside the gate like it
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE namespace='login' AND generation=?`, generation); err != nil {
+		t.Fatal(err)
+	}
+	reserved := make(chan error, 1)
+	go func() {
+		_, _, err := ReserveLockout(ctx, b, "login", "user", 3, 100, time.Hour)
+		reserved <- err
+	}()
+	for deadline := time.Now().Add(10 * time.Second); countRows(t, a, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%replica_lockouts%'`) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the reservation never waited for the row")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-reserved; err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, a, `SELECT failures FROM replica_lockouts`); n != 1 {
+		t.Fatalf("counted %d, want only the new attempt", n)
+	}
+}
+
 // lateDB answers the first read of the keys as it was a day ago, like a request that pauses over midnight.
 type lateDB struct {
 	*sql.DB
