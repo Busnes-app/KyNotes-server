@@ -684,13 +684,14 @@ func (r *Reporter) lowerCap(ctx context.Context, report storageReport, result st
 	return err
 }
 
-// askAgain makes an org that KyIdentity's feed says has changed, and that serves, report at once. The
+// askAgain makes orgs that KyIdentity's feed says have changed, and that serve, report at once. The
 // answers from before may be to the org as it was: to a stopped one KyIdentity names what the report
 // reserved (at most flightBytes over the charge) and no more, which would read as full. An answer like
 // that is no longer the last one (granted_seq): what it covers still fits, more than that waits. An
 // answer still on its way is dropped by the new seq, which is never sent.
-func askAgain(ctx context.Context, tx *sql.Tx, org string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE org_pool SET seq=seq+1,attempted_at='',granted_seq=CASE WHEN granted_bytes<=reported_bytes+? THEN 0 ELSE granted_seq END WHERE org_id=?`, flightBytes, org)
+func askAgain(ctx context.Context, tx *sql.Tx, orgs []string) error {
+	in, args := inList(orgs)
+	_, err := tx.ExecContext(ctx, `UPDATE org_pool SET seq=seq+1,attempted_at='',granted_seq=CASE WHEN granted_bytes<=reported_bytes+? THEN 0 ELSE granted_seq END WHERE org_id IN `+in, append([]any{flightBytes}, args...)...)
 	return err
 }
 
