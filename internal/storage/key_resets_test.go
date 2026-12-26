@@ -1,6 +1,10 @@
 package storage
 
-import "testing"
+import (
+	"context"
+	"testing"
+	"time"
+)
 
 // Migration 0052 takes the newest three resets of each user from the audit records, and nothing else.
 func TestKeyResetsAreFilledFromTheAuditRecords(t *testing.T) {
@@ -47,5 +51,51 @@ func TestKeyResetsAreFilledFromTheAuditRecords(t *testing.T) {
 		if err := db.QueryRow(`SELECT key_resets FROM users WHERE id=?`, user).Scan(&got); err != nil || got != want {
 			t.Errorf("%s: %q, want %q (%v)", user, got, want, err)
 		}
+	}
+}
+
+// The audit records are read while another connection holds the writer gate, and the migration uses that result.
+func TestKeyResetsAreReadWithoutTheWriterGate(t *testing.T) {
+	if !OnPostgresTest() {
+		t.Skip("PostgreSQL only: SQLite migrates before it serves")
+	}
+	db := openContract(t).DB()
+	for _, q := range []string{
+		`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES('usr_a','a','h','s',1,'now','now')`,
+		`INSERT INTO audit_events(id,user_id,actor_user_id,event,outcome,reason_code,created_at,at,org_id) VALUES('aud_a','usr_a','usr_a','identity.create','success','wrap=none,reset','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','` + DefaultOrgID + `')`,
+		`ALTER TABLE users DROP COLUMN key_resets`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	gate, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback()
+	if err = readKeyResets(ctx, conn); err != nil {
+		t.Fatalf("waited for the writer gate: %v", err)
+	}
+	if err = gate.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	file, err := postgresFS.ReadFile("postgres/0052_key_resets.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.ExecContext(ctx, string(file)); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err = db.QueryRow(`SELECT key_resets FROM users WHERE id='usr_a'`).Scan(&got); err != nil || got != "2026-01-01T00:00:00Z" {
+		t.Fatalf("%q (%v)", got, err)
 	}
 }
