@@ -159,7 +159,8 @@ func replicaHTTPS(raw string) bool {
 }
 
 // replicaFields enumerates shared behavior, including every security limit and key identity.
-// Bind address, proxy peers, local directories/retention and logging stay per host. Object
+// Bind address, proxy peers, local directories/retention, audit.retention (the elected worker
+// applies its own) and logging stay per host. Object
 // credentials never enter the fingerprint; the backend's store-identity check binds the bucket.
 func replicaFields(c config.Config, in replicaInputs) map[string]string {
 	encode := func(value any) string { raw, _ := json.Marshal(value); return string(raw) }

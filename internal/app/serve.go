@@ -101,7 +101,7 @@ func Serve(ctx context.Context, c config.Config, log *logging.Logger, version st
 	}
 	gcCtx, stopGC := context.WithCancel(ctx)
 	gcDone := make(chan struct{})
-	go func() { defer close(gcDone); runGC(gcCtx, store.DB(), blobs, c) }()
+	go func() { defer close(gcDone); runGC(gcCtx, store.DB(), blobs, c, log) }()
 	// A GC pass cannot be cancelled; give it the shutdown grace before SQLite closes.
 	defer func() {
 		stopGC()
@@ -159,7 +159,7 @@ const backupDrain = 10 * time.Second
 
 var gcPass = storage.RunGC
 
-func runGC(ctx context.Context, db *sql.DB, blobs blobstore.Backend, c config.Config) {
+func runGC(ctx context.Context, db *sql.DB, blobs blobstore.Backend, c config.Config, log *logging.Logger) {
 	ticker := time.NewTicker(parse(c.GC.Interval))
 	defer ticker.Stop()
 	for {
@@ -168,6 +168,13 @@ func runGC(ctx context.Context, db *sql.DB, blobs blobstore.Backend, c config.Co
 			return
 		case now := <-ticker.C:
 			_, _ = gcPass(db, blobs, now, time.Duration(parse(c.GC.Retention)), c.GC.Enabled)
+			keep := parse(c.Audit.Retention)
+			for more := keep > 0; more && ctx.Err() == nil; {
+				var err error
+				if more, err = storage.SweepAudit(ctx, db, now.Add(-keep)); err != nil && ctx.Err() == nil {
+					log.Error("audit_sweep_failed", "reason_code", "sweep_error")
+				}
+			}
 		}
 	}
 }

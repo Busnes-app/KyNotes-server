@@ -24,6 +24,8 @@ gc:
   enabled: true
   retention: "168h"
   interval: "1h"
+audit:
+  retention: "" # how long audit records are kept, e.g. "24h" (at least 1h); empty or "0" keeps them for good
 ratelimit:
   login_per_minute: 10 # also browser link-relay steps (claim, reveal, approve, cancel), per account
   pairing_per_hour: 20 # device pairing tokens, browser link requests and identity writes (create, reset, recovery-code set/fetch), per account, separate buckets

@@ -26,6 +26,7 @@ type Config struct {
 	Secrets   Secrets   `yaml:"secrets"`
 	Limits    Limits    `yaml:"limits"`
 	GC        GC        `yaml:"gc"`
+	Audit     Audit     `yaml:"audit"`
 	RateLimit RateLimit `yaml:"ratelimit"`
 	Log       Log       `yaml:"log"`
 	Backup    Backup    `yaml:"backup"`
@@ -60,6 +61,11 @@ type GC struct {
 	Enabled   bool   `yaml:"enabled"`
 	Retention string `yaml:"retention"`
 	Interval  string `yaml:"interval"`
+}
+
+// Audit.Retention is how long audit records are kept; empty or "0" keeps them for good.
+type Audit struct {
+	Retention string `yaml:"retention"`
 }
 type RateLimit struct {
 	LoginPerMinute    int `yaml:"login_per_minute"`
@@ -311,6 +317,9 @@ func applyEnvValues(c *Config) error {
 	}
 	if v := os.Getenv("KYNOTES_GC_INTERVAL"); v != "" {
 		c.GC.Interval = v
+	}
+	if v := os.Getenv("KYNOTES_AUDIT_RETENTION"); v != "" {
+		c.Audit.Retention = v
 	}
 	if v := os.Getenv("KYNOTES_RATELIMIT_LOGIN_PER_MINUTE"); v != "" {
 		if err := parseEnvLimit(v, &c.RateLimit.LoginPerMinute, "KYNOTES_RATELIMIT_LOGIN_PER_MINUTE"); err != nil {
@@ -571,6 +580,11 @@ func validate(c Config, probeWrite bool) error {
 		}
 		if d < time.Hour {
 			return errors.New("gc.retention: must be at least 1h")
+		}
+	}
+	if c.Audit.Retention != "" {
+		if d, err := time.ParseDuration(c.Audit.Retention); err != nil || d < 0 || (d != 0 && d < time.Hour) {
+			return errors.New("audit.retention: 0 (keep for good), or at least 1h")
 		}
 	}
 	if c.Secrets.PairingSecret != "" && len(c.Secrets.PairingSecret) < 32 {

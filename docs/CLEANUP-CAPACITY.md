@@ -21,7 +21,8 @@ overhead. This is a size calculation, not a guaranteed comment count capacity.
 
 Deletion/revocation fills only that BLOB, in the same immediate transaction as
 authorization and source changes. No new ordinary audit row or mutable actor/time
-index entry is inserted. Completed slots are immutable. Pending slots disappear
+index entry is inserted. Completed slots are immutable for an hour (migration 0053); after that only
+the clean-up by age removes them, and only when `audit.retention` is set. Pending slots disappear
 when their source is physically removed; completed records survive it.
 `audit_history` merges them with unchanged `audit_events`, hides pending slots,
 and orders the administrator's view by operation time then audit ID. A slot's
@@ -53,7 +54,7 @@ Comment ciphertext becomes empty and content quota is released immediately.
 At most one page plus 18 bytes of layout padding remains in its tombstone; an
 entire large ciphertext is never replaced by equal-length zeros. Whole overflow
 pages become reusable. A small comment may leave the same physical page count:
-its tombstone and the permanent audit history still take space.
+its tombstone and the audit history (permanent unless `audit.retention` is set) still take space.
 
 This argument depends on the pinned SQLite file format and insert behavior:
 `sqlite3BtreeInsert` overwrites equal-size payloads; otherwise `dropCell` and

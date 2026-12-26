@@ -903,6 +903,8 @@ The audit read model merges completed slots with ordinary historical events.
 Legacy migration is preflighted in a staged copy and refused safely when it
 cannot fit the unchanged 90% backup admission budget. Trusted proxy request IDs
 are bounded to128 bytes after CR/LF removal, with normal replacement beyond that.
+Audit records are kept for good unless `audit.retention` is set; then they leave by age in small
+batches, completed slots included (migration 0053), and the newest backup result stays.
 The schema, physical-capacity argument, upgrade procedure and regression checks
 are specified in [cleanup capacity](docs/CLEANUP-CAPACITY.md).
 
