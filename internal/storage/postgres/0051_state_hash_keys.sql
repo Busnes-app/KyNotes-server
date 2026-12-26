@@ -4,3 +4,5 @@
 CREATE UNLOGGED TABLE replica_hash_keys(day BIGINT PRIMARY KEY, key BYTEA NOT NULL);
 -- The day a row was last written: it goes with that day's key, also when it never locked.
 ALTER TABLE replica_lockouts ADD COLUMN key_day BIGINT NOT NULL DEFAULT floor(extract(epoch FROM clock_timestamp())/86400)::bigint;
+-- ReleaseLockout finds its row by generation, after every right password.
+CREATE INDEX replica_lockouts_generation ON replica_lockouts(generation);
