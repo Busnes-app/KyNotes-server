@@ -871,11 +871,26 @@ func TestIdentityResetIsLimitedPerDay(t *testing.T) {
 	if _, err := tm.owner.db.Exec(`UPDATE users SET key_resets=? WHERE id=?`, old+" "+recent+" "+recent, ed.id); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, _ := reset(42); code != http.StatusOK {
+	code, out, _ = reset(42)
+	var created struct{ DeviceID string }
+	if code != http.StatusOK || json.Unmarshal([]byte(out), &created) != nil {
 		t.Fatal("a reset after the window", code, out)
 	}
+	current = created.DeviceID
 	if code, out, _ := reset(43); code != http.StatusTooManyRequests {
 		t.Fatal("a second reset after the window", code, out)
+	}
+	// Times stay in order when another replica's clock is ahead.
+	ahead := now.Add(time.Hour).Format(time.RFC3339)
+	if _, err := tm.owner.db.Exec(`UPDATE users SET key_resets=? WHERE id=?`, ahead, ed.id); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := reset(44); code != http.StatusOK {
+		t.Fatal("a reset after one by a faster clock", code, out)
+	}
+	var stored string
+	if err := tm.owner.db.QueryRow(`SELECT key_resets FROM users WHERE id=?`, ed.id).Scan(&stored); err != nil || !strings.HasSuffix(stored, " "+ahead) {
+		t.Fatalf("stored %q, want %s last (%v)", stored, ahead, err)
 	}
 }
 

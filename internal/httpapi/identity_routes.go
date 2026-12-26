@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -89,7 +90,9 @@ func spendResetTx(tx *sql.Tx, userID string, now time.Time) error {
 		}
 		times = times[1:]
 	}
-	_, err := tx.Exec(`UPDATE users SET key_resets=? WHERE id=?`, strings.Join(append(times, now.Format(time.RFC3339)), " "), userID)
+	times = append(times, now.Format(time.RFC3339))
+	slices.Sort(times) // another replica's clock may be ahead
+	_, err := tx.Exec(`UPDATE users SET key_resets=? WHERE id=?`, strings.Join(times, " "), userID)
 	return err
 }
 

@@ -281,6 +281,7 @@ func TestAnInterruptedErasureIsResumed(t *testing.T) {
 	event("dora", "user.erased", "org_b", 1)  // another organization's erasure
 	for _, q := range []string{
 		`UPDATE users SET status='disabled',username='anna' WHERE sso_subject='anna'`,
+		`UPDATE users SET key_resets='2026-01-01T00:00:00Z'`,
 		`DELETE FROM sso_directory_state WHERE subject='anna'`,
 		`INSERT INTO erased_subjects(subject,org_id,revision) VALUES('dora','org_b',1)`,
 		`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at,org_id) VALUES('cnt_team','team','` + id["anna"] + `','t','t','org_a'),('cnt_own','workbook','` + id["anna"] + `','t','t','org_a')`,
@@ -305,7 +306,7 @@ func TestAnInterruptedErasureIsResumed(t *testing.T) {
 		}
 	}
 	for what, q := range map[string]string{
-		"anna's account is finished":  `SELECT count(*) FROM users WHERE id=? AND status='erased' AND username='removed:'||id AND auth_secret_hash='' AND sso_subject=''`,
+		"anna's account is finished":  `SELECT count(*) FROM users WHERE id=? AND status='erased' AND username='removed:'||id AND auth_secret_hash='' AND sso_subject='' AND key_resets=''`,
 		"the shared notebook is kept": `SELECT count(*) FROM containers WHERE owner_user_id<>? AND id='cnt_team'`,
 		"the own notebook is gone":    `SELECT 1-count(*) FROM containers WHERE owner_user_id=? OR id='cnt_own'`,
 		"it was done once":            `SELECT count(*) FROM audit_events WHERE ?<>'' AND event='directory.erase_resume'`,
