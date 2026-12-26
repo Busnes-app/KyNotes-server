@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"testing"
@@ -117,8 +118,7 @@ func TestStateKeyChangeKeepsLocksCountsAndLimits(t *testing.T) {
 				t.Fatal("the count of a device began anew")
 			}
 			for generation, success := range map[string]bool{released: true, refunded: false} {
-				key := map[bool]string{true: "released", false: "refunded"}[success]
-				if err := ReleaseLockout(ctx, b, "login", key, generation, limit, success); err != nil {
+				if err := ReleaseLockout(ctx, b, "login", generation, limit, success); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -142,6 +142,81 @@ func TestStateKeyChangeKeepsLocksCountsAndLimits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A right password that is being recorded while the day's first wrong one renames the row still ends the count.
+func TestReleaseFollowsALockoutToItsNewName(t *testing.T) {
+	a, b := sharedReplicas(t)
+	ctx := t.Context()
+	generation, _, err := ReserveLockout(ctx, a, "login", "user", 3, 100, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dayPasses(t, a)
+	keys, err := currentStateKeys(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := a.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := writeLockout(ctx, tx, keys, "login", keys.names("user"), 2, 0, generation); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	go func() { released <- ReleaseLockout(ctx, b, "login", generation, 3, true) }()
+	for deadline := time.Now().Add(10 * time.Second); countRows(t, a, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'DELETE FROM replica_lockouts%'`) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the release never waited for the row")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, a, `SELECT count(*) FROM replica_lockouts`); n != 0 {
+		t.Fatal("the count outlived a right password")
+	}
+}
+
+// lateDB answers the first read of the keys as it was a day ago, like a request that pauses over midnight.
+type lateDB struct {
+	*sql.DB
+	reads int
+}
+
+func (l *lateDB) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	if l.reads++; l.reads == 1 {
+		return l.DB.QueryRowContext(ctx, `SELECT day,key,NULL::bytea FROM replica_hash_keys WHERE day<? ORDER BY day DESC LIMIT 1`, time.Now().UTC().Unix()/86400)
+	}
+	return l.DB.QueryRowContext(ctx, q, args...)
+}
+
+func TestRateSpendOverMidnightUsesTheNewName(t *testing.T) {
+	a, b := sharedReplicas(t)
+	ctx := t.Context()
+	spend := func(db stateDB) bool {
+		t.Helper()
+		ok, err := AllowRate(ctx, db, "http", "192.0.2.1", 1, 1.0/3600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if _, err := currentStateKeys(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	dayPasses(t, a)
+	if !spend(b) {
+		t.Fatal("refused with the allowance unspent")
+	}
+	if late := (&lateDB{DB: a}); spend(late) || late.reads < 2 {
+		t.Fatal("yesterday's name gave a second allowance")
 	}
 }
 

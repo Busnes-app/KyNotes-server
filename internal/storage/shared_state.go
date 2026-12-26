@@ -44,17 +44,30 @@ func AllowRate(ctx context.Context, db stateDB, namespace, key string, burst int
 	if err != nil {
 		return false, err
 	}
-	name := keys.names(namespace + "\x00" + key)
-	res, err := db.ExecContext(AtomicWrite(ctx), `WITH tick AS (SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint AS n),
+	// The statement spends only on the day of its key: one that starts after midnight with yesterday's
+	// name changes nothing and is done again with today's.
+	// ponytail: a spend still running at midnight can be missed by one that starts then, which lets one
+	// request more through. Take a lock per key to close that.
+	for {
+		name := keys.names(namespace + "\x00" + key)
+		dayEnd := (keys.day + 1) * 86400 * 1_000_000
+		res, err := db.ExecContext(AtomicWrite(ctx), `WITH tick AS (SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint AS n),
  older AS (SELECT COALESCE(MAX(tat_us),0) AS tat FROM replica_rates WHERE key_hash IN (?,?))
- INSERT INTO replica_rates(key_hash,tat_us) SELECT ?,GREATEST(n,tat)+? FROM tick,older WHERE tat-n<=?
+ INSERT INTO replica_rates(key_hash,tat_us) SELECT ?,GREATEST(n,tat)+? FROM tick,older WHERE tat-n<=? AND n<?
  ON CONFLICT(key_hash) DO UPDATE SET tat_us=GREATEST(replica_rates.tat_us,(SELECT n FROM tick))+?
- WHERE replica_rates.tat_us-(SELECT n FROM tick)<=?`, name.previous, name.unkeyed, name.today, interval, tolerance, interval, tolerance)
-	if err != nil {
-		return false, err
+ WHERE replica_rates.tat_us-(SELECT n FROM tick)<=?`, name.previous, name.unkeyed, name.today, interval, tolerance, dayEnd, interval, tolerance)
+		if err != nil {
+			return false, err
+		}
+		if n, err := res.RowsAffected(); n == 1 || err != nil {
+			return n == 1, err
+		}
+		now, err := currentStateKeys(ctx, db)
+		if err != nil || now.day == keys.day {
+			return false, err
+		}
+		keys = now
 	}
-	n, err := res.RowsAffected()
-	return n == 1, err
 }
 
 // ReserveLockout atomically reserves a password/device attempt before verification. N3 keeps
@@ -117,7 +130,11 @@ func ReserveLockout(ctx context.Context, db *sql.DB, namespace, key string, limi
 }
 
 // writeLockout stores a count or lock under today's name and removes the row it had under an older one.
+// The old row is renamed first: a ReleaseLockout that waits for it follows it to its new name.
 func writeLockout(ctx context.Context, tx *sql.Tx, keys stateKeys, namespace string, name stateNames, failures, until int64, generation string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE replica_lockouts SET key_hash=? WHERE namespace=? AND key_hash=(SELECT key_hash FROM replica_lockouts WHERE namespace=? AND key_hash IN (?,?) ORDER BY locked_until DESC,failures DESC LIMIT 1) AND NOT EXISTS(SELECT 1 FROM replica_lockouts WHERE namespace=? AND key_hash=?)`, name.today, namespace, namespace, name.previous, name.unkeyed, namespace, name.today); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE namespace=? AND key_hash IN (?,?)`, namespace, name.previous, name.unkeyed); err != nil {
 		return err
 	}
@@ -247,16 +264,12 @@ func DeviceLocked(ctx context.Context, db *sql.DB, of DeviceCount) (bool, error)
 	return locked, err
 }
 
-func ReleaseLockout(ctx context.Context, db *sql.DB, namespace, key, generation string, limit int, success bool) error {
+// ReleaseLockout finds the row by the generation ReserveLockout gave, a random value that no change of key alters.
+func ReleaseLockout(ctx context.Context, db *sql.DB, namespace, generation string, limit int, success bool) error {
 	if success {
 		// Atomic scope: a verified secret drops only its own generation's row. It frees cap room,
-		// never takes it, so it needs no writer gate; every device request runs this.
-		keys, err := readStateKeys(ctx, db)
-		if err != nil {
-			return err
-		}
-		name := keys.names(key)
-		_, err = db.ExecContext(AtomicWrite(ctx), `DELETE FROM replica_lockouts WHERE namespace=? AND key_hash IN (?,?,?) AND generation=?`, namespace, name.today, name.previous, name.unkeyed, generation)
+		// never takes it, so it needs no writer gate.
+		_, err := db.ExecContext(AtomicWrite(ctx), `DELETE FROM replica_lockouts WHERE namespace=? AND generation=?`, namespace, generation)
 		return err
 	}
 	tx, err := db.BeginTx(ctx, nil)
@@ -264,15 +277,10 @@ func ReleaseLockout(ctx context.Context, db *sql.DB, namespace, key, generation 
 		return err
 	}
 	defer tx.Rollback()
-	keys, err := readStateKeys(ctx, tx)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE replica_lockouts SET failures=failures-1,locked_until=CASE WHEN failures-1<? THEN 0 ELSE locked_until END WHERE namespace=? AND generation=?`, limit, namespace, generation); err != nil {
 		return err
 	}
-	name := keys.names(key)
-	if _, err := tx.ExecContext(ctx, `UPDATE replica_lockouts SET failures=failures-1,locked_until=CASE WHEN failures-1<? THEN 0 ELSE locked_until END WHERE namespace=? AND key_hash IN (?,?,?) AND generation=?`, limit, namespace, name.today, name.previous, name.unkeyed, generation); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE namespace=? AND key_hash IN (?,?,?) AND generation=? AND failures<=0`, namespace, name.today, name.previous, name.unkeyed, generation); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM replica_lockouts WHERE namespace=? AND generation=? AND failures<=0`, namespace, generation); err != nil {
 		return err
 	}
 	return tx.Commit()
