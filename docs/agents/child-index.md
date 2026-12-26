@@ -206,7 +206,7 @@
   reason code for `ssoKindMessages` only (`web/src/signIn.ts` explains each). Verify `TestMultiModeRefusesEveryPassword`, `TestMultiModeRefusesSingleModeRoutesFirst`,
   `TestMultiModeRefusesSetupAndSSOConfiguration`, `internal/httpapi/staff_signin_test.go`, `web/src/signIn.test.ts`.
 - Tenancy PR 4a, the org mirror: `internal/orgsync` (`Poller.Poll` applies `suitedir.Client.Orgs` from the
-  `server_settings` cursor `org_feed_revision` (`org_poll_revision` before migration 0049; a new column that the listing fills needs a new name again, or orgs already read stay without it) in one transaction, `WHERE excluded.revision>=orgs.revision`;
+  `server_settings` cursor `org_feed_revision` (`org_poll_revision` before migration 0049; a new column that the listing fills needs a new name again, or orgs already read stay without it) in portions of `portionOrgs`, one transaction each with its own cursor, never splitting a revision, `WHERE excluded.revision>=orgs.revision`; a cut-off poll goes on behind its last portion, and one statement serves all orgs of a portion where nothing ends: `internal/orgsync/portions_test.go`, on PostgreSQL also from a distant one;
   `Poller.Await` is sign-in's single-flight wait, gated per org ID; the poll slot is a one-slot channel taken in a `select` on the caller's context, so no wait outlives its deadline). The router takes a `*orgsync.Poller`
   extra and passes it to `SSORoutes`; `tenancyRefusal` waits for it only when the token's org is not
   mirrored. Never delete an `orgs` row: a deleted org stays as a tombstone. Verify
@@ -238,7 +238,7 @@
   stop stays a refusal during a replay (`TestARestoreReplayKeepsStopsRefused`). A session
   (`auth.ErrOrgUnknown`), device (`codeUnavailable`) or share link of one answers 503 and is kept;
   `tenancyRefusal` answers `errOrgUnknown` (browser 503 with `Retry-After`, native `restart_sign_in`)
-  for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the poll's transaction, or one
+  for one, and for an unmirrored org whose poll failed. Only `orgsync` stamps (in the transaction of the listing's last portion, or one
   standalone write for an empty listing), and only when the read reached the feed's end; `storage.Open` seeds the key once, a second
   past `OrgDeleteFeedMaxAge` (serving starts, nothing is deleted before the first poll:
   `TestAFirstStartDeletesNothingBeforeKyIdentityAnswers`), and never refreshes it. Workers keep `OrgServes`, so they wait. Object GC and the orphan sweep, the

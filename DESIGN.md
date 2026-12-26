@@ -970,7 +970,9 @@ identity provider in multi mode, are refused in single mode. Single mode is unch
 
 `internal/orgsync.Poller` mirrors KyIdentity's org directory (`/api/suite/orgs`, through
 `ky-primitives/suitedir`) into `orgs`: one poll at a time, from a stored revision cursor, never
-moving an org back to an older revision, and a failed poll changes nothing. In multi mode a
+moving an org back to an older revision. A listing is written in portions of about 200 orgs, each in a
+transaction of its own with the cursor behind it, so a poll that fails or is cut off keeps the portions it wrote,
+leaves every other org as it was, and the next one goes on from there. In multi mode a
 sign-in whose org is not yet mirrored waits up to 5 s for one poll; an org ID KyIdentity does not
 list triggers at most one poll every 10 s. The poll's schedule runs on the elected worker, which a
 later PR adds. Single mode never polls.
@@ -988,7 +990,7 @@ Single mode is unchanged.
 
 The org mirror is only as current as its last complete read. `server_settings` key
 `org_feed_read_at` holds the database time of the last poll that read the feed to its end (an
-empty listing counts; a failed poll or a page cut short does not move it). It is one row shared by
+empty listing counts; a failed poll, a portion before the last or a page cut short does not move it). It is one row shared by
 every replica and read on the database clock, so a replica's clock step changes nothing. Open seeds
 it once, so an upgrade does not lock anyone out before the first poll, but with a time just past the
 hour below: orgs serve for the other 23 hours, and nothing is deleted before KyIdentity has answered. The jobs
