@@ -209,6 +209,38 @@ test("an address opened while the app renders opens its page", async ({ browser 
   }
 });
 
+// The app writes a notebook's address once it is open, and the browser reports that a moment later. A notebook
+// picked in between stays the one that opens.
+test("a notebook picked just after another one opened stays picked", async ({ browser }) => {
+  const owner = await person(browser);
+  try {
+    await ensureSetup(browser);
+    await signIn(owner.page, OWNER.username, OWNER.password);
+    const { page } = owner;
+    const first = `Picked first ${Date.now()}`, second = `Picked second ${Date.now()}`;
+    await create(owner, first);
+    await create(owner, second);
+    await page.evaluate((name) => new Promise<void>((resolve) => {
+      const row = (text: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("#notebook-tree .notebook-item")).find((item) => item.innerText.trim() === text)!;
+      window.addEventListener("hashchange", (event) => {
+        event.stopImmediatePropagation();
+        row(name.second).click();
+        // Rendered as the one that loads by now, while the address is still the first one's.
+        setTimeout(() => { window.dispatchEvent(new HashChangeEvent("hashchange", { newURL: event.newURL, oldURL: event.oldURL })); resolve(); });
+      }, { capture: true, once: true });
+      row(name.first).click();
+    }), { first, second });
+    await expect(page.locator(".note-list")).toHaveAttribute("aria-busy", "false");
+    await expect(page.locator(".workspace-title")).toHaveText(second);
+    // The first one's load would have won by now.
+    await page.waitForLoadState("networkidle");
+    await expect(page.locator(".workspace-title")).toHaveText(second);
+    expect(owner.unexpected).toEqual([]);
+  } finally {
+    await owner.page.context().close();
+  }
+});
+
 // Every other address that can arrive during a load: Back and Forward, a page that is gone or was never
 // in this notebook, a notebook this person can't open, and another notebook.
 test("Back, Forward and unknown addresses during a load behave as they do after it", async ({ browser }) => {

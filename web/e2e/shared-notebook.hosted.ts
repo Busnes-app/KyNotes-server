@@ -86,6 +86,11 @@ const waitingFor = (name: string) => `Waiting for ${name} to open KyNotes. Once 
 /** Without a reload: an open page looks every 15 seconds while somebody waits. */
 const ITSELF = { timeout: 40_000 };
 const share = (page: Page) => page.getByRole("button", { name: "Share keys (confirm with KyIdentity)", exact: true });
+/** Compares and shares. Ends once the button is gone: KyIdentity's confirmation can come up after the last dialog, and only waiting on this page answers it. */
+async function shareWith(who: Person, fingerprint: string) {
+  await answering(who, [compare(fingerprint)], () => share(who.page).click());
+  await expect(share(who.page)).toHaveCount(0, ITSELF);
+}
 const setUp = (page: Page) => page.getByRole("button", { name: "Set up keys (confirm with KyIdentity)" });
 const cidOf = (page: Page) => /#\/(cnt_[0-9a-z]+)/.exec(page.url())?.[1] ?? "";
 /** The notebook just made: its name is on the page a moment before its address is. */
@@ -286,12 +291,12 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await elsewhere.getByRole("button", { name: "Open notebook" }).click();
   await expect(eva.page.locator(".workspace-title")).toHaveText(NAME.answer!);
   await expect(elsewhere).toHaveCount(0);
-  await answering(eva, [compare(finns.fingerprint)], () => share(eva.page).click());
+  await shareWith(eva, finns.fingerprint);
   await expect(finn.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
   await join(gina, link);
   await expect(gina.page.getByText(waitingFor("eva"))).toBeVisible();
   await open(eva.page, cid, NAME.answer!);
-  await answering(eva, [compare(ginas.fingerprint)], () => share(eva.page).click());
+  await shareWith(eva, ginas.fingerprint);
   await expect(gina.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
 
   /** What the next owner finds on coming back: one step of their own, and nobody to wait for. */
@@ -624,7 +629,7 @@ test("a paused organization's people save a shared notebook with its files in a 
   await join(walt, link);
   await expect(walt.page.getByText(waitingFor("vera"))).toBeVisible();
   await expect(share(vera.page)).toBeVisible(ITSELF);
-  await answering(vera, [compare(walts.fingerprint)], () => share(vera.page).click());
+  await shareWith(vera, walts.fingerprint);
   await expect(walt.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
 
   await walt.page.locator(".note-row").first().click();

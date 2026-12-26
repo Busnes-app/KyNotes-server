@@ -1864,6 +1864,13 @@ function Workspace({
   const followHash = useRef(() => {});
   // The address this app last read or wrote. Another notebook address is newer: its hashchange is still queued.
   const seenHash = useRef(location.hash);
+  // Addresses this app wrote whose hashchange is still queued. That one opens nothing: another notebook may be picked before it arrives.
+  const ownAddresses = useRef<string[]>([]);
+  const writeHash = (hash: string) => {
+    location.hash = hash;
+    seenHash.current = location.hash;
+    ownAddresses.current.push(location.href);
+  };
   const loads = useMemo(loadGate, []);
   // Versions saved while a load reads; the load's fresh list would otherwise drop them.
   const loadCarried = useRef(new Map<string, { version: number; updatedAt?: string }>());
@@ -2074,8 +2081,7 @@ function Workspace({
     if (view !== "workspace" || !settingsTabOf(location.hash)) return;
     if (queueMode || !selected) history.pushState(null, "", location.pathname + location.search);
     else {
-      location.hash = formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id });
-      seenHash.current = location.hash;
+      writeHash(formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id }));
     }
   }, [view]);
   useEffect(() => {
@@ -2084,10 +2090,10 @@ function Workspace({
     const next = formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id });
     if (location.hash === next) return;
     // Normalizing an empty or unparseable hash must not add a history entry.
-    if (!parseRoute(location.hash).container) history.replaceState(null, "", next);
-    else if (location.hash === seenHash.current) location.hash = next;
-    else return;
-    seenHash.current = location.hash;
+    if (!parseRoute(location.hash).container) {
+      history.replaceState(null, "", next);
+      seenHash.current = location.hash;
+    } else if (location.hash === seenHash.current) writeHash(next);
   }, [queueMode, loadingContainer, selected?.id, sectionID, selectedNote?.id]);
   useEffect(() => {
     const follow = () => void (async () => {
@@ -2118,7 +2124,11 @@ function Workspace({
     if (lateHash.current && !loadingContainer) { lateHash.current = false; follow(); }
   }, [items, selected?.id, sectionID, selectedNote?.id, notes, sections, loadingContainer]);
   useEffect(() => {
-    const follow = () => followHash.current();
+    const follow = (event: HashChangeEvent) => {
+      const own = ownAddresses.current.indexOf(event.newURL);
+      if (own < 0) followHash.current();
+      else ownAddresses.current.splice(own, 1);
+    };
     window.addEventListener("hashchange", follow);
     return () => window.removeEventListener("hashchange", follow);
   }, []);

@@ -47,6 +47,38 @@ func TestTeamCanCreateMultipleChildWorkspaces(t *testing.T) {
 	}
 }
 
+// A browser that knows no notebook yet opens the first of the list, so that has to be the same one every time.
+func TestContainerListIsOldestFirst(t *testing.T) {
+	f := newShareFixture(t)
+	// Neither the order they were added in nor that of their IDs.
+	for _, row := range [][2]string{{"cnt_order_a", "2003"}, {"cnt_order_z", "2001"}, {"cnt_order_c", "2002"}, {"cnt_order_b", "2002"}} {
+		if _, err := f.db.Exec(`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at) VALUES(?,'workbook','usr_share',?,?)`, row[0], row[1], row[1]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.Exec(`INSERT INTO memberships(id,container_id,user_id,role,created_at) VALUES(?,?,'usr_share','owner','now')`, "mem_"+row[0], row[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := f.client.Get(f.server.URL + "/api/v1/containers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var list []struct{ ID string }
+	if err := json.NewDecoder(res.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, item := range list {
+		if strings.HasPrefix(item.ID, "cnt_order_") {
+			got = append(got, strings.TrimPrefix(item.ID, "cnt_order_"))
+		}
+	}
+	if order := strings.Join(got, ""); order != "zbca" {
+		t.Fatalf("order=%q, want zbca", order)
+	}
+}
+
 // A row the list cannot read fails the request: a 200 is always the complete list, which the
 // browser relies on before it offers to discard edits for notebooks missing from it.
 func TestContainerListFailsRatherThanReturningPartialList(t *testing.T) {

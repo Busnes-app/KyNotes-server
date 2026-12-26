@@ -27,7 +27,8 @@ func ContainerRoutes(mux RouteMux, db *sql.DB) {
 			query = `SELECT c.id,c.kind,c.team_id,c.meta_ciphertext,c.meta_version,c.change_seq,c.key_generation,c.shared_generation FROM containers c JOIN memberships m ON m.container_id=c.id JOIN device_containers dc ON dc.container_id=c.id AND dc.device_id=? WHERE m.user_id=? AND m.revoked_at='' AND c.deleted_at=''`
 			args = []any{device.ID, uid}
 		}
-		rows, e := db.Query(query, args...)
+		// Clients open the first one when nothing else is asked for, so the order is the same every time: oldest first.
+		rows, e := db.Query(query+` ORDER BY c.created_at,c.id`, args...)
 		if e != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
