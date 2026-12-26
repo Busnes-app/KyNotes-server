@@ -89,7 +89,8 @@ func ReserveLockout(ctx context.Context, db *sql.DB, namespace, key string, limi
 	name := keys.names(key)
 	var failures, until int64
 	var generation string
-	err = tx.QueryRowContext(ctx, `SELECT failures,locked_until,generation FROM replica_lockouts WHERE namespace=? AND key_hash IN (?,?,?) ORDER BY locked_until DESC,failures DESC LIMIT 1`, namespace, name.today, name.previous, name.unkeyed).Scan(&failures, &until, &generation)
+	// FOR UPDATE: a right password takes no turn at the gate, and a count read beside its delete would come back.
+	err = tx.QueryRowContext(ctx, `SELECT failures,locked_until,generation FROM replica_lockouts WHERE namespace=? AND key_hash IN (?,?,?) ORDER BY locked_until DESC,failures DESC LIMIT 1 FOR UPDATE`, namespace, name.today, name.previous, name.unkeyed).Scan(&failures, &until, &generation)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", false, err
 	}
