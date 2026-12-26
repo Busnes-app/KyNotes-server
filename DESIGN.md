@@ -1102,7 +1102,7 @@ as-built section for the wire and accounting contracts and executable checks.
 ## Tenancy amendment, PR 5a-1 (shared replica coordination)
 
 Recorded PostgreSQL multi mode uses durable, database-clock rate limits and generation-bound
-lockouts, one-use expiring PKCE rows and membership-filtered presence. Single-tenant SQLite
+lockouts, both named by a hash whose random key changes daily and is in no backup (`replica_hash_keys`), one-use expiring PKCE rows and membership-filtered presence. Single-tenant SQLite
 keeps the memory implementations, blob paths and physical cleanup layout. Failed shared-state
 access denies admission (503, not a limit reached) and never creates a fresh memory allowance. Pending SSO rows bind
 settings by hash without copying the issuer client or directory secret.

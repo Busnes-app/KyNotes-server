@@ -24,7 +24,7 @@ func TestCountAttemptKeepsTheLimitAcrossReplicas(t *testing.T) {
 	}
 	rows := func(key string) (failures int, locked bool) {
 		t.Helper()
-		if err := a.QueryRow(`SELECT COALESCE(max(failures),0),COALESCE(max(locked_until),0)>0 FROM replica_lockouts WHERE namespace='device/org_a' AND key_hash=?`, DeviceCount{Device: key, Address: "ip"}.key()).Scan(&failures, &locked); err != nil {
+		if err := a.QueryRow(`SELECT COALESCE(max(failures),0),COALESCE(max(locked_until),0)>0 FROM replica_lockouts WHERE namespace='device/org_a' AND key_hash=?`, lockoutName(t, a, DeviceCount{Device: key, Address: "ip"})).Scan(&failures, &locked); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -49,7 +49,7 @@ func TestCountAttemptKeepsTheLimitAcrossReplicas(t *testing.T) {
 	// replica, may not overtake it.
 	attempt(a, "x", false)
 	attempt(b, "x", false)
-	turn, err := a.BeginTx(KeyWrite(ctx, "lockout/device/org_a/"+DeviceCount{Device: "x", Address: "ip"}.key()), nil)
+	turn, err := a.BeginTx(KeyWrite(ctx, DeviceCount{Org: "org_a", Device: "x", Address: "ip"}.turn()), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestCountAttemptWaitsForNobodyElse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer holder.Rollback()
-	other, err := a.BeginTx(KeyWrite(t.Context(), "lockout/device/org_a/"+DeviceCount{Device: "other", Address: "ip"}.key()), nil)
+	other, err := a.BeginTx(KeyWrite(t.Context(), DeviceCount{Org: "org_a", Device: "other", Address: "ip"}.turn()), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestCountAttemptWithFullShares(t *testing.T) {
 		for address, n := range failures {
 			of := DeviceCount{Org: org, Device: device, Address: address}
 			var got int
-			if err := a.QueryRow(`SELECT COALESCE(max(failures),0) FROM replica_lockouts WHERE namespace=? AND key_hash=?`, of.namespace(), of.key()).Scan(&got); err != nil {
+			if err := a.QueryRow(`SELECT COALESCE(max(failures),0) FROM replica_lockouts WHERE namespace=? AND key_hash=?`, of.namespace(), lockoutName(t, a, of)).Scan(&got); err != nil {
 				t.Fatal(err)
 			}
 			if got != n {
@@ -181,7 +181,7 @@ func TestCountAttemptWithFullShares(t *testing.T) {
 	end := func(org, device, address string) {
 		t.Helper()
 		of := DeviceCount{Org: org, Device: device, Address: address}
-		if _, err := a.Exec(`UPDATE replica_lockouts SET locked_until=1 WHERE namespace=? AND key_hash=?`, of.namespace(), of.key()); err != nil {
+		if _, err := a.Exec(`UPDATE replica_lockouts SET locked_until=1 WHERE namespace=? AND key_hash=?`, of.namespace(), lockoutName(t, a, of)); err != nil {
 			t.Fatal(err)
 		}
 	}

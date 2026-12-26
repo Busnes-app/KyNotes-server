@@ -120,7 +120,9 @@ func TestReplicaOpenRefusesMismatchedTargetBeforePendingMigration(t *testing.T) 
 		DROP FUNCTION dirty_org_report() CASCADE;
 		DROP FUNCTION dirty_org_status_report() CASCADE;
 		ALTER TABLE org_usage DROP COLUMN report_after;
-		DROP TABLE sso_key_setup, sso_keyring_bindings, ended_sessions;
+		DROP TABLE sso_key_setup, sso_keyring_bindings, ended_sessions, replica_hash_keys;
+		DROP INDEX replica_lockouts_generation;
+		ALTER TABLE replica_lockouts DROP COLUMN key_day;
 		DROP TABLE sso_device_key_setup, sso_device_keyring_bindings, sso_native_flows;
 		DROP INDEX devices_sso_scope;
 		DROP INDEX IF EXISTS idx_comments_container_seq, idx_conflicts_container_seq, idx_upload_sessions_container_status, idx_object_versions_org_digest, idx_containers_org, idx_sessions_hard_expiry;

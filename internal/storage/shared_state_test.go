@@ -59,8 +59,12 @@ func TestReplicaSecurityStateIsSharedAndAtomic(t *testing.T) {
 	if ok, err := AllowRate(ctx, b, "challenge", "ip\x00secret", 1, 1); !ok || err != nil {
 		t.Fatalf("namespaces interfere: %v %v", ok, err)
 	}
+	keys, err := readStateKeys(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var raw string
-	if err := a.QueryRow(`SELECT key_hash FROM replica_rates WHERE key_hash=?`, StateHash("login\x00ip\x00secret")).Scan(&raw); err != nil || len(raw) != 64 {
+	if err := a.QueryRow(`SELECT key_hash FROM replica_rates WHERE key_hash=?`, keys.names("login\x00ip\x00secret").today).Scan(&raw); err != nil || len(raw) != 64 {
 		t.Fatalf("keys not hashed: %q %v", raw, err)
 	}
 	spent.Store(0)
@@ -94,7 +98,7 @@ func TestReplicaSecurityStateIsSharedAndAtomic(t *testing.T) {
 		t.Fatalf("new generation: %q %v %v", fresh, ok, err)
 	}
 	for _, success := range []bool{false, true} {
-		if err := ReleaseLockout(ctx, a, "login", "user\x00ip", old, 3, success); err != nil {
+		if err := ReleaseLockout(ctx, a, "login", old, 3, success); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -102,7 +106,7 @@ func TestReplicaSecurityStateIsSharedAndAtomic(t *testing.T) {
 	if err := a.QueryRow(`SELECT failures FROM replica_lockouts WHERE generation=?`, fresh).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("old release changed fresh window: %d %v", n, err)
 	}
-	if err := ReleaseLockout(ctx, a, "login", "user\x00ip", fresh, 3, false); err != nil {
+	if err := ReleaseLockout(ctx, a, "login", fresh, 3, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.QueryRow(`SELECT count(*) FROM replica_lockouts`).Scan(&n); err != nil || n != 0 {

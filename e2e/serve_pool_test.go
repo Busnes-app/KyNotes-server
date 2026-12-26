@@ -4,6 +4,9 @@ package e2e
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/url"
@@ -14,7 +17,6 @@ import (
 
 	"github.com/Busnes-app/kynotes-server/internal/app"
 	"github.com/Busnes-app/kynotes-server/internal/logging"
-	"github.com/Busnes-app/kynotes-server/internal/storage"
 )
 
 func TestMultiServeConnectionBudget(t *testing.T) {
@@ -62,12 +64,21 @@ func TestMultiServeConnectionBudget(t *testing.T) {
 	await(func() bool { return f.polls.Load() > 0 })
 
 	// Starting a confirmation debits an atomic row before it asks for the session, so hold the loopback client's bucket, not just the writer gate.
+	var secret []byte
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO replica_hash_keys(day,key) VALUES(floor(extract(epoch FROM clock_timestamp())/86400)::bigint,'\x01') ON CONFLICT(day) DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.QueryRowContext(ctx, `SELECT key FROM replica_hash_keys WHERE day=floor(extract(epoch FROM clock_timestamp())/86400)::bigint`).Scan(&secret); err != nil {
+		t.Fatal(err)
+	}
+	name := hmac.New(sha256.New, secret)
+	name.Write([]byte("http\x00auth\x00127.0.0.1"))
+	key := hex.EncodeToString(name.Sum(nil))
 	tx, err := f.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	key := storage.StateHash("http\x00auth\x00127.0.0.1")
 	if _, err := tx.ExecContext(ctx, `INSERT INTO replica_rates(key_hash,tat_us) VALUES(?,0) ON CONFLICT(key_hash) DO UPDATE SET tat_us=0`, key); err != nil {
 		t.Fatal(err)
 	}

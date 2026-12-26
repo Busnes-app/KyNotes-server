@@ -244,11 +244,12 @@ func clearFreshTarget(ctx context.Context, pc *pgx.Conn, tables []archiveTable) 
 	return nil
 }
 
-// archiveTables lists the schema's tables, parents before children, with their columns.
+// archiveTables lists the schema's tables, parents before children, with their columns. An unlogged
+// table is in no backup, whatever makes it: replica_hash_keys holds the keys of hashes that are.
 func archiveTables(ctx context.Context, pc *pgx.Conn) ([]archiveTable, error) {
 	rows, err := pc.Query(ctx, `SELECT c.relname, array_agg(a.attname ORDER BY a.attnum)::text[]
 FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated=''
-WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND c.relname<>'schema_migrations'
+WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND c.relpersistence='p' AND c.relname<>'schema_migrations'
 GROUP BY c.relname ORDER BY c.relname`)
 	if err != nil {
 		return nil, err
