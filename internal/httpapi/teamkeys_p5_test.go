@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 var (
@@ -857,12 +858,24 @@ func TestIdentityResetIsLimitedPerDay(t *testing.T) {
 	if g, _ := generationOf(t, tm.owner, tm.id); g != generation {
 		t.Fatalf("a refused reset retired the team: %d -> %d", generation, g)
 	}
-	// Resets older than a day no longer count.
-	if _, err := tm.owner.db.Exec(`UPDATE audit_events SET created_at='2020-01-01T00:00:00Z' WHERE user_id=? AND event='identity.create'`, ed.id); err != nil {
+	// The audit records are for reading only: the limit stands without them.
+	if _, err := tm.owner.db.Exec(`DELETE FROM audit_events`); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, _ := reset(41); code != http.StatusOK {
+	if code, out, _ := reset(41); code != http.StatusTooManyRequests {
+		t.Fatal("a reset over the limit without audit records", code, out)
+	}
+	// A reset older than a day no longer counts, the two after it do.
+	now := time.Now().UTC()
+	old, recent := now.Add(-24*time.Hour).Format(time.RFC3339), now.Add(-time.Hour).Format(time.RFC3339)
+	if _, err := tm.owner.db.Exec(`UPDATE users SET key_resets=? WHERE id=?`, old+" "+recent+" "+recent, ed.id); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := reset(42); code != http.StatusOK {
 		t.Fatal("a reset after the window", code, out)
+	}
+	if code, out, _ := reset(43); code != http.StatusTooManyRequests {
+		t.Fatal("a second reset after the window", code, out)
 	}
 }
 
@@ -873,6 +886,9 @@ func TestStewardsSeeWhoResetTheirKey(t *testing.T) {
 	tm.editor.stepUp(t)
 	if code, out := status(t, tm.editor.do(t, http.MethodPut, "/api/v1/me/identity", resetBody(bytes.Repeat([]byte{8}, 32), expecting(tm.editorID)+resetRecovery+b64s(recoveryCopy)+`"}`), true, false)); code != http.StatusOK {
 		t.Fatal("reset", code, out)
+	}
+	if _, err := tm.owner.db.Exec(`DELETE FROM audit_events`); err != nil { // the list does not need them
+		t.Fatal(err)
 	}
 	resetAt := func(p *pairClient) map[string]string {
 		var list []struct{ UserID, KeyResetAt string }

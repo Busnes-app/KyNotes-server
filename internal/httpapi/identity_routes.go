@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kynotes-server/internal/auth"
@@ -59,8 +60,8 @@ func (errResetWrap) Error() string { return "reset wrap does not match the accou
 
 // identityResetsPerDay bounds the self-service reset per account and rolling day. Each reset
 // retires every keyed notebook the user belongs to until a steward mints, so one member must not
-// be able to hold a team in waiting. Counted from the audit rows in the reset's own transaction,
-// so it survives restarts and concurrent requests.
+// be able to hold a team in waiting. Counted on the user's row (key_resets) in the reset's own
+// transaction, so it survives restarts and concurrent requests.
 // ponytail: a constant; upgrade to a ratelimit key if operators need to tune it.
 const identityResetsPerDay = 3
 
@@ -69,23 +70,31 @@ type errResetLimit struct{ until time.Time }
 
 func (errResetLimit) Error() string { return "identity reset limit reached" }
 
-// checkResetLimitTx refuses a reset once userID completed identityResetsPerDay of them in the
-// last 24 hours. Every completed reset writes one identity.create audit row whose reason has ",reset".
-func checkResetLimitTx(tx *sql.Tx, userID string, now time.Time) error {
-	var count int
-	var oldest string
-	if err := tx.QueryRow(`SELECT COUNT(*),COALESCE(MIN(created_at),'') FROM audit_events WHERE user_id=? AND event='identity.create' AND outcome='success' AND reason_code LIKE '%,reset%' AND created_at>?`, userID, now.Add(-24*time.Hour).Format(time.RFC3339)).Scan(&count, &oldest); err != nil {
+// spendResetTx records a reset by userID, or refuses it when identityResetsPerDay of them are
+// younger than 24 hours. It keeps the times of that many, oldest first.
+func spendResetTx(tx *sql.Tx, userID string, now time.Time) error {
+	var stored string
+	if err := tx.QueryRow(`SELECT key_resets FROM users WHERE id=?`, userID).Scan(&stored); err != nil {
 		return err
 	}
-	if count < identityResetsPerDay {
-		return nil
+	times := strings.Fields(stored)
+	if len(times) >= identityResetsPerDay {
+		times = times[len(times)-identityResetsPerDay:]
+		first, err := time.Parse(time.RFC3339, times[0])
+		if err != nil {
+			return err
+		}
+		if until := first.Add(24 * time.Hour); now.Before(until) {
+			return errResetLimit{until: until}
+		}
+		times = times[1:]
 	}
-	first, err := time.Parse(time.RFC3339, oldest)
-	if err != nil {
-		return err
-	}
-	return errResetLimit{until: first.Add(24 * time.Hour)}
+	_, err := tx.Exec(`UPDATE users SET key_resets=? WHERE id=?`, strings.Join(append(times, now.Format(time.RFC3339)), " "), userID)
+	return err
 }
+
+// lastReset is the newest of a user's key_resets, "" for none.
+func lastReset(stored string) string { return stored[strings.LastIndexByte(stored, ' ')+1:] }
 
 func decodeWrappedIdentity(value string) ([]byte, bool) {
 	wrapped, err := base64.StdEncoding.DecodeString(value)
@@ -298,7 +307,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 				}
 			}
 			if in.Replace {
-				if err := checkResetLimitTx(tx, s.UserID, time.Now().UTC()); err != nil {
+				if err := spendResetTx(tx, s.UserID, time.Now().UTC()); err != nil {
 					return err
 				}
 				// Compare-and-swap: only the identity this browser saw listed is replaced.

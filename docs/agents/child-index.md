@@ -1462,8 +1462,8 @@
   recovery copy and (password users) its password copy, revokes other sessions and paired devices with
   their envelopes, advances `key_generation` in every keyed container where the user is an approved member (`retireKeysTx`,
   as a removal; stewards mint the next key), refuses the old key and audits `identity.reset`
-  (`containers_retired=N`), at most `identityResetsPerDay` (3) a rolling day (`429`); members lists give stewards
-  `keyResetAt`; a minting sweep also wraps history in that pass. Verify `TestIdentityReset*`,
+  (`containers_retired=N`), at most `identityResetsPerDay` (3) a rolling day (`429`), counted in `users.key_resets` (the newest three times; no
+  rule reads audit records); members lists give stewards `keyResetAt`, the last of them; a minting sweep also wraps history in that pass. Verify `TestIdentityReset*`,
   `TestStewardsSeeWhoResetTheirKey`, keyService and keyNotices tests. Recovery and administrator resets keep
   the identity and remove only its password copy; the user's own password change re-adds it when
   `GET /me/identity` says `passwordCopy:"addable"` (never for KySignOn-linked accounts). Web:
