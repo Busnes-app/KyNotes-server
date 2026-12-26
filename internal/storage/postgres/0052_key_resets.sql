@@ -1,8 +1,9 @@
 -- When the member last reset their own encryption key: the newest three times (RFC 3339, UTC), oldest first,
 -- separated by spaces. Three is the limit of a day (identityResetsPerDay); stewards see the last one.
--- Filled from the audit records, which no rule reads for this any more. They are read before users is
--- locked, so that nobody's request waits for that. An erased account gets none.
-CREATE TEMP TABLE key_reset_times AS
+-- Filled from the audit records, which no rule reads for this any more. An erased account
+-- gets none. readKeyResets (postgres.go) runs the first statement before the migration's transaction,
+-- which holds back every write, so that nobody waits for that read.
+CREATE TEMP TABLE IF NOT EXISTS key_reset_times AS
   SELECT user_id,string_agg(created_at,' ' ORDER BY created_at) AS times FROM (
     SELECT user_id,created_at,row_number() OVER (PARTITION BY user_id ORDER BY created_at DESC) AS n FROM audit_events
     WHERE event='identity.create' AND outcome='success' AND reason_code LIKE '%,reset%') a
