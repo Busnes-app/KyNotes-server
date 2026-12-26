@@ -1,0 +1,1 @@
+-- PostgreSQL only (its 0051_state_hash_keys.sql): one server keeps limits and lockouts in memory.

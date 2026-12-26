@@ -59,8 +59,12 @@ func TestReplicaSecurityStateIsSharedAndAtomic(t *testing.T) {
 	if ok, err := AllowRate(ctx, b, "challenge", "ip\x00secret", 1, 1); !ok || err != nil {
 		t.Fatalf("namespaces interfere: %v %v", ok, err)
 	}
+	keys, err := readStateKeys(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var raw string
-	if err := a.QueryRow(`SELECT key_hash FROM replica_rates WHERE key_hash=?`, StateHash("login\x00ip\x00secret")).Scan(&raw); err != nil || len(raw) != 64 {
+	if err := a.QueryRow(`SELECT key_hash FROM replica_rates WHERE key_hash=?`, keys.names("login\x00ip\x00secret").today).Scan(&raw); err != nil || len(raw) != 64 {
 		t.Fatalf("keys not hashed: %q %v", raw, err)
 	}
 	spent.Store(0)

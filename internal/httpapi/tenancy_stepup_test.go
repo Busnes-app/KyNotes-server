@@ -1,7 +1,10 @@
 package httpapi
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -51,8 +54,14 @@ func TestMultiModeSSOStepUpCreatesAnIdentityAndServesExport(t *testing.T) {
 		if err := f.db.QueryRow(`SELECT id FROM users WHERE sso_subject='carol'`).Scan(&user); err != nil {
 			t.Fatal(err)
 		}
+		var key []byte
+		if err := f.db.QueryRow(`SELECT key FROM replica_hash_keys ORDER BY day LIMIT 1`).Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+		name := hmac.New(sha256.New, key)
+		name.Write([]byte("http\x00challenge\x00" + user))
 		var spent int
-		if err := f.db.QueryRow(`SELECT count(*) FROM replica_rates WHERE key_hash=?`, storage.StateHash("http\x00challenge\x00"+user)).Scan(&spent); err != nil || spent != 1 {
+		if err := f.db.QueryRow(`SELECT count(*) FROM replica_rates WHERE key_hash=?`, hex.EncodeToString(name.Sum(nil))).Scan(&spent); err != nil || spent != 1 {
 			t.Fatalf("shared challenge budget not spent: %d (%v)", spent, err)
 		}
 	}

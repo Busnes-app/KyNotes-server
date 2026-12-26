@@ -1650,6 +1650,8 @@ multi startup or complete the native backup/object/runtime prerequisites.
 
 - Migration 0036 is a SQLite no-op and creates PG-only `replica_logins`, `replica_rates`,
   `replica_lockouts` and `replica_presence`; reminder claim columns are PG-only too.
+- Migration 0051 adds PG-only `replica_hash_keys` (UNLOGGED), the daily keys of the names in
+  `replica_rates` and `replica_lockouts`.
 - Shared mode is selected from the database record. SQLite keeps its existing memory paths.
   PKCE state is hashed, consumed atomically, expired and capped at 1024 by oldest expiry;
   pending settings are bound by hash without persisting environment client/directory secrets.
