@@ -472,7 +472,9 @@
   anything that can hold a client address is named that way, never by `StateHash`. A row is found under today's and
   yesterday's key, and each write moves it to today's, so a lock must stay shorter than a day. The sweep makes keys
   ahead, drops them after their second day, and drops counts that never locked with them. The table is UNLOGGED and
-  `archiveTables` skips unlogged tables, so no backup holds the keys: keep both. Verify `TestStateKey*`,
+  `archiveTables` skips unlogged tables, so no backup holds the keys: keep both. A key read before midnight may be used
+  after it: `AllowRate` spends only on its key's day and starts again otherwise, and `ReleaseLockout` goes by the
+  row's generation. Verify `TestStateKey*`, `TestReleaseFollowsALockoutToItsNewName`, `TestRateSpendOverMidnight*`,
   `TestSweepRemovesOldStateKeysAndUnlockedCounts` and `TestBackupPostgresLeavesStateKeysOut`.
   Presence has an org-match backstop, current-membership writes and membership-filtered reads.
   Reminders claim for two minutes before sending and delete only their own token; rescheduling

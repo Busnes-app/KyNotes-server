@@ -94,14 +94,14 @@ func TestPostgresPendingLoginIgnoresInstallWriter(t *testing.T) {
 		t.Fatalf("expired state accepted: ok=%v err=%v", ok, err)
 	}
 	// A verified device secret clears its own strike under the held gate; a stale generation cannot.
-	if err := ReleaseLockout(wait, b, "device", "dev\x00192.0.2.1", "stale", 5, true); err != nil {
+	if err := ReleaseLockout(wait, b, "device", "stale", 5, true); err != nil {
 		t.Fatal(err)
 	}
 	var strikes int
 	if err := b.QueryRowContext(wait, `SELECT count(*) FROM replica_lockouts WHERE namespace='device'`).Scan(&strikes); err != nil || strikes != 1 {
 		t.Fatalf("stale generation cleared a strike: %d %v", strikes, err)
 	}
-	if err := ReleaseLockout(wait, b, "device", "dev\x00192.0.2.1", generation, 5, true); err != nil {
+	if err := ReleaseLockout(wait, b, "device", generation, 5, true); err != nil {
 		t.Fatalf("success release waited for the writer gate: %v", err)
 	}
 	if err := b.QueryRowContext(wait, `SELECT count(*) FROM replica_lockouts WHERE namespace='device'`).Scan(&strikes); err != nil || strikes != 0 {
