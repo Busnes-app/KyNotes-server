@@ -45,6 +45,8 @@ const (
 	auditSweepBatch   = 1000
 	auditSweepBatches = 20
 	auditSweepBudget  = 2 * time.Second
+
+	newestBackupRun = `SELECT at FROM audit_events WHERE event='admin.backup_run' ORDER BY at DESC LIMIT 1`
 )
 
 // SweepAudit deletes the audit records from before the given time, except the newest backup run,
@@ -58,7 +60,7 @@ func SweepAudit(ctx context.Context, db *sql.DB, before time.Time) (more bool, e
 	ctx = AtomicWrite(ctx)
 	cutoff := before.UTC().Format(time.RFC3339)
 	var lastRun string
-	if err := db.QueryRowContext(ctx, `SELECT at FROM audit_events WHERE event='admin.backup_run' ORDER BY at DESC LIMIT 1`).Scan(&lastRun); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := db.QueryRowContext(ctx, newestBackupRun).Scan(&lastRun); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	const old = `SELECT id FROM audit_events WHERE at<?1 AND (at<>'' OR created_at<?1) AND NOT (event='admin.backup_run' AND at=?3) LIMIT ?2`

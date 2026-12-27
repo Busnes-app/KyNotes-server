@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,6 +62,14 @@ func TestSweepAuditDeletesByAgeAndKeepsTheNewestBackupRun(t *testing.T) {
 	var kept string
 	if err := db.QueryRow(`SELECT string_agg(object_id,',' ORDER BY object_id) FROM audit_events WHERE object_id IN ('older-run','newest-run','old','recent','early-old','early-recent','bulk')`).Scan(&kept); err != nil || kept != "early-recent,newest-run,recent" {
 		t.Fatalf("kept %q %v", kept, err)
+	}
+	// Without the index every call reads the whole table where no backup run is recorded.
+	if !IsPostgres(db) {
+		var id, parent, unused int
+		var plan string
+		if err := db.QueryRow(`EXPLAIN QUERY PLAN `+newestBackupRun).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "idx_audit_backup_run") {
+			t.Fatalf("plan %q %v", plan, err)
+		}
 	}
 }
 
