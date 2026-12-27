@@ -96,6 +96,19 @@ func TestGCRetentionBelowOneHourIsRefused(t *testing.T) {
 	}
 }
 
+func TestAuditRetentionIsOffOrAtLeastAnHour(t *testing.T) {
+	c := testConfig(t)
+	if c.Audit.Retention != "" {
+		t.Fatalf("records are deleted by default after %q", c.Audit.Retention)
+	}
+	for value, ok := range map[string]bool{"": true, "0": true, "1h": true, "24h": true, "59m": false, "-24h": false, "a day": false} {
+		c.Audit.Retention = value
+		if err := Validate(c); (err == nil) != ok || (err != nil && !strings.Contains(err.Error(), "audit.retention")) {
+			t.Errorf("%q: %v", value, err)
+		}
+	}
+}
+
 func TestBehindProxyWithoutTrustedProxiesIsRefused(t *testing.T) {
 	c := testConfig(t)
 	c.Server.BehindProxy = true

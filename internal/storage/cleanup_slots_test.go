@@ -150,7 +150,7 @@ func TestCleanupSlotFixedOverwriteIsImmutableAfterCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err = s.WithTx(context.Background(), func(tx *sql.Tx) error {
-		return FillCleanupAuditTx(tx, "comment", source, "usr_00000000000000000000000000", strings.Repeat("<", 128), "2026-11-05T00:00:00Z")
+		return FillCleanupAuditTx(tx, "comment", source, "usr_00000000000000000000000000", strings.Repeat("<", 128), time.Now().UTC().Format(time.RFC3339))
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -499,3 +499,29 @@ func TestLargeSnapshotIsSplitAndReassembled(t *testing.T) {
 		t.Fatalf("status sizes: %d %d %v", st.DatabaseBytes, st.CapsuleLimitBytes, err)
 	}
 }
+
+// The Backups page takes the last result from the audit log, so a clean-up by age keeps that record,
+// with the index for it and without.
+func TestLastResultSurvivesAuditSweep(t *testing.T) {
+	for _, index := range []bool{true, false} {
+		svc, _ := fixture(t)
+		if !index {
+			if _, err := svc.store.DB().Exec(`DROP INDEX idx_audit_backup_run`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := svc.Run(context.Background(), "system", "test"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.SweepAudit(context.Background(), svc.store.DB(), time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		var left int
+		if err := svc.store.DB().QueryRow(`SELECT count(*) FROM audit_events`).Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := svc.Status(); err != nil || st.LastResult != "success" || left != 1 {
+			t.Fatalf("index %v: last result %q, %d records left, %v", index, st.LastResult, left, err)
+		}
+	}
+}

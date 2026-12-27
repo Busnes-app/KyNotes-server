@@ -29,6 +29,7 @@ type replicaSchedules struct {
 	gc           func(ctx context.Context, now time.Time, start bool) (more bool, err error) // one slice of a pass
 	purge        storage.PurgeObjects
 	backup       func(context.Context, time.Time) error
+	auditKeep    time.Duration // audit.retention; 0 keeps the records
 	log          *logging.Logger
 	minute, gcAt time.Time
 	gcMore       bool
@@ -68,6 +69,9 @@ func (s *replicaSchedules) tick(owned context.Context, now time.Time) {
 		run("shared_state", func() error { return storage.SweepSharedState(owned, s.db) })
 		run("reminders", func() error { return s.push.Fire(owned, s.db, now) })
 		run("backup", func() error { return s.backup(owned, now) })
+		if s.auditKeep > 0 {
+			run("audit_sweep", func() error { _, err := storage.SweepAudit(owned, s.db, now.Add(-s.auditKeep)); return err })
+		}
 	}
 	// A pass runs one bounded slice per tick until done; the interval counts from its start.
 	if start := !s.gcMore && !now.Before(s.gcAt); start || s.gcMore {

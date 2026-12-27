@@ -219,8 +219,8 @@ moves one must update this page in the same change.
 
 ### Cleanup capacity
 
-Comment deletion and sealed-link revocation fund their immutable audit payloads
-at admission, retain bounded source-row layout padding, and consume both changes
+Comment deletion and sealed-link revocation fund their audit payloads (immutable
+until an optional `audit.retention` removes them by age) at admission, retain bounded source-row layout padding, and consume both changes
 atomically. [Cleanup capacity](CLEANUP-CAPACITY.md) records the pinned SQLite
 physical boundary, explicit coverage limits, safe legacy upgrade refusal and
 executable before/after regressions. Restore verifies the new audit counts and

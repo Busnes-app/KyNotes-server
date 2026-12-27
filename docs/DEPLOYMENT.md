@@ -144,6 +144,15 @@ fingerprints out of band. Preserve existing deployment secrets and token sealer 
 Shutdown waits for a bounded 16-minute backup operation; Compose allows 17 minutes
 before forcibly terminating the process.
 
+## Audit records
+
+Audit records are kept for good by default. `KYNOTES_AUDIT_RETENTION` (or `audit.retention` in the
+config file) sets how long they are kept instead, for example `24h`; it must be at least `1h`, and
+`0` or empty deletes nothing. With Docker Compose, add the variable to the service's `environment`.
+A single server removes older records at each clean-up (`gc.interval`, one hour by default), whether or not
+`gc.enabled` is set. The newest backup result stays, because the Backups page shows it. Deleted records
+can't be brought back, except from a backup made before; backups keep the records they were made with.
+
 ## Plaintext copy
 
 Back up with the server stopped: stop the container, copy `/data` as one unit,

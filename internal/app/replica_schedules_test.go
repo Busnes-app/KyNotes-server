@@ -101,6 +101,33 @@ func TestReplicaScheduleCadenceCountsFailedAttempts(t *testing.T) {
 	}
 }
 
+// Records are deleted by age only when a period is set, once a minute.
+func TestReplicaScheduleSweepsAuditOnlyWithAPeriod(t *testing.T) {
+	a, _ := scheduleReplicas(t)
+	var polls, gcs, backups, erasures atomic.Int32
+	s := testSchedules(t, a, &polls, &gcs, &backups, &erasures)
+	if err := storage.RecordAuditOutcome(a, "system", "auth.login", "", "sweep-me", "success", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	left := func() (n int) {
+		t.Helper()
+		if err := a.QueryRow(`SELECT count(*) FROM audit_events WHERE object_id='sweep-me'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	later := time.Now().Add(48 * time.Hour)
+	s.tick(context.Background(), later)
+	if left() != 1 {
+		t.Fatal("a record was deleted without a period")
+	}
+	s.auditKeep = 24 * time.Hour
+	s.tick(context.Background(), later.Add(time.Minute))
+	if left() != 0 {
+		t.Fatal("an old record outlived the period")
+	}
+}
+
 // A GC pass far longer than a grant's TTL never delays its renewal: each tick runs one GC
 // slice and reports grants first (Run 15: a 25-minute pass expired every org's grant, 413).
 // The clock is virtual: each slice stands for 30 s of sweeping, the pass for 50 minutes.
