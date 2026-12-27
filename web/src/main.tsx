@@ -1864,6 +1864,13 @@ function Workspace({
   const followHash = useRef(() => {});
   // The address this app last read or wrote. Another notebook address is newer: its hashchange is still queued.
   const seenHash = useRef(location.hash);
+  // Addresses this app wrote whose hashchange is still queued. That one opens nothing: another notebook may be picked before it arrives.
+  const ownAddresses = useRef<string[]>([]);
+  const writeHash = (hash: string) => {
+    location.hash = hash;
+    seenHash.current = location.hash;
+    ownAddresses.current.push(location.href);
+  };
   const loads = useMemo(loadGate, []);
   // Versions saved while a load reads; the load's fresh list would otherwise drop them.
   const loadCarried = useRef(new Map<string, { version: number; updatedAt?: string }>());
@@ -2074,8 +2081,7 @@ function Workspace({
     if (view !== "workspace" || !settingsTabOf(location.hash)) return;
     if (queueMode || !selected) history.pushState(null, "", location.pathname + location.search);
     else {
-      location.hash = formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id });
-      seenHash.current = location.hash;
+      writeHash(formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id }));
     }
   }, [view]);
   useEffect(() => {
@@ -2084,10 +2090,10 @@ function Workspace({
     const next = formatRoute({ container: selected.id, section: sectionID, page: selectedNote?.id });
     if (location.hash === next) return;
     // Normalizing an empty or unparseable hash must not add a history entry.
-    if (!parseRoute(location.hash).container) history.replaceState(null, "", next);
-    else if (location.hash === seenHash.current) location.hash = next;
-    else return;
-    seenHash.current = location.hash;
+    if (!parseRoute(location.hash).container) {
+      history.replaceState(null, "", next);
+      seenHash.current = location.hash;
+    } else if (location.hash === seenHash.current) writeHash(next);
   }, [queueMode, loadingContainer, selected?.id, sectionID, selectedNote?.id]);
   useEffect(() => {
     const follow = () => void (async () => {
@@ -2118,7 +2124,11 @@ function Workspace({
     if (lateHash.current && !loadingContainer) { lateHash.current = false; follow(); }
   }, [items, selected?.id, sectionID, selectedNote?.id, notes, sections, loadingContainer]);
   useEffect(() => {
-    const follow = () => followHash.current();
+    const follow = (event: HashChangeEvent) => {
+      const own = ownAddresses.current.indexOf(event.newURL);
+      if (own < 0) followHash.current();
+      else ownAddresses.current.splice(own, 1);
+    };
     window.addEventListener("hashchange", follow);
     return () => window.removeEventListener("hashchange", follow);
   }, []);
@@ -3123,7 +3133,12 @@ function Workspace({
             attention = true;
             setError(noteConflictMessage(false));
           } else {
-            if (error instanceof APIRequestError && (error.code === "not_found" || error.code === "forbidden")) {
+            // A section or group deleted elsewhere: nothing to export, so it goes here too. While that is
+            // not certain the edit stays as it is, and the next drain asks again.
+            const taken = error instanceof APIRequestError && error.code === "not_found" ? await takeServerStructure(item) : undefined;
+            if (taken) continue;
+            if (taken === false) remaining = true;
+            else if (error instanceof APIRequestError && (error.code === "not_found" || error.code === "forbidden")) {
               // Its page was deleted elsewhere, or this user may no longer edit it (now a viewer or
               // commenter): kept under Unsent edits, never sent again.
               await replaceQueuedSave(item, { ...item, gone: true });
@@ -3208,19 +3223,21 @@ function Workspace({
   }
   /**
    * A change to a section or group that another device changed first: unlike a page it has no copy to keep, so the
-   * server's version is taken and the person told. False, and the edit stays queued, for a page or while the server's
-   * version cannot be read.
+   * server's version is taken and the person told. The edit stays queued otherwise: undefined for a page, false while the
+   * server's version cannot be read, also because this user lost the notebook.
    */
-  async function takeServerStructure(item: PendingSave): Promise<boolean> {
+  async function takeServerStructure(item: PendingSave): Promise<boolean | undefined> {
     const container = selectedRef.current?.id === item.containerID ? selectedRef.current : await currentContainer(item.containerID).catch(() => undefined);
     if (!container) return false;
     const mine = await openFirst(ownCopyKeysFor(container, item.keyGeneration), (key) => decryptObject(key, item.containerID, item.id, item.payload, true)).catch(() => undefined);
-    if (mine?.type !== "section" && mine?.type !== "group") return false;
+    if (mine?.type !== "section" && mine?.type !== "group") return undefined;
     try {
       const server = await readObject(item.id).catch((error: unknown) => {
         if (error instanceof APIRequestError && error.code === "not_found") return undefined; // deleted there
         throw error;
       });
+      // The answer is the same for a notebook this user can no longer open: that throws here.
+      if (!server) await currentContainer(item.containerID);
       const theirs = server && await openFirst(readKeysFor(container, server.keyGeneration), (key) => decryptObject(key, item.containerID, item.id, server.bytes, !migrated.current.has(item.containerID)));
       if (server && theirs?.type !== mine.type) return false;
       await settleDraft(item);

@@ -635,8 +635,10 @@
   says why, and a refused hash navigation restores the URL with `replaceState`. An address that changes
   within the notebook still loading (`lateHash`) is followed once the load is done, before the
   app writes its own; a later pick drops it. The app writes its address over another notebook address
-  only when it has read that one (`seenHash`): one whose `hashchange` is still queued is newer. Any
-  new code that writes a notebook address sets `seenHash` too (`web/e2e/notebook-load.e2e.ts`). A notebook switch clears
+  only when it has read that one (`seenHash`): one whose `hashchange` is still queued is newer. The
+  `hashchange` of its own write opens nothing (`ownAddresses`), since another notebook may be picked before it arrives. Any
+  new code that writes a notebook address goes through `writeHash`, or sets `seenHash` after a `replaceState`
+  (`web/e2e/notebook-load.e2e.ts`). With no address the first notebook of `GET /api/v1/containers` opens, which lists oldest first. A notebook switch clears
   the previous notebook's state, drops superseded loads and reapplies versions saved during
   the read (`carryAll` for pages, `carryVersions` for sections and groups; `writeObject`
   records every write made during a load). Verify `order.test.ts`, `pages.test.ts`, and `notes.test.ts`.

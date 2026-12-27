@@ -86,6 +86,11 @@ const waitingFor = (name: string) => `Waiting for ${name} to open KyNotes. Once 
 /** Without a reload: an open page looks every 15 seconds while somebody waits. */
 const ITSELF = { timeout: 40_000 };
 const share = (page: Page) => page.getByRole("button", { name: "Share keys (confirm with KyIdentity)", exact: true });
+/** Compares and shares. Ends once the button is gone: KyIdentity's confirmation can come up after the last dialog, and only waiting on this page answers it. */
+async function shareWith(who: Person, fingerprint: string) {
+  await answering(who, [compare(fingerprint)], () => share(who.page).click());
+  await expect(share(who.page)).toHaveCount(0, ITSELF);
+}
 const setUp = (page: Page) => page.getByRole("button", { name: "Set up keys (confirm with KyIdentity)" });
 const cidOf = (page: Page) => /#\/(cnt_[0-9a-z]+)/.exec(page.url())?.[1] ?? "";
 /** The notebook just made: its name is on the page a moment before its address is. */
@@ -271,6 +276,8 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await eva.page.getByRole("button", { name: "Add text" }).click();
   await write(eva.page, "Written by Eva.");
   await eva.page.getByRole("button", { name: "New page" }).click();
+  // The first page stays open until it is saved; what is typed before that lands there.
+  await expect(eva.page.getByText("Click anywhere to type, or choose Add text.")).toBeVisible();
   await eva.page.getByRole("button", { name: "Add text" }).click();
   await write(eva.page, "Nobody edits this one.");
   await answering(eva, [sent], async () => { await eva.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click(); await choose(eva.page, "Gina"); });
@@ -286,12 +293,12 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await elsewhere.getByRole("button", { name: "Open notebook" }).click();
   await expect(eva.page.locator(".workspace-title")).toHaveText(NAME.answer!);
   await expect(elsewhere).toHaveCount(0);
-  await answering(eva, [compare(finns.fingerprint)], () => share(eva.page).click());
+  await shareWith(eva, finns.fingerprint);
   await expect(finn.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
   await join(gina, link);
   await expect(gina.page.getByText(waitingFor("eva"))).toBeVisible();
   await open(eva.page, cid, NAME.answer!);
-  await answering(eva, [compare(ginas.fingerprint)], () => share(eva.page).click());
+  await shareWith(eva, ginas.fingerprint);
   await expect(gina.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
 
   /** What the next owner finds on coming back: one step of their own, and nobody to wait for. */
@@ -624,7 +631,7 @@ test("a paused organization's people save a shared notebook with its files in a 
   await join(walt, link);
   await expect(walt.page.getByText(waitingFor("vera"))).toBeVisible();
   await expect(share(vera.page)).toBeVisible(ITSELF);
-  await answering(vera, [compare(walts.fingerprint)], () => share(vera.page).click());
+  await shareWith(vera, walts.fingerprint);
   await expect(walt.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
 
   await walt.page.locator(".note-row").first().click();
@@ -1173,33 +1180,61 @@ test("a change to a section that another browser deleted says so and leaves noth
   const first = await member(browser, "lou.org_b"), second = await member(browser, "lou.org_b");
   const options = (page: Page, title: string) => page.getByRole("button", { name: `Section options for ${title}` });
   await answering(first, [NAME], () => first.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
-  await first.page.getByRole("button", { name: "Notebook options" }).click();
-  await first.page.getByRole("button", { name: "New section", exact: true }).click();
-  await expect(options(first.page, "New section")).toBeVisible();
-  await expect.poll(() => unsent(first.page)).toBe(0);
-  await second.page.reload();
-  await expect(options(second.page, "New section")).toBeVisible();
-  // Refused once, as after a change of the first browser, and kept until the server's version can be read.
-  await second.page.context().setOffline(true);
-  await options(second.page, "New section").click();
-  await answering(second, [{ type: "prompt", text: "Section name", answer: "Travel" }], () => second.page.getByRole("button", { name: "Rename", exact: true }).click());
-  await expect.poll(() => unsent(second.page)).toBe(1);
-  await second.page.evaluate(() => new Promise<void>((resolve, reject) => {
-    const open = indexedDB.open("kynotes-web");
-    open.onsuccess = () => {
-      const tx = open.result.transaction("pending", "readwrite"), rows = tx.objectStore("pending").getAll();
-      rows.onsuccess = () => tx.objectStore("pending").put({ ...rows.result[0], conflicted: true });
-      tx.oncomplete = () => { open.result.close(); resolve(); };
-      tx.onerror = () => reject(tx.error);
-    };
-  }));
-  await options(first.page, "New section").click();
-  await answering(first, [{ type: "confirm", text: /^Delete section "New section"/ }], () => first.page.getByRole("button", { name: "Delete section" }).click());
-  await expect(options(first.page, "New section")).toBeHidden();
+  /** A new section of the first browser that the second one renames without a connection. */
+  const renamedOffline = async (title: string) => {
+    await first.page.getByRole("button", { name: "Notebook options" }).click();
+    await first.page.getByRole("button", { name: "New section", exact: true }).click();
+    await expect(options(first.page, "New section")).toBeVisible();
+    await expect.poll(() => unsent(first.page)).toBe(0);
+    await second.page.reload();
+    await second.page.getByRole("navigation", { name: "Sections" }).getByRole("button", { name: "New section", exact: true }).click();
+    await expect(options(second.page, "New section")).toBeVisible();
+    await second.page.context().setOffline(true);
+    await options(second.page, "New section").click();
+    await answering(second, [{ type: "prompt", text: "Section name", answer: title }], () => second.page.getByRole("button", { name: "Rename", exact: true }).click());
+    await expect.poll(() => unsent(second.page)).toBe(1);
+  };
+  // The server also says "not found" while this person cannot open the notebook. That deletes nothing: the name goes out later.
+  await renamedOffline("Kept");
+  let step = 0;
+  const notFound = { status: 404, json: { error: { code: "not_found", message: "not found" } } };
+  await second.page.route("**/api/v1/objects/*", (route) => {
+    const method = route.request().method();
+    if ((step === 0 && method === "PUT") || (step === 1 && method === "GET")) { step++; return route.fulfill(notFound); }
+    return route.fallback();
+  });
+  await second.page.route("**/api/v1/containers", (route) => {
+    if (step !== 2 || route.request().method() !== "GET") return route.fallback();
+    step++;
+    return route.fulfill({ json: [] });
+  });
   await second.page.context().setOffline(false);
-  await expect(second.page.getByText('The section "Travel" was deleted on another device', { exact: false })).toBeVisible({ timeout: 30_000 });
-  await expect(options(second.page, "Travel")).toBeHidden();
-  await expect.poll(() => unsent(second.page)).toBe(0);
+  await expect.poll(() => step, { timeout: 30_000 }).toBe(3);
+  await expect.poll(() => unsent(second.page), { timeout: 30_000 }).toBe(0);
+  await expect(options(second.page, "Kept")).toBeVisible();
+  await first.page.reload();
+  await expect(options(first.page, "Kept")).toBeVisible();
+
+  for (const [title, refused] of [["Travel", false], ["Taxes", true]] as const) {
+    await renamedOffline(title);
+    // Refused once, as after a change of the first browser, and kept until the server's version can be read.
+    if (refused) await second.page.evaluate(() => new Promise<void>((resolve, reject) => {
+      const open = indexedDB.open("kynotes-web");
+      open.onsuccess = () => {
+        const tx = open.result.transaction("pending", "readwrite"), rows = tx.objectStore("pending").getAll();
+        rows.onsuccess = () => tx.objectStore("pending").put({ ...rows.result[0], conflicted: true });
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+    }));
+    await options(first.page, "New section").click();
+    await answering(first, [{ type: "confirm", text: /^Delete section "New section"/ }], () => first.page.getByRole("button", { name: "Delete section" }).click());
+    await expect(options(first.page, "New section")).toBeHidden();
+    await second.page.context().setOffline(false);
+    await expect(second.page.getByText(`The section "${title}" was deleted on another device`, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(options(second.page, title)).toBeHidden();
+    await expect.poll(() => unsent(second.page)).toBe(0);
+  }
 });
 
 test("a page deleted with a conflict leaves nothing unsent behind", async ({ browser }) => {
