@@ -480,7 +480,7 @@ func eraseMember(ctx context.Context, db *sql.DB, user string) error {
 			break
 		}
 	}
-	_, err := db.ExecContext(ctx, `UPDATE users SET username='removed:'||id,auth_secret_hash='',login_salt='',recovery_hash='',recovery_used_at='',sso_subject='',sso_issuer='',password_admin_known=0,role='user',updated_at=? WHERE id=? AND status='erased'`, now, user)
+	_, err := db.ExecContext(ctx, `UPDATE users SET username='removed:'||id,auth_secret_hash='',login_salt='',recovery_hash='',recovery_used_at='',sso_subject='',sso_issuer='',password_admin_known=0,key_resets='',role='user',updated_at=? WHERE id=? AND status='erased'`, now, user)
 	return err
 }
 

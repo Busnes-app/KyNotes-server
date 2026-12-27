@@ -250,6 +250,11 @@ func (s *Store) migratePostgres(ctx context.Context, tenancy *replicaBinding) er
 	if applied > latest {
 		return fmt.Errorf("%w: database schema %d, this release knows %d", ErrSchemaNewer, applied, latest)
 	}
+	if applied > 0 && applied < 52 {
+		if err = readKeyResets(ctx, conn); err != nil {
+			return err
+		}
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -279,6 +284,20 @@ func (s *Store) migratePostgres(ctx context.Context, tenancy *replicaBinding) er
 		return fmt.Errorf("the PostgreSQL schema stops at %d; SQLite migrations reach %d", applied, latest)
 	}
 	return tx.Commit()
+}
+
+// readKeyResets runs the first statement of migration 0052, which reads all audit records into a
+// table of this session, without the writer gate that the migration's transaction holds.
+func readKeyResets(ctx context.Context, conn *sql.Conn) error {
+	file, err := postgresFS.ReadFile("postgres/0052_key_resets.sql")
+	if err != nil {
+		return err
+	}
+	first, _, _ := strings.Cut(string(file), ";\n")
+	if _, err = conn.ExecContext(AtomicWrite(ctx), first); err != nil {
+		return fmt.Errorf("0052_key_resets.sql: %w", err)
+	}
+	return nil
 }
 
 func migrationCount() (int, error) {
