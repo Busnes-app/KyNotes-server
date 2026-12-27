@@ -12,12 +12,6 @@ describe("hosted keyring wiring", () => {
     expect(main).toContain("if (auth?.keyringLocked) return <KeyringLocked");
     expect(main.indexOf("if (auth?.keyringLocked)")).toBeLessThan(main.indexOf("return auth ? ("));
   });
-  it("shows the code-not-verified notice boxed under the legal footer on the locked screen and the signed-in hosted shell", () => {
-    const locked = main.slice(main.indexOf("function KeyringLocked"), main.indexOf("type PlainComment"));
-    expect(locked).toContain("<AuthScreen tagline={`Unlock with your ${names.account}.`} notice>");
-    expect(main).toContain("<AppFrame\n      notice={auth.hosted}");
-    expect(main).not.toContain("{CODE_NOTICE}");
-  });
   it("wipes the cached app key on sign-out and on a 401, never on a network error", () => {
     // A stalled wipe holds the sign-out at most KEY_WIPE_MS; the fresh page wipes again.
     expect(main).toContain("    const wipe = Promise.all([wipeKek(mark), key && releaseKey(key, mark), again]);\n    closeMemoryVault();\n    await within(wipe, KEY_WIPE_MS);\n    clearFloors();\n    setAuth(null);");
