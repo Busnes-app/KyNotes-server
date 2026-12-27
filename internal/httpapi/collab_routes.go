@@ -32,7 +32,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		}
 		// keyResetAt (stewards only): the member's last self-service key reset, which retires this
 		// notebook's key until a steward mints the next one; the cause of a waiting notebook.
-		rows, err := db.Query(`SELECT m.user_id,`+shownNameSQL+`,m.role,COALESCE((SELECT MAX(a.created_at) FROM audit_events a WHERE a.user_id=m.user_id AND a.event='identity.create' AND a.outcome='success' AND a.reason_code LIKE '%,reset%'),''),m.approved,m.pending_role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.container_id=? AND m.revoked_at='' ORDER BY `+shownOrderSQL, cid)
+		rows, err := db.Query(`SELECT m.user_id,`+shownNameSQL+`,m.role,u.key_resets,m.approved,m.pending_role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.container_id=? AND m.revoked_at='' ORDER BY `+shownOrderSQL, cid)
 		if err != nil {
 			WriteError(w, r, 500, "internal", "internal server error")
 			return
@@ -40,10 +40,10 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		defer rows.Close()
 		out := []map[string]any{}
 		for rows.Next() {
-			var id, username, memberRole, resetAt string
+			var id, username, memberRole, resets string
 			var approved bool
 			var pending string
-			if rows.Scan(&id, &username, &memberRole, &resetAt, &approved, &pending) != nil {
+			if rows.Scan(&id, &username, &memberRole, &resets, &approved, &pending) != nil {
 				WriteError(w, r, 500, "internal", "internal server error")
 				return
 			}
@@ -51,7 +51,7 @@ func CollabRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			if pending != "" {
 				member["pendingRole"] = pending // the role approval grants; role reads viewer until then
 			}
-			if isSteward(role) && resetAt != "" {
+			if resetAt := lastReset(resets); isSteward(role) && resetAt != "" {
 				member["keyResetAt"] = resetAt
 			}
 			out = append(out, member)
