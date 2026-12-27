@@ -17,5 +17,5 @@ export const names = {
 /** The About line. Self-hosted installs are built on Ky Technologies; see ky-ui README "Brand". */
 export const brandLine = brand.strings.technologyLine;
 
-/** Shown on every page of the Krotri build (`LegalFooter`), and on pages that handle keys in a hosted install, where the server also serves this page's code (keyring spec, "Launch keeps CSP, SRI, Integrity-Policy and the notice"). */
-export const CODE_NOTICE = `Code not verified: you're trusting ${brand.suite}'s server for this page.`;
+/** What a browser user trusts, said once in Settings → Account (owner decision 2026-12-27). */
+export const TRUST_TEXT = [brand.strings.browserTrustLine, brand.strings.phoneAppsLine, brand.strings.phoneSignInLine].filter(Boolean).join(" ");

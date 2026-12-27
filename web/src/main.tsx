@@ -92,7 +92,7 @@ import { keepShareLabel } from "./shareLabels";
 import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from "./floors";
 import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
 import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
-import { names, profile } from "./brand";
+import { names, profile, TRUST_TEXT } from "./brand";
 import { askForgetDevice } from "./forgetDevice";
 import { clearSignOutPending, forgetSignedOut, isBorrowed, KEY_WIPE_MS, keptAfter, keyKept, type KeyKept, keysOwed, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteBorrowed, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
@@ -335,7 +335,7 @@ function KeyringLocked({ reason, onLogout }: { reason: LockReason; onLogout: () 
   const [busy, setBusy] = useState(false);
   const retry = () => { setBusy(true); setFailed(false); void restartKeyringSignIn().catch(() => { setFailed(true); setBusy(false); }); };
   return (
-    <AuthScreen tagline={`Unlock with your ${names.account}.`} notice>
+    <AuthScreen tagline={`Unlock with your ${names.account}.`}>
       <div className="ky-auth-card">
         <p role="alert">{failed ? "Sign-in could not start. Try again." : LOCKED_TEXT[reason]}</p>
         {reason !== "legacy_key" && reason !== "nothing_kept" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
@@ -1245,7 +1245,7 @@ function Login({
 }
 
 /** The suite sign-in frame (ky-ui shell): theme picker, mark, name, one card and the help line. */
-function AuthScreen({ tagline, help, notice = false, children }: { tagline: string; help?: string; notice?: boolean; children: React.ReactNode }) {
+function AuthScreen({ tagline, help, children }: { tagline: string; help?: string; children: React.ReactNode }) {
   return (
     <main className="ky-auth">
       <div className="ky-auth-theme"><ThemeSwitcher /></div>
@@ -1258,7 +1258,7 @@ function AuthScreen({ tagline, help, notice = false, children }: { tagline: stri
         {children}
         {help && <p className="ky-auth-help">{help}</p>}
       </div>
-      <LegalFooter notice={notice} />
+      <LegalFooter />
     </main>
   );
 }
@@ -4230,7 +4230,6 @@ function Workspace({
   );
   return (
     <AppFrame
-      notice={auth.hosted}
       className={`workspace${queueMode ? " queue-mode" : ""}${inWorkspace ? " has-panes" : ""}`}
       label="Primary"
       onSignOut={onLogout}
@@ -4866,6 +4865,7 @@ function SettingsView({
               ? "This browser holds your encryption key, so your notes open here while you are signed in. It keeps nothing that can sign you in."
               : "This browser keeps nothing that can sign you in."}
           </p>
+          <p className="config-muted">{TRUST_TEXT}</p>
           <p className="config-muted">Your user ID: <code>{userID}</code>. Team owners need it to invite you.</p>
           <p className="config-muted">
             {ownFingerprint
