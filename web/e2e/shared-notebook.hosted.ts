@@ -1178,33 +1178,35 @@ test("a change to a section that another browser deleted says so and leaves noth
   const first = await member(browser, "lou.org_b"), second = await member(browser, "lou.org_b");
   const options = (page: Page, title: string) => page.getByRole("button", { name: `Section options for ${title}` });
   await answering(first, [NAME], () => first.page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
-  await first.page.getByRole("button", { name: "Notebook options" }).click();
-  await first.page.getByRole("button", { name: "New section", exact: true }).click();
-  await expect(options(first.page, "New section")).toBeVisible();
-  await expect.poll(() => unsent(first.page)).toBe(0);
-  await second.page.reload();
-  await expect(options(second.page, "New section")).toBeVisible();
-  // Refused once, as after a change of the first browser, and kept until the server's version can be read.
-  await second.page.context().setOffline(true);
-  await options(second.page, "New section").click();
-  await answering(second, [{ type: "prompt", text: "Section name", answer: "Travel" }], () => second.page.getByRole("button", { name: "Rename", exact: true }).click());
-  await expect.poll(() => unsent(second.page)).toBe(1);
-  await second.page.evaluate(() => new Promise<void>((resolve, reject) => {
-    const open = indexedDB.open("kynotes-web");
-    open.onsuccess = () => {
-      const tx = open.result.transaction("pending", "readwrite"), rows = tx.objectStore("pending").getAll();
-      rows.onsuccess = () => tx.objectStore("pending").put({ ...rows.result[0], conflicted: true });
-      tx.oncomplete = () => { open.result.close(); resolve(); };
-      tx.onerror = () => reject(tx.error);
-    };
-  }));
-  await options(first.page, "New section").click();
-  await answering(first, [{ type: "confirm", text: /^Delete section "New section"/ }], () => first.page.getByRole("button", { name: "Delete section" }).click());
-  await expect(options(first.page, "New section")).toBeHidden();
-  await second.page.context().setOffline(false);
-  await expect(second.page.getByText('The section "Travel" was deleted on another device', { exact: false })).toBeVisible({ timeout: 30_000 });
-  await expect(options(second.page, "Travel")).toBeHidden();
-  await expect.poll(() => unsent(second.page)).toBe(0);
+  for (const [title, refused] of [["Travel", false], ["Taxes", true]] as const) {
+    await first.page.getByRole("button", { name: "Notebook options" }).click();
+    await first.page.getByRole("button", { name: "New section", exact: true }).click();
+    await expect(options(first.page, "New section")).toBeVisible();
+    await expect.poll(() => unsent(first.page)).toBe(0);
+    await second.page.reload();
+    await expect(options(second.page, "New section")).toBeVisible();
+    await second.page.context().setOffline(true);
+    await options(second.page, "New section").click();
+    await answering(second, [{ type: "prompt", text: "Section name", answer: title }], () => second.page.getByRole("button", { name: "Rename", exact: true }).click());
+    await expect.poll(() => unsent(second.page)).toBe(1);
+    // Refused once, as after a change of the first browser, and kept until the server's version can be read.
+    if (refused) await second.page.evaluate(() => new Promise<void>((resolve, reject) => {
+      const open = indexedDB.open("kynotes-web");
+      open.onsuccess = () => {
+        const tx = open.result.transaction("pending", "readwrite"), rows = tx.objectStore("pending").getAll();
+        rows.onsuccess = () => tx.objectStore("pending").put({ ...rows.result[0], conflicted: true });
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+    }));
+    await options(first.page, "New section").click();
+    await answering(first, [{ type: "confirm", text: /^Delete section "New section"/ }], () => first.page.getByRole("button", { name: "Delete section" }).click());
+    await expect(options(first.page, "New section")).toBeHidden();
+    await second.page.context().setOffline(false);
+    await expect(second.page.getByText(`The section "${title}" was deleted on another device`, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(options(second.page, title)).toBeHidden();
+    await expect.poll(() => unsent(second.page)).toBe(0);
+  }
 });
 
 test("a page deleted with a conflict leaves nothing unsent behind", async ({ browser }) => {

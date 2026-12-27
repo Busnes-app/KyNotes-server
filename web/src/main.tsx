@@ -3133,6 +3133,8 @@ function Workspace({
             attention = true;
             setError(noteConflictMessage(false));
           } else {
+            // A section or group deleted elsewhere: nothing to export, so it goes here too.
+            if (error instanceof APIRequestError && error.code === "not_found" && await takeServerStructure(item)) continue;
             if (error instanceof APIRequestError && (error.code === "not_found" || error.code === "forbidden")) {
               // Its page was deleted elsewhere, or this user may no longer edit it (now a viewer or
               // commenter): kept under Unsent edits, never sent again.
