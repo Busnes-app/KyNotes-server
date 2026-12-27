@@ -3133,9 +3133,12 @@ function Workspace({
             attention = true;
             setError(noteConflictMessage(false));
           } else {
-            // A section or group deleted elsewhere: nothing to export, so it goes here too.
-            if (error instanceof APIRequestError && error.code === "not_found" && await takeServerStructure(item)) continue;
-            if (error instanceof APIRequestError && (error.code === "not_found" || error.code === "forbidden")) {
+            // A section or group deleted elsewhere: nothing to export, so it goes here too. While that is
+            // not certain the edit stays as it is, and the next drain asks again.
+            const taken = error instanceof APIRequestError && error.code === "not_found" ? await takeServerStructure(item) : undefined;
+            if (taken) continue;
+            if (taken === false) remaining = true;
+            else if (error instanceof APIRequestError && (error.code === "not_found" || error.code === "forbidden")) {
               // Its page was deleted elsewhere, or this user may no longer edit it (now a viewer or
               // commenter): kept under Unsent edits, never sent again.
               await replaceQueuedSave(item, { ...item, gone: true });
@@ -3220,19 +3223,21 @@ function Workspace({
   }
   /**
    * A change to a section or group that another device changed first: unlike a page it has no copy to keep, so the
-   * server's version is taken and the person told. False, and the edit stays queued, for a page or while the server's
-   * version cannot be read.
+   * server's version is taken and the person told. The edit stays queued otherwise: undefined for a page, false while the
+   * server's version cannot be read, also because this user lost the notebook.
    */
-  async function takeServerStructure(item: PendingSave): Promise<boolean> {
+  async function takeServerStructure(item: PendingSave): Promise<boolean | undefined> {
     const container = selectedRef.current?.id === item.containerID ? selectedRef.current : await currentContainer(item.containerID).catch(() => undefined);
     if (!container) return false;
     const mine = await openFirst(ownCopyKeysFor(container, item.keyGeneration), (key) => decryptObject(key, item.containerID, item.id, item.payload, true)).catch(() => undefined);
-    if (mine?.type !== "section" && mine?.type !== "group") return false;
+    if (mine?.type !== "section" && mine?.type !== "group") return undefined;
     try {
       const server = await readObject(item.id).catch((error: unknown) => {
         if (error instanceof APIRequestError && error.code === "not_found") return undefined; // deleted there
         throw error;
       });
+      // The answer is the same for a notebook this user can no longer open: that throws here.
+      if (!server) await currentContainer(item.containerID);
       const theirs = server && await openFirst(readKeysFor(container, server.keyGeneration), (key) => decryptObject(key, item.containerID, item.id, server.bytes, !migrated.current.has(item.containerID)));
       if (server && theirs?.type !== mine.type) return false;
       await settleDraft(item);

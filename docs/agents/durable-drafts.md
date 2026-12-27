@@ -23,11 +23,12 @@
   drains stop that exact encrypted entry, allowing newer edits for the same page;
   local-copy warnings reflect the pre-send write.
 - A conflicting change to a section or group keeps no copy: `takeServerStructure` (`web/src/main.tsx`) shows
-  the server's version, or that it was deleted there, says so and settles the refused edit, also one an earlier version left queued
-  and one first refused because the section is gone. It stays queued while the server's version cannot be read. Deleting an object here deletes its copy and its
-  queued edit together (`deleteNote`, `forgetDeleted`), after the saves under way. The browser checks "a
-  section another browser changed first …", "a change to a section that another browser deleted …" and "a page
-  deleted with a conflict …" cover this.
+  the server's version, or that it was deleted there, says so and settles the refused edit, also one an earlier
+  version left queued and one first refused because the section is gone. The edit stays queued while the server's
+  version cannot be read or the notebook list no longer names the notebook: `not_found` also means lost access.
+  Deleting an object here deletes its copy and its queued edit together (`deleteNote`, `forgetDeleted`), after the
+  saves under way. The browser checks "a section another browser changed first …", "a change to a section that
+  another browser deleted …" and "a page deleted with a conflict …" cover this.
 - Export calls `readContainerObjects` in read-only mode: it may decrypt current local
   drafts but never marks/queues them or activates uploads. Notebook/sync loads recover.
 - Save replay stores the committed response version (`0030_save_replay_version.sql`) and
