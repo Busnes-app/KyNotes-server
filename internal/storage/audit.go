@@ -49,31 +49,32 @@ const (
 	newestBackupRun = `SELECT at FROM audit_events WHERE event='admin.backup_run' ORDER BY at DESC LIMIT 1`
 )
 
-// SweepAudit deletes the audit records from before the given time, except the newest backup run,
-// which the Backups page shows as the last result. Each batch is a transaction of its own, and one
-// call starts no further batch after auditSweepBatches or auditSweepBudget; a batch that has begun is
-// not cut off, so a slow disk still gets somewhere. more says that records may be left.
+// SweepAudit deletes the audit records from before the given time. On SQLite the newest backup run
+// stays, which the Backups page shows as the last result; replicas have no such page and record none.
+// Each batch is a transaction of its own, and one call starts no further batch after
+// auditSweepBatches or auditSweepBudget; a batch that has begun is not cut off, so a slow disk still
+// gets somewhere. more says that records may be left.
 // Rows from before migration 0008 have an empty at: created_at is their time.
 // ponytail: finished clean-up slots (SQLite) have no index on their time, so each call reads them
 // all; give the time a column of its own if an install ever collects millions.
 func SweepAudit(ctx context.Context, db *sql.DB, before time.Time) (more bool, err error) {
 	ctx = AtomicWrite(ctx)
 	cutoff := before.UTC().Format(time.RFC3339)
-	var lastRun string
-	if err := db.QueryRowContext(ctx, newestBackupRun).Scan(&lastRun); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	const old = `SELECT id FROM audit_events WHERE at<?1 AND (at<>'' OR created_at<?1) AND NOT (event='admin.backup_run' AND at=?3) LIMIT ?2`
+	const old = `SELECT id FROM audit_events WHERE at<?1 AND (at<>'' OR created_at<?1)`
 	type sweep struct {
 		q    string
 		args []any
 	}
-	sweeps := []sweep{{`DELETE FROM audit_events WHERE id IN (` + old + `)`, []any{cutoff, auditSweepBatch, lastRun}}}
+	var sweeps []sweep
 	if IsPostgres(db) {
-		sweeps[0].q = `WITH doomed AS (` + old + ` FOR UPDATE SKIP LOCKED) DELETE FROM audit_events a USING doomed d WHERE a.id=d.id`
+		sweeps = []sweep{{`WITH doomed AS (` + old + ` LIMIT ?2 FOR UPDATE SKIP LOCKED) DELETE FROM audit_events a USING doomed d WHERE a.id=d.id`, []any{cutoff, auditSweepBatch}}}
 	} else {
-		sweeps = append(sweeps, sweep{`DELETE FROM cleanup_audit_slots WHERE source_id IN (SELECT source_id FROM cleanup_audit_slots
- WHERE json_type(CAST(payload AS TEXT))='object' AND json_extract(CAST(payload AS TEXT),'$.at')<?1 LIMIT ?2)`, []any{cutoff, auditSweepBatch}})
+		var lastRun string
+		if err := db.QueryRowContext(ctx, newestBackupRun).Scan(&lastRun); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		sweeps = []sweep{{`DELETE FROM audit_events WHERE id IN (` + old + ` AND NOT (event='admin.backup_run' AND at=?3) LIMIT ?2)`, []any{cutoff, auditSweepBatch, lastRun}}, {`DELETE FROM cleanup_audit_slots WHERE source_id IN (SELECT source_id FROM cleanup_audit_slots
+ WHERE json_type(CAST(payload AS TEXT))='object' AND json_extract(CAST(payload AS TEXT),'$.at')<?1 LIMIT ?2)`, []any{cutoff, auditSweepBatch}}}
 	}
 	start := time.Now()
 	for range auditSweepBatches {

@@ -67,7 +67,7 @@
   the real total capsule bound. Backups explains admission at 90% beside its 80% warning.
   Verify `TestDatabaseHeldWritesStopBeforeCapsuleCeiling` (crossing write and concurrent admission).
 - Audit retention: `audit.retention` is off by default and must stay so. `storage.SweepAudit` deletes by
-  age in batches, each a transaction of its own, and keeps the newest `admin.backup_run`. No rule may
+  age in batches, each a transaction of its own, and keeps the newest `admin.backup_run` (SQLite only). No rule may
   depend on an audit record: store such a fact in its own place. The setting stays out of the replica
   fingerprint. Verify `TestSweepAudit*` and `TestReplicaScheduleSweepsAuditOnlyWithAPeriod`.
 - Cleanup capacity: migration 0031 preallocates fixed immutable audit slots and source-row
