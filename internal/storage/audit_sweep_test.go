@@ -24,6 +24,12 @@ func TestSweepAuditDeletesByAgeAndKeepsTheNewestBackupRun(t *testing.T) {
 	add("admin.backup_run", "newest-run", 48*time.Hour)
 	add("auth.login", "old", 25*time.Hour)
 	add("auth.login", "recent", 23*time.Hour)
+	// Written before at existed.
+	add("auth.login", "early-old", 25*time.Hour)
+	add("auth.login", "early-recent", 23*time.Hour)
+	if _, err := db.Exec(`UPDATE audit_events SET created_at=at,at='' WHERE object_id IN ('early-old','early-recent')`); err != nil {
+		t.Fatal(err)
+	}
 	// More than one call may delete.
 	const extra = auditSweepBatch * auditSweepBatches
 	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
@@ -32,12 +38,12 @@ func TestSweepAuditDeletesByAgeAndKeepsTheNewestBackupRun(t *testing.T) {
 	}
 	total := func() (n int) {
 		t.Helper()
-		if err := db.QueryRow(`SELECT count(*) FROM audit_events WHERE object_id IN ('older-run','newest-run','old','recent','bulk')`).Scan(&n); err != nil {
+		if err := db.QueryRow(`SELECT count(*) FROM audit_events WHERE object_id IN ('older-run','newest-run','old','recent','early-old','early-recent','bulk')`).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
 	}
-	if got := total(); got != extra+4 {
+	if got := total(); got != extra+6 {
 		t.Fatalf("rows=%d", got)
 	}
 	more, err := SweepAudit(ctx, db, now.Add(-24*time.Hour))
@@ -53,7 +59,7 @@ func TestSweepAuditDeletesByAgeAndKeepsTheNewestBackupRun(t *testing.T) {
 		}
 	}
 	var kept string
-	if err := db.QueryRow(`SELECT string_agg(object_id,',' ORDER BY object_id) FROM audit_events WHERE object_id IN ('older-run','newest-run','old','recent','bulk')`).Scan(&kept); err != nil || kept != "newest-run,recent" {
+	if err := db.QueryRow(`SELECT string_agg(object_id,',' ORDER BY object_id) FROM audit_events WHERE object_id IN ('older-run','newest-run','old','recent','early-old','early-recent','bulk')`).Scan(&kept); err != nil || kept != "early-recent,newest-run,recent" {
 		t.Fatalf("kept %q %v", kept, err)
 	}
 }

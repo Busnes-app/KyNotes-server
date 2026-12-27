@@ -49,7 +49,9 @@ const (
 
 // SweepAudit deletes the audit records from before the given time, except the newest backup run,
 // which the Backups page shows as the last result. Each batch is a transaction of its own, and one
-// call stops after a bounded number of them; more says that records may be left.
+// call starts no further batch after auditSweepBatches or auditSweepBudget; a batch that has begun is
+// not cut off, so a slow disk still gets somewhere. more says that records may be left.
+// Rows from before migration 0008 have an empty at: created_at is their time.
 // ponytail: finished clean-up slots (SQLite) have no index on their time, so each call reads them
 // all; give the time a column of its own if an install ever collects millions.
 func SweepAudit(ctx context.Context, db *sql.DB, before time.Time) (more bool, err error) {
@@ -59,7 +61,7 @@ func SweepAudit(ctx context.Context, db *sql.DB, before time.Time) (more bool, e
 	if err := db.QueryRowContext(ctx, `SELECT at FROM audit_events WHERE event='admin.backup_run' ORDER BY at DESC LIMIT 1`).Scan(&lastRun); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	const old = `SELECT id FROM audit_events WHERE at<?1 AND NOT (event='admin.backup_run' AND at=?3) LIMIT ?2`
+	const old = `SELECT id FROM audit_events WHERE at<?1 AND (at<>'' OR created_at<?1) AND NOT (event='admin.backup_run' AND at=?3) LIMIT ?2`
 	type sweep struct {
 		q    string
 		args []any
