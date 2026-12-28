@@ -34,7 +34,10 @@
 - Save replay stores the committed response version (`0030_save_replay_version.sql`) and
   rechecks the key inside the immediate write transaction. Legacy keys with no stored
   version retain the compatibility fallback; their historical version is not inferred.
-- Verify `TestSaveReplayReturnsTheVersionItCommitted`, `TestConcurrentSaveReplayMakesOneVersion`,
+  A stored conflict answers again as the first time: 409 as `application/json`, the same `conflictId`
+  and `currentVersion`, no second conflict copy.
+- Verify `TestSaveReplayReturnsTheVersionItCommitted`, `TestConflictReplayAnswersLikeTheFirstTime`,
+  `TestConcurrentSaveReplayMakesOneVersion`,
   storage draft settlement tests, `draft-regressions.test.ts`, `npm test`,
   `web/e2e/draft-durability.e2e.ts`, `web/e2e/draft-review.e2e.ts` and
   `web/e2e/draft-legacy-mixed.e2e.ts` and `web/e2e/draft-viewer.e2e.ts`.

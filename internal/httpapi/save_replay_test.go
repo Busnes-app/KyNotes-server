@@ -42,6 +42,49 @@ func TestSaveReplayReturnsTheVersionItCommitted(t *testing.T) {
 	}
 }
 
+// A client reads a conflict only from a JSON answer, so the repeated answer must be the first one again.
+func TestConflictReplayAnswersLikeTheFirstTime(t *testing.T) {
+	f := newShareFixture(t)
+	type answer struct {
+		contentType, code, conflict string
+		version                     int64
+	}
+	send := func(key string, want int) answer {
+		req, _ := http.NewRequest(http.MethodPut, f.server.URL+"/api/v1/objects/"+f.object, bytes.NewBufferString("ciphertext"))
+		req.Header.Set("X-Kynotes-Base-Version", "0")
+		req.Header.Set("X-Kynotes-Key-Generation", strconv.FormatInt(f.generation, 10))
+		req.Header.Set(keySchemeHeader, keySchemeShared)
+		req.Header.Set("Idempotency-Key", key)
+		f.csrf(req)
+		res, err := f.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out struct {
+			Error          struct{ Code string }
+			ConflictID     string
+			CurrentVersion int64
+		}
+		if err := json.NewDecoder(res.Body).Decode(&out); err != nil || res.StatusCode != want {
+			t.Fatalf("save %s=%d want %d %v", key, res.StatusCode, want, err)
+		}
+		return answer{res.Header.Get("Content-Type"), out.Error.Code, out.ConflictID, out.CurrentVersion}
+	}
+	send("winner", http.StatusOK)
+	first := send("stale", http.StatusConflict)
+	if first.contentType != "application/json; charset=utf-8" || first.code != "version_conflict" || first.conflict == "" || first.version != 1 {
+		t.Fatalf("first conflict=%+v", first)
+	}
+	if again := send("stale", http.StatusConflict); again != first {
+		t.Fatalf("repeated conflict=%+v want %+v", again, first)
+	}
+	var conflicts int
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM conflicts WHERE object_id=?`, f.object).Scan(&conflicts); err != nil || conflicts != 1 {
+		t.Fatalf("conflicts=%d %v", conflicts, err)
+	}
+}
+
 type heldSaveBody struct {
 	body    *bytes.Reader
 	release <-chan struct{}
