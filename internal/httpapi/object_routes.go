@@ -535,6 +535,7 @@ func replayObjectSave(w http.ResponseWriter, r *http.Request, q rowQuerier, oid,
 		return true
 	}
 	if status == 409 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(409)
 		writeJSON(w, map[string]any{"error": map[string]any{"code": "version_conflict", "message": "base version is stale", "requestId": RequestID(r)}, "conflictId": resource, "currentVersion": version})
 		return true
