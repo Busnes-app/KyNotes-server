@@ -13,7 +13,7 @@ const TEMPORARY = "temporary horse battery staple";
 const OWN = OWNER.password;
 const TEAM = "Team Keys E2E";
 /** Read-only for want of keys, whoever it is that can help (src/keyNotices.ts). */
-const WAITING = /^(Waiting for .+ to open KyNotes\.|This notebook is read-only until )/;
+const WAITING = /^(Waiting for .+\. (They need|One of them needs) to open this notebook in KyNotes |This notebook is read-only until )/;
 const shoot = (page: Page, phase: string, state: string, focus: Locator) => shootAs("team-keys", page, phase, state, focus);
 
 /** On Settings. An administrator-set password blocks the identity; the user's own change creates it. */
@@ -256,10 +256,15 @@ async function ownSettings(page: Page) {
 /** From the open team, invites userId; returns the link and the message of the link dialog. */
 async function inviteFrom(owner: Person, userId: string, carries: RegExp) {
   await openNotebooks(owner.page);
-  const shown = { link: "", message: "" };
-  owner.expected.push({ type: "prompt", text: /^User ID to invite/, answer: userId });
-  await withDialog(owner, { type: "prompt", text: new RegExp(`${carries.source}.*Send this link to the person you invited`, "s"), seen: (value, message) => Object.assign(shown, { link: value, message }) }, () =>
-    owner.page.getByRole("button", { name: "Notebook options" }).click().then(() => owner.page.getByRole("button", { name: "Add person" }).click()));
+  await owner.page.getByRole("button", { name: "Notebook options" }).click();
+  await owner.page.getByRole("button", { name: "Add person" }).click();
+  const adding = owner.page.getByRole("dialog", { name: "Add a person" });
+  await adding.getByLabel("User ID").fill(userId);
+  await adding.getByRole("button", { name: "Invite" }).click();
+  const ready = owner.page.getByRole("dialog", { name: "Send the invitation" });
+  await expect(ready).toContainText(carries);
+  const shown = { link: await ready.getByLabel("Invitation link").inputValue(), message: await ready.innerText() };
+  await ready.getByRole("button", { name: "Done" }).click();
   return shown;
 }
 
@@ -389,7 +394,7 @@ async function scenario(owner: Person, editor: Person, newcomer: Person, shared:
   await addToTeam(admin, "newcomer", teamID);
   await owner.page.goto("about:blank"); // no owner tab runs the 90-second key refresh meanwhile
   // Its name is sealed with a key the newcomer does not hold yet: the fallback label shows.
-  await openTeam(newcomer.page, `Notebook ${cid.slice(4, 10)}`);
+  await openTeam(newcomer.page, "Waiting for access");
   await expect(newcomer.page.getByText(WAITING)).toBeVisible();
   await expect(newcomer.page.getByRole("button", { name: "New page" })).toBeDisabled();
   await newcomer.page.getByRole("button", { name: "Notebook options" }).click();
@@ -411,7 +416,7 @@ async function scenario(owner: Person, editor: Person, newcomer: Person, shared:
   // Remove the newcomer; the owner's browser re-mints at once, before anyone writes.
   const newcomerDevice = (await vaultOf(newcomer.page))!.identity!.deviceId;
   await openNotebooks(owner.page);
-  await withDialog(owner, { type: "confirm", text: "Remove this person from the team?" }, () =>
+  await withDialog(owner, { type: "confirm", text: /^Remove newcomer from “/ }, () =>
     owner.page.locator(".member-row", { hasText: "newcomer" }).getByRole("button", { name: "Remove" }).click());
   await expect(owner.page.locator(".member-row", { hasText: "newcomer" })).toHaveCount(0);
   // Removal retires generation N (N+1 stays empty); the re-mint fills N+2 for the remaining members only.
@@ -456,7 +461,7 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   const second = await createTeamFor(admin, OWNER.username);
   await nameTeam(owner, second, SECOND); // the only member: the first key is minted here
   await writePage(owner.page, "Second page", "second comment");
-  const sealed = await inviteFrom(owner, editorOwn.userId, /The invitation carries this team's keys, sealed for the key with fingerprint/);
+  const sealed = await inviteFrom(owner, editorOwn.userId, /With this link they can read the notebook at once\. Before you send it, compare this fingerprint/);
   expect(sealed.message).toContain(editorOwn.fingerprint);
   await owner.page.goto("about:blank"); // no owner tab can sweep meanwhile
 
@@ -487,9 +492,9 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   await expect(owner.page.locator(".member-row", { hasText: "editor" })).toContainText("has key");
 
   // An invitation issued before a removal cannot undo it.
-  const stale = await inviteFrom(owner, editorOwn.userId, /The invitation carries/);
+  const stale = await inviteFrom(owner, editorOwn.userId, /can read the notebook at once/);
   await openNotebooks(owner.page);
-  await withDialog(owner, { type: "confirm", text: "Remove this person from the team?" }, () =>
+  await withDialog(owner, { type: "confirm", text: /^Remove editor from “/ }, () =>
     owner.page.locator(".member-row", { hasText: "editor" }).getByRole("button", { name: "Remove" }).click());
   await expect(owner.page.locator(".member-row", { hasText: "editor" })).toHaveCount(0);
   await owner.page.goto("about:blank");
@@ -501,7 +506,7 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
 
   // 2. The removed newcomer is invited back (reactivated, not 409), waits, asks, and gets keys from the sweep.
   await openTeam(owner.page, TEAM, cid);
-  const back = await inviteFrom(owner, newcomerOwn.userId, /The invitation carries no keys: you cannot see this person's encryption key yet/);
+  const back = await inviteFrom(owner, newcomerOwn.userId, /Once they have joined, open the notebook and share it with them/);
   await owner.page.goto("about:blank");
   // Pasted into the tab already running KyNotes: no reload, the token leaves the address bar, the banner offers it.
   await expect(newcomer.page.locator(".ky-sidebar")).toBeVisible();
@@ -511,11 +516,14 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   await newcomer.page.getByRole("button", { name: "Join team" }).click();
   await expect(newcomer.page.getByText("You joined the team.")).toBeVisible();
   expect(await newcomer.page.evaluate(() => (window as unknown as { sameTab?: boolean }).sameTab)).toBe(true);
-  await openTeam(newcomer.page, `Notebook ${cid.slice(4, 10)}`, cid);
+  await openTeam(newcomer.page, "Waiting for access", cid);
   await expect(newcomer.page.getByText(WAITING)).toBeVisible();
   let request = "";
-  await withDialog(newcomer, { type: "prompt", text: new RegExp(`^Send this to ${ownerOwn.userId} · owner\\.`), seen: (value) => { request = value; } }, () =>
-    newcomer.page.getByRole("button", { name: "Ask an owner" }).click());
+  await newcomer.page.getByRole("button", { name: "Ask an owner" }).click();
+  const asking = newcomer.page.getByRole("dialog", { name: "Ask for access" });
+  await expect(asking).toContainText("Send this to owner.");
+  request = await asking.getByLabel("Message").inputValue();
+  await asking.getByRole("button", { name: "Done" }).click();
   expect(request).toContain(newcomerOwn.fingerprint);
   expect(request).toContain(`#/${cid}`);
   await openTeam(editor.page, TEAM, cid);
@@ -541,7 +549,7 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   expect(await storageHolds(newcomer.page, newCode)).toBe(false);
   // The reset retired the team's generation: until a steward mints the next one, a member sees the
   // waiting state (its name is sealed with the current key only) and cannot write.
-  await openTeam(editor.page, `Notebook ${cid.slice(4, 10)}`, cid);
+  await openTeam(editor.page, "Waiting for access", cid);
   await expect(editor.page.getByText(WAITING)).toBeVisible();
   await expect(editor.page.locator(".member-row", { hasText: "newcomer" })).toContainText("waiting for key");
   // Only owners and admins are told who reset: an editor's list does not say.
@@ -551,11 +559,9 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
 
   // An invitation never seals to a changed key the owner declined: it carries no keys.
   await openTeam(owner.page, SECOND, second);
-  owner.expected.push({ type: "prompt", text: /^User ID to invite/, answer: newcomerOwn.userId });
   owner.expected.push({ type: "confirm", text: new RegExp(`^The encryption key of ${newcomerOwn.userId} · newcomer changed since this browser last saw it\\.[\\s\\S]*${renewed.fingerprint} \\(was ${newcomerOwn.fingerprint}\\)`), decline: true });
-  await openNotebooks(owner.page);
-  await withDialog(owner, { type: "prompt", text: /^The invitation carries no keys: you did not confirm this person's new encryption key\. Send this link/ }, () =>
-    owner.page.getByRole("button", { name: "Notebook options" }).click().then(() => owner.page.getByRole("button", { name: "Add person" }).click()));
+  await inviteFrom(owner, newcomerOwn.userId, /They can't read the notebook yet: you did not confirm this person's new encryption key\./);
+  expect(owner.expected).toEqual([]);
 
   // 4. The owner re-trusts the new key in Settings, outside any wrap prompt (opened on the second team, where no wrap targets the newcomer).
   await openTeam(owner.page, SECOND, second);
@@ -716,7 +722,7 @@ async function p3c(editor: Person, second: Person, cid: string, senders: Map<str
   await newcomer.goto("about:blank");
   await newcomer.goto(`/#/${cid}`);
   await expect(newcomer.getByText(LINK_BANNER)).toBeVisible();
-  await expect(newcomer.locator(".workspace-title")).toHaveText(`Notebook ${cid.slice(4, 10)}`);
+  await expect(newcomer.locator(".workspace-title")).toHaveText("Locked notebook");
   await newcomer.locator(".conflict-banner").getByRole("button", { name: "Link this browser" }).click();
 
   // Every bundle the newcomer collects, and every key the approver sends.
@@ -981,7 +987,7 @@ async function p5(admin: Person, owner: Person, editor: Person, cid: string, ano
   await editor.page.goto("/readyz");
   await queueEdit(editor.page, { id: copy.id, containerID: nid, version: copy.version, payload: [...waited], keyGeneration: 0, owner: editorId });
   await editor.page.goto(`/#/${nid}`);
-  await expect(editor.page.locator(".workspace-title")).toHaveText(`Notebook ${nid.slice(4, 10)}`);
+  await expect(editor.page.locator(".workspace-title")).toHaveText("Locked notebook");
   await openSettings(editor.page);
   await changeOwnPassword(editor.page, OWN, NEW_OWN);
   const queued = (await storeRows(editor.page, "pending"))!;

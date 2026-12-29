@@ -8,22 +8,23 @@ export type Chosen = { userId: string; name: string };
 const PAUSE = 300, LONGEST = 64; // characters the server takes: enough of a long address to find it
 const isID = (typed: string) => /^usr_/i.test(typed);
 
+export const element = <K extends keyof HTMLElementTagNameMap>(tag: K, text = "") => { const made = document.createElement(tag); made.textContent = text; return made; };
+
 export const LOOKUP_FAILED = "Names can't be looked up right now. The person's user ID works too; their Settings shows it.";
 const NOBODY_FOUND = `Nobody found. Only people of your organization who may use ${names.notes} are listed.`;
 
 /**
  * Asks whom to invite; undefined when cancelled. search finds people by the start of a name or
- * address; a typed user ID works too. members are the accounts that are in the notebook already.
+ * address; a typed user ID works too, and is the only way without search. members are the accounts that are in the notebook already.
  */
-export function choosePerson({ search, members }: { search: (typed: string) => Promise<FoundPerson[]>; members: ReadonlySet<string> }): Promise<Chosen | undefined> {
-  const element = <K extends keyof HTMLElementTagNameMap>(tag: K, text = "") => { const made = document.createElement(tag); made.textContent = text; return made; };
+export function choosePerson({ search, members }: { search?: (typed: string) => Promise<FoundPerson[]>; members: ReadonlySet<string> }): Promise<Chosen | undefined> {
   const dialog = element("dialog");
   dialog.className = "ky-dialog";
   const form = element("form");
   const title = element("h2", "Add a person");
   title.id = "choose-person";
   dialog.setAttribute("aria-labelledby", title.id);
-  const label = element("label", "Name, email address or user ID");
+  const label = element("label", search ? "Name, email address or user ID" : "User ID (the person finds it in their Settings)");
   const input = element("input");
   input.type = "text";
   input.autocomplete = "off";
@@ -37,7 +38,7 @@ export function choosePerson({ search, members }: { search: (typed: string) => P
   cancel.type = "button";
   cancel.className = "secondary";
   const invite = element("button", "Invite");
-  invite.hidden = true; // for a typed user ID only: anybody else is chosen from the list
+  invite.hidden = search !== undefined; // for a typed user ID only: anybody else is chosen from the list
   const actions = element("div");
   actions.className = "dialog-actions";
   actions.append(cancel, invite);
@@ -66,8 +67,8 @@ export function choosePerson({ search, members }: { search: (typed: string) => P
       const typed = input.value.trim(), mine = ++asked;
       clearTimeout(timer);
       list.replaceChildren(); // whom an earlier search found can't be chosen by mistake while this one runs
-      message.textContent = "";
-      if (typed.length < 2 || isID(typed)) return;
+      message.textContent = search || !typed || isID(typed) ? "" : "A user ID starts with usr_.";
+      if (!search || typed.length < 2 || isID(typed)) return;
       let found: FoundPerson[] = [], text: string;
       try {
         found = (await search([...typed].slice(0, LONGEST).join(""))).sort((a, b) => Number(!a.userId) - Number(!b.userId)); // whom one can choose, first
@@ -84,6 +85,7 @@ export function choosePerson({ search, members }: { search: (typed: string) => P
       clearTimeout(timer);
       list.replaceChildren();
       message.textContent = "";
+      if (!search) return;
       invite.hidden = !isID(input.value.trim());
       timer = setTimeout(() => void look(), PAUSE);
     };

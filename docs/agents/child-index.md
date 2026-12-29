@@ -1238,7 +1238,8 @@
   only through `displayName(username, userId)`: one sanitized line, `<userId> · <name>`, ID first so a name
   cannot pose as it, name capped at 64 characters. "Share keys" is such a trust decision too
   (a fingerprint compared once counts in every notebook): `shareNotice`, `shareElsewhere` and `compareNotice` name people that way,
-  and only what asks for no trust (`waitingNotice`: whom to wait for) uses the bare `shortName`. Reads: `readKeys` opens a row only with
+  and only what asks for no trust uses the name without it: `waitingNotice` (whom to wait for) the bare `shortName`, the list of people, its removal question and `resetNotice` `personLabel` (the ID only where two there have the same name).
+  A notebook whose name this browser can't show is called by `namelessLabel` ("Waiting for access", "Unnamed notebook", "Locked notebook"); only trust prompts tell nameless ones apart by a code. Reads: `readKeys` opens a row only with
   the container key of its own generation at or above the first keyed generation (`sharedGeneration`); below it,
   in an unkeyed container or with a malformed generation it gives no key. `ownCopyKeys` adds the identity's
   waiting key for this browser's own generation-0 copies only. `KeyRef` is branded and minted only in
@@ -1250,7 +1251,7 @@
   Notebooks are created only through `createNamed` (`observe.ts` `createKeyed`: one that
   got no key is deleted through `DELETE /api/v1/containers/{id}/blank`, which refuses anything but a blank notebook with 409
   `not_blank` whoever asks (`TestTheCleanUpOfAFailedCreationDeletesOnlyABlankNotebook`), and `unkeyed` says why where it can;
-  one that has its key stays, listed without its name. Never the ordinary delete: that takes along what somebody wrote meanwhile). Waiting copy follows the member list, never `kind`
+  one that has its key stays, listed without its name. A page that is reloaded or closed meanwhile sends the same clean-up on `pagehide`, and no list shows a notebook in the making (`unfinished`). Never the ordinary delete: that takes along what somebody wrote meanwhile). Waiting copy follows the member list, never `kind`
   (`web/src/keyNotices.ts`).   `web/src/components/RecoveryCode.tsx` is the only UI that shows, uploads, restores or resets a recovery
   code: shown once (print or download on a click, never the clipboard, URL or storage), type-back of a
   random group, autofill opt-outs on every code field, restore beside "Link this browser", and a reset
@@ -1485,7 +1486,8 @@
   Hosted has no administrator who creates teams, so there every member starts one with New team notebook
   (`newTeam` in `main.tsx`: `createNamed` with kind `team`, then the invitation of the first person; a
   closed step leaves a named notebook with one member and a banner with Add person). Self-hosted keeps the
-  administrator's way. Hosted, `invite` asks for the person in `choosePerson` (`web/src/choosePerson.ts`): a name or address,
+  administrator's way. `invite` asks for the person in `choosePerson` (`web/src/choosePerson.ts`; self-hosted by user ID only) and shows the link in `showToSend` (`web/src/sendLink.ts`),
+  which says what happens next and, for an invitation that carries keys, asks to compare the fingerprint first. Hosted, `choosePerson` takes a name or address,
   looked up through `GET /api/v1/suite/people?q=` (`suite_routes.go`, everyday sessions, 60 a minute per account), or a user ID.
   The server asks KyIdentity as the session's own subject, so KyIdentity decides whom the caller may find, and adds
   the account of each (same issuer, same org, everyday, active); without one the person is named but can't be chosen,

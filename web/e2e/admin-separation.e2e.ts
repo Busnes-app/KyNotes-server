@@ -7,7 +7,7 @@ const OPS_OWN = "ops own sep battery staple";
 const TEAM = "Separated Team E2E";
 const ALICE_NOTEBOOK = "Alice First Notebook";
 /** Read-only for want of keys, whoever it is that can help (src/keyNotices.ts). */
-const WAITING = /^(Waiting for .+ to open KyNotes\.|This notebook is read-only until )/;
+const WAITING = /^(Waiting for .+\. (They need|One of them needs) to open this notebook in KyNotes |This notebook is read-only until )/;
 // Copied from components/AdminConsole.tsx: a changed string fails the run.
 const ADMIN_ACCOUNT_NOTE = "This is an administrator account. It manages KyNotes and cannot open notes. Sign in with your everyday account to write.";
 

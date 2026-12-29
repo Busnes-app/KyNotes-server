@@ -77,6 +77,9 @@ describe("invitation links", () => {
     expect(text).toContain("alice or bob");
     expect(text).toContain("abcd ef01");
     expect(text).toContain("https://notes.example/#/cnt_x");
+    expect(text).toContain('the team notebook "Plans"');
+    // Its name is sealed too: whoever waits for the first key can't name it.
+    expect(keyRequestText({ stewards: ["alice"], fingerprint: "", link: "l" })).toContain("the team notebook at the link below");
     expect(keyRequestText({ notebook: "Plans", stewards: [], fingerprint: "", link: "l" })).toContain("a team owner");
   });
 });

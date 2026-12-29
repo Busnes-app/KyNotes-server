@@ -104,7 +104,7 @@ test("an older notebook migrates to bound content in the background, and older f
     await second.page.goto("about:blank");
     await second.page.goto(`/#/${cid}`);
     await expect(second.page.getByText(OLDER_META)).toBeVisible();
-    await expect(second.page.locator(".workspace-title")).toHaveText(`Notebook ${cid.slice(4, 10)}`);
+    await expect(second.page.locator(".workspace-title")).toHaveText("Locked notebook");
     await second.page.unrouteAll();
     expect([...first.unexpected, ...second.unexpected]).toEqual([]);
   } finally {

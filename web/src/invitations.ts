@@ -59,9 +59,9 @@ export function dropInvite(storage: Pick<Storage, "removeItem"> | undefined) {
 export const finalRefusal = (status: number | undefined, code: string | undefined) =>
   (status === 404 && code === "not_found") || (status === 409 && code === "already_exists") || status === 410;
 
-/** What a member waiting for keys sends an owner or admin, out of band. */
-export function keyRequestText(input: { notebook: string; stewards: string[]; fingerprint: string; link: string }): string {
+/** What a member waiting for keys sends an owner or admin, out of band. notebook: its name, where this browser can show it. */
+export function keyRequestText(input: { notebook?: string; stewards: string[]; fingerprint: string; link: string }): string {
   const who = input.stewards.length ? input.stewards.join(" or ") : "a team owner";
   const key = input.fingerprint ? ` My encryption key fingerprint is ${input.fingerprint}; please check it matches what your browser shows for me.` : "";
-  return `Hi ${who}: please open the team notebook "${input.notebook}" in ${names.notes} so your browser shares its key with me.${key} ${input.link}`;
+  return `Hi ${who}: please open the team notebook ${input.notebook ? `"${input.notebook}"` : "at the link below"} in ${names.notes} and share it with me.${key} ${input.link}`;
 }

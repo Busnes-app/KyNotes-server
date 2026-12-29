@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { newContainerKey, writeKey, type KeyState } from "./keyring";
 import { clearFloors, floorOf, raiseFloorIn } from "./floors";
 import { createFor, createKeyed, NOT_CREATED, observeContainer, UNNAMED, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
+import { NotConfirmedError } from "./reauth";
 import { clearAllDeviceKeys, getKeyState, openVault, storeKeyState } from "./storage";
 
 vi.stubGlobal("localStorage", { getItem: () => null, removeItem: () => undefined });
@@ -102,6 +103,12 @@ describe("createKeyed", () => {
     await expect(createKeyed(async () => made, setUp, async () => {})).rejects.toThrow("Anna must upgrade");
     await expect(createKeyed(async () => made, setUp, async () => { throw new Error("forbidden"); })).rejects.toThrow("reopen it");
     await expect(createKeyed(async () => made, async () => { throw new UnkeyedError("reopen it"); }, async () => {})).rejects.toThrow(NOT_CREATED);
+  });
+
+  it("says that the person did not confirm it, once nothing is left of it", async () => {
+    const setUp = async () => { throw new NotConfirmedError("The confirmation was cancelled"); };
+    await expect(createKeyed(async () => made, setUp, async () => {})).rejects.toThrow("The confirmation was cancelled. No notebook was created.");
+    await expect(createKeyed(async () => made, setUp, async () => { throw new Error("offline"); })).rejects.toThrow(/^The confirmation was cancelled$/);
   });
 
   it("never asks to delete a notebook that has its key and only no name, and lists what stays", async () => {

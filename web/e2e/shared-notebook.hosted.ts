@@ -23,16 +23,20 @@ async function member(browser: Browser, subject: string, viewport?: { width: num
     if (!answer.ok) throw new Error(location);
     await route.fulfill({ status: 302, headers: { location } });
   });
-  // KyIdentity confirms each step that sets up or shares keys, in a window of its own. The next step may follow at once.
+  await answerConfirmations(who);
+  await who.page.goto("/");
+  await expect(who.page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+  return who;
+}
+
+/** KyIdentity confirms each step that sets up or shares keys, in a window of its own. The next step may follow at once. */
+async function answerConfirmations(who: Person) {
   const confirmation = confirming(who.page);
   await who.page.addLocatorHandler(confirmation, async () => {
     const one = who.page.locator(`dialog[aria-labelledby="${await confirmation.getAttribute("aria-labelledby")}"]`);
     await one.getByRole("button", { name: /^Continue to/ }).click();
     await expect(one).toBeHidden({ timeout: 30_000 });
   }, { noWaitAfter: true });
-  await who.page.goto("/");
-  await expect(who.page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
-  return who;
 }
 
 /** What Settings shows about this person: the ID others invite, and the fingerprint they compare. */
@@ -72,6 +76,16 @@ const NOBODY = "Nobody added yet. People you invite are listed here once they ha
 const UNKNOWN = "Nobody in your organization has this user ID. Ask the person for the one their Settings shows.";
 const FIRST_OPEN = "Bea Example (bea@example.com) has to open KyNotes once first.";
 
+/** The link of the invitation just made; the window with it is closed again. */
+async function takeLink(page: Page) {
+  const ready = page.getByRole("dialog", { name: "Send the invitation" });
+  await expect(ready).toContainText("Once they have joined, open the notebook and share it with them.");
+  const link = await ready.getByLabel("Invitation link").inputValue();
+  await ready.getByRole("button", { name: "Done" }).click();
+  await expect(ready).toHaveCount(0);
+  return link;
+}
+
 const adding = (page: Page) => page.getByRole("dialog", { name: "Add a person" });
 const looking = (page: Page, typed: string) => adding(page).getByLabel("Name, email address or user ID").fill(typed);
 /** In the window that asks whom to add: a name to choose from the list, or a user ID. */
@@ -82,7 +96,7 @@ async function choose(page: Page, person: string) {
   await expect(adding(page)).toHaveCount(0);
 }
 
-const waitingFor = (name: string) => `Waiting for ${name} to open KyNotes. Once they share this notebook's keys with you, it opens here by itself.`;
+const waitingFor = (name: string) => `Waiting for ${name}. They need to open this notebook in KyNotes and share it with you. Then it opens here by itself.`;
 /** Without a reload: an open page looks every 15 seconds while somebody waits. */
 const ITSELF = { timeout: 40_000 };
 const share = (page: Page) => page.getByRole("button", { name: "Share keys (confirm with KyIdentity)", exact: true });
@@ -162,14 +176,14 @@ test("members of one organization share a notebook that one of them started", as
 
   // Create and name it; the question for the first person follows at once.
   let link = "";
-  const sent: Dialog = { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } };
   await openNotebooks(anna.page);
-  await answering(anna, [NAME, sent], async () => {
+  await answering(anna, [NAME], async () => {
     await anna.page.getByRole("button", { name: "＋ New team notebook" }).click();
     await looking(anna.page, "be");
     await expect(adding(anna.page).getByRole("status")).toHaveText(/^2 found/);
     await expect(adding(anna.page).getByText(FIRST_OPEN)).toBeVisible();
     await adding(anna.page).getByRole("button", { name: "Ben Example ben@example.com" }).click();
+    link = await takeLink(anna.page);
   });
   expect(link).toContain("invite");
   await expect(anna.page.getByText(NOBODY)).toBeVisible();
@@ -236,7 +250,7 @@ test("members of one organization share a notebook that one of them started", as
 
   // Removed: the notebook is gone from Ben's list, and Anna writes on.
   await openNotebooks(anna.page);
-  await answering(anna, [{ type: "confirm", text: "Remove this person from the team?" }], () => anna.page.locator(".member-row", { hasText: "ben" }).getByRole("button", { name: "Remove" }).click());
+  await answering(anna, [{ type: "confirm", text: "Remove ben from “Team plans”?" }], () => anna.page.locator(".member-row", { hasText: "ben" }).getByRole("button", { name: "Remove" }).click());
   await expect(anna.page.locator(".member-row", { hasText: "ben" })).toHaveCount(0);
   await expect(anna.page.getByText("This notebook is read-only until you set up its key.")).toBeVisible();
   await expect(setUp(anna.page)).toBeVisible();
@@ -248,7 +262,7 @@ test("members of one organization share a notebook that one of them started", as
   expect(await ben.page.evaluate(async (id) => (await fetch(`/api/v1/containers/${id}/changes?since=0`)).status, cid)).toBe(404);
   // The removal retired the key Ben had, so the next words wait for a new one; Anna sets it up without anybody's help.
   // Until then the name is sealed with a key that no longer counts, so a fresh load can't show it.
-  await open(anna.page, cid, /^Notebook /);
+  await open(anna.page, cid, /^(Locked notebook|Waiting for access)$/);
   await expect(anna.page.getByText("This notebook is read-only until you set up its key.")).toBeVisible();
   await expect(anna.page.getByRole("button", { name: "Ask an owner" })).toHaveCount(0);
   await answering(anna, [], () => setUp(anna.page).click());
@@ -264,12 +278,11 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   const [eva, finn, gina] = await Promise.all([member(browser, "eva.org_a"), member(browser, "finn.org_a"), member(browser, "gina.org_a")]);
   const [finns, ginas] = await Promise.all([own(finn.page), own(gina.page)]);
   let link = "";
-  const sent: Dialog = { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } };
   await openNotebooks(eva.page);
   await answering(eva, [{ type: "prompt", text: "Notebook name", answer: "Eva's own" }], () => eva.page.getByRole("button", { name: "＋ New notebook" }).click());
   const evas = await made(eva.page, "Eva's own");
   await openNotebooks(eva.page);
-  await answering(eva, [NAME, sent], async () => { await eva.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(eva.page, finns.id); });
+  await answering(eva, [NAME], async () => { await eva.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(eva.page, finns.id); link = await takeLink(eva.page); });
   const cid = cidOf(eva.page);
   const finnsLink = link;
   await eva.page.getByRole("button", { name: "New page" }).click();
@@ -280,7 +293,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   await expect(eva.page.getByText("Click anywhere to type, or choose Add text.")).toBeVisible();
   await eva.page.getByRole("button", { name: "Add text" }).click();
   await write(eva.page, "Nobody edits this one.");
-  await answering(eva, [sent], async () => { await eva.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click(); await choose(eva.page, "Gina"); });
+  await answering(eva, [], async () => { await eva.page.locator(".conflict-banner", { hasText: NOBODY }).getByRole("button", { name: "Add person" }).click(); await choose(eva.page, "Gina"); link = await takeLink(eva.page); });
 
   // Eva is away: Finn is told whom to wait for, and nothing there claims that a reload helps.
   await eva.page.goto("about:blank");
@@ -303,7 +316,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
 
   /** What the next owner finds on coming back: one step of their own, and nobody to wait for. */
   const takeOver = async (who: Person, dialogs: Dialog[], text: string) => {
-    await open(who.page, cid, /^Notebook /);
+    await open(who.page, cid, /^(Locked notebook|Waiting for access)$/);
     await expect(who.page.getByText("This notebook is read-only until you set up its key.")).toBeVisible();
     await expect(who.page.getByText(/another owner|Waiting for/)).toHaveCount(0);
     await expect(who.page.getByRole("button", { name: "Ask an owner" })).toHaveCount(0);
@@ -320,15 +333,15 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   // Two are left. Finn, the longer-standing one, owns it now; Gina waits for Finn, not for Eva, and goes on
   // reading meanwhile: this browser took Eva's keys while Eva was here.
   await erase("eva.org_a");
-  await open(gina.page, cid, /^Notebook /);
-  await expect(gina.page.getByText("Waiting for finn to open KyNotes. You can read this notebook; you can write again once they share its new key.")).toBeVisible();
+  await open(gina.page, cid, /^(Locked notebook|Waiting for access)$/);
+  await expect(gina.page.getByText("Waiting for finn. They need to open this notebook in KyNotes and set up its new key. You can read it meanwhile, and write again after that.")).toBeVisible();
   await gina.page.locator(".note-row", { hasText: "Nobody edits this one." }).click();
   await expect(editor(gina.page)).toContainText("Nobody edits this one.");
   await takeOver(finn, [compare(ginas.fingerprint)], " Finn goes on.");
   // Finn hands out keys for the first time: Gina compares before accepting them, and may say no first.
   const comparing = gina.page.locator(".conflict-banner", { hasText: "finn changed, is not verified or is new in this notebook." }).getByRole("button", { name: "Compare fingerprints" });
   await expect(comparing).toBeVisible(ITSELF);
-  await expect(gina.page.getByText(/^Waiting for/)).toHaveCount(0);
+  await expect(gina.page.getByText(/^Waiting for (?!access)/)).toHaveCount(0);
   // Whether Finn manages the notebook is asked by itself, before Finn's fingerprint.
   const manages: Dialog = { type: "confirm", text: new RegExp(`The server says ${finns.id} · finn now manages the notebook “.*” and gives you its key`) };
   const again = gina.page.getByRole("button", { name: "Compare fingerprints" });
@@ -366,11 +379,11 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   const [hanas] = await Promise.all([start(hana, "Hana's own"), start(ivo, "Ivo's own")]);
   let link = "";
   await openNotebooks(hana.page);
-  await answering(hana, [NAME, { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await hana.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(hana.page, ivos.id); });
+  await answering(hana, [NAME], async () => { await hana.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(hana.page, ivos.id); link = await takeLink(hana.page); });
   const cid = cidOf(hana.page);
   await join(ivo, link);
   await expect(ivo.page.getByText("You joined the team.")).toBeVisible();
-  await open(ivo.page, cid, /^Notebook /);
+  await open(ivo.page, cid, /^(Locked notebook|Waiting for access)$/);
   await expect(ivo.page.getByText(waitingFor("hana"))).toBeVisible();
   await openSettings(ivo.page);
 
@@ -429,14 +442,14 @@ test("opening another notebook ends a step under way, and keys that arrive leave
   await expect(hana.page.getByText("Minutes")).toHaveCount(0);
   await inside(false);
   await open(ivo.page, await made(hana.page, "Minutes", cid), "Minutes");
-  await expect(ivo.page.getByText(/^Waiting for/)).toHaveCount(0);
+  await expect(ivo.page.getByText(/^Waiting for (?!access)/)).toHaveCount(0);
 
   // Jana joins after Hana agreed to the names: nothing is made, and Hana is asked again with the new ones.
   const jana = await member(browser, "jana.org_a");
   const janas = await own(jana.page);
   await open(hana.page, cid, "Team plans");
   const options = async (name: string) => { await hana.page.getByRole("button", { name: "Notebook options" }).click(); await hana.page.locator("#notebook-menu").getByRole("button", { name }).click(); };
-  await answering(hana, [{ type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await options("Add person"); await choose(hana.page, janas.id); });
+  await answering(hana, [], async () => { await options("Add person"); await choose(hana.page, janas.id); link = await takeLink(hana.page); });
   let joined = false;
   await hana.page.route("**/api/v1/containers", async (route) => {
     if (route.request().method() === "POST" && !joined) {
@@ -454,7 +467,7 @@ test("opening another notebook ends a step under way, and keys that arrive leave
     compare(janas.fingerprint),
   ], () => options("Create team notebook"));
   await open(jana.page, await made(hana.page, "Decisions", cid), "Decisions");
-  await expect(jana.page.getByText(/^Waiting for/)).toHaveCount(0);
+  await expect(jana.page.getByText(/^Waiting for (?!access)/)).toHaveCount(0);
   expect([hana.unexpected, ivo.unexpected, jana.unexpected]).toEqual([[], [], []]);
 });
 
@@ -469,20 +482,20 @@ test("a notebook opened before its first key opens by itself, and a name that co
     const made = await fetch("/api/v1/containers", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": token, "X-Kynotes-Key-Scheme": "shared-v2", "X-Kynotes-Session": sessionMark }, body: JSON.stringify({ kind: "team" }) });
     return (await made.json() as { id: string }).id;
   });
-  await open(kai.page, cid, /^Notebook /);
+  await open(kai.page, cid, "Unnamed notebook");
   await expect(setUp(kai.page)).toBeVisible();
   let link = "";
   const option = async (name: string) => { await kai.page.getByRole("button", { name: "Notebook options" }).click(); await kai.page.locator("#notebook-menu").getByRole("button", { name }).click(); };
-  const invite = async (id: string) => answering(kai, [{ type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }], async () => { await option("Add person"); await choose(kai.page, id); });
+  const invite = async (id: string) => answering(kai, [], async () => { await option("Add person"); await choose(kai.page, id); link = await takeLink(kai.page); });
   await invite(leas.id);
   const leasLink = link;
   await invite(monas.id);
   await join(lea, leasLink);
   await expect(lea.page.getByText("You joined the team.")).toBeVisible();
-  await open(lea.page, cid, /^Notebook /);
+  await open(lea.page, cid, "Waiting for access");
   await expect(lea.page.getByText(waitingFor("kai"))).toBeVisible();
 
-  await open(kai.page, cid, /^Notebook /);
+  await open(kai.page, cid, "Unnamed notebook");
   await answering(kai, [compare(leas.fingerprint)], () => setUp(kai.page).click());
   await expect(setUp(kai.page)).toHaveCount(0);
   await expect(lea.page.getByText(waitingFor("kai"))).toHaveCount(0, ITSELF);
@@ -496,14 +509,14 @@ test("a notebook opened before its first key opens by itself, and a name that co
   await join(mona, link);
   await expect(mona.page.getByText("You joined the team.")).toBeVisible();
   await open(kai.page, cid, NAME.answer!);
-  await answering(kai, [{ type: "confirm", text: "Remove this person from the team?" }], () => kai.page.locator(".member-row", { hasText: "mona" }).getByRole("button", { name: "Remove" }).click());
-  await open(lea.page, cid, /^Notebook /);
+  await answering(kai, [{ type: "confirm", text: /^Remove mona from “/ }], () => kai.page.locator(".member-row", { hasText: "mona" }).getByRole("button", { name: "Remove" }).click());
+  await open(lea.page, cid, /^(Locked notebook|Waiting for access)$/);
   await lea.page.locator(".note-row").first().click();
   await expect(editor(lea.page)).toContainText("Written by Kai.");
   await expect(lea.page.getByText("You can read this notebook; you can write again once they share its new key.", { exact: false })).toBeVisible();
   const reads: string[] = [];
   lea.page.on("request", (request) => { if (request.url().includes("/changes")) reads.push(request.url()); });
-  await open(kai.page, cid, /^Notebook /);
+  await open(kai.page, cid, /^(Locked notebook|Waiting for access)$/);
   await answering(kai, [], () => setUp(kai.page).click());
   await expect(setUp(kai.page)).toHaveCount(0);
   await expect(lea.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
@@ -512,7 +525,7 @@ test("a notebook opened before its first key opens by itself, and a name that co
   expect(reads, "the pages under the reader were not loaded again").toEqual([]);
   // Mona isn't told to wait for a notebook that is no longer theirs.
   await expect(mona.page.getByText("This notebook was deleted, or is no longer shared with you.")).toBeVisible();
-  await expect(mona.page.getByText(/^Waiting for/)).toHaveCount(0);
+  await expect(mona.page.getByText(/^Waiting for (?!access)/)).toHaveCount(0);
   expect([kai.unexpected, lea.unexpected, mona.unexpected]).toEqual([[], [], []]);
 });
 
@@ -556,6 +569,98 @@ test("a phone and the keyboard start one, and an interrupted start goes on later
   expect(await count()).toBe(before);
   await page.screenshot({ path: "test-results/phone.png" });
   expect(anna.unexpected).toEqual([]);
+});
+
+test("two people on phones share a notebook, and a start that is not confirmed leaves nothing", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const phone = { width: 390, height: 844 };
+  const [nell, otto] = await Promise.all([member(browser, "nell.org_a", phone), member(browser, "otto.org_a", phone)]);
+  const { page } = nell;
+  const ottos = await own(otto.page);
+  const count = () => page.evaluate(async () => ((await (await fetch("/api/v1/containers")).json()) as unknown[]).length);
+  const fits = async (one: Page, shot: string) => {
+    await one.screenshot({ path: `test-results/${shot}.png` });
+    expect(await one.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  };
+  /** Up to KyIdentity's question, which this test answers itself. */
+  const start = async () => {
+    await openNotebooks(page);
+    nell.expected.push(NAME);
+    await page.getByRole("button", { name: "＋ New team notebook" }).click();
+    await expect(confirming(page)).toBeVisible();
+    expect(await count()).toBe(1);
+  };
+  await page.removeLocatorHandler(confirming(page));
+  await start();
+  await fits(page, "phone-confirm");
+  await confirming(page).getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByText("The confirmation was cancelled. No notebook was created.")).toBeVisible();
+  expect(await count()).toBe(0);
+  await expect(page.getByText("No notebooks yet")).toBeVisible();
+  // A list that arrives while the question is open shows nothing of it either, before and after.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  // Only the start-up list waits; creating a notebook reads the list itself.
+  let first = true;
+  await page.route("**/api/v1/containers", async (route) => {
+    if (first && route.request().method() === "GET") {
+      first = false;
+      await held;
+    }
+    await route.fallback();
+  });
+  await page.reload();
+  await openNotebooks(page);
+  nell.expected.push(NAME);
+  await page.getByRole("button", { name: "＋ New team notebook" }).click();
+  await expect(confirming(page)).toBeVisible();
+  const listed = page.waitForResponse((answer) => answer.request().method() === "GET" && answer.url().endsWith("/api/v1/containers"));
+  release();
+  expect(await (await listed).json()).toHaveLength(1);
+  await page.unroute("**/api/v1/containers");
+  await expect(page.locator(".notebook-item")).toHaveCount(0);
+  await confirming(page).getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByText("The confirmation was cancelled. No notebook was created.")).toBeVisible();
+  await expect(page.locator(".notebook-item")).toHaveCount(0);
+  expect(await count()).toBe(0);
+  // Reloaded instead of answered.
+  await start();
+  await page.reload();
+  await openNotebooks(page);
+  await expect(page.getByText("No notebooks yet")).toBeVisible();
+  await expect.poll(count).toBe(0);
+  await answerConfirmations(nell);
+
+  await openNotebooks(page);
+  await answering(nell, [NAME], async () => {
+    await page.getByRole("button", { name: "＋ New team notebook" }).click();
+    await choose(page, ottos.id);
+    await expect(page.getByRole("dialog", { name: "Send the invitation" })).toBeVisible();
+    await fits(page, "phone-invitation");
+  });
+  const link = await takeLink(page);
+  const cid = cidOf(page);
+  await join(otto, link);
+  await expect(otto.page.getByText(waitingFor("nell"))).toBeVisible();
+  await expect(otto.page.locator(".workspace-title")).toHaveText("Waiting for access");
+  await fits(otto.page, "phone-waiting");
+  await otto.page.getByRole("button", { name: "Ask an owner" }).click();
+  const asking = otto.page.getByRole("dialog", { name: "Ask for access" });
+  await expect(asking).toContainText("Send this to nell.");
+  expect(await asking.getByLabel("Message").inputValue()).toMatch(new RegExp(`^Hi nell: please open the team notebook at the link below in KyNotes and share it with me\\..*${ottos.fingerprint}.*#/${cid}$`));
+  await fits(otto.page, "phone-ask");
+  await asking.getByRole("button", { name: "Done" }).click();
+  await open(page, cid, NAME.answer!);
+  await openNotebooks(page);
+  const row = page.locator(".member-row", { hasText: "otto" });
+  await expect(row).toContainText(/^otto · editor · waiting for key/);
+  await fits(page, "phone-people");
+  await open(page, cid, NAME.answer!);
+  await shareWith(nell, ottos.fingerprint);
+  await expect(otto.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
+  await answering(nell, [{ type: "confirm", text: "Remove otto from “Team plans”?", decline: true }], async () => { await openNotebooks(page); await row.getByRole("button", { name: "Remove" }).click(); });
+  await expect(row).toContainText("has key");
+  expect([nell.unexpected, otto.unexpected]).toEqual([[], []]);
 });
 
 test("people of an organization that is due for deletion read and export their notes in a new browser", async ({ browser }) => {
@@ -619,8 +724,8 @@ test("a paused organization's people save a shared notebook with its files in a 
   const walts = await own(walt.page);
   let link = "";
   await openNotebooks(vera.page);
-  await answering(vera, [NAME, { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
-    async () => { await vera.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(vera.page, walts.id); });
+  await answering(vera, [NAME],
+    async () => { await vera.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(vera.page, walts.id); link = await takeLink(vera.page); });
   await openNotebooks(vera.page);
   await vera.page.getByRole("button", { name: "New page" }).click();
   await vera.page.getByRole("button", { name: "Add text" }).click();
@@ -641,8 +746,8 @@ test("a paused organization's people save a shared notebook with its files in a 
   await expect(walt.page.locator(".comment")).toContainText("Agreed by Walt");
   // A second notebook whose key he never gets.
   await openNotebooks(vera.page);
-  await answering(vera, [{ ...NAME, answer: "Locked plans" }, { type: "prompt", text: /Send this link to the person you invited/, seen: (value) => { link = value; } }],
-    async () => { await vera.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(vera.page, walts.id); });
+  await answering(vera, [{ ...NAME, answer: "Locked plans" }],
+    async () => { await vera.page.getByRole("button", { name: "＋ New team notebook" }).click(); await choose(vera.page, walts.id); link = await takeLink(vera.page); });
   await join(walt, link);
   await expect(walt.page.locator("#notebook-navigation .notebook-item")).toHaveCount(2);
 
@@ -662,7 +767,7 @@ test("a paused organization's people save a shared notebook with its files in a 
   await again.page.getByRole("button", { name: "Export all notebooks" }).click();
   const zip = (await readFile(await (await download).path())).toString("utf8");
   for (const text of ["Team plans/manifest.json", "Written by Vera", "the budget itself", "Agreed by Walt", '"unreadable": 0', "you never got its key"]) expect(zip).toContain(text);
-  await expect(again.page.getByText(/Exported 1 of 2 notebooks, 1 pages\. The notebook “Notebook \w+” is not in the file: you never got its key/)).toBeVisible();
+  await expect(again.page.getByText(/Exported 1 of 2 notebooks, 1 pages\. The notebook “Waiting for access” is not in the file: you never got its key/)).toBeVisible();
   // Access that ends on the way, at a page or at a file, saves nothing and says so; a file that is gone is only counted.
   const files: string[] = [];
   again.page.on("download", (file) => files.push(file.suggestedFilename()));

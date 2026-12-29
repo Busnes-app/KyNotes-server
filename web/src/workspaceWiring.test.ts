@@ -20,7 +20,8 @@ describe("workspace keys after P5", () => {
     expect(create.indexOf("throw new Error(UNRECOVERABLE)")).toBeLessThan(create.indexOf("createKeyed(create,"));
     expect(create.indexOf("throw new Error(NO_KEY_HERE)")).toBeLessThan(create.indexOf("createKeyed(create,"));
     // A failed mint deletes only a notebook that is still blank; one that has its key stays, and is listed (observe.ts createKeyed, M2).
-    expect(create).toContain("}, deleteBlankContainer, (kept) => setItems(");
+    expect(create).toMatch(/if \(!\(await left\?\.then\(\(\) => true, \(\) => false\)\)\) await deleteBlankContainer\(id\);\n\s+\}, \(kept\) => \{\n\s+unfinished\.current\.delete\(kept\.id\);\n\s+setItems\(/);
+    expect(create).toContain("left = deleteBlankContainer(making, true)");
     expect(create).toMatch(/try \{[^}]*encryptContainerMeta\([\s\S]*sendContainerName\([\s\S]*\} catch \(error\) \{\n\s+throw new UnnamedError\(/);
     expect(main.match(/deleteContainer\(/g)).toHaveLength(1); // the person's own delete
     expect(create).toContain("const container = await syncKeys(created, false, () => false, true, people, (result) => { found = unkeyed(result, people); });");
