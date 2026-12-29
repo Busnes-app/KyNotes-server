@@ -1,9 +1,9 @@
-import { base64, fromBase64 } from "./crypto";
+import { base64, fromBase64, sha256 } from "./crypto";
 import { KEYRING_WRAP, type HeldIdentity, type PublicIdentity } from "./identity";
 import * as ky from "./ky-ui/keyring";
 import { loadPQ, pqReady, result } from "./pq";
 import { generatePQIdentity, identityPublic } from "./pqIdentity";
-import { sameBytes } from "./teamKeys";
+import { concat, sameBytes } from "./teamKeys";
 
 // Hosted members only (keyring spec 1.1-1.4). The app subkey from KyIdentity is a KEK root that wraps the
 // account identity as a keyring/1 envelope. Never log or persist key material, #kh= fragments or bindings.
@@ -88,8 +88,8 @@ export type UnlockDeps = {
   fragment?: ky.RawFragment | null;
 };
 
-/** The subkey for this session: the cached one, or what the handoff and its binding deliver. */
-export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek } | { none: true } | { locked: LockReason } | { restarting: true }> {
+/** The subkey for this session: the cached one, or what the handoff and its binding deliver (fresh: this sign-in brought it). */
+export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek; fresh?: true } | { none: true } | { locked: LockReason } | { restarting: true }> {
   const fragment = deps.fragment !== undefined ? deps.fragment : takeKeyringFragment();
   let cached: ky.CachedKek | null;
   try { cached = await ky.loadCachedKek(keyringStore, deps.scope); } catch { return { locked: "storage_unavailable" }; }
@@ -122,7 +122,7 @@ export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek }
       expected: { issuer: deps.scope[0], clientId: deps.scope[3], redirectUri: `${deps.origin ?? location.origin}${CALLBACK_PATH}` },
     });
     ky.restoreReturnHash();
-    return { kek };
+    return { kek, fresh: true };
   } catch (error) {
     return { locked: reason(error) };
   }
@@ -173,6 +173,24 @@ export async function keyringIdentity(kek: ky.CachedKek, scope: string[], deps: 
   if (sent === "exists") return retried ? { locked: "unavailable" } : keyringIdentity(kek, scope, deps, true); // another tab won
   markRestart(false);
   return { identity: { ...fresh, deviceId: sent.deviceId, orgId: sent.orgId } };
+}
+
+const COPY_LABEL = "kynotes/keyring-copy/v1";
+/**
+ * Stores held, the account's own key, again under the subkey this sign-in delivered, in the place of a server copy
+ * that one doesn't open. The key signs the replacement of exactly the copy read here (keyprotocol.KeyringCopyMessage).
+ * Nothing is sent when the copy opens by now or belongs to another key. The caller reloads: the page then reads the
+ * new copy back, and only that marks this browser's key as one a sign-in brings back.
+ */
+export async function storeKeyAgain(kek: ky.CachedKek, scope: string[], held: HeldIdentity, deps: { get: IdentityDeps["get"]; put: (body: { replaces: string; wrappedPrivateKey: string; signature: string }) => Promise<void> }): Promise<void> {
+  const live = await deps.get();
+  const opened = await keyringIdentity(kek, scope, { get: async () => live, put: async () => "refused", readOnly: true });
+  if ("identity" in opened) return; // stored again meanwhile
+  if (opened.locked !== "decrypt_failed" || !live?.wrappedPrivateKey || !sameBytes(identityPublic(held.privateKey), fromBase64(live.publicKey))) throw new Error("not this account's key");
+  const next = await ky.sealEnvelope(kek.kek, wrapContext(scope, kek.key_version), held.privateKey);
+  const replaces = sha256(fromBase64(live.wrappedPrivateKey));
+  const signature = result(pqReady().hybridsigSign(held.privateKey.subarray(65, 97), held.privateKey.subarray(97, 129), COPY_LABEL, concat(new TextEncoder().encode(live.deviceId), replaces, sha256(next))));
+  await deps.put({ replaces: base64(replaces), wrappedPrivateKey: base64(next), signature: base64(signature) });
 }
 
 /** Wipes the cached subkey, and rejects when it could not. */

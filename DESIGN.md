@@ -177,6 +177,12 @@ session marks) is written in the transaction that removes the key, so it holds a
 the cookie is gone. Who signed out of a single sign-on session on purpose isn't signed in again by itself: every tab shows the signed-out page until
 the click on "Sign in", at most 15 minutes. A tab that follows another one's sign-out closes its notes before it asks for the next page.
 
+If the subkey a hosted sign-in just delivered doesn't open the server's copy but this browser still holds the account's key, the
+locked page offers to store it again under that subkey. The person confirms at KyIdentity, and the key signs which copy it replaces
+and with what, so the identity stays the same, nobody without the key can replace the copy, and of two browsers one wins
+(`PUT /api/v1/me/identity/keyring`). Notes, shares, sessions and devices stay as they are. This browser's key stays, without the
+mark, until the page has loaded again and opened the new copy from the server.
+
 A hosted sign-in that is ended elsewhere on purpose removes the key too: any logout from KyIdentity but `org_not_active`, also
 `sign_in_again`, after which a phone keeps its data; the person signed out everywhere; or the account was disabled, removed or
 erased, also after the sign-in had run out or been revoked (a restore revokes all) or its organization was stopped. One that only ran out, an outage and a stopped organization remove nothing. In the transaction that ends the sessions the server notes the hash of each one's

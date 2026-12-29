@@ -69,6 +69,7 @@ import {
   csrfToken,
   myIdentity,
   putKeyringIdentity,
+  replaceKeyringCopy,
   putDeviceOnlyIdentity,
   serverReminders,
   putReminder,
@@ -138,7 +139,7 @@ import { readChoice, saveChoice } from "./ky-ui/theme";
 import { watchForUpdate } from "./ky-ui/update";
 import { stepUpAsking } from "./stepup";
 import { clearSignInPath, currentSignInPath, lastSignInPath, rememberSignInPath, signInFailed, signInFailure, startSignIn } from "./signIn";
-import { beginKeyringSignIn, dropKeyring, forgetKeyring, keyringIdentity, restartAfterRefusal, takeKeyringFragment, unlockKek, wipeKeyring, type LockReason, type StartDeps } from "./appKeyring";
+import { beginKeyringSignIn, dropKeyring, forgetKeyring, keyringIdentity, restartAfterRefusal, storeKeyAgain, takeKeyringFragment, unlockKek, wipeKeyring, type LockReason, type StartDeps } from "./appKeyring";
 import { loginFloor, pinLogin, upgradeLogin } from "./loginUpgrade";
 import {
   clearDeviceKey,
@@ -330,15 +331,20 @@ function attachmentList(noteID: string) {
   return { noteID, list: [] as PlainAttachment[], ready, loaded };
 }
 
-function KeyringLocked({ reason, onLogout }: { reason: LockReason; onLogout: () => void }) {
+/** onStoreAgain: this browser holds the key whose server copy didn't open (offerStoreAgain). */
+function KeyringLocked({ reason, onStoreAgain, onLogout }: { reason: LockReason; onStoreAgain?: () => Promise<void>; onLogout: () => void }) {
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [notStored, setNotStored] = useState(false);
   const retry = () => { setBusy(true); setFailed(false); void restartKeyringSignIn().catch(() => { setFailed(true); setBusy(false); }); };
+  const storeAgain = () => { setBusy(true); setFailed(false); setNotStored(false); void onStoreAgain?.().catch(() => { setNotStored(true); setBusy(false); }); };
+  const text = notStored ? "Your encryption key could not be stored again. This browser still has it. Try again." : onStoreAgain ? "Your encryption key could not be opened here, but this browser still has it. Store it again, and your notebooks open wherever you sign in." : LOCKED_TEXT[reason];
   return (
     <AuthScreen tagline={`Unlock with your ${names.account}.`}>
       <div className="ky-auth-card">
-        <p role="alert">{failed ? "Sign-in could not start. Try again." : LOCKED_TEXT[reason]}</p>
-        {reason !== "legacy_key" && reason !== "nothing_kept" && <button type="button" className="ky-auth-submit" disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
+        <p role="alert">{failed ? "Sign-in could not start. Try again." : text}</p>
+        {onStoreAgain && <button type="button" className="ky-auth-submit" disabled={busy} onClick={storeAgain}>Store my key again (confirm with {names.account})</button>}
+        {reason !== "legacy_key" && reason !== "nothing_kept" && <button type="button" className={onStoreAgain ? "ky-auth-link" : "ky-auth-submit"} disabled={busy} onClick={retry}>Unlock with {names.account}</button>}
         <button type="button" className="ky-auth-link" onClick={onLogout}>Sign out</button>
       </div>
     </AuthScreen>
@@ -415,6 +421,24 @@ const RESTART_WAIT_MS = 20_000;
 let hostedOpening: Promise<LockReason | "restarting" | null> | undefined;
 /** One run per page load: the handoff's binding and fragment are single-use, so a repeated effect must not claim them again. */
 const openHostedKeyring = (username: string, userID: string, scope: string[], readOnly = false, borrowed = false) => (hostedOpening ??= unlockHosted(username, userID, scope, readOnly, borrowed));
+/** What the locked page offers when this browser can store the account's key again; undefined: nothing. */
+let storeAgain: (() => Promise<void>) | undefined;
+/**
+ * Only with a subkey this very sign-in delivered: one cached from before may be the older one, and storing under it
+ * would lock out the browsers that have the newer. This browser's key stays as it is, unmarked, until the page that
+ * loads next has read the new copy back and opened it.
+ */
+async function offerStoreAgain(kek: Parameters<typeof storeKeyAgain>[0], username: string, userID: string, scope: string[]): Promise<void> {
+  const [held, live] = await Promise.all([loadIdentityRecord(username, userID), myIdentity()]);
+  if (!held || !live || !sameBytes(held.publicKey, fromBase64(live.publicKey))) return;
+  storeAgain = async () => {
+    await unmarkFromKeyring(userID);
+    await storeKeyAgain(kek, scope, held, { get: myIdentity, put: replaceKeyringCopy })
+      // Another browser stored it first: the next page opens that copy.
+      .catch((error) => { if (!(error instanceof APIRequestError && error.code === "already_exists")) throw error; });
+    location.reload();
+  };
+}
 async function unlockHosted(username: string, userID: string, scope: string[], readOnly: boolean, borrowed: boolean): Promise<LockReason | "restarting" | null> {
   const keyring = { ended: signedOutElsewhere, mark: pageSessionMark() };
   await noteKeySession(userID, keyring.mark).catch(() => undefined);
@@ -435,6 +459,7 @@ async function unlockHosted(username: string, userID: string, scope: string[], r
     const why = await locked(opened.locked);
     // A refused first write (no delivery proof, spent allowance): restart sign-in once, then a retry screen.
     if (why === "write_refused" && (await restartAfterRefusal(restart).catch(() => false))) return "restarting";
+    if (why === "decrypt_failed" && unlocked.fresh && !readOnly) await offerStoreAgain(unlocked.kek, username, userID, scope).catch(() => undefined);
     return why;
   }
   const local = await loadIdentityRecord(username, userID).catch(() => undefined);
@@ -806,7 +831,7 @@ function App() {
     return <ChoosePassword auth={auth} onChanged={(authSecret) => setAuth({ ...auth, authSecret: auth.user.accountKind === "admin" ? "" : authSecret, passwordChangeRequired: false })} onLogout={signOutHere} />;
   if (auth?.user.accountKind === "admin")
     return <AdminConsole deployment={auth.user.tenancy === "multi" ? "multi" : "single"} username={auth.username} sso={auth.sso === true} onLogout={signOutHere} password={<PasswordSettings username={auth.username} userID={auth.user.id} everyday={false} onAuthSecret={() => {}} onIdentityCreated={() => {}} />} />;
-  if (auth?.keyringLocked) return <KeyringLocked reason={auth.keyringLocked} onLogout={signOutHere} />;
+  if (auth?.keyringLocked) return <KeyringLocked reason={auth.keyringLocked} onStoreAgain={storeAgain} onLogout={signOutHere} />;
   return auth ? (
     <Workspace
       auth={auth}

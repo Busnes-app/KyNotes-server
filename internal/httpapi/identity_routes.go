@@ -51,6 +51,8 @@ var (
 	errUpgraded        = errors.New("login already upgraded")
 	errIdentityMissing = errors.New("no identity")
 	errRecoveryMoved   = errors.New("recovery copy changed")
+	errCopyMoved       = errors.New("keyring copy changed")
+	errKeyNotHeld      = errors.New("not signed by the identity's key")
 )
 
 // errResetWrap: a local reset's copy kind does not match the account. linked: a KySignOn-linked
@@ -432,6 +434,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 		writeJSON(w, map[string]string{"orgId": orgID, "deviceId": deviceID, "fingerprint": fingerprint})
 	})
 	mux.Handle("PUT /api/v1/me/identity", keyringFirstWrite(db, auth.RequireUserActionStepUp(db, putIdentity), putIdentity))
+	mux.Handle("PUT /api/v1/me/identity/keyring", auth.RequireUserActionStepUp(db, replaceKeyringCopy(db)))
 	// The recovery-code copy is set and fetched only behind a user-action step-up (a local password
 	// re-proof, or KySignOn for this exact request); the server never sees the code.
 	mux.Handle("PUT /api/v1/me/identity/recovery", auth.RequireUserActionStepUp(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -536,6 +539,77 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 	})))
 }
 
+// replaceKeyringCopy stores a hosted person's key again, sealed under the subkey KyIdentity hands out now, in the
+// place of a copy that one doesn't open. The identity stays the one it is: its key signs the replacement of
+// exactly the copy the browser read, so nobody else can swap the copy, and of two browsers one wins. Sessions,
+// devices, envelopes and notes are not touched. Browser only; an export-only session never gets here.
+func replaceKeyringCopy(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if auth.CheckCSRF(r) != nil {
+			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
+			return
+		}
+		s, _ := auth.SessionFromContext(r)
+		if s.SSOIssuer == "" { // a password is no confirmation at KyIdentity
+			WriteError(w, r, 404, "not_found", "not found")
+			return
+		}
+		var in struct {
+			Replaces          string `json:"replaces"` // SHA-256 of the copy the browser read
+			WrappedPrivateKey string `json:"wrappedPrivateKey"`
+			Signature         string `json:"signature"`
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil {
+			WriteError(w, r, 400, "invalid_request", "invalid request")
+			return
+		}
+		replaces, err := base64.StdEncoding.DecodeString(in.Replaces)
+		signature, sigErr := base64.StdEncoding.DecodeString(in.Signature)
+		wrapped, ok := decodeKeyringIdentity(in.WrappedPrivateKey)
+		if !ok || err != nil || sigErr != nil || len(replaces) != sha256.Size {
+			WriteError(w, r, 400, "invalid_request", "invalid request")
+			return
+		}
+		err = requestOrgTx(db, r, func(tx *sql.Tx) error {
+			now := time.Now().UTC()
+			if err := auth.RecheckUserActionTx(tx, s, now); err != nil {
+				return err
+			}
+			var device, public string
+			var current []byte
+			err := tx.QueryRow(`SELECT i.device_id,d.public_key,i.wrapped_private_key FROM user_identities i JOIN devices d ON d.id=i.device_id WHERE i.user_id=? AND i.wrap_alg=?`, s.UserID, keyringWrapAlg).Scan(&device, &public, &current)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errIdentityMissing
+			}
+			if err != nil {
+				return err
+			}
+			if sum := sha256.Sum256(current); !bytes.Equal(sum[:], replaces) {
+				return errCopyMoved
+			}
+			key, err := base64.StdEncoding.DecodeString(public)
+			if err != nil {
+				return err
+			}
+			if keyprotocol.VerifyKeyringCopy(device, current, wrapped, key, signature) != nil {
+				return errKeyNotHeld
+			}
+			res, err := tx.Exec(`UPDATE user_identities SET wrapped_private_key=?,updated_at=? WHERE user_id=? AND device_id=? AND wrap_alg=? AND wrapped_private_key=?`, wrapped, now.Format(time.RFC3339), s.UserID, device, keyringWrapAlg, current)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return errCopyMoved
+			}
+			return storage.RecordAuditOutcomeTx(tx, s.UserID, "identity.keyring.replace", "", device, "success", "proof=sso:"+r.Header.Get("X-Kynotes-Step-Up"), RequestID(r))
+		})
+		if writeIdentityError(w, r, err) {
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 // writeIdentityError answers an identity route's transaction error; false when err is nil.
 func writeIdentityError(w http.ResponseWriter, r *http.Request, err error) bool {
 	switch {
@@ -553,6 +627,10 @@ func writeIdentityError(w http.ResponseWriter, r *http.Request, err error) bool 
 		WriteError(w, r, 404, "not_found", "not found")
 	case errors.Is(err, errRecoveryMoved):
 		WriteError(w, r, 409, "already_exists", "the recovery code changed meanwhile; reload and try again")
+	case errors.Is(err, errCopyMoved):
+		WriteError(w, r, 409, "already_exists", "your encryption key was stored again meanwhile; reload")
+	case errors.Is(err, errKeyNotHeld):
+		WriteError(w, r, 400, "invalid_request", "invalid request")
 	default:
 		WriteError(w, r, 500, "internal", "internal server error")
 	}

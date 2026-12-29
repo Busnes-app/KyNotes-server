@@ -28,6 +28,8 @@ const (
 	PQSignLabel = pqLabel + "/sender"
 	// SenderNoteLabel is the HybridSig label of a person's note about who sealed an envelope for them.
 	SenderNoteLabel = "kynotes/sender-note/v1"
+	// KeyringCopyLabel is the HybridSig label of a replaced keyring/1 copy.
+	KeyringCopyLabel = "kynotes/keyring-copy/v1"
 )
 
 var idPattern = regexp.MustCompile(`^(cnt|dev|usr)_[0-9a-hjkmnp-tv-z]{26}$`)
@@ -151,4 +153,34 @@ func VerifySenderNote(note, envelope []byte, orgID, containerID string, generati
 		return nil // a classical envelope proves its sender to the recipient alone
 	}
 	return VerifyEnvelope(envelope, orgID, containerID, generation, recipientID, senderPublic)
+}
+
+// KeyringCopyMessage is what the holder of identity deviceID signs to put the sealed copy next in the place
+// of current: deviceID | SHA-256(current) | SHA-256(next), all fixed width.
+func KeyringCopyMessage(deviceID string, current, next []byte) ([]byte, error) {
+	if !ValidID("dev", deviceID) {
+		return nil, errors.New("keyprotocol: invalid identity")
+	}
+	before, after := sha256.Sum256(current), sha256.Sum256(next)
+	return append(append([]byte(deviceID), before[:]...), after[:]...), nil
+}
+
+// VerifyKeyringCopy checks that public's holder signed exactly this replacement. What next holds it doesn't
+// say: only KyIdentity's subkey opens it.
+func VerifyKeyringCopy(deviceID string, current, next, public, signature []byte) error {
+	message, err := KeyringCopyMessage(deviceID, current, next)
+	if err != nil {
+		return err
+	}
+	if len(public) != PQPublicBytes {
+		return errors.New("keyprotocol: PQ identity required")
+	}
+	if err := ValidatePublicIdentity(public); err != nil {
+		return err
+	}
+	signer, err := hybridsig.ParsePublicKey(public[33+xwing.PublicKeyBytes:])
+	if err != nil {
+		return err
+	}
+	return signer.Verify(KeyringCopyLabel, message, signature)
 }

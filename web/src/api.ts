@@ -346,6 +346,8 @@ export async function putKeyringIdentity(body: { publicKey: string; wrapAlg: str
   if (!res.ok) throw new APIRequestError(`Request failed (${res.status})`, {}, res.status);
   return res.json();
 }
+/** Replaces the keyring/1 copy (appKeyring.ts storeKeyAgain), after a confirmation at KyIdentity. */
+export const replaceKeyringCopy = (input: { replaces: string; wrappedPrivateKey: string; signature: string }) => request<void>("/api/v1/me/identity/keyring", { method: "PUT", body: JSON.stringify(input) });
 export const putDeviceOnlyIdentity = (publicKey: string) => request<{ deviceId: string; fingerprint: string; orgId: string }>("/api/v1/me/identity", { method: "PUT", body: JSON.stringify({ publicKey, wrapAlg: "none" }) });
 /** Sets or replaces the recovery-code copy (compare-and-swap); recovery.ts saveRecovery is the only caller. */
 export const putRecovery: RecoveryAPI["putRecovery"] = (input) => request<{ recoveryId: string }>("/api/v1/me/identity/recovery", { method: "PUT", body: JSON.stringify(input) });

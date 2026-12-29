@@ -973,7 +973,7 @@ test("a key KyIdentity no longer opens stays when it ends the sign-in", async ({
   await remakeSubkey("rosa.org_b");
   await page.context().clearCookies();
   await page.goto("/");
-  await expect(page.getByText("Your encryption key could not be opened here.", { exact: false })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("Your encryption key could not be opened here, but this browser still has it.", { exact: false })).toBeVisible({ timeout: 30_000 });
   await endSessions("rosa.org_b");
   await page.reload();
   await expect(page.getByText("This browser may hold the only copy of your encryption key", { exact: false })).toBeVisible();
@@ -984,6 +984,62 @@ test("a key KyIdentity no longer opens stays when it ends the sign-in", async ({
   await page.getByRole("button", { name: /Untitled page/ }).click();
   await expect(editor(page)).toContainText("Only this browser opens it.");
   expect(rosa.unexpected).toEqual([]);
+});
+
+test("a browser that still has the key stores it again, and then every browser opens it", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const rita = await member(browser, "rita.org_b");
+  const { page } = rita;
+  await answering(rita, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  await page.getByRole("button", { name: "New page" }).click();
+  await page.getByRole("button", { name: "Add text" }).click();
+  await write(page, "Kept by this browser.");
+  await saved(page);
+  const second = await member(browser, "rita.org_b");
+
+  await remakeSubkey("rita.org_b");
+  const again = (on: Page) => on.getByRole("button", { name: /^Store my key again/ });
+  const signInAgain = async (on: Page) => { await on.context().clearCookies(); await on.goto("/"); };
+  // A browser without the key gets no offer.
+  const third = await person(browser);
+  await third.page.context().route(`${issuer}/**`, async (route) => {
+    const asked = new URL(route.request().url());
+    asked.searchParams.set("as", "rita.org_b");
+    await route.fulfill({ status: 302, headers: { location: await (await fetch(`${authorize}/authorize?${asked.searchParams}`)).text() } });
+  });
+  await third.page.goto("/");
+  await expect(third.page.getByText("Your encryption key could not be opened here. Nothing was changed.", { exact: false })).toBeVisible({ timeout: 30_000 });
+  await expect(again(third.page)).toHaveCount(0);
+
+  // Both browsers that have it get one.
+  await signInAgain(page);
+  await signInAgain(second.page);
+  await expect(again(page)).toBeVisible({ timeout: 30_000 });
+  await expect(again(second.page)).toBeVisible({ timeout: 30_000 });
+
+  // The server doesn't take it: nothing changed, the key stays, and the offer too.
+  await page.route("**/api/v1/me/identity/keyring", (route) => route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "refused" } } }), { times: 1 });
+  await again(page).click();
+  await expect(page.getByText("could not be stored again", { exact: false })).toBeVisible();
+  expect(await vault(page)).toContain("identity");
+  await again(page).click();
+  await expect(page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+
+  // The other one finds the new copy and replaces nothing; the third one opens it with a new sign-in.
+  const sent: string[] = [];
+  second.page.on("request", (request) => { if (request.url().endsWith("/me/identity/keyring")) sent.push(request.method()); });
+  await again(second.page).click();
+  for (const one of [second.page, third.page]) {
+    if (one === third.page) await one.getByRole("button", { name: /^Unlock with/ }).click();
+    await one.getByRole("button", { name: /Untitled page/ }).click({ timeout: 30_000 });
+    await expect(editor(one)).toContainText("Kept by this browser.");
+  }
+  expect(sent).toEqual([]);
+  // Read back, the key is one a sign-in brings again: a sign-out removes it.
+  await signOut(page);
+  await signedOut(page);
+  expect(await vault(page)).not.toContain("identity");
+  for (const who of [rita, second, third]) expect(who.unexpected).toEqual([]);
 });
 
 test("a tab that is just opening brings no key back after another one signed out", async ({ browser }) => {

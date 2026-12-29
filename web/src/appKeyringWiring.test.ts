@@ -12,6 +12,16 @@ describe("hosted keyring wiring", () => {
     expect(main).toContain("if (auth?.keyringLocked) return <KeyringLocked");
     expect(main.indexOf("if (auth?.keyringLocked)")).toBeLessThan(main.indexOf("return auth ? ("));
   });
+  it("offers to store the key again only after a fresh subkey failed on the copy, and marks nothing before the reload", () => {
+    const offer = main.slice(main.indexOf("async function offerStoreAgain("), main.indexOf("async function unlockHosted("));
+    expect(offer).toContain("if (!held || !live || !sameBytes(held.publicKey, fromBase64(live.publicKey))) return;");
+    expect(offer).not.toMatch(/markFromKeyring\(username|storeIdentityKey/);
+    const steps = ["await unmarkFromKeyring(userID);", "await storeKeyAgain(kek, scope, held,", "location.reload();"].map((text) => offer.indexOf(text));
+    expect(steps).not.toContain(-1);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+    expect(main).toContain('if (why === "decrypt_failed" && unlocked.fresh && !readOnly) await offerStoreAgain(');
+    expect(main.match(/offerStoreAgain\(/g)).toHaveLength(2);
+  });
   it("wipes the cached app key on sign-out and on a 401, never on a network error", () => {
     // A stalled wipe holds the sign-out at most KEY_WIPE_MS; the fresh page wipes again.
     expect(main).toContain("    const wipe = Promise.all([wipeKek(mark), key && releaseKey(key, mark), again]);\n    closeMemoryVault();\n    await within(wipe, KEY_WIPE_MS);\n    clearFloors();\n    setAuth(null);");
