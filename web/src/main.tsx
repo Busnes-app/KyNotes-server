@@ -433,7 +433,7 @@ async function offerStoreAgain(kek: Parameters<typeof storeKeyAgain>[0], usernam
   if (!held || !live || !sameBytes(held.publicKey, fromBase64(live.publicKey))) return;
   storeAgain = async () => {
     await unmarkFromKeyring(userID);
-    await storeKeyAgain(kek, scope, held, { get: myIdentity, put: replaceKeyringCopy })
+    await storeKeyAgain(kek, scope, held, pageSessionMark(), { get: myIdentity, put: replaceKeyringCopy })
       // Another browser stored it first: the next page opens that copy.
       .catch((error) => { if (!(error instanceof APIRequestError && error.code === "already_exists")) throw error; });
     location.reload();

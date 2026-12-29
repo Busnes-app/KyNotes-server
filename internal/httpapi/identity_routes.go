@@ -541,7 +541,7 @@ func IdentityRoutes(mux RouteMux, db *sql.DB) {
 
 // replaceKeyringCopy stores a hosted person's key again, sealed under the subkey KyIdentity hands out now, in the
 // place of a copy that one doesn't open. The identity stays the one it is: its key signs the replacement of
-// exactly the copy the browser read, so nobody else can swap the copy, and of two browsers one wins. Sessions,
+// exactly the copy the browser read, for this session only, so nobody else can swap the copy, and of two browsers one wins. Sessions,
 // devices, envelopes and notes are not touched. Browser only; an export-only session never gets here.
 func replaceKeyringCopy(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -591,7 +591,7 @@ func replaceKeyringCopy(db *sql.DB) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
-			if keyprotocol.VerifyKeyringCopy(device, current, wrapped, key, signature) != nil {
+			if keyprotocol.VerifyKeyringCopy(auth.SessionMark(s.ID), device, current, wrapped, key, signature) != nil {
 				return errKeyNotHeld
 			}
 			res, err := tx.Exec(`UPDATE user_identities SET wrapped_private_key=?,updated_at=? WHERE user_id=? AND device_id=? AND wrap_alg=? AND wrapped_private_key=?`, wrapped, now.Format(time.RFC3339), s.UserID, device, keyringWrapAlg, current)

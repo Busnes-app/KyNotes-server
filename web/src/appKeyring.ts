@@ -178,18 +178,19 @@ export async function keyringIdentity(kek: ky.CachedKek, scope: string[], deps: 
 const COPY_LABEL = "kynotes/keyring-copy/v1";
 /**
  * Stores held, the account's own key, again under the subkey this sign-in delivered, in the place of a server copy
- * that one doesn't open. The key signs the replacement of exactly the copy read here (keyprotocol.KeyringCopyMessage).
+ * that one doesn't open. The key signs the replacement of exactly the copy read here, for the page's session only
+ * (its mark; keyprotocol.KeyringCopyMessage).
  * Nothing is sent when the copy opens by now or belongs to another key. The caller reloads: the page then reads the
  * new copy back, and only that marks this browser's key as one a sign-in brings back.
  */
-export async function storeKeyAgain(kek: ky.CachedKek, scope: string[], held: HeldIdentity, deps: { get: IdentityDeps["get"]; put: (body: { replaces: string; wrappedPrivateKey: string; signature: string }) => Promise<void> }): Promise<void> {
+export async function storeKeyAgain(kek: ky.CachedKek, scope: string[], held: HeldIdentity, session: string, deps: { get: IdentityDeps["get"]; put: (body: { replaces: string; wrappedPrivateKey: string; signature: string }) => Promise<void> }): Promise<void> {
   const live = await deps.get();
   const opened = await keyringIdentity(kek, scope, { get: async () => live, put: async () => "refused", readOnly: true });
   if ("identity" in opened) return; // stored again meanwhile
   if (opened.locked !== "decrypt_failed" || !live?.wrappedPrivateKey || !sameBytes(identityPublic(held.privateKey), fromBase64(live.publicKey))) throw new Error("not this account's key");
   const next = await ky.sealEnvelope(kek.kek, wrapContext(scope, kek.key_version), held.privateKey);
   const replaces = sha256(fromBase64(live.wrappedPrivateKey));
-  const signature = result(pqReady().hybridsigSign(held.privateKey.subarray(65, 97), held.privateKey.subarray(97, 129), COPY_LABEL, concat(new TextEncoder().encode(live.deviceId), replaces, sha256(next))));
+  const signature = result(pqReady().hybridsigSign(held.privateKey.subarray(65, 97), held.privateKey.subarray(97, 129), COPY_LABEL, concat(new TextEncoder().encode(session + live.deviceId), replaces, sha256(next))));
   await deps.put({ replaces: base64(replaces), wrappedPrivateKey: base64(next), signature: base64(signature) });
 }
 

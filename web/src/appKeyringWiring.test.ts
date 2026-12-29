@@ -16,7 +16,7 @@ describe("hosted keyring wiring", () => {
     const offer = main.slice(main.indexOf("async function offerStoreAgain("), main.indexOf("async function unlockHosted("));
     expect(offer).toContain("if (!held || !live || !sameBytes(held.publicKey, fromBase64(live.publicKey))) return;");
     expect(offer).not.toMatch(/markFromKeyring\(username|storeIdentityKey/);
-    const steps = ["await unmarkFromKeyring(userID);", "await storeKeyAgain(kek, scope, held,", "location.reload();"].map((text) => offer.indexOf(text));
+    const steps = ["await unmarkFromKeyring(userID);", "await storeKeyAgain(kek, scope, held, pageSessionMark(),", "location.reload();"].map((text) => offer.indexOf(text));
     expect(steps).not.toContain(-1);
     expect(steps).toEqual([...steps].sort((a, b) => a - b));
     expect(main).toContain('if (why === "decrypt_failed" && unlocked.fresh && !readOnly) await offerStoreAgain(');

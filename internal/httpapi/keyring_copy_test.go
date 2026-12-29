@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -55,10 +56,10 @@ func sealedCopy(fill byte) []byte {
 	return b
 }
 
-// body replaces current by next, signed by private for device.
-func copyBody(t *testing.T, private []byte, device string, current, next []byte) string {
+// copyBody replaces current by next, signed by private for device in the session of cookies.
+func (f *copyFixture) copyBody(t *testing.T, cookies []*http.Cookie, private []byte, device string, current, next []byte) string {
 	t.Helper()
-	message, err := keyprotocol.KeyringCopyMessage(device, current, next)
+	message, err := keyprotocol.KeyringCopyMessage(f.mark(t, cookies), device, current, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +92,17 @@ func (f *copyFixture) confirmedBy(t *testing.T, cookies []*http.Cookie, body str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Kynotes-Step-Up", id)
 	return req
+}
+
+// mark is what GET /auth/session tells the page about its session.
+func (f *copyFixture) mark(t *testing.T, cookies []*http.Cookie) string {
+	t.Helper()
+	var out struct{ SessionMark string }
+	res := f.send(withCookies(httptest.NewRequest("GET", "/api/v1/auth/session", nil), cookies))
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil || out.SessionMark == "" {
+		t.Fatalf("session: %d %s", res.Code, res.Body)
+	}
+	return out.SessionMark
 }
 
 func (f *copyFixture) stored(t *testing.T) []byte {
@@ -138,8 +150,8 @@ func TestKeyringCopyIsReplacedOnce(t *testing.T) {
 		t.Fatal("second sign-in")
 	}
 	before := f.everythingElse(t)
-	first := copyBody(t, f.private, f.device, f.current, sealedCopy(1))
-	second := f.confirmedBy(t, otherBrowser, copyBody(t, f.private, f.device, f.current, sealedCopy(2)))
+	first := f.copyBody(t, f.cookies, f.private, f.device, f.current, sealedCopy(1))
+	second := f.confirmedBy(t, otherBrowser, f.copyBody(t, otherBrowser, f.private, f.device, f.current, sealedCopy(2)))
 	if res := f.send(f.confirmed(t, first)); res.Code != 204 {
 		t.Fatalf("replace: %d %s", res.Code, res.Body)
 	}
@@ -164,13 +176,42 @@ func TestKeyringCopyIsReplacedOnce(t *testing.T) {
 	}
 }
 
+// A request signed in one sign-in is worth nothing in another, not even with a confirmation there and while the
+// copy it names is the stored one, as after a restore.
+func TestKeyringCopyHoldsInItsOwnSessionOnly(t *testing.T) {
+	f := newCopyFixture(t)
+	body := f.copyBody(t, f.cookies, f.private, f.device, f.current, sealedCopy(1))
+	if res := f.send(f.confirmed(t, body)); res.Code != 204 {
+		t.Fatalf("replace: %d %s", res.Code, res.Body)
+	}
+	if _, err := f.db.Exec(`UPDATE user_identities SET wrapped_private_key=?`, f.current); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE sessions SET revoked_at='2026-01-01T00:00:00Z'`); err != nil {
+		t.Fatal(err)
+	}
+	res, cookies := f.keyringLogin(t, "gina", delivered(true), nil)
+	if res.Code != 302 {
+		t.Fatal("next sign-in")
+	}
+	if res := f.send(f.confirmedBy(t, cookies, body)); res.Code != 400 {
+		t.Fatalf("another session's request: %d %s", res.Code, res.Body)
+	}
+	if !bytes.Equal(f.stored(t), f.current) {
+		t.Fatal("changed")
+	}
+	if res := f.send(f.confirmedBy(t, cookies, f.copyBody(t, cookies, f.private, f.device, f.current, sealedCopy(2)))); res.Code != 204 {
+		t.Fatalf("signed in this session: %d %s", res.Code, res.Body)
+	}
+}
+
 // The copy moves while a confirmed request already waits for the writer lock.
 func TestKeyringCopyMovedWhileWaiting(t *testing.T) {
 	f := newCopyFixture(t)
 	if !storage.IsPostgres(f.db) {
 		t.Skip("SQLite has one writer")
 	}
-	req := f.confirmed(t, copyBody(t, f.private, f.device, f.current, sealedCopy(1)))
+	req := f.confirmed(t, f.copyBody(t, f.cookies, f.private, f.device, f.current, sealedCopy(1)))
 	if res := f.racing(t, req, `UPDATE user_identities SET wrap_alg='keyring/1',wrapped_private_key=wrapped_private_key||'\x07'::bytea`); res.Code != 409 {
 		t.Fatalf("the copy moved: %d %s", res.Code, res.Body)
 	}
@@ -183,11 +224,11 @@ func TestKeyringCopyNeedsTheKeyAndAConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := sealedCopy(1)
-	good := copyBody(t, f.private, f.device, f.current, next)
+	good := f.copyBody(t, f.cookies, f.private, f.device, f.current, next)
 	b64 := base64.StdEncoding.EncodeToString
 	for name, body := range map[string]string{
-		"another key":         copyBody(t, other, f.device, f.current, next),
-		"another identity":    copyBody(t, f.private, "dev_"+strings.Repeat("0", 26), f.current, next),
+		"another key":         f.copyBody(t, f.cookies, other, f.device, f.current, next),
+		"another identity":    f.copyBody(t, f.cookies, f.private, "dev_"+strings.Repeat("0", 26), f.current, next),
 		"another copy signed": strings.Replace(good, b64(next), b64(sealedCopy(2)), 1),
 		"a short copy":        strings.Replace(good, b64(next), b64(next[:100]), 1),
 		"no signature":        good[:strings.Index(good, `,"signature"`)] + "}",
@@ -228,7 +269,7 @@ func TestKeyringCopyNotInAnExportOnlySession(t *testing.T) {
 	if res.Code != 302 {
 		t.Fatalf("export-only sign-in: %d %s", res.Code, res.Body)
 	}
-	body := copyBody(t, f.private, f.device, f.current, sealedCopy(1))
+	body := f.copyBody(t, cookies, f.private, f.device, f.current, sealedCopy(1))
 	if put := reauthRequest(f.logoutFixture, cookies, "", "PUT", keyringCopyPath, body); put.Code != 403 || errorCode(t, put.Body.String()) != "export_only" {
 		t.Fatalf("export-only: %d %s", put.Code, put.Body)
 	}

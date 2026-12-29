@@ -178,8 +178,8 @@ the cookie is gone. Who signed out of a single sign-on session on purpose isn't 
 the click on "Sign in", at most 15 minutes. A tab that follows another one's sign-out closes its notes before it asks for the next page.
 
 If the subkey a hosted sign-in just delivered doesn't open the server's copy but this browser still holds the account's key, the
-locked page offers to store it again under that subkey. The person confirms at KyIdentity, and the key signs which copy it replaces
-and with what, so the identity stays the same, nobody without the key can replace the copy, and of two browsers one wins
+locked page offers to store it again under that subkey. The person confirms at KyIdentity, and the key signs which copy it replaces,
+with what and in which sign-in, so the identity stays the same, nobody without the key can replace the copy, and of two browsers one wins
 (`PUT /api/v1/me/identity/keyring`). Notes, shares, sessions and devices stay as they are. This browser's key stays, without the
 mark, until the page has loaded again and opened the new copy from the server.
 

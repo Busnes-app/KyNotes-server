@@ -263,6 +263,7 @@ describe("the keyring/1 identity (tests 1, 2, 12)", () => {
 });
 
 describe("storing the key again", () => {
+  const SESSION = "5".repeat(32);
   /** An account whose server copy another subkey sealed, and the subkey this sign-in brought. */
   async function moved() {
     const kek = await ready();
@@ -281,22 +282,22 @@ describe("storing the key again", () => {
     const put = vi.fn(async (body: { replaces: string; wrappedPrivateKey: string; signature: string }) => {
       expect(Object.keys(body).sort()).toEqual(["replaces", "signature", "wrappedPrivateKey"]);
       expect(body.replaces).toBe(base64(sha256(fromBase64(m.stored.wrappedPrivateKey!))));
-      const message = concat(new TextEncoder().encode(m.stored.deviceId), fromBase64(body.replaces), sha256(fromBase64(body.wrappedPrivateKey)));
+      const message = concat(new TextEncoder().encode(SESSION + m.stored.deviceId), fromBase64(body.replaces), sha256(fromBase64(body.wrappedPrivateKey)));
       expect(result(pqReady().hybridsigVerify(m.held.publicKey.subarray(33 + XWING_PUBLIC_BYTES), "kynotes/keyring-copy/v1", message, fromBase64(body.signature)))).toBe(true);
       m.set({ ...m.stored, wrappedPrivateKey: body.wrappedPrivateKey });
     });
-    await storeKeyAgain(m.kek, SCOPE, m.held, { get: m.get, put });
+    await storeKeyAgain(m.kek, SCOPE, m.held, SESSION, { get: m.get, put });
     const opened = await m.open(m.kek);
     expect("identity" in opened && base64(opened.identity.privateKey)).toBe(base64(m.held.privateKey));
     // A second try finds a copy that opens, and sends nothing.
-    await storeKeyAgain(m.kek, SCOPE, m.held, { get: m.get, put });
+    await storeKeyAgain(m.kek, SCOPE, m.held, SESSION, { get: m.get, put });
     expect(put).toHaveBeenCalledTimes(1);
   });
   it("sends nothing for another key, a missing or an older kind of copy, or while the copy can't be read", async () => {
     const m = await moved(), other = await moved(), put = vi.fn();
-    await expect(storeKeyAgain(m.kek, SCOPE, other.held, { get: m.get, put })).rejects.toThrow();
-    for (const live of [undefined, { ...m.stored, wrapAlg: "none", wrappedPrivateKey: undefined }]) await expect(storeKeyAgain(m.kek, SCOPE, m.held, { get: async () => live, put })).rejects.toThrow();
-    await expect(storeKeyAgain(m.kek, SCOPE, m.held, { get: async () => { throw new Error("offline"); }, put })).rejects.toThrow("offline");
+    await expect(storeKeyAgain(m.kek, SCOPE, other.held, SESSION, { get: m.get, put })).rejects.toThrow();
+    for (const live of [undefined, { ...m.stored, wrapAlg: "none", wrappedPrivateKey: undefined }]) await expect(storeKeyAgain(m.kek, SCOPE, m.held, SESSION, { get: async () => live, put })).rejects.toThrow();
+    await expect(storeKeyAgain(m.kek, SCOPE, m.held, SESSION, { get: async () => { throw new Error("offline"); }, put })).rejects.toThrow("offline");
     expect(put).not.toHaveBeenCalled();
   });
   it("tells a subkey this sign-in brought from one this browser had", async () => {

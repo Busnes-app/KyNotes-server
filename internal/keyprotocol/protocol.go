@@ -156,19 +156,20 @@ func VerifySenderNote(note, envelope []byte, orgID, containerID string, generati
 }
 
 // KeyringCopyMessage is what the holder of identity deviceID signs to put the sealed copy next in the place
-// of current: deviceID | SHA-256(current) | SHA-256(next), all fixed width.
-func KeyringCopyMessage(deviceID string, current, next []byte) ([]byte, error) {
-	if !ValidID("dev", deviceID) {
-		return nil, errors.New("keyprotocol: invalid identity")
+// of current: session | deviceID | SHA-256(current) | SHA-256(next), all fixed width. session is the mark of the
+// web session that asks (storage.SessionMark): a request holds in that sign-in only, also after a restore.
+func KeyringCopyMessage(session, deviceID string, current, next []byte) ([]byte, error) {
+	if len(session) != 32 || !ValidID("dev", deviceID) {
+		return nil, errors.New("keyprotocol: invalid session or identity")
 	}
 	before, after := sha256.Sum256(current), sha256.Sum256(next)
-	return append(append([]byte(deviceID), before[:]...), after[:]...), nil
+	return append(append([]byte(session+deviceID), before[:]...), after[:]...), nil
 }
 
-// VerifyKeyringCopy checks that public's holder signed exactly this replacement. What next holds it doesn't
+// VerifyKeyringCopy checks that public's holder signed exactly this replacement in this session. What next holds it doesn't
 // say: only KyIdentity's subkey opens it.
-func VerifyKeyringCopy(deviceID string, current, next, public, signature []byte) error {
-	message, err := KeyringCopyMessage(deviceID, current, next)
+func VerifyKeyringCopy(session, deviceID string, current, next, public, signature []byte) error {
+	message, err := KeyringCopyMessage(session, deviceID, current, next)
 	if err != nil {
 		return err
 	}
