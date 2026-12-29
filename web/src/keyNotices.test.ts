@@ -16,7 +16,7 @@ describe("key waiting copy", () => {
   it("tells only a non-steward to wait for a team owner", () => {
     const text = (input: Partial<typeof base>) => { const notice = waitingNotice({ ...base, steward: false, ...input }); expect(notice.action).toBe("ask"); return notice.text; };
     expect(text({ locked: true })).toBe(`Waiting for anna. They need to open this notebook in ${names.notes} and share it with you. Then it opens here by itself.`);
-    expect(text({})).toBe(`Waiting for anna. They need to open this notebook in ${names.notes} and set up its new key. You can read it meanwhile, and write again after that.`);
+    expect(text({})).toBe(`Waiting for anna. They need to open this notebook in ${names.notes} and share its new key with you. You can read it meanwhile, and write again after that.`);
     expect(text({ stewards: ["anna", "ben", "cleo"] })).toMatch(/^Waiting for anna, ben or cleo\. One of them needs to open/);
     expect(text({ stewards: [] })).toMatch(/^Waiting for a team owner\. They need to open/);
     expect(queuedNotice(false)).toMatch(/team owner/);
@@ -29,6 +29,15 @@ describe("key waiting copy", () => {
   it("lists people by name, with the user ID only where two have the same one", () => {
     const people = [{ userId: "usr_a", username: "Anna" }, { userId: "usr_b", username: "ben" }, { userId: "usr_c", username: "anna" }, { userId: "usr_d", username: "" }];
     expect(people.map((person) => personLabel(person, people))).toEqual(["usr_a · Anna", "ben", "usr_c · anna", "usr_d"]);
+  });
+
+  it("adds the user ID to a name that only looks like another", () => {
+    const list = (...names: string[]) => { const people = names.map((username, at) => ({ userId: `usr_${at}`, username })); return people.map((person) => personLabel(person, people)); };
+    expect(list("anna", "\u0430nna")).toEqual(["anna", "usr_1 · \u0430nna"]); // Cyrillic a
+    expect(list("anna", "\uff41nna")).toEqual(["usr_0 · anna", "usr_1 · \uff41nna"]); // full-width a
+    expect(list("jos\u00e9", "jose\u0301")).toEqual(["usr_0 · jos\u00e9", "usr_1 · jose\u0301"]);
+    expect(list("jos\u00e9", "ben", "li-2@example.org")).toEqual(["jos\u00e9", "ben", "li-2@example.org"]);
+    expect(list("\u042e\u0440\u0438\u0439", "\u0410\u043d\u043d\u0430")).toEqual(["\u042e\u0440\u0438\u0439", "\u0410\u043d\u043d\u0430"]);
   });
 
   it("says what a notebook without a readable name waits for, never a code", () => {

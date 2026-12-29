@@ -1238,7 +1238,7 @@
   only through `displayName(username, userId)`: one sanitized line, `<userId> · <name>`, ID first so a name
   cannot pose as it, name capped at 64 characters. "Share keys" is such a trust decision too
   (a fingerprint compared once counts in every notebook): `shareNotice`, `shareElsewhere` and `compareNotice` name people that way,
-  and only what asks for no trust uses the name without it: `waitingNotice` (whom to wait for) the bare `shortName`, the list of people, its removal question and `resetNotice` `personLabel` (the ID only where two there have the same name).
+  and only what asks for no trust uses the name without it: `waitingNotice` (whom to wait for) the bare `shortName`, the list of people and `resetNotice` `personLabel` (the ID only where two there have the same name, or one mixes scripts with the others); the removal question names the ID.
   A notebook whose name this browser can't show is called by `namelessLabel` ("Waiting for access", "Unnamed notebook", "Locked notebook"); only trust prompts tell nameless ones apart by a code. Reads: `readKeys` opens a row only with
   the container key of its own generation at or above the first keyed generation (`sharedGeneration`); below it,
   in an unkeyed container or with a malformed generation it gives no key. `ownCopyKeys` adds the identity's

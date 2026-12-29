@@ -2705,11 +2705,13 @@ function Workspace({
       if (!(await left?.then(() => true, () => false))) await deleteBlankContainer(id);
     }, (kept) => {
       unfinished.current.delete(kept.id);
+      loads.listed();
       setItems((value) => value.some((entry) => entry.id === kept.id) ? value : [...value, kept]);
     }).finally(() => removeEventListener("pagehide", leave));
     unfinished.current.delete(named.id);
     await noteMigrated(named.id);
     setNotebookNames((value) => ({ ...value, [named.id]: name }));
+    loads.listed();
     setItems((value) => [...value.filter((entry) => entry.id !== named.id), named]);
     return named;
   }
@@ -4106,7 +4108,7 @@ function Workspace({
   }
   async function removeTeamMember(userID: string) {
     const person = membersForTeam.find((member) => member.userId === userID);
-    if (!selected || !confirm(`Remove ${person ? personLabel(person, membersForTeam) : userID} from “${nameOf(selected)}”?`)) return;
+    if (!selected || !confirm(`Remove ${displayName(person?.username ?? "", userID)} from “${nameOf(selected)}”?`)) return;
     try {
       await removeMember(selected.id, userID);
       // Forward secrecy: the removal retired every key; mint new ones now rather than at the next open.

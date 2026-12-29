@@ -416,7 +416,7 @@ async function scenario(owner: Person, editor: Person, newcomer: Person, shared:
   // Remove the newcomer; the owner's browser re-mints at once, before anyone writes.
   const newcomerDevice = (await vaultOf(newcomer.page))!.identity!.deviceId;
   await openNotebooks(owner.page);
-  await withDialog(owner, { type: "confirm", text: /^Remove newcomer from “/ }, () =>
+  await withDialog(owner, { type: "confirm", text: /^Remove usr_\S+ · newcomer from “/ }, () =>
     owner.page.locator(".member-row", { hasText: "newcomer" }).getByRole("button", { name: "Remove" }).click());
   await expect(owner.page.locator(".member-row", { hasText: "newcomer" })).toHaveCount(0);
   // Removal retires generation N (N+1 stays empty); the re-mint fills N+2 for the remaining members only.
@@ -494,7 +494,7 @@ async function p3b(admin: Person, owner: Person, editor: Person, newcomer: Perso
   // An invitation issued before a removal cannot undo it.
   const stale = await inviteFrom(owner, editorOwn.userId, /can read the notebook at once/);
   await openNotebooks(owner.page);
-  await withDialog(owner, { type: "confirm", text: /^Remove editor from “/ }, () =>
+  await withDialog(owner, { type: "confirm", text: /^Remove usr_\S+ · editor from “/ }, () =>
     owner.page.locator(".member-row", { hasText: "editor" }).getByRole("button", { name: "Remove" }).click());
   await expect(owner.page.locator(".member-row", { hasText: "editor" })).toHaveCount(0);
   await owner.page.goto("about:blank");

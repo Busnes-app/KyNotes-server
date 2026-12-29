@@ -22,10 +22,16 @@ export const STEWARD_DEFERRED_LOCKED = "You can read and write in this notebook 
 export const STEWARD_UNKEYED = "This notebook is read-only until its key is set up. Reopen it to try again.";
 
 type Named = Pick<Member, "userId" | "username" | "role">;
-/** One person among others in a list: the name, with the user ID only where somebody else there has the same name. */
+/** Letters of another script than Latin can look the same as Latin ones. */
+const otherScript = (name: string) => /[^\p{Script=Latin}\P{L}]/u.test(name), latin = (name: string) => /\p{Script=Latin}/u.test(name);
+/**
+ * One person among others in a list: the name, with the user ID only where it could be taken for somebody else's there:
+ * the same name, or letters of another script beside Latin ones. No trust question; removing somebody names the ID (displayName).
+ */
 export function personLabel(person: Pick<Member, "userId" | "username">, all: ReadonlyArray<Pick<Member, "userId" | "username">>): string {
-  const name = shortName(person.username, person.userId), same = (other: string) => other.toLocaleLowerCase() === name.toLocaleLowerCase();
-  return all.some((other) => other.userId !== person.userId && same(shortName(other.username, other.userId))) ? displayName(person.username, person.userId) : name;
+  const folded = (one: typeof person) => shortName(one.username, one.userId).normalize("NFKC").toLowerCase();
+  const name = shortName(person.username, person.userId), mine = folded(person);
+  return all.some((other) => other.userId !== person.userId && folded(other) === mine) || (otherScript(name) && [person, ...all].some((other) => latin(other.username))) ? displayName(person.username, person.userId) : name;
 }
 /**
  * What a notebook is called whose name this browser can't show: somebody has yet to share it with this person, nobody
@@ -87,7 +93,7 @@ export function waitingNotice(input: { steward: boolean | undefined; held: boole
     return {
       text: input.locked
         ? `${open} and share it with you. Then it opens here by itself.`
-        : `${open} and set up its new key. You can read it meanwhile, and write again after that.`,
+        : `${open} and share its new key with you. You can read it meanwhile, and write again after that.`,
       action: "ask",
     };
   }

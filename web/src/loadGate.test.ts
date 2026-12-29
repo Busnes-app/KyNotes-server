@@ -71,6 +71,17 @@ describe("loadGate", () => {
   });
 });
 
+describe("loadGate listed", () => {
+  it("tells a list fetched before that it may lack a new notebook, and supersedes no load", () => {
+    const gate = loadGate(), ticket = gate.begin(), before = gate.mark();
+    expect(before()).toBe(false);
+    gate.listed();
+    expect(before()).toBe(true);
+    expect(gate.mark()()).toBe(false);
+    expect(ticket.superseded()).toBe(false);
+  });
+});
+
 describe("passEach", () => {
   it("runs one after the other and names those whose pass says something is missing", async () => {
     const ran: string[] = [];
@@ -100,6 +111,8 @@ describe("main.tsx load wiring", () => {
     expect(main).toMatch(/loads\.begin\(\)/);
     // A notebook opened while the list loaded discards that list and its automatic pick.
     expect(main).toMatch(/const opened = loads\.mark\(\);[\s\S]*?if \(opened\(\)\) return await loadContainers\(false\);\n\s+setNotebookNames\(nextNames\);/);
+    // A notebook that joins the list while one loads, finished or kept without its key, isn't dropped by it.
+    expect(main.match(/loads\.listed\(\);\n\s+setItems\(/g)).toHaveLength(2);
     // The key pass of a superseded load opens no fingerprint prompt and sets no error.
     expect(main).toMatch(/syncKeys\(container, false, superseded, false, only, \(result\) => \{ people = result\.members; \}\)\.catch\(\(error\) => \{\n\s+if \(!superseded\(\)\) setError/);
     expect(main).not.toMatch(/loadingContainerID\.current !== container\.id/);

@@ -250,7 +250,7 @@ test("members of one organization share a notebook that one of them started", as
 
   // Removed: the notebook is gone from Ben's list, and Anna writes on.
   await openNotebooks(anna.page);
-  await answering(anna, [{ type: "confirm", text: "Remove ben from “Team plans”?" }], () => anna.page.locator(".member-row", { hasText: "ben" }).getByRole("button", { name: "Remove" }).click());
+  await answering(anna, [{ type: "confirm", text: /^Remove usr_\S+ · ben from “Team plans”\?$/ }], () => anna.page.locator(".member-row", { hasText: "ben" }).getByRole("button", { name: "Remove" }).click());
   await expect(anna.page.locator(".member-row", { hasText: "ben" })).toHaveCount(0);
   await expect(anna.page.getByText("This notebook is read-only until you set up its key.")).toBeVisible();
   await expect(setUp(anna.page)).toBeVisible();
@@ -334,7 +334,7 @@ test("an owner who was away shares the keys on coming back, and whoever follows 
   // reading meanwhile: this browser took Eva's keys while Eva was here.
   await erase("eva.org_a");
   await open(gina.page, cid, /^(Locked notebook|Waiting for access)$/);
-  await expect(gina.page.getByText("Waiting for finn. They need to open this notebook in KyNotes and set up its new key. You can read it meanwhile, and write again after that.")).toBeVisible();
+  await expect(gina.page.getByText("Waiting for finn. They need to open this notebook in KyNotes and share its new key with you. You can read it meanwhile, and write again after that.")).toBeVisible();
   await gina.page.locator(".note-row", { hasText: "Nobody edits this one." }).click();
   await expect(editor(gina.page)).toContainText("Nobody edits this one.");
   await takeOver(finn, [compare(ginas.fingerprint)], " Finn goes on.");
@@ -509,7 +509,7 @@ test("a notebook opened before its first key opens by itself, and a name that co
   await join(mona, link);
   await expect(mona.page.getByText("You joined the team.")).toBeVisible();
   await open(kai.page, cid, NAME.answer!);
-  await answering(kai, [{ type: "confirm", text: /^Remove mona from “/ }], () => kai.page.locator(".member-row", { hasText: "mona" }).getByRole("button", { name: "Remove" }).click());
+  await answering(kai, [{ type: "confirm", text: /^Remove usr_\S+ · mona from “/ }], () => kai.page.locator(".member-row", { hasText: "mona" }).getByRole("button", { name: "Remove" }).click());
   await open(lea.page, cid, /^(Locked notebook|Waiting for access)$/);
   await lea.page.locator(".note-row").first().click();
   await expect(editor(lea.page)).toContainText("Written by Kai.");
@@ -658,7 +658,7 @@ test("two people on phones share a notebook, and a start that is not confirmed l
   await open(page, cid, NAME.answer!);
   await shareWith(nell, ottos.fingerprint);
   await expect(otto.page.locator(".workspace-title")).toHaveText(NAME.answer!, ITSELF);
-  await answering(nell, [{ type: "confirm", text: "Remove otto from “Team plans”?", decline: true }], async () => { await openNotebooks(page); await row.getByRole("button", { name: "Remove" }).click(); });
+  await answering(nell, [{ type: "confirm", text: /^Remove usr_\S+ · otto from “Team plans”\?$/, decline: true }], async () => { await openNotebooks(page); await row.getByRole("button", { name: "Remove" }).click(); });
   await expect(row).toContainText("has key");
   expect([nell.unexpected, otto.unexpected]).toEqual([[], []]);
 });
