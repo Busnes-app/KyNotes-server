@@ -1190,8 +1190,11 @@ test("a change to a section that another browser deleted says so and leaves noth
     await second.page.getByRole("navigation", { name: "Sections" }).getByRole("button", { name: "New section", exact: true }).click();
     await expect(options(second.page, "New section")).toBeVisible();
     await second.page.context().setOffline(true);
+    // The change is stored before it is sent: only after this request failed is every later one a retry.
+    const failed = second.page.waitForEvent("requestfailed", (request) => request.method() === "PUT" && request.url().includes("/api/v1/objects/"));
     await options(second.page, "New section").click();
     await answering(second, [{ type: "prompt", text: "Section name", answer: title }], () => second.page.getByRole("button", { name: "Rename", exact: true }).click());
+    await failed;
     await expect.poll(() => unsent(second.page)).toBe(1);
   };
   // The server also says "not found" while this person cannot open the notebook. That deletes nothing: the name goes out later.

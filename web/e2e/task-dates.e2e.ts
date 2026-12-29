@@ -110,8 +110,9 @@ test("':' opens the emoji menu only where it starts a word and two letters follo
     await page.keyboard.type(" :s");
     await expect(emojiMenu(page)).toHaveCount(0);
     await page.keyboard.type("mile");
-    // Enter picks nothing until the menu's items have loaded.
-    await expect(emojiMenu(page).locator("[aria-selected=true]").first()).toBeVisible();
+    // Enter picks nothing until the grid shows the results of the whole word: only then does the selected emoji carry this id.
+    await expect(emojiMenu(page).locator("input")).toHaveValue("smile");
+    await expect(emojiMenu(page).locator("#bn-suggestion-menu-item-0[aria-selected=true]")).toBeVisible();
     await page.keyboard.press("Enter");
     await expect(emojiMenu(page)).toHaveCount(0);
     await expect(page.locator(".bn-editor").first()).not.toContainText(":smile");
