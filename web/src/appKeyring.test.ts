@@ -100,6 +100,18 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
       expect(await keyringStore.getSeed(pk)).toBeUndefined();
     }
   });
+  it("keeps no subkey in the place of a later sign-in's, noticed before the write or during it", async () => {
+    for (const [answers, stays] of [[[true], true], [[false, true], false]] as const) {
+      const first = await started(), one = binding(first);
+      await unlockKek(deps(claims(one), await deliver(first, one)));
+      const kept = await keyringStore.getKek();
+      expect(kept).toBeDefined();
+      const pk = await started(), b = binding(pk), left = [...answers];
+      expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), replaced: async () => left.shift()! })).toEqual({ locked: "storage_unavailable" });
+      expect(left).toEqual([]);
+      expect(await keyringStore.getKek()).toEqual(stays ? kept : undefined);
+    }
+  });
   it.each([
     ["a client the app is not", (b: Binding) => ({ ...b, client_id: "other" }), "decrypt_failed"],
     ["a tampered nonce", (b: Binding) => ({ ...b, nonce: "nonce-2" }), "decrypt_failed"],

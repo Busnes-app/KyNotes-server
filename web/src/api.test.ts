@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, sessionWasEnded, pageSessionMark, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
+import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, sessionWasEnded, pageSessionMark, pageSessionStands, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
 
 const obj = `obj_${"a".repeat(26)}`;
 const allow = async () => {};
@@ -367,6 +367,27 @@ describe("the session a page belongs to", () => {
     await openSession();
     await createContainer();
     expect(sent.at(-1)).toMatchObject({ method: "POST", mark: null });
+  });
+
+  it("tells whether the browser's session is still the page's, and says so when it can't", async () => {
+    const answers = (status: number, body: object) => serveAll(() => json(status, body));
+    const a = { user: { id: "usr_a" } }, own = { ...a, sessionMark: markA };
+    answers(200, own);
+    await openSession();
+    expect(await pageSessionStands()).toBe(true);
+    for (const [status, body, stands] of [[200, { ...a, sessionMark: markB }, false], [200, { user: { id: "usr_b" } }, false], [200, a, undefined], [200, {}, undefined], [401, {}, undefined], [503, {}, undefined]] as const) {
+      answers(status, body);
+      expect(await pageSessionStands(), `${status} ${JSON.stringify(body)}`).toBe(stands);
+    }
+    answers(200, own);
+    const asked = pageSessionStands();
+    leavePageSession();
+    expect(await asked).toBeUndefined();
+    answers(200, a); // a page of an older server
+    await openSession();
+    expect(await pageSessionStands()).toBeUndefined();
+    answers(200, own);
+    expect(await pageSessionStands()).toBeUndefined();
   });
 
   it("reads the session before every write of a page without a mark, and reloads instead of writing under another sign-in", async () => {

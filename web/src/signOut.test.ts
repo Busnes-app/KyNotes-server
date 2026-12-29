@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearAllDeviceKeys, clearDeviceKey, clearUpload, loadIdentityRecord, openVault, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, storeIdentityKey, type PendingUpload } from "./storage";
+import { clearAllDeviceKeys, clearDeviceKey, clearUpload, loadIdentityRecord, markFromKeyring, openVault, pendingSaves, pendingUploads, putUpload, queueSave, replaceQueuedSave, storeIdentityKey, type PendingUpload } from "./storage";
 import { generateIdentity } from "./teamKeys";
 import { clearSignOutPending, forgetSignedOut, KEY_WIPE_MS, keptAfter, keyKept, keysOwed, leaveSignedOut, markSignOutPending, NO_MARK, noteSignedOut, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, signOutQuestion, signOutsPending, STAYS_OUT_MS, staysSignedOut, WAITING_READ_MS, waitingChanges, within } from "./signOut";
 
@@ -321,7 +321,9 @@ describe("a key the server said is to go", () => {
     vi.stubGlobal("localStorage", { getItem: (name: string) => kept.get(name) ?? null, setItem: (name: string, value: string) => { kept.set(name, value); }, removeItem: (name: string) => { kept.delete(name); } });
     await clearAllDeviceKeys();
     await openVault("me");
-    await storeIdentityKey("me", me, { ...generateIdentity(), deviceId: `dev_${"c".repeat(26)}` }, null, { ended: () => false, mark: markA });
+    const mine = { ...generateIdentity(), deviceId: `dev_${"c".repeat(26)}` }, keyring = { ended: () => false, mark: markA };
+    await storeIdentityKey("me", me, mine, null, keyring);
+    await markFromKeyring("me", me, mine.publicKey, keyring);
   });
   afterEach(() => { vi.unstubAllGlobals(); });
   const here = async () => (await loadIdentityRecord("me", me)) !== undefined;

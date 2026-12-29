@@ -1042,6 +1042,57 @@ test("a browser that still has the key stores it again, and then every browser o
   for (const who of [rita, second, third]) expect(who.unexpected).toEqual([]);
 });
 
+test("a tab of an earlier sign-in doesn't say that a sign-in brings the key back", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const ruth = await member(browser, "ruth.org_b");
+  const { page } = ruth;
+  await answering(ruth, [NAME], () => page.getByRole("main").getByRole("button", { name: "New notebook" }).click());
+  // It has read the server's copy with the subkey of its own sign-in, and goes on only after the next one.
+  const earlier = await page.context().newPage();
+  let goOn = () => {}, asked = false;
+  const held = new Promise<void>((resolve) => { goOn = resolve; });
+  await earlier.route("**/api/v1/me/identity", async (route) => {
+    const response = await route.fetch();
+    asked = true;
+    await held;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await earlier.goto("/");
+  await expect.poll(() => asked).toBe(true);
+
+  await remakeSubkey("ruth.org_b");
+  const marked = () => page.evaluate(() => new Promise<boolean>((resolve, reject) => {
+    const open = indexedDB.open("kynotes-web");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const read = open.result.transaction("keys").objectStore("keys").getAll();
+      read.onsuccess = () => { open.result.close(); resolve(read.result.some((row) => row.identity?.fromKeyring)); };
+    };
+  }));
+  expect(await marked()).toBe(true);
+  // The next one can't ask for the server's copy at first: that says nothing of the key yet.
+  await page.route("**/api/v1/me/identity", (route) => route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "later" } } }), { times: 1 });
+  await page.context().clearCookies();
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: /^Unlock with/ })).toBeVisible({ timeout: 30_000 });
+  expect(await marked()).toBe(false);
+  const again = (on: Page) => on.getByRole("button", { name: /^Store my key again/ });
+  await page.getByRole("button", { name: /^Unlock with/ }).click();
+  await expect(again(page)).toBeVisible({ timeout: 30_000 });
+  expect(await marked()).toBe(false);
+  // The earlier tab notices, and starts anew as the sign-in the browser has now.
+  const loaded = earlier.waitForEvent("load");
+  goOn();
+  await loaded;
+  await expect(earlier.getByText("could not be opened here", { exact: false })).toBeVisible({ timeout: 30_000 });
+  expect(await marked()).toBe(false);
+  expect(await vault(page)).toContain("identity");
+  await again(page).click();
+  await expect(page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+  await expect.poll(marked).toBe(true);
+  expect(ruth.unexpected).toEqual([]);
+});
+
 test("a tab that is just opening brings no key back after another one signed out", async ({ browser }) => {
   test.setTimeout(120_000);
   // over: the server has ended the session, and its cookie is gone, before the opening tab writes. It hears nothing either.

@@ -82,6 +82,8 @@ export type UnlockDeps = {
   persistKek?: boolean;
   /** Signed out meanwhile in another tab: a delivered subkey is not kept, or goes again. */
   ended?: () => boolean | Promise<boolean>;
+  /** Another sign-in took this one's place in this browser: a delivered subkey never stays in the place of the later one's. */
+  replaced?: () => boolean | Promise<boolean>;
   origin?: string;
   fetcher?: typeof fetch;
   /** Tests inject the captured fragment; the app reads it once at startup (takeKeyringFragment). */
@@ -118,7 +120,7 @@ export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek; 
   }
   try {
     const kek = await ky.consumeHandoff({
-      fragment, binding, adapter: xwingAdapter, store: keptUnless(deps.ended), persistKek: deps.persistKek,
+      fragment, binding, adapter: xwingAdapter, store: keptUnless(deps.ended, deps.replaced), persistKek: deps.persistKek,
       expected: { issuer: deps.scope[0], clientId: deps.scope[3], redirectUri: `${deps.origin ?? location.origin}${CALLBACK_PATH}` },
     });
     ky.restoreReturnHash();
@@ -129,11 +131,12 @@ export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek; 
 }
 
 /** The store for one sign-in. A sign-out notes that the session ended, then deletes the subkey; so looking again after the write leaves none. */
-const keptUnless = (ended: NonNullable<UnlockDeps["ended"]> = () => false): ky.KeyringStore => ({
+const keptUnless = (ended: NonNullable<UnlockDeps["ended"]> = () => false, replaced: NonNullable<UnlockDeps["replaced"]> = () => false): ky.KeyringStore => ({
   ...keyringStore,
   async putKek(record) {
+    if (await replaced()) throw new Error("another sign-in meanwhile"); // the subkey kept here may be that one's
     if (!(await ended())) await keyringStore.putKek(record);
-    if (await ended()) { await keyringStore.deleteKek(); throw new Error("signed out meanwhile"); }
+    if ((await ended()) || (await replaced())) { await keyringStore.deleteKek(); throw new Error("signed out meanwhile"); }
   },
 });
 

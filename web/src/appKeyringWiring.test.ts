@@ -22,6 +22,13 @@ describe("hosted keyring wiring", () => {
     expect(main).toContain('if (why === "decrypt_failed" && unlocked.fresh && !readOnly) await offerStoreAgain(');
     expect(main.match(/offerStoreAgain\(/g)).toHaveLength(2);
   });
+  it("marks the key only after it carries this session and the server still names that one", () => {
+    const unlock = main.slice(main.indexOf("async function unlockHosted("), main.indexOf("const signedOutPage ="));
+    const steps = ["await noteKeySession(userID, keyring.mark)", "await unlockKek(", "await keyringIdentity(", "await storeIdentityKey(", "const stands = await pageSessionStands();", "if (stands === false) return startAnew();", "if (stands) await markFromKeyring("].map((text) => unlock.indexOf(text));
+    expect(steps).not.toContain(-1);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+    expect(main.match(/\bmarkFromKeyring\(/g)).toHaveLength(1);
+  });
   it("wipes the cached app key on sign-out and on a 401, never on a network error", () => {
     // A stalled wipe holds the sign-out at most KEY_WIPE_MS; the fresh page wipes again.
     expect(main).toContain("    const wipe = Promise.all([wipeKek(mark), key && releaseKey(key, mark), again]);\n    closeMemoryVault();\n    await within(wipe, KEY_WIPE_MS);\n    clearFloors();\n    setAuth(null);");
@@ -46,7 +53,7 @@ describe("hosted keyring wiring", () => {
     const vault = main.slice(main.indexOf("async function openVaultFor("), main.indexOf("let hostedOpening"));
     expect(vault).toContain("if (exportOnly && !(await loadIdentityRecord(username, userID).catch(() => undefined))) {\n    openMemoryVault(username);\n    return true;");
     expect(main).toContain("const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);\n          if (borrowed) noteBorrowed();\n          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);");
-    expect(main).toContain("unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile })");
+    expect(main).toContain("unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile, replaced })");
     expect(main.match(/[^y]openVault\(/g)).toHaveLength(1); // only there
     // From then on no sign-in of this tab opens an ordinary vault by itself: decided before openVaultFor and on a 401.
     expect(main).toContain("if (res.sso && isBorrowed() && !res.exportOnly) return stopExport(true);");

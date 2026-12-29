@@ -379,11 +379,12 @@ const holds = (record: VaultRecord, userID: string, expected: HeldIdentity | nul
  * Keeps the identity in the existing vault record. expected makes it a compare-and-swap inside one
  * IndexedDB transaction (sealing happens before it, because WebCrypto awaits would end the
  * transaction): another tab's key is never overwritten. False: nothing was kept (no record, no
- * IndexedDB, or the record no longer holds expected).
+ * IndexedDB, or the record no longer holds expected). With keyring it is that sign-in's key, but only
+ * markFromKeyring says that a sign-in brings it back.
  */
 export async function storeIdentityKey(username: string, userID: string, identity: HeldIdentity, expected?: HeldIdentity | null, keyring?: FromKeyring): Promise<boolean> {
   const plain = await sealForDevice(userID, identity).catch(() => undefined);
-  const stored = plain && keyring ? { ...plain, fromKeyring: true as const, ...(keyring.mark ? { session: keyring.mark } : {}) } : plain;
+  const stored = plain && keyring?.mark ? { ...plain, session: keyring.mark } : plain;
   // Only in an opened vault record: updateRecord never creates one.
   const kept = stored ? await updateRecord(username, (record) => {
     if (keyring?.ended() || (expected !== undefined && !holds(record, userID, expected))) return undefined;
@@ -419,9 +420,14 @@ export const noteSessionEnded = (mark: string): Promise<void> => write("keys", (
 export async function sessionEnded(mark: string): Promise<boolean> {
   return mark !== "" && endedIn(await readRow(ENDED).catch(() => undefined)).includes(mark);
 }
-/** Marks the key this browser already holds as one a hosted sign-in delivers. False: it holds another, or keeps nothing. */
+/**
+ * Marks the key this browser already holds as one a hosted sign-in delivers. False: it holds another, keeps nothing, or
+ * a later session uses the key by now: what an earlier one opened no longer says what a sign-in brings back. The caller
+ * asks the server after its session was noted with the key and before this (unlockHosted): a session that noted itself
+ * earlier shows there, a later one here.
+ */
 export async function markFromKeyring(username: string, userID: string, publicKey: Uint8Array, { ended, mark }: FromKeyring): Promise<boolean> {
-  return updateRecord(username, (record) => (!ended() && record.identity?.userID === userID && sameBytes(record.identity.publicKey, publicKey) ? { ...record, identity: { ...record.identity, fromKeyring: true, ...(mark && { session: mark }) } } : undefined), mark);
+  return updateRecord(username, (record) => (!ended() && record.identity?.userID === userID && sameBytes(record.identity.publicKey, publicKey) && (record.identity.session ?? mark ?? "") === (mark ?? "") ? { ...record, identity: { ...record.identity, fromKeyring: true, ...(mark && { session: mark }) } } : undefined), mark);
 }
 /** KyIdentity or this server just showed that it can't give userID's key back: what this browser holds may be the only copy. */
 export async function unmarkFromKeyring(userID: string): Promise<void> {
@@ -431,13 +437,19 @@ export async function unmarkFromKeyring(userID: string): Promise<void> {
     row.update({ ...record, identity });
   }));
 }
-/** From now on mark's session uses the key kept here for userID, also if this sign-in can't open or deliver it. Not one that has ended meanwhile. */
+/**
+ * From now on mark's session uses the key kept here for userID, also if this sign-in can't open or deliver it. Not one
+ * that has ended meanwhile. That an earlier sign-in brought the key says nothing of this one: until this one opened the
+ * server's copy and marks it anew (markFromKeyring), the key may be the only copy.
+ */
 export async function noteKeySession(userID: string, mark: string): Promise<void> {
   if (mark) await write("keys", (keys) => {
     const ended = keys.get(ENDED);
     ended.onsuccess = guarded(keys.transaction, () => {
       if (!endedIn(ended.result).includes(mark)) eachRecord(keys, (record, row) => {
-        if (record.identity?.userID === userID && record.identity.session !== mark) row.update({ ...record, identity: { ...record.identity, session: mark } });
+        if (record.identity?.userID !== userID || record.identity.session === mark) return;
+        const { fromKeyring: _, ...identity } = record.identity;
+        row.update({ ...record, identity: { ...identity, session: mark } });
       });
     });
   });

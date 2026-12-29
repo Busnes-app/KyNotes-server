@@ -78,6 +78,14 @@ export async function checkPageSession(): Promise<void> {
   }
   throw otherSignIn();
 }
+/** Whether this browser's session is still the page's own. undefined: it can't tell (no answer, an older server's, or the page is signing out). */
+export async function pageSessionStands(): Promise<boolean | undefined> {
+  const page = pageSession;
+  const now = await session().catch(() => undefined);
+  if (page !== pageSession || page.leaving || !now?.user) return undefined;
+  if (now.user.id !== page.user) return false;
+  return page.mark && now.sessionMark ? now.sessionMark === page.mark : undefined;
+}
 /** Writes that open or end a session rather than act under the page's own. */
 const SESSION_CHANGES = new Set(["/api/v1/setup", "/api/v1/auth/login-params", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/sign-in-route", "/api/v1/auth/oidc/login"]);
 

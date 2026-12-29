@@ -168,7 +168,8 @@ clears it. On a self-hosted server logout keeps it. On a hosted one, where the n
 key back from KyIdentity, "Sign out" removes it from the vault, and keeps only what is no secret there
 (colleague key pins, key states). The key itself says whether it may go: the vault marks it once this
 browser opened the server's copy with the subkey from KyIdentity, or the server took a new one (`fromKeyring`), and takes the mark
-back once a sign-in shows that the key can't be delivered as things are. One transaction over keys, pages, queue and uploads removes it only if it is
+back once a sign-in shows that the key can't be delivered as things are. Each sign-in sets it anew: the first page of one takes an earlier one's back. Only the browser's latest sign-in may set it: the key first carries that session's mark,
+then the server still names that session, and the write checks the mark again; a tab of an earlier sign-in starts anew instead. One transaction over keys, pages, queue and uploads removes it only if it is
 this person's, carries the mark, and nothing unsent of theirs is here (`releaseIdentityKey`), also from a record under an earlier username. It needs no
 crypto program and no network. Otherwise the key stays, sign-out asks first, and the signed-out page says why and
 starts no sign-in by itself. A page that is just starting hears a sign-out in another tab, or finds its cookie or its

@@ -69,6 +69,7 @@ import {
   csrfToken,
   myIdentity,
   putKeyringIdentity,
+  pageSessionStands,
   replaceKeyringCopy,
   putDeviceOnlyIdentity,
   serverReminders,
@@ -434,8 +435,8 @@ async function offerStoreAgain(kek: Parameters<typeof storeKeyAgain>[0], usernam
   storeAgain = async () => {
     await unmarkFromKeyring(userID);
     await storeKeyAgain(kek, scope, held, pageSessionMark(), { get: myIdentity, put: replaceKeyringCopy })
-      // Another browser stored it first: the next page opens that copy.
-      .catch((error) => { if (!(error instanceof APIRequestError && error.code === "already_exists")) throw error; });
+      // Another browser stored it first, or this one has a later sign-in: the next page opens what there is then.
+      .catch((error) => { if (!(error instanceof APIRequestError && (error.code === "already_exists" || error.code === "session_changed"))) throw error; });
     location.reload();
   };
 }
@@ -444,13 +445,17 @@ async function unlockHosted(username: string, userID: string, scope: string[], r
   await noteKeySession(userID, keyring.mark).catch(() => undefined);
   // Signed out meanwhile, nothing starts a sign-in by itself.
   const restart = async () => (await signedOutMeanwhile()) ? followSignOut() : restartKeyringSignIn();
+  /** Another sign-in took this one's place in this browser: the page starts anew as that one. */
+  const replaced = async () => (await pageSessionStands()) === false;
+  const startAnew = () => { location.reload(); return "restarting" as const; };
   /** Why it stays locked. If no sign-in brings the key back as things are, a sign-out may not remove this browser's copy. */
-  const locked = async (reason: LockReason) => {
+  const locked = async (reason: LockReason): Promise<LockReason | "restarting"> => {
+    if (await replaced()) return startAnew();
     if (NOT_DELIVERED.has(reason)) await unmarkFromKeyring(userID).catch(() => undefined);
     return reason;
   };
   // A sign-in that couldn't be started: the locked screen offers it again.
-  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile }).catch(() => ({ locked: "unavailable" as const }));
+  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile, replaced }).catch(() => ({ locked: "unavailable" as const }));
   if ("restarting" in unlocked) return "restarting";
   if ("locked" in unlocked) return locked(unlocked.locked);
   if ("none" in unlocked) return locked("continued_without_key"); // a member whose handoff was not expected stays locked
@@ -465,7 +470,11 @@ async function unlockHosted(username: string, userID: string, scope: string[], r
   const local = await loadIdentityRecord(username, userID).catch(() => undefined);
   if (!local || !sameBytes(local.publicKey, opened.identity.publicKey) || local.deviceId !== opened.identity.deviceId) {
     if (!(await storeIdentityKey(username, userID, opened.identity, local ?? null, keyring).catch(() => false))) return "storage_unavailable";
-  } else await markFromKeyring(username, userID, local.publicKey, keyring);
+  }
+  // Only the browser's latest sign-in may say that the key comes back: asked once the key carries this session (markFromKeyring).
+  const stands = await pageSessionStands();
+  if (stands === false) return startAnew();
+  if (stands) await markFromKeyring(username, userID, opened.identity.publicKey, keyring);
   return null;
 }
 
