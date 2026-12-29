@@ -447,6 +447,8 @@ async function unlockHosted(username: string, userID: string, scope: string[], r
   const restart = async () => (await signedOutMeanwhile()) ? followSignOut() : restartKeyringSignIn();
   /** Another sign-in took this one's place in this browser: the page starts anew as that one. */
   const replaced = async () => (await pageSessionStands()) === false;
+  /** Or that can't be ruled out: then the subkey kept here isn't touched. A page without a mark can't ask. */
+  const unsure = async () => keyring.mark !== "" && !(await pageSessionStands());
   const startAnew = () => { location.reload(); return "restarting" as const; };
   /** Why it stays locked. If no sign-in brings the key back as things are, a sign-out may not remove this browser's copy. */
   const locked = async (reason: LockReason): Promise<LockReason | "restarting"> => {
@@ -455,7 +457,7 @@ async function unlockHosted(username: string, userID: string, scope: string[], r
     return reason;
   };
   // A sign-in that couldn't be started: the locked screen offers it again.
-  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile, replaced }).catch(() => ({ locked: "unavailable" as const }));
+  const unlocked = await unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile, replaced: unsure }).catch(() => ({ locked: "unavailable" as const }));
   if ("restarting" in unlocked) return "restarting";
   if ("locked" in unlocked) return locked(unlocked.locked);
   if ("none" in unlocked) return locked("continued_without_key"); // a member whose handoff was not expected stays locked

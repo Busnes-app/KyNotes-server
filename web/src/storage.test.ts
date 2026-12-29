@@ -713,7 +713,6 @@ describe("the identity at rest", () => {
         const mine = held();
         await arrive("me", me, mine, null, from(markA));
         await noteKeySession(other, markB); // somebody else's sign-in
-        await noteKeySession(me, "");
         await noteKeySession(me, markB);
         expect(await loadIdentityRecord("me", me)).toEqual(mine);
         expect(await releaseEndedKey(markA)).toBe("removed");
@@ -760,6 +759,25 @@ describe("the identity at rest", () => {
         expect(await release()).toEqual(["only-copy", "only-copy", true]);
         expect(await markFromKeyring("me", me, mine.publicKey, from(markB))).toBe(true);
         expect(await release()).toEqual(["removed", "removed", false]);
+      });
+
+      it("stays after a sign-in without a mark, or one that couldn't be noted here, until one opens the server's copy", async () => {
+        const mine = held();
+        const missed = async () => {
+          const cursor = vi.spyOn(IDBObjectStore.prototype, "openCursor").mockImplementationOnce(() => { throw new Error("storage failed"); });
+          await expect(noteKeySession(me, markB)).rejects.toThrow();
+          cursor.mockRestore();
+        };
+        for (const [name, signIn] of [["an older server's", () => noteKeySession(me, "")], ["not noted", missed]] as const) {
+          await arrive("me", me, mine, undefined, from(markA));
+          await signIn(); // and then the server's copy can't be read
+          expect(await release(), name).toEqual(["only-copy", "only-copy", true]);
+          expect(await markFromKeyring("me", me, mine.publicKey, from(markD)), name).toBe(false); // no other session's word
+          await noteKeySession(me, markD);
+          expect(await release(), name).toEqual(["only-copy", "only-copy", true]);
+          expect(await markFromKeyring("me", me, mine.publicKey, from(markD)), name).toBe(true);
+          expect(await release(), name).toEqual(["removed", "removed", false]);
+        }
       });
 
       it("is marked by no session that has ended meanwhile", async () => {

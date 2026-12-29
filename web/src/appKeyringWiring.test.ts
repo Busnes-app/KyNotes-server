@@ -53,7 +53,8 @@ describe("hosted keyring wiring", () => {
     const vault = main.slice(main.indexOf("async function openVaultFor("), main.indexOf("let hostedOpening"));
     expect(vault).toContain("if (exportOnly && !(await loadIdentityRecord(username, userID).catch(() => undefined))) {\n    openMemoryVault(username);\n    return true;");
     expect(main).toContain("const borrowed = await openVaultFor(res.user.username, res.user.id, res.exportOnly);\n          if (borrowed) noteBorrowed();\n          const keyringLocked = await openHostedKeyring(res.user.username, res.user.id, res.keyringScope, res.exportOnly, borrowed);");
-    expect(main).toContain("unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile, replaced })");
+    expect(main).toContain("unlockKek({ scope, csrf: csrfToken, restart, persistKek: !borrowed, ended: signedOutMeanwhile, replaced: unsure })");
+    expect(main).toContain('const unsure = async () => keyring.mark !== "" && !(await pageSessionStands());');
     expect(main.match(/[^y]openVault\(/g)).toHaveLength(1); // only there
     // From then on no sign-in of this tab opens an ordinary vault by itself: decided before openVaultFor and on a 401.
     expect(main).toContain("if (res.sso && isBorrowed() && !res.exportOnly) return stopExport(true);");

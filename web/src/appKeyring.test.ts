@@ -91,7 +91,7 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
     expect(await unlockKek({ ...deps(claims(null), null, restart), persistKek: false })).toEqual({ restarting: true });
   });
   it("keeps no subkey once this sign-in was signed out in another tab, before the write or during it", async () => {
-    for (const answers of [[true, true], [false, true]]) {
+    for (const answers of [[true], [false, true]]) {
       const pk = await started();
       const b = binding(pk);
       expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), ended: async () => answers.shift()! })).toEqual({ locked: "storage_unavailable" });
@@ -100,17 +100,36 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
       expect(await keyringStore.getSeed(pk)).toBeUndefined();
     }
   });
-  it("keeps no subkey in the place of a later sign-in's, noticed before the write or during it", async () => {
-    for (const [answers, stays] of [[[true], true], [[false, true], false]] as const) {
-      const first = await started(), one = binding(first);
-      await unlockKek(deps(claims(one), await deliver(first, one)));
-      const kept = await keyringStore.getKek();
-      expect(kept).toBeDefined();
-      const pk = await started(), b = binding(pk), left = [...answers];
-      expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), replaced: async () => left.shift()! })).toEqual({ locked: "storage_unavailable" });
-      expect(left).toEqual([]);
-      expect(await keyringStore.getKek()).toEqual(stays ? kept : undefined);
+  it("neither overwrites nor deletes a later sign-in's subkey, however late an earlier tab comes", async () => {
+    const one = await started(), first = binding(one);
+    await unlockKek(deps(claims(first), await deliver(one, first)));
+    const kept = await keyringStore.getKek();
+    expect(kept).toBeDefined();
+    const replaced = async () => true, noAnswer = async () => { throw new Error("no answer"); };
+    for (const asked of [replaced, noAnswer]) for (const persistKek of [true, false]) {
+      const pk = await started(), b = binding(pk);
+      expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), persistKek, replaced: asked }), `${asked.name} ${persistKek}`).toEqual({ locked: "storage_unavailable" });
+      expect(await keyringStore.getKek(), `${asked.name} ${persistKek}`).toEqual(kept);
     }
+    // Also a tab of another account, for which the kept one is a stranger's.
+    expect(await unlockKek({ ...deps(claims(null), null), scope: [SCOPE[0], SCOPE[1], "usr_other", SCOPE[3]], replaced })).toEqual({ locked: "storage_unavailable" });
+    expect(await keyringStore.getKek()).toEqual(kept);
+  });
+  it("leaves the later sign-in's subkey if that one arrives while an earlier tab is about to write", async () => {
+    const [one, two] = [await started(), await started()], [a, b] = [binding(one), binding(two)];
+    const arriving = deps(claims(b), await deliver(two, b));
+    let later: ReturnType<typeof unlockKek> | undefined;
+    // The server's answer was true when it was given: the later sign-in begins right after it, and is done if nothing holds it.
+    const replaced = async () => {
+      if (later) return true;
+      later = unlockKek(arriving);
+      await Promise.race([later, new Promise((resolve) => setTimeout(resolve, 300))]);
+      return false;
+    };
+    await unlockKek({ ...deps(claims(a), await deliver(one, a)), replaced });
+    const got = await later!;
+    expect(got).toMatchObject({ fresh: true });
+    expect((await keyringStore.getKek())?.cachedAt).toBe("kek" in got && got.kek.cachedAt);
   });
   it.each([
     ["a client the app is not", (b: Binding) => ({ ...b, client_id: "other" }), "decrypt_failed"],
