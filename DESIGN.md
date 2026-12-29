@@ -168,7 +168,8 @@ clears it. On a self-hosted server logout keeps it. On a hosted one, where the n
 key back from KyIdentity, "Sign out" removes it from the vault, and keeps only what is no secret there
 (colleague key pins, key states). The key itself says whether it may go: the vault marks it once this
 browser opened the server's copy with the subkey from KyIdentity, or the server took a new one (`fromKeyring`), and takes the mark
-back once a sign-in shows that the key can't be delivered as things are. One transaction over keys, pages, queue and uploads removes it only if it is
+back once a sign-in shows that the key can't be delivered as things are. Each sign-in sets it anew: the first page of one takes an earlier one's back, also without a session mark (an older server's), and a page that couldn't write that removes no key. Only the browser's latest sign-in may set it: the key first carries that session's mark,
+then the server still names that session, and the write checks the mark again; a tab of an earlier sign-in starts anew instead, and leaves the later one's cached subkey alone. One transaction over keys, pages, queue and uploads removes it only if it is
 this person's, carries the mark, and nothing unsent of theirs is here (`releaseIdentityKey`), also from a record under an earlier username. It needs no
 crypto program and no network. Otherwise the key stays, sign-out asks first, and the signed-out page says why and
 starts no sign-in by itself. A page that is just starting hears a sign-out in another tab, or finds its cookie or its
@@ -176,6 +177,12 @@ session on the list of ended sessions inside the write's own transaction, and br
 session marks) is written in the transaction that removes the key, so it holds after the server has ended the session and
 the cookie is gone. Who signed out of a single sign-on session on purpose isn't signed in again by itself: every tab shows the signed-out page until
 the click on "Sign in", at most 15 minutes. A tab that follows another one's sign-out closes its notes before it asks for the next page.
+
+If the subkey a hosted sign-in just delivered doesn't open the server's copy but this browser still holds the account's key, the
+locked page offers to store it again under that subkey. The person confirms at KyIdentity, and the key signs which copy it replaces,
+with what and in which sign-in, so the identity stays the same, nobody without the key can replace the copy, and of two browsers one wins
+(`PUT /api/v1/me/identity/keyring`). Notes, shares, sessions and devices stay as they are. This browser's key stays, without the
+mark, until the page has loaded again and opened the new copy from the server.
 
 A hosted sign-in that is ended elsewhere on purpose removes the key too: any logout from KyIdentity but `org_not_active`, also
 `sign_in_again`, after which a phone keeps its data; the person signed out everywhere; or the account was disabled, removed or

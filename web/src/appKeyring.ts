@@ -1,9 +1,10 @@
-import { base64, fromBase64 } from "./crypto";
+import { base64, fromBase64, sha256 } from "./crypto";
 import { KEYRING_WRAP, type HeldIdentity, type PublicIdentity } from "./identity";
 import * as ky from "./ky-ui/keyring";
 import { loadPQ, pqReady, result } from "./pq";
 import { generatePQIdentity, identityPublic } from "./pqIdentity";
-import { sameBytes } from "./teamKeys";
+import { within } from "./signOut";
+import { concat, sameBytes } from "./teamKeys";
 
 // Hosted members only (keyring spec 1.1-1.4). The app subkey from KyIdentity is a KEK root that wraps the
 // account identity as a keyring/1 envelope. Never log or persist key material, #kh= fragments or bindings.
@@ -82,17 +83,20 @@ export type UnlockDeps = {
   persistKek?: boolean;
   /** Signed out meanwhile in another tab: a delivered subkey is not kept, or goes again. */
   ended?: () => boolean | Promise<boolean>;
+  /** Another sign-in took this one's place in this browser, or that can't be ruled out: its subkey never takes the place of the later one's. */
+  replaced?: () => boolean | Promise<boolean>;
   origin?: string;
   fetcher?: typeof fetch;
   /** Tests inject the captured fragment; the app reads it once at startup (takeKeyringFragment). */
   fragment?: ky.RawFragment | null;
 };
 
-/** The subkey for this session: the cached one, or what the handoff and its binding deliver. */
-export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek } | { none: true } | { locked: LockReason } | { restarting: true }> {
+/** The subkey for this session: the cached one, or what the handoff and its binding deliver (fresh: this sign-in brought it). */
+export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek; fresh?: true } | { none: true } | { locked: LockReason } | { restarting: true }> {
   const fragment = deps.fragment !== undefined ? deps.fragment : takeKeyringFragment();
+  const store = keptUnless(deps.ended, deps.replaced);
   let cached: ky.CachedKek | null;
-  try { cached = await ky.loadCachedKek(keyringStore, deps.scope); } catch { return { locked: "storage_unavailable" }; }
+  try { cached = await ky.loadCachedKek(store, deps.scope); } catch { return { locked: "storage_unavailable" }; }
   if (cached && !fragment) return { kek: cached };
   let binding: ky.HandoffBinding | null;
   try { binding = await claimBinding(deps.csrf(), deps.fetcher); } catch (error) { return { locked: reason(error) }; }
@@ -118,24 +122,37 @@ export async function unlockKek(deps: UnlockDeps): Promise<{ kek: ky.CachedKek }
   }
   try {
     const kek = await ky.consumeHandoff({
-      fragment, binding, adapter: xwingAdapter, store: keptUnless(deps.ended), persistKek: deps.persistKek,
+      fragment, binding, adapter: xwingAdapter, store, persistKek: deps.persistKek,
       expected: { issuer: deps.scope[0], clientId: deps.scope[3], redirectUri: `${deps.origin ?? location.origin}${CALLBACK_PATH}` },
     });
     ky.restoreReturnHash();
-    return { kek };
+    return { kek, fresh: true };
   } catch (error) {
     return { locked: reason(error) };
   }
 }
 
-/** The store for one sign-in. A sign-out notes that the session ended, then deletes the subkey; so looking again after the write leaves none. */
-const keptUnless = (ended: NonNullable<UnlockDeps["ended"]> = () => false): ky.KeyringStore => ({
+const KEK_CHECK_MS = 5000;
+/**
+ * The store for one sign-in. A sign-out notes that the session ended, then deletes the subkey; so looking again after the
+ * write leaves none. The question whether this is still the browser's sign-in and the change are one step among its tabs:
+ * a later sign-in writes either before the question, which then says so, or after the change. No answer in time changes nothing.
+ */
+const keptUnless = (ended: NonNullable<UnlockDeps["ended"]> = () => false, replaced: NonNullable<UnlockDeps["replaced"]> = () => false): ky.KeyringStore => ({
   ...keyringStore,
-  async putKek(record) {
-    if (!(await ended())) await keyringStore.putKek(record);
+  putKek: (record) => alone(async () => {
+    if (await ended()) throw new Error("signed out meanwhile");
+    await still(replaced);
+    await keyringStore.putKek(record);
     if (await ended()) { await keyringStore.deleteKek(); throw new Error("signed out meanwhile"); }
-  },
+  }),
+  deleteKek: () => alone(async () => { await still(replaced); await keyringStore.deleteKek(); }),
 });
+const still = async (replaced: NonNullable<UnlockDeps["replaced"]>) => {
+  if ((await within(Promise.resolve(replaced()), KEK_CHECK_MS)) !== false) throw new Error("another sign-in meanwhile"); // the subkey kept here may be that one's
+};
+/** Hosted servers are https only, where every browser has Web Locks; without them it runs as it is. */
+const alone = <T>(change: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("kynotes-kek", change) : change();
 
 const reason = (error: unknown): LockReason => (error instanceof ky.KeyringError ? error.code : "unavailable");
 
@@ -173,6 +190,25 @@ export async function keyringIdentity(kek: ky.CachedKek, scope: string[], deps: 
   if (sent === "exists") return retried ? { locked: "unavailable" } : keyringIdentity(kek, scope, deps, true); // another tab won
   markRestart(false);
   return { identity: { ...fresh, deviceId: sent.deviceId, orgId: sent.orgId } };
+}
+
+const COPY_LABEL = "kynotes/keyring-copy/v1";
+/**
+ * Stores held, the account's own key, again under the subkey this sign-in delivered, in the place of a server copy
+ * that one doesn't open. The key signs the replacement of exactly the copy read here, for the page's session only
+ * (its mark; keyprotocol.KeyringCopyMessage).
+ * Nothing is sent when the copy opens by now or belongs to another key. The caller reloads: the page then reads the
+ * new copy back, and only that marks this browser's key as one a sign-in brings back.
+ */
+export async function storeKeyAgain(kek: ky.CachedKek, scope: string[], held: HeldIdentity, session: string, deps: { get: IdentityDeps["get"]; put: (body: { replaces: string; wrappedPrivateKey: string; signature: string }) => Promise<void> }): Promise<void> {
+  const live = await deps.get();
+  const opened = await keyringIdentity(kek, scope, { get: async () => live, put: async () => "refused", readOnly: true });
+  if ("identity" in opened) return; // stored again meanwhile
+  if (opened.locked !== "decrypt_failed" || !live?.wrappedPrivateKey || !sameBytes(identityPublic(held.privateKey), fromBase64(live.publicKey))) throw new Error("not this account's key");
+  const next = await ky.sealEnvelope(kek.kek, wrapContext(scope, kek.key_version), held.privateKey);
+  const replaces = sha256(fromBase64(live.wrappedPrivateKey));
+  const signature = result(pqReady().hybridsigSign(held.privateKey.subarray(65, 97), held.privateKey.subarray(97, 129), COPY_LABEL, concat(new TextEncoder().encode(session + live.deviceId), replaces, sha256(next))));
+  await deps.put({ replaces: base64(replaces), wrappedPrivateKey: base64(next), signature: base64(signature) });
 }
 
 /** Wipes the cached subkey, and rejects when it could not. */

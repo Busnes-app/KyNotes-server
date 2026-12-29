@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeMemoryVault, openMemoryVault, clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, markFromKeyring, noteKeySession, noteSessionEnded, releaseEndedKey, releaseIdentityKey, sessionEnded, unmarkFromKeyring, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
 import { generateIdentity } from "./teamKeys";
 import { confirmFingerprintChange, PinConfirmation } from "./pins";
+import type { HeldIdentity } from "./identity";
 import type { KeyState } from "./keyring";
-import type { PendingSave, PendingUpload } from "./storage";
+import type { FromKeyring, PendingSave, PendingUpload } from "./storage";
 
 const shared = indexedDB;
 const userID = "usr_0123456789abcdefghjkmnpqrs";
@@ -594,13 +595,16 @@ describe("the identity at rest", () => {
 
   describe("a hosted sign-out", () => {
     const other = `usr_${"z".repeat(26)}`, fromKeyring = { ended: () => false };
+    /** What unlockHosted does with a key a sign-in brought: kept, then marked. */
+    const arrive = async (username: string, user: string, identity: HeldIdentity, expected: HeldIdentity | null | undefined, keyring: FromKeyring) =>
+      await storeIdentityKey(username, user, identity, expected, keyring) && markFromKeyring(username, user, identity.publicKey, keyring);
     const row = (owner: string, id: string, extra = {}) => ({ id, owner, containerID: "cnt_1", version: 3, payload: new Uint8Array([1]), updatedAt: "2026-10-07T00:00:00Z", keyGeneration: 1, ...extra });
     const upload = (owner: string) => ({ uploadId: "upl_1", owner, containerID: "cnt_1", objectID: "obj_1", objectVersion: 1, keyGeneration: 2, chunkBytes: 1, nextChunk: 0, payload: new Uint8Array([1]), metadataCiphertext: "AA==", name: "a.pdf", type: "application/pdf", size: 1 });
     /** What it would do, what it did, and whether the key is still here. */
     const release = async (user = me) => [await releaseIdentityKey("me", user, false), await releaseIdentityKey("me", user, true), (await vaultRow("me"))?.identity !== undefined];
 
     it("removes only the key, and keeps what this browser remembers of others", async () => {
-      await storeIdentityKey("me", me, held(), null, fromKeyring);
+      await arrive("me", me, held(), null, fromKeyring);
       await storePins("me", me, { usr_b: "key" });
       await storeKeyState("me", me, "cnt_1", { mark: 3, digests: { 3: "d" } });
       expect(await releaseIdentityKey("me", me, false)).toBe("removed");
@@ -612,7 +616,7 @@ describe("the identity at rest", () => {
       expect(await releaseIdentityKey("nobody", me, true)).toBe("removed"); // no record: nothing to remove, and none is made
       expect(await vaultRow("nobody")).toBeUndefined();
       const again = held();
-      expect(await storeIdentityKey("me", me, again, null, fromKeyring)).toBe(true); // the next sign-in brings it back
+      expect(await arrive("me", me, again, null, fromKeyring)).toBe(true); // the next sign-in brings it back
       expect(await loadIdentityRecord("me", me)).toEqual(again);
     });
 
@@ -629,7 +633,7 @@ describe("the identity at rest", () => {
     });
 
     it("needs neither the crypto program nor the key to open", async () => {
-      await storeIdentityKey("me", me, held(), null, fromKeyring);
+      await arrive("me", me, held(), null, fromKeyring);
       const stored = (await vaultRow("me"))!;
       const wrong = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
       for (const fromHere of [true, undefined]) {
@@ -641,7 +645,8 @@ describe("the identity at rest", () => {
 
     it("looks at what is stored also where this sign-in works from memory", async () => {
       for (const from of [fromKeyring, undefined]) {
-        await storeIdentityKey("me", me, held(), null, from);
+        if (from) await arrive("me", me, held(), null, from);
+        else await storeIdentityKey("me", me, held(), null);
         openMemoryVault("me");
         expect(await release()).toEqual(from ? ["removed", "removed", false] : ["only-copy", "only-copy", true]);
       }
@@ -652,13 +657,13 @@ describe("the identity at rest", () => {
 
     it("leaves another person's key under the same username alone", async () => {
       const theirs = held();
-      await storeIdentityKey("me", other, theirs, null, fromKeyring);
+      await arrive("me", other, theirs, null, fromKeyring);
       expect(await release(me)).toEqual(["removed", "removed", true]);
       expect(await loadIdentityRecord("me", other)).toEqual(theirs);
     });
 
     it("keeps the key while anything unsent of this person needs it", async () => {
-      await storeIdentityKey("me", me, held(), null, fromKeyring);
+      await arrive("me", me, held(), null, fromKeyring);
       const cases: Array<[string, (owner: string) => Promise<unknown>, (owner: string) => Promise<unknown>]> = [
         ["a queued save, also one that is never sent", (owner) => queueSave(row(owner, "obj_1", { previousKey: true })), (owner) => deleteNote(owner, "obj_1")],
         ["an upload", (owner) => putUpload(upload(owner)), (owner) => clearUpload(owner, "upl_1")],
@@ -678,7 +683,7 @@ describe("the identity at rest", () => {
     });
 
     it("lets no other tab write a draft between the look and the removal", async () => {
-      await storeIdentityKey("me", me, held(), null, fromKeyring);
+      await arrive("me", me, held(), null, fromKeyring);
       const [, fate] = await Promise.all([putNote(me, row(me, "obj_1", { unsent: true })), releaseIdentityKey("me", me, true)]);
       expect(fate === "unsent").toBe((await vaultRow("me"))!.identity !== undefined);
       await deleteNote(me, "obj_1");
@@ -693,30 +698,29 @@ describe("the identity at rest", () => {
         const mine = held();
         await openVault("me-before");
         await openVault("you");
-        await storeIdentityKey("me-before", me, mine, null, from(markA));
-        await storeIdentityKey("me", me, mine, null, from(markA));
-        await storeIdentityKey("you", other, held(), null, from(markB));
+        await arrive("me-before", me, mine, null, from(markA));
+        await arrive("me", me, mine, null, from(markA));
+        await arrive("you", other, held(), null, from(markB));
         expect(await releaseEndedKey("c".repeat(32))).toBe("removed"); // no key of that session: nothing to do
         expect([await here("me"), await here("me-before"), await here("you")]).toEqual([true, true, true]);
         expect(await releaseEndedKey(markA)).toBe("removed");
         expect([await here("me"), await here("me-before"), await here("you")]).toEqual([false, false, true]);
         expect(await sessionEnded(markA)).toBe(true); // a tab still starting keeps none
-        expect(await storeIdentityKey("me", me, mine, null, from(markA))).toBe(false);
+        expect(await arrive("me", me, mine, null, from(markA))).toBe(false);
       });
 
       it("goes by the last sign-in, also one that could not open or deliver the key", async () => {
         const mine = held();
-        await storeIdentityKey("me", me, mine, null, from(markA));
+        await arrive("me", me, mine, null, from(markA));
         await noteKeySession(other, markB); // somebody else's sign-in
-        await noteKeySession(me, "");
         await noteKeySession(me, markB);
         expect(await loadIdentityRecord("me", me)).toEqual(mine);
         expect(await releaseEndedKey(markA)).toBe("removed");
         expect(await here("me")).toBe(true); // the later session's
         await unmarkFromKeyring(me);
         expect(await releaseEndedKey(markB)).toBe("only-copy");
-        await markFromKeyring("me", me, mine.publicKey, from(markD));
         await noteKeySession(me, markD);
+        await markFromKeyring("me", me, mine.publicKey, from(markD));
         await putNote(me, row(me, "obj_1", { unsent: true }));
         expect(await releaseEndedKey(markD)).toBe("unsent");
         expect(await here("me")).toBe(true);
@@ -727,19 +731,57 @@ describe("the identity at rest", () => {
 
       it("takes no key that no session has marked, until its next sign-in has", async () => {
         const mine = held();
-        await storeIdentityKey("me", me, mine, null, from());
+        await arrive("me", me, mine, null, from());
         expect(await releaseEndedKey(markA)).toBe("removed"); // somebody who has no key here
         expect(await here("me")).toBe(true);
         expect(await markFromKeyring("me", me, mine.publicKey, from(markB))).toBe(true);
         expect((await vaultRow("me"))!.identity).toMatchObject({ session: markB, fromKeyring: true });
-        expect(await markFromKeyring("me", me, mine.publicKey, from())).toBe(true); // an older server names none
-        expect((await vaultRow("me"))!.identity).toMatchObject({ session: markB });
+        expect(await markFromKeyring("me", me, mine.publicKey, from())).toBe(false); // an older server names none
+        expect((await vaultRow("me"))!.identity).toMatchObject({ session: markB, fromKeyring: true });
         expect(await releaseEndedKey(markB)).toBe("removed");
         expect(await here("me")).toBe(false);
       });
 
+      it("is marked by no earlier session once a later one uses it, however late the earlier one comes", async () => {
+        const mine = held();
+        await arrive("me", me, mine, null, from(markA));
+        await noteKeySession(me, markB); // the next sign-in, which has not opened the server's copy, or can't
+        expect(await release()).toEqual(["only-copy", "only-copy", true]);
+        for (const earlier of [from(markA), from()]) expect(await markFromKeyring("me", me, mine.publicKey, earlier)).toBe(false);
+        expect((await vaultRow("me"))!.identity).toMatchObject({ session: markB });
+        expect(await release()).toEqual(["only-copy", "only-copy", true]);
+        // Nor by keeping it: only a mark says that it comes back.
+        await clearDeviceKey("me", me);
+        await openVault("me");
+        expect(await storeIdentityKey("me", me, mine, null, from(markA))).toBe(true);
+        await noteKeySession(me, markB);
+        expect(await markFromKeyring("me", me, mine.publicKey, from(markA))).toBe(false);
+        expect(await release()).toEqual(["only-copy", "only-copy", true]);
+        expect(await markFromKeyring("me", me, mine.publicKey, from(markB))).toBe(true);
+        expect(await release()).toEqual(["removed", "removed", false]);
+      });
+
+      it("stays after a sign-in without a mark, or one that couldn't be noted here, until one opens the server's copy", async () => {
+        const mine = held();
+        const missed = async () => {
+          const cursor = vi.spyOn(IDBObjectStore.prototype, "openCursor").mockImplementationOnce(() => { throw new Error("storage failed"); });
+          await expect(noteKeySession(me, markB)).rejects.toThrow();
+          cursor.mockRestore();
+        };
+        for (const [name, signIn] of [["an older server's", () => noteKeySession(me, "")], ["not noted", missed]] as const) {
+          await arrive("me", me, mine, undefined, from(markA));
+          await signIn(); // and then the server's copy can't be read
+          expect(await release(), name).toEqual(["only-copy", "only-copy", true]);
+          expect(await markFromKeyring("me", me, mine.publicKey, from(markD)), name).toBe(false); // no other session's word
+          await noteKeySession(me, markD);
+          expect(await release(), name).toEqual(["only-copy", "only-copy", true]);
+          expect(await markFromKeyring("me", me, mine.publicKey, from(markD)), name).toBe(true);
+          expect(await release(), name).toEqual(["removed", "removed", false]);
+        }
+      });
+
       it("is marked by no session that has ended meanwhile", async () => {
-        await storeIdentityKey("me", me, held(), null, from(markA));
+        await arrive("me", me, held(), null, from(markA));
         await releaseEndedKey(markB);
         await noteKeySession(me, markB);
         expect((await vaultRow("me"))!.identity).toMatchObject({ session: markA });
@@ -750,7 +792,7 @@ describe("the identity at rest", () => {
       it("keeps the session with a key an earlier version wrote raw", async () => {
         const mine = held();
         vi.stubGlobal("isSecureContext", false);
-        await storeIdentityKey("me", me, mine, null, from(markA));
+        await arrive("me", me, mine, null, from(markA));
         vi.stubGlobal("isSecureContext", true);
         expect(await loadIdentityRecord("me", me)).toEqual(mine);
         expect((await vaultRow("me"))!.identity).toMatchObject({ session: markA, fromKeyring: true, sealed: expect.anything() });
@@ -759,13 +801,13 @@ describe("the identity at rest", () => {
 
     it("brings no key back once this sign-in was signed out in another tab", async () => {
       const mine = held(), ended = { ended: () => true };
-      expect(await storeIdentityKey("me", me, mine, null, ended)).toBe(false);
+      expect(await arrive("me", me, mine, null, ended)).toBe(false);
       expect(await vaultRow("me")).not.toHaveProperty("identity");
       // The sign-out says so before it removes: a write that comes after the removal finds it said.
       let said = false;
-      await storeIdentityKey("me", me, mine, null, fromKeyring);
+      await arrive("me", me, mine, null, fromKeyring);
       said = true;
-      const [fate, stored] = await Promise.all([releaseIdentityKey("me", me, true), storeIdentityKey("me", me, mine, undefined, { ended: () => said })]);
+      const [fate, stored] = await Promise.all([releaseIdentityKey("me", me, true), arrive("me", me, mine, undefined, { ended: () => said })]);
       expect([fate, stored]).toEqual(["removed", false]);
       expect(await vaultRow("me")).not.toHaveProperty("identity");
       await storeIdentityKey("me", me, mine);
@@ -775,14 +817,14 @@ describe("the identity at rest", () => {
 
     it("brings no key back long after the server ended the session, whatever happened to the record", async () => {
       const mine = held(), late = { ended: () => false, mark: "a".repeat(32) }, next = { ended: () => false, mark: "b".repeat(32) };
-      await storeIdentityKey("me", me, mine, null, late);
+      await arrive("me", me, mine, null, late);
       expect(await releaseIdentityKey("me", me, false, late.mark)).toBe("removed");
       expect(await sessionEnded(late.mark)).toBe(false); // only asked
       expect(await releaseIdentityKey("me", me, true, late.mark)).toBe("removed");
       expect(await sessionEnded(late.mark)).toBe(true);
-      expect(await storeIdentityKey("me", me, mine, null, late)).toBe(false);
+      expect(await arrive("me", me, mine, null, late)).toBe(false);
       await openVault("me-renamed");
-      expect(await storeIdentityKey("me-renamed", me, mine, null, late)).toBe(false);
+      expect(await arrive("me-renamed", me, mine, null, late)).toBe(false);
       // Another sign-in keeps it, and the ended one no longer marks it.
       await storeIdentityKey("me", me, mine);
       expect(await markFromKeyring("me", me, mine.publicKey, late)).toBe(false);
@@ -791,8 +833,8 @@ describe("the identity at rest", () => {
       // Forget this device takes the record, not what it knows of ended sessions.
       await clearDeviceKey("me", me, next.mark);
       await openVault("me"); // the starting tab goes on
-      expect(await storeIdentityKey("me", me, mine, null, next)).toBe(false);
-      expect(await storeIdentityKey("me", me, mine, null, late)).toBe(false);
+      expect(await arrive("me", me, mine, null, next)).toBe(false);
+      expect(await arrive("me", me, mine, null, late)).toBe(false);
 
       // The last sixteen; and a page without a mark names no session.
       for (let i = 0; i < 16; i += 1) await noteSessionEnded(i.toString(16).padStart(32, "0"));
@@ -807,13 +849,13 @@ describe("the identity at rest", () => {
       await openVault("me-before");
       await storeIdentityKey("me-before", me, mine);
       await storePins("me-before", me, { usr_b: "key" });
-      await storeIdentityKey("me", me, mine, null, fromKeyring);
+      await arrive("me", me, mine, null, fromKeyring);
       expect(await release()).toEqual(["removed", "removed", false]);
       expect(await vaultRow("me-before")).not.toHaveProperty("identity"); // the same key
       expect(await getPins("me-before", me)).toEqual({ usr_b: "key" });
 
       await storeIdentityKey("me-before", me, held());
-      await storeIdentityKey("me", me, mine, null, fromKeyring);
+      await arrive("me", me, mine, null, fromKeyring);
       expect(await release()).toEqual(["only-copy", "only-copy", false]);
       expect(await vaultRow("me-before")).toHaveProperty("identity"); // another one, which nobody delivers
 
@@ -824,7 +866,7 @@ describe("the identity at rest", () => {
     it("no longer counts on KyIdentity once it couldn't give the key back", async () => {
       await openVault("me-before");
       await openVault("you");
-      for (const [username, user] of [["me", me], ["me-before", me], ["you", other]]) await storeIdentityKey(username, user, held(), null, fromKeyring);
+      for (const [username, user] of [["me", me], ["me-before", me], ["you", other]]) await arrive(username, user, held(), null, fromKeyring);
       await unmarkFromKeyring(me);
       expect(await release()).toEqual(["only-copy", "only-copy", true]);
       expect(await releaseIdentityKey("you", other, false)).toBe("removed");
@@ -833,7 +875,7 @@ describe("the identity at rest", () => {
     it("keeps the mark when it seals a key an earlier version wrote raw", async () => {
       vi.stubGlobal("isSecureContext", false);
       const mine = held();
-      await storeIdentityKey("me", me, mine, null, fromKeyring);
+      await arrive("me", me, mine, null, fromKeyring);
       vi.unstubAllGlobals();
       vi.stubGlobal("isSecureContext", true);
       expect(await loadIdentityRecord("me", me)).toEqual(mine);

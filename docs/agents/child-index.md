@@ -1461,7 +1461,7 @@
   Server: migration `0025_identity_recovery.sql`; `PUT /api/v1/me/identity/recovery` (compare-and-swap on
   `recoveryId`, idempotent for an identical copy, user-action step-up) and `POST …/recovery/fetch`
   (step-up, `no-store`, audited, one 404 for no identity and no copy). Both and `PUT /me/identity` share the
-  `recovery` bucket at `pairing_per_hour` (`ponytail:` in `ratelimit.go`). `PUT /me/identity` with
+  `recovery` bucket at `pairing_per_hour` (`ponytail:` in `ratelimit.go`), as does `PUT …/identity/keyring` (hosted: verification.md, "Hosted keyring"). `PUT /me/identity` with
   `replace` and `expectedDeviceId` is the self-service reset: one transaction swaps the identity, its
   recovery copy and (password users) its password copy, revokes other sessions and paired devices with
   their envelopes, advances `key_generation` in every keyed container where the user is an approved member (`retireKeysTx`,

@@ -1,10 +1,11 @@
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { beginKeyringSignIn, claimBinding, forgetKeyring, keyringIdentity, keyringStore, restartAfterRefusal, unlockKek } from "./appKeyring";
-import { base64, fromBase64 } from "./crypto";
+import { beginKeyringSignIn, claimBinding, forgetKeyring, keyringIdentity, keyringStore, restartAfterRefusal, storeKeyAgain, unlockKek } from "./appKeyring";
+import { base64, fromBase64, sha256 } from "./crypto";
 import { KEYRING_WRAP, recoverable, type PublicIdentity } from "./identity";
 import * as ky from "./ky-ui/keyring";
-import { pqReady, result } from "./pq";
+import { pqReady, result, XWING_PUBLIC_BYTES } from "./pq";
+import { concat } from "./teamKeys";
 
 const ISSUER = "https://id.example";
 const SCOPE = [ISSUER, "org_a", "usr_one", "kynotes"];
@@ -90,7 +91,7 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
     expect(await unlockKek({ ...deps(claims(null), null, restart), persistKek: false })).toEqual({ restarting: true });
   });
   it("keeps no subkey once this sign-in was signed out in another tab, before the write or during it", async () => {
-    for (const answers of [[true, true], [false, true]]) {
+    for (const answers of [[true], [false, true]]) {
       const pk = await started();
       const b = binding(pk);
       expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), ended: async () => answers.shift()! })).toEqual({ locked: "storage_unavailable" });
@@ -98,6 +99,37 @@ describe("unlocking from the handoff (tests 1-3, 6)", () => {
       expect(await keyringStore.getKek()).toBeUndefined();
       expect(await keyringStore.getSeed(pk)).toBeUndefined();
     }
+  });
+  it("neither overwrites nor deletes a later sign-in's subkey, however late an earlier tab comes", async () => {
+    const one = await started(), first = binding(one);
+    await unlockKek(deps(claims(first), await deliver(one, first)));
+    const kept = await keyringStore.getKek();
+    expect(kept).toBeDefined();
+    const replaced = async () => true, noAnswer = async () => { throw new Error("no answer"); };
+    for (const asked of [replaced, noAnswer]) for (const persistKek of [true, false]) {
+      const pk = await started(), b = binding(pk);
+      expect(await unlockKek({ ...deps(claims(b), await deliver(pk, b)), persistKek, replaced: asked }), `${asked.name} ${persistKek}`).toEqual({ locked: "storage_unavailable" });
+      expect(await keyringStore.getKek(), `${asked.name} ${persistKek}`).toEqual(kept);
+    }
+    // Also a tab of another account, for which the kept one is a stranger's.
+    expect(await unlockKek({ ...deps(claims(null), null), scope: [SCOPE[0], SCOPE[1], "usr_other", SCOPE[3]], replaced })).toEqual({ locked: "storage_unavailable" });
+    expect(await keyringStore.getKek()).toEqual(kept);
+  });
+  it("leaves the later sign-in's subkey if that one arrives while an earlier tab is about to write", async () => {
+    const [one, two] = [await started(), await started()], [a, b] = [binding(one), binding(two)];
+    const arriving = deps(claims(b), await deliver(two, b));
+    let later: ReturnType<typeof unlockKek> | undefined;
+    // The server's answer was true when it was given: the later sign-in begins right after it, and is done if nothing holds it.
+    const replaced = async () => {
+      if (later) return true;
+      later = unlockKek(arriving);
+      await Promise.race([later, new Promise((resolve) => setTimeout(resolve, 300))]);
+      return false;
+    };
+    await unlockKek({ ...deps(claims(a), await deliver(one, a)), replaced });
+    const got = await later!;
+    expect(got).toMatchObject({ fresh: true });
+    expect((await keyringStore.getKek())?.cachedAt).toBe("kek" in got && got.kek.cachedAt);
   });
   it.each([
     ["a client the app is not", (b: Binding) => ({ ...b, client_id: "other" }), "decrypt_failed"],
@@ -258,5 +290,51 @@ describe("the keyring/1 identity (tests 1, 2, 12)", () => {
     expect(await restartAfterRefusal(restart)).toBe(true);
     expect(await restartAfterRefusal(restart)).toBe(false);
     expect(restart).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("storing the key again", () => {
+  const SESSION = "5".repeat(32);
+  /** An account whose server copy another subkey sealed, and the subkey this sign-in brought. */
+  async function moved() {
+    const kek = await ready();
+    const older = { ...kek, kek: await crypto.subtle.importKey("raw", new Uint8Array(32).fill(9), "HKDF", false, ["deriveKey", "deriveBits"]) };
+    let stored: PublicIdentity | undefined;
+    const get = async () => stored;
+    const deviceId = `dev_${"0".repeat(26)}`;
+    const made = await keyringIdentity(older, SCOPE, { get, put: async (b) => { stored = { ...b, deviceId, fingerprint: "f", orgId: "org_a" }; return { deviceId, orgId: "org_a" }; } });
+    if (!("identity" in made)) throw new Error("no key");
+    const noWrite = async () => { throw new Error("must not write"); };
+    return { kek, older, get, held: made.identity, stored: stored!, set: (next: PublicIdentity) => { stored = next; }, open: (by: typeof kek) => keyringIdentity(by, SCOPE, { get, put: noWrite }) };
+  }
+  it("seals the same key under this sign-in's subkey, and signs the replacement of exactly the copy it read", async () => {
+    const m = await moved();
+    expect(await m.open(m.kek)).toEqual({ locked: "decrypt_failed" });
+    const put = vi.fn(async (body: { replaces: string; wrappedPrivateKey: string; signature: string }) => {
+      expect(Object.keys(body).sort()).toEqual(["replaces", "signature", "wrappedPrivateKey"]);
+      expect(body.replaces).toBe(base64(sha256(fromBase64(m.stored.wrappedPrivateKey!))));
+      const message = concat(new TextEncoder().encode(SESSION + m.stored.deviceId), fromBase64(body.replaces), sha256(fromBase64(body.wrappedPrivateKey)));
+      expect(result(pqReady().hybridsigVerify(m.held.publicKey.subarray(33 + XWING_PUBLIC_BYTES), "kynotes/keyring-copy/v1", message, fromBase64(body.signature)))).toBe(true);
+      m.set({ ...m.stored, wrappedPrivateKey: body.wrappedPrivateKey });
+    });
+    await storeKeyAgain(m.kek, SCOPE, m.held, SESSION, { get: m.get, put });
+    const opened = await m.open(m.kek);
+    expect("identity" in opened && base64(opened.identity.privateKey)).toBe(base64(m.held.privateKey));
+    // A second try finds a copy that opens, and sends nothing.
+    await storeKeyAgain(m.kek, SCOPE, m.held, SESSION, { get: m.get, put });
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+  it("sends nothing for another key, a missing or an older kind of copy, or while the copy can't be read", async () => {
+    const m = await moved(), other = await moved(), put = vi.fn();
+    await expect(storeKeyAgain(m.kek, SCOPE, other.held, SESSION, { get: m.get, put })).rejects.toThrow();
+    for (const live of [undefined, { ...m.stored, wrapAlg: "none", wrappedPrivateKey: undefined }]) await expect(storeKeyAgain(m.kek, SCOPE, m.held, SESSION, { get: async () => live, put })).rejects.toThrow();
+    await expect(storeKeyAgain(m.kek, SCOPE, m.held, SESSION, { get: async () => { throw new Error("offline"); }, put })).rejects.toThrow("offline");
+    expect(put).not.toHaveBeenCalled();
+  });
+  it("tells a subkey this sign-in brought from one this browser had", async () => {
+    const pk = await started();
+    const b = binding(pk);
+    expect(await unlockKek(deps(claims(b), await deliver(pk, b)))).toMatchObject({ fresh: true });
+    expect(await unlockKek(deps(claims(404), null))).not.toHaveProperty("fresh");
   });
 });

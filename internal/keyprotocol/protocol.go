@@ -28,6 +28,8 @@ const (
 	PQSignLabel = pqLabel + "/sender"
 	// SenderNoteLabel is the HybridSig label of a person's note about who sealed an envelope for them.
 	SenderNoteLabel = "kynotes/sender-note/v1"
+	// KeyringCopyLabel is the HybridSig label of a replaced keyring/1 copy.
+	KeyringCopyLabel = "kynotes/keyring-copy/v1"
 )
 
 var idPattern = regexp.MustCompile(`^(cnt|dev|usr)_[0-9a-hjkmnp-tv-z]{26}$`)
@@ -151,4 +153,35 @@ func VerifySenderNote(note, envelope []byte, orgID, containerID string, generati
 		return nil // a classical envelope proves its sender to the recipient alone
 	}
 	return VerifyEnvelope(envelope, orgID, containerID, generation, recipientID, senderPublic)
+}
+
+// KeyringCopyMessage is what the holder of identity deviceID signs to put the sealed copy next in the place
+// of current: session | deviceID | SHA-256(current) | SHA-256(next), all fixed width. session is the mark of the
+// web session that asks (storage.SessionMark): a request holds in that sign-in only, also after a restore.
+func KeyringCopyMessage(session, deviceID string, current, next []byte) ([]byte, error) {
+	if len(session) != 32 || !ValidID("dev", deviceID) {
+		return nil, errors.New("keyprotocol: invalid session or identity")
+	}
+	before, after := sha256.Sum256(current), sha256.Sum256(next)
+	return append(append([]byte(session+deviceID), before[:]...), after[:]...), nil
+}
+
+// VerifyKeyringCopy checks that public's holder signed exactly this replacement in this session. What next holds it doesn't
+// say: only KyIdentity's subkey opens it.
+func VerifyKeyringCopy(session, deviceID string, current, next, public, signature []byte) error {
+	message, err := KeyringCopyMessage(session, deviceID, current, next)
+	if err != nil {
+		return err
+	}
+	if len(public) != PQPublicBytes {
+		return errors.New("keyprotocol: PQ identity required")
+	}
+	if err := ValidatePublicIdentity(public); err != nil {
+		return err
+	}
+	signer, err := hybridsig.ParsePublicKey(public[33+xwing.PublicKeyBytes:])
+	if err != nil {
+		return err
+	}
+	return signer.Verify(KeyringCopyLabel, message, signature)
 }
