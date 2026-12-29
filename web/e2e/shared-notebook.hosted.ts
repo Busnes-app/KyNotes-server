@@ -513,7 +513,7 @@ test("a notebook opened before its first key opens by itself, and a name that co
   await open(lea.page, cid, /^(Locked notebook|Waiting for access)$/);
   await lea.page.locator(".note-row").first().click();
   await expect(editor(lea.page)).toContainText("Written by Kai.");
-  await expect(lea.page.getByText("You can read this notebook; you can write again once they share its new key.", { exact: false })).toBeVisible();
+  await expect(lea.page.getByText("and share its new key with you. You can read it meanwhile, and write again after that.", { exact: false })).toBeVisible();
   const reads: string[] = [];
   lea.page.on("request", (request) => { if (request.url().includes("/changes")) reads.push(request.url()); });
   await open(kai.page, cid, /^(Locked notebook|Waiting for access)$/);
