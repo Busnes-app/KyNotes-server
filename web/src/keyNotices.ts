@@ -22,16 +22,16 @@ export const STEWARD_DEFERRED_LOCKED = "You can read and write in this notebook 
 export const STEWARD_UNKEYED = "This notebook is read-only until its key is set up. Reopen it to try again.";
 
 type Named = Pick<Member, "userId" | "username" | "role">;
-/** Letters of another script than Latin can look the same as Latin ones. */
-const otherScript = (name: string) => /[^\p{Script=Latin}\P{L}]/u.test(name), latin = (name: string) => /\p{Script=Latin}/u.test(name);
+/** Letters beyond the usual Latin ones (accented and Vietnamese included): those of two scripts can look the same. */
+const unusualLetter = /[^\P{L}A-Za-z\u00c0-\u017e\u1e00-\u1eff]/u;
 /**
  * One person among others in a list: the name, with the user ID only where it could be taken for somebody else's there:
- * the same name, or letters of another script beside Latin ones. No trust question; removing somebody names the ID (displayName).
+ * the same name, or letters that can look like others. No trust question; removing somebody names the ID (displayName).
  */
 export function personLabel(person: Pick<Member, "userId" | "username">, all: ReadonlyArray<Pick<Member, "userId" | "username">>): string {
   const folded = (one: typeof person) => shortName(one.username, one.userId).normalize("NFKC").toLowerCase();
   const name = shortName(person.username, person.userId), mine = folded(person);
-  return all.some((other) => other.userId !== person.userId && folded(other) === mine) || (otherScript(name) && [person, ...all].some((other) => latin(other.username))) ? displayName(person.username, person.userId) : name;
+  return all.some((other) => other.userId !== person.userId && folded(other) === mine) || unusualLetter.test(name) ? displayName(person.username, person.userId) : name;
 }
 /**
  * What a notebook is called whose name this browser can't show: somebody has yet to share it with this person, nobody

@@ -37,7 +37,9 @@ describe("key waiting copy", () => {
     expect(list("anna", "\uff41nna")).toEqual(["usr_0 · anna", "usr_1 · \uff41nna"]); // full-width a
     expect(list("jos\u00e9", "jose\u0301")).toEqual(["usr_0 · jos\u00e9", "usr_1 · jose\u0301"]);
     expect(list("jos\u00e9", "ben", "li-2@example.org")).toEqual(["jos\u00e9", "ben", "li-2@example.org"]);
-    expect(list("\u042e\u0440\u0438\u0439", "\u0410\u043d\u043d\u0430")).toEqual(["\u042e\u0440\u0438\u0439", "\u0410\u043d\u043d\u0430"]);
+    expect(list("\u042e\u0440\u0438\u0439", "\u0410\u043d\u043d\u0430")).toEqual(["usr_0 · \u042e\u0440\u0438\u0439", "usr_1 · \u0410\u043d\u043d\u0430"]);
+    expect(list("\u0391\u039d\u039d\u0391", "\u0410\u041d\u041d\u0410")).toEqual(["usr_0 · \u0391\u039d\u039d\u0391", "usr_1 · \u0410\u041d\u041d\u0410"]); // Greek and Cyrillic
+    expect(list("ann\u0251", "Nguy\u1ec5n", "\u0141ukasz")).toEqual(["usr_0 · ann\u0251", "Nguy\u1ec5n", "\u0141ukasz"]); // Latin alpha
   });
 
   it("says what a notebook without a readable name waits for, never a code", () => {
