@@ -60,16 +60,18 @@ export async function passForJoined(expecting: Expected, id: string, there: read
  * a second load of the same notebook included (an automatic load plus a click).
  */
 export function loadGate() {
-  let latest = 0;
+  let latest = 0, added = 0;
   return {
     begin() {
       const ticket = ++latest;
       return { superseded: () => latest !== ticket };
     },
-    /** Whether any load began after this call, without superseding the one in flight. */
+    /** A notebook this tab made joined its list: a list fetched before may lack it. No load is superseded. */
+    listed() { added++; },
+    /** Whether any load began or a notebook was listed after this call, without superseding the one in flight. */
     mark() {
-      const at = latest;
-      return () => latest !== at;
+      const at = latest, had = added;
+      return () => latest !== at || added !== had;
     },
   };
 }

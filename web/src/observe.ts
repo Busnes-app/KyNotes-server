@@ -1,6 +1,7 @@
 import { containers, createContainer } from "./api";
 import { floorState, raiseFloorIn, reportedTo, told } from "./floors";
 import { provenFloor, type KeyState } from "./keyring";
+import { NotConfirmedError } from "./reauth";
 import { PageGoneError } from "./whileThere";
 
 /** This device's key memory; its floor goes to the tab-wide store (floors.ts). */
@@ -49,15 +50,15 @@ export class UnnamedError extends Error {
 }
 /**
  * Creates a container, then keys and names it (setUp). If setUp fails before it has a key, remove may delete it
- * while it is blank, rather than leave an "Unnamed" notebook behind; NOT_CREATED, or why (UnkeyedError), then says
- * so. Otherwise it stays (kept), somebody may already write in it, and setUp's own error stands (UNNAMED; NOT_KEYED: reopen it to finish).
+ * while it is blank, rather than leave an "Unnamed" notebook behind; NOT_CREATED, why (UnkeyedError) or
+ * that the person did not confirm it (NotConfirmedError) then says so. Otherwise it stays (kept), somebody may already write in it, and setUp's own error stands (UNNAMED; NOT_KEYED: reopen it to finish).
  */
 export async function createKeyed<C extends { id: string }>(create: () => Promise<C>, setUp: (created: C) => Promise<C>, remove: (id: string) => Promise<void>, kept: (created: C) => void = () => {}): Promise<C> {
   const created = await create();
   try {
     return await setUp(created);
   } catch (error) {
-    if (!(error instanceof UnnamedError) && await remove(created.id).then(() => true, () => false)) throw new Error((error instanceof UnkeyedError && error.why) || NOT_CREATED, { cause: error });
+    if (!(error instanceof UnnamedError) && await remove(created.id).then(() => true, () => false)) throw new Error((error instanceof UnkeyedError && error.why) || (error instanceof NotConfirmedError && `${error.message}. No notebook was created.`) || NOT_CREATED, { cause: error });
     kept(created);
     throw error;
   }

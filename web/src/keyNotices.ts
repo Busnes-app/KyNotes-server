@@ -22,6 +22,23 @@ export const STEWARD_DEFERRED_LOCKED = "You can read and write in this notebook 
 export const STEWARD_UNKEYED = "This notebook is read-only until its key is set up. Reopen it to try again.";
 
 type Named = Pick<Member, "userId" | "username" | "role">;
+/** Letters beyond the usual Latin ones (accented and Vietnamese included): those of two scripts can look the same. */
+const unusualLetter = /[^\P{L}A-Za-z\u00c0-\u017e\u1e00-\u1eff]/u;
+/**
+ * One person among others in a list: the name, with the user ID only where it could be taken for somebody else's there:
+ * the same name, or letters that can look like others. No trust question; removing somebody names the ID (displayName).
+ */
+export function personLabel(person: Pick<Member, "userId" | "username">, all: ReadonlyArray<Pick<Member, "userId" | "username">>): string {
+  const folded = (one: typeof person) => shortName(one.username, one.userId).normalize("NFKC").toLowerCase();
+  const name = shortName(person.username, person.userId), mine = folded(person);
+  return all.some((other) => other.userId !== person.userId && folded(other) === mine) || unusualLetter.test(name) ? displayName(person.username, person.userId) : name;
+}
+/**
+ * What a notebook is called whose name this browser can't show: somebody has yet to share it with this person, nobody
+ * named it, or (keys missing here, or this person's to set up) it is locked.
+ */
+export const namelessLabel = (input: { named: boolean; held: boolean; keyed: boolean; steward: boolean | undefined }): string =>
+  input.held && !input.keyed && input.steward === false ? "Waiting for access" : input.named ? "Locked notebook" : "Unnamed notebook";
 const listOf = (people: readonly string[], word: "and" | "or") => people.length < 3 ? people.join(` ${word} `) : `${people.slice(0, -1).join(", ")} ${word} ${people[people.length - 1]}`;
 /** The owners and admins other than me: whoever can share the notebook's keys with me. */
 export const otherStewards = (members: ReadonlyArray<Named> | undefined, me: string): string[] =>
@@ -71,12 +88,15 @@ export function waitingNotice(input: { steward: boolean | undefined; held: boole
   if (input.gone) return { text: NOTEBOOK_GONE };
   const who = input.stewards.length ? listOf(input.stewards, "or") : "a team owner";
   if (input.steward === undefined) return { text: WAITING };
-  if (!input.steward) return {
-    text: input.locked
-      ? `Waiting for ${who} to open ${names.notes}. Once they share this notebook's keys with you, it opens here by itself.`
-      : `Waiting for ${who} to open ${names.notes}. You can read this notebook; you can write again once they share its new key.`,
-    action: "ask",
-  };
+  if (!input.steward) {
+    const open = `Waiting for ${who}. ${input.stewards.length > 1 ? "One of them needs" : "They need"} to open this notebook in ${names.notes}`;
+    return {
+      text: input.locked
+        ? `${open} and share it with you. Then it opens here by itself.`
+        : `${open} and share its new key with you. You can read it meanwhile, and write again after that.`,
+      action: "ask",
+    };
+  }
   if (!input.held) return { text: STEWARD_NO_KEY, action: "settings" };
   if (input.deferred) return { text: `${input.locked ? STEWARD_DEFERRED_LOCKED : STEWARD_DEFERRED}${input.people?.length ? ` The key also goes to ${recipients(input.people)}.` : ""}`, action: "setup" };
   if (input.shared && input.stewards.length) return { text: STEWARD_SHARED, action: "ask" };
@@ -147,7 +167,7 @@ export const resetWhen = (at: string): string => new Date(at).toLocaleString();
  */
 export function resetNotice(members: ReadonlyArray<Pick<Member, "userId" | "username" | "keyResetAt">>): string | undefined {
   const latest = members.filter((member) => member.keyResetAt).sort((a, b) => Date.parse(b.keyResetAt!) - Date.parse(a.keyResetAt!))[0];
-  return latest && `${displayName(latest.username, latest.userId)} reset their encryption key on ${resetWhen(latest.keyResetAt!)}, which retired this notebook's key; an owner's next open shares a new one.`;
+  return latest && `${personLabel(latest, members)} reset their encryption key on ${resetWhen(latest.keyResetAt!)}, which retired this notebook's key; an owner's next open shares a new one.`;
 }
 
 /** The toast after an edit is kept only on this device. */

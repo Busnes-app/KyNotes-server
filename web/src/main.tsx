@@ -86,6 +86,7 @@ import { attachmentStep, liveUploadRows, noteConflictMessage, notSaved, readyToS
 import { mentionedUserIDs } from "./mentions";
 import { KeysWaitingError, SupersededError, sendComment, sendContainerName, sendEnvelopes, sendInvitation, sendNextKey, sendObject, sendUploadChunk, sendUploadFinal, sendUploadStart, setWriteKeySource, type Sealed } from "./outbound";
 import { choosePerson } from "./choosePerson";
+import { showToSend } from "./sendLink";
 import { dropInvite, finalRefusal, inviteLink, keyRequestText, pendingInvite, sessionStore, takeInviteLink } from "./invitations";
 import { PinnedKeys } from "./components/PinnedKeys";
 import { UnsentEdits } from "./components/UnsentEdits";
@@ -98,7 +99,7 @@ import { names, profile, TRUST_TEXT } from "./brand";
 import { askForgetDevice } from "./forgetDevice";
 import { clearSignOutPending, forgetSignedOut, isBorrowed, KEY_WIPE_MS, keptAfter, keyKept, type KeyKept, keysOwed, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteBorrowed, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
 import { passwordChangeProblem } from "./passwordChange";
-import { approvedWithout, awaitsKeys, compareLabel, keysToCome, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
+import { approvedWithout, awaitsKeys, compareLabel, keysToCome, namelessLabel, newHolderQuestion, newTeamNotebook, olderKeyNotice, otherStewards, passNotices, personLabel, queuedNotice, resetNotice, resetWhen, ROLLBACK, shareElsewhere, shareNotice, stewardOf, unkeyed, UNRECOVERABLE, WAITING, waitingNotice } from "./keyNotices";
 import {
   decryptComment,
   decryptAttachment,
@@ -384,18 +385,20 @@ const UNNAMED_OWN_TEAM = "This team notebook has no name yet. Name it so its mem
 const NOBODY_ADDED = "Nobody added yet. People you invite are listed here once they have joined.";
 const unknownPerson = (hosted: boolean) => `Nobody ${hosted ? "in your organization" : "here"} has this user ID. Ask the person for the one their Settings shows.`;
 const approvalText = (name: string) => `${name} was added by an administrator. They get this notebook's keys only after you approve them.`;
-const VERIFY_KEYS = "This server does not prove whose encryption key it shows you. Before this browser exchanges notebook keys with these people, compare each fingerprint with them in person or on a call (their Settings → Account shows it):";
+const VERIFY_KEYS = "Check that you are sharing with the right people. This server does not prove whose encryption key it shows you, so before any of this notebook's keys go out, compare each fingerprint with the person, face to face or on a call. They find theirs under Settings → Account:";
 
+/** What the person who invites reads beside the link (keyring.ts InviteKeys); only a sealed one gives access by itself. */
+const SHARE_LATER = "Once they have joined, open the notebook and share it with them. Until then they can't read it.";
 const INVITE_WITHOUT_KEYS: Record<Exclude<InviteKeys, "sealed">, string> = {
-  "cannot-wrap": "The invitation carries no keys: this browser cannot share keys at invitation time (it holds no encryption key, or you signed in with single sign-on). A team owner's browser shares them after the person joins.",
-  rollback: "The invitation carries no keys: the server reports an older sharing state for this team than this browser has seen.",
-  "no-keys": "The invitation carries no keys: this browser holds none for this team yet. A team owner's browser shares them after the person joins.",
-  "no-identity": "The invitation carries no keys: you cannot see this person's encryption key yet. A team owner's browser shares them after they join.",
-  "invalid-identity": "The invitation carries no keys: this person's encryption key could not be used. A team owner's browser shares them after they join.",
-  untrusted: "The invitation carries no keys: you did not confirm this person's new encryption key.",
-  unconfirmed: "The invitation carries no keys: you did not verify this person's encryption key. Share keys after you compare fingerprints.",
-  "pins-unsaved": "The invitation carries no keys: this browser could not save this person's key. Allow site storage.",
-  moved: "The invitation carries no keys: this team's key changed meanwhile. A team owner's browser shares the new one after the person joins.",
+  "cannot-wrap": SHARE_LATER,
+  rollback: "They can't read the notebook yet: the server reports an older sharing state for it than this browser has seen.",
+  "no-keys": "This browser can't open the notebook's content yet. Once they have joined, another owner has to open the notebook and share it with them.",
+  "no-identity": SHARE_LATER,
+  "invalid-identity": `Their encryption key could not be used. ${SHARE_LATER}`,
+  untrusted: "They can't read the notebook yet: you did not confirm this person's new encryption key.",
+  unconfirmed: "They can't read the notebook yet: you did not confirm this person's encryption key. Compare the fingerprints, then share the notebook with them.",
+  "pins-unsaved": "They can't read the notebook yet: this browser could not save this person's encryption key. Allow site storage.",
+  moved: `The notebook's key changed meanwhile. ${SHARE_LATER}`,
 };
 
 /**
@@ -1515,6 +1518,8 @@ function Workspace({
   const [unread, setUnread] = useState(0);
   /** Read-only for want of keys, and not readable either: none are here, or not the ones its pages were sealed with. */
   const locked = (container: Container) => keysToCome(container.sharedGeneration, stewardHere(container)) && !writeKeyFor(container) && (unread > 0 || !ringsRef.current[container.id]?.size);
+  /** The same for every notebook whose members this page has read, open or not. */
+  const stewardIn = useRef<Record<string, boolean | undefined>>({});
   const stewardHere = (container: Container) => stewardOf(keyMembers?.containerID === container.id ? keyMembers.members : undefined, auth.user.id);
   const rollback = Boolean(selected && rolledBack(selected));
   /** keyWait at run time, for handlers: true (and says why) when nothing may change in the open notebook. */
@@ -1776,6 +1781,7 @@ function Workspace({
       else ownOpened.current.set(container.id, opened);
       putRing(container.id, result.ring);
       for (const member of result.members) colleagueNames.current[member.userId] = member.username;
+      stewardIn.current[container.id] = stewardOf(result.members, auth.user.id);
       raiseHere(container.id, provenFloor(result.known), result.keyStateSaved);
       let next = { ...container, keyGeneration: result.container.keyGeneration, sharedGeneration: result.container.sharedGeneration };
       setItems((value) => value.map((entry) => (entry.id === next.id ? { ...entry, keyGeneration: next.keyGeneration, sharedGeneration: next.sharedGeneration } : entry)));
@@ -1926,7 +1932,7 @@ function Workspace({
   const [commitToastAt, setCommitToastAt] = useState<number | null>(null);
   const [, setCommitToastTick] = useState(0);
   const nameOf = (container: Container) =>
-    notebookNames[container.id] || `Notebook ${container.id.slice(4, 10)}`;
+    notebookNames[container.id] || namelessLabel({ named: container.metaVersion > 0, held: identityState === "held", keyed: Boolean(writeKeyFor(container)), steward: stewardIn.current[container.id] });
   // Every keystroke patches notes; the search/graph index catches up off the typing path.
   const settledNotes = useDeferredValue(notes);
   const orderedNotes = useMemo(() => [...settledNotes].sort(compareOrdered), [settledNotes]);
@@ -2324,8 +2330,7 @@ function Workspace({
   async function loadContainers(pick = true) {
     const opened = loads.mark();
     try {
-      const value = await listContainers(floorSink);
-      const loaded = value;
+      let loaded = await listContainers(floorSink);
       const nextNames: Record<string, string> = {};
       const due: typeof sharesDue = [];
       let olderMeta = false;
@@ -2349,6 +2354,7 @@ function Workspace({
               const pass = await syncContainerKeys(listed, item.id, { userId: auth.user.id, identity, canWrap: false, recoverable: false, verify }, pinStore, () => false, ringsRef.current[item.id], raiseHere);
               putRing(item.id, pass.ring);
               for (const member of pass.members) colleagueNames.current[member.userId] = member.username;
+              stewardIn.current[item.id] = stewardOf(pass.members, auth.user.id);
               raiseHere(item.id, provenFloor(pass.known), pass.keyStateSaved);
               return pass;
             });
@@ -2368,6 +2374,7 @@ function Workspace({
       // A notebook opened or created meanwhile outranks the pick and may be missing from this list.
       if (opened()) return await loadContainers(false);
       setNotebookNames(nextNames);
+      loaded = loaded.filter((item) => !unfinished.current.has(item.id));
       setItems(loaded);
       setSharesDue(due);
       if (olderMeta) setError(OLDER_META);
@@ -2660,6 +2667,8 @@ function Workspace({
     }
     return true;
   }
+  // Notebooks without their key and name so far: no list shows one, and one that is undone never comes back with a late list.
+  const unfinished = useRef(new Set<string>());
   /**
    * Creates a notebook, mints its first key before anything is written (the user's click is the consent;
    * an SSO session confirms the rotation with KySignOn) and seals its name with that key. The login key
@@ -2672,7 +2681,13 @@ function Workspace({
     if (!(await heldIdentity())) throw new Error(NO_KEY_HERE);
     if (liveRef.current === undefined) await refreshIdentity().catch(() => undefined);
     if (!recoverable(liveRef.current)) throw new Error(UNRECOVERABLE);
+    // Reloaded or closed while the confirmation is open: nothing else would remove the notebook, still blank then.
+    let making = "", left: Promise<void> | undefined;
+    const leave = () => { if (making) { left = deleteBlankContainer(making, true); left.catch(() => undefined); } };
+    addEventListener("pagehide", leave);
     const named = await createKeyed(create, async (created) => {
+      making = created.id;
+      unfinished.current.add(making);
       let found: ReturnType<typeof unkeyed> = {};
       const container = await syncKeys(created, false, () => false, true, people, (result) => { found = unkeyed(result, people); });
       const write = writeKeyFor(container);
@@ -2685,9 +2700,18 @@ function Workspace({
       } catch (error) {
         throw new UnnamedError({ cause: error });
       }
-    }, deleteBlankContainer, (kept) => setItems((value) => value.some((entry) => entry.id === kept.id) ? value : [...value, kept]));
+    }, async (id) => {
+      // A page that comes back from the browser's memory may have removed it already.
+      if (!(await left?.then(() => true, () => false))) await deleteBlankContainer(id);
+    }, (kept) => {
+      unfinished.current.delete(kept.id);
+      loads.listed();
+      setItems((value) => value.some((entry) => entry.id === kept.id) ? value : [...value, kept]);
+    }).finally(() => removeEventListener("pagehide", leave));
+    unfinished.current.delete(named.id);
     await noteMigrated(named.id);
     setNotebookNames((value) => ({ ...value, [named.id]: name }));
+    loads.listed();
     setItems((value) => [...value.filter((entry) => entry.id !== named.id), named]);
     return named;
   }
@@ -2740,7 +2764,7 @@ function Workspace({
   }
   async function renameWorkspace() {
     if (!selected) return;
-    const name = prompt("Notebook name", nameOf(selected))?.trim();
+    const name = prompt("Notebook name", notebookNames[selected.id] ?? "")?.trim();
     if (!name) return;
     setBusy(true);
     try {
@@ -4019,10 +4043,9 @@ function Workspace({
   }
   async function invite(team: Container) {
     const members = new Set([auth.user.id, ...(selectedRef.current?.id === team.id ? membersForTeam.map((member) => member.userId) : [])]);
-    const typed = () => prompt("User ID to invite (Settings shows each person's user ID)")?.trim();
     // Elsewhere a password session has no KyIdentity to look names up at.
-    const chosen = auth.hosted ? await choosePerson({ search: suitePeople, members }) : { userId: typed(), name: "" };
-    if (!chosen?.userId) return;
+    const chosen = await choosePerson({ search: auth.hosted ? suitePeople : undefined, members });
+    if (!chosen) return;
     const userID = chosen.userId;
     try {
       // Only the notebook the user chose: kind and teamId never pick which keys leave this browser.
@@ -4032,9 +4055,14 @@ function Workspace({
       const { invitation: made, keys, recipient } = await inviteWithKeys({ userIdentity, stepUp: keyAPI.stepUp, invite: sendInvitation }, target, invitee, caller, pinStore, confirmChangedKeys(team.id));
       expecting.current.set(team.id, { until: Date.now() + 60 * 60_000, people: new Set([...(expecting.current.get(team.id)?.people ?? []), userID]) });
       const carried = keys === "sealed"
-        ? `The invitation carries this team's keys, sealed for the key with fingerprint ${await fingerprintOf(recipient.identity.publicKey)}; compare it with ${displayName(invitee.username, userID)} (their Settings shows it).`
+        ? `With this link they can read the notebook at once. Before you send it, compare this fingerprint with ${displayName(invitee.username, userID)}, face to face or on a call; their Settings → Account must show the same: ${await fingerprintOf(recipient.identity.publicKey)}`
         : INVITE_WITHOUT_KEYS[keys];
-      prompt(`${carried} Send this link to the person you invited. It works once, only for their account, until ${new Date(made.expiresAt).toLocaleString()}.`, inviteLink(location.origin, made));
+      await showToSend({
+        title: "Send the invitation",
+        lines: [`Send this link to ${shortName(invitee.username, userID)}. Only they can use it, once, until ${new Date(made.expiresAt).toLocaleString()}.`, carried],
+        label: "Invitation link",
+        text: inviteLink(location.origin, made),
+      });
     } catch (error) {
       // The server says only "not found": it doesn't tell whether the ID is somebody of another organization.
       const unknown = error instanceof APIRequestError && (error.code === "not_found" || error.code === "invalid_request");
@@ -4073,13 +4101,14 @@ function Workspace({
     const open = selectedRef.current;
     if (!open) return;
     const known = keyMembers?.containerID === open.id ? keyMembers.members : [];
-    const stewards = known.filter((member) => (member.role === "owner" || member.role === "admin") && member.userId !== auth.user.id).map((member) => displayName(member.username, member.userId));
+    const stewards = known.filter((member) => (member.role === "owner" || member.role === "admin") && member.userId !== auth.user.id).map((member) => personLabel(member, known));
     const identity = await heldIdentity();
-    const text = keyRequestText({ notebook: nameOf(open), stewards, fingerprint: identity ? await fingerprintOf(base64(identity.publicKey)) : "", link: `${location.origin}/${formatRoute({ container: open.id })}` });
-    prompt(`Send this to ${stewards.join(" or ") || "a team owner"}. Their browser shares this notebook's key when they open it.`, text);
+    const text = keyRequestText({ notebook: notebookNames[open.id], stewards, fingerprint: identity ? await fingerprintOf(base64(identity.publicKey)) : "", link: `${location.origin}/${formatRoute({ container: open.id })}` });
+    await showToSend({ title: "Ask for access", lines: [`Send this to ${stewards.join(" or ") || "a team owner"}. It asks them to open the notebook and share it with you.`], label: "Message", text });
   }
   async function removeTeamMember(userID: string) {
-    if (!selected || !confirm("Remove this person from the team?")) return;
+    const person = membersForTeam.find((member) => member.userId === userID);
+    if (!selected || !confirm(`Remove ${displayName(person?.username ?? "", userID)} from “${nameOf(selected)}”?`)) return;
     try {
       await removeMember(selected.id, userID);
       // Forward secrecy: the removal retired every key; mint new ones now rather than at the next open.
@@ -4100,7 +4129,7 @@ function Workspace({
     const reason = (error: unknown) => error instanceof Error ? error.message : "the server did not answer";
     let unlisted = "";
     const listed = await listContainers(floorSink).catch((error) => { unlisted = reason(error); return items; });
-    const inTeam = listed.filter((entry) => entry.teamId === team.id);
+    const inTeam = listed.filter((entry) => entry.teamId === team.id && !unfinished.current.has(entry.id));
     setItems((value) => [...value, ...inTeam.filter((entry) => !value.some((item) => item.id === entry.id))]);
     const only = approved && auth.sso ? new Set([approved.userId]) : undefined;
     const shown = new Map<string, string>();
@@ -4301,9 +4330,9 @@ function Workspace({
             <div className="member-list">
               <div className="section-label">People in {nameOf(selected)}</div>
               {membersForTeam.map((member) => (
-                <div className="member-row" key={member.userId}>
+                <div className="member-row" key={member.userId} title={member.userId}>
                   <span>
-                    {displayName(member.username, member.userId)} · {member.pendingRole ? `${member.pendingRole} once approved` : member.role}
+                    {personLabel(member, membersForTeam)} · {member.pendingRole ? `${member.pendingRole} once approved` : member.role}
                     {keyMembers?.containerID === selected.id && keyMembers.status[member.userId] && ` · ${KEY_STATUS[keyMembers.status[member.userId]]}`}
                     {member.keyResetAt && ` · reset their key ${resetWhen(member.keyResetAt)}`}
                   </span>

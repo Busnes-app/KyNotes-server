@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { names } from "./brand";
-import { alsoWaiting, approvedWithout, awaitsKeys, compareLabel, compareNotice, newHolderQuestion, newTeamNotebook, NOTEBOOK_GONE, olderKeyNotice, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, unkeyed, UNRECOVERABLE, waitingNotice } from "./keyNotices";
+import { alsoWaiting, namelessLabel, personLabel, approvedWithout, awaitsKeys, compareLabel, compareNotice, newHolderQuestion, newTeamNotebook, NOTEBOOK_GONE, olderKeyNotice, otherStewards, passNotices, PEOPLE_CHANGED, queuedNotice, resetNotice, shareElsewhere, shareNotice, STEWARD_DEFERRED, STEWARD_DEFERRED_LOCKED, STEWARD_NO_KEY, STEWARD_SHARED, STEWARD_UNKEYED, stewardOf, unkeyed, UNRECOVERABLE, waitingNotice } from "./keyNotices";
 
 const me = "usr_me";
 const base = { held: true, recoverable: true, shared: false, deferred: false, stewards: ["anna"], locked: false };
@@ -15,15 +15,40 @@ describe("key waiting copy", () => {
 
   it("tells only a non-steward to wait for a team owner", () => {
     const text = (input: Partial<typeof base>) => { const notice = waitingNotice({ ...base, steward: false, ...input }); expect(notice.action).toBe("ask"); return notice.text; };
-    expect(text({ locked: true })).toBe(`Waiting for anna to open ${names.notes}. Once they share this notebook's keys with you, it opens here by itself.`);
-    expect(text({})).toBe(`Waiting for anna to open ${names.notes}. You can read this notebook; you can write again once they share its new key.`);
-    expect(text({ stewards: ["anna", "ben", "cleo"] })).toMatch(/^Waiting for anna, ben or cleo to open/);
-    expect(text({ stewards: [] })).toMatch(/^Waiting for a team owner to open/);
+    expect(text({ locked: true })).toBe(`Waiting for anna. They need to open this notebook in ${names.notes} and share it with you. Then it opens here by itself.`);
+    expect(text({})).toBe(`Waiting for anna. They need to open this notebook in ${names.notes} and share its new key with you. You can read it meanwhile, and write again after that.`);
+    expect(text({ stewards: ["anna", "ben", "cleo"] })).toMatch(/^Waiting for anna, ben or cleo\. One of them needs to open/);
+    expect(text({ stewards: [] })).toMatch(/^Waiting for a team owner\. They need to open/);
     expect(queuedNotice(false)).toMatch(/team owner/);
     for (const steward of [true, undefined]) {
       expect(waitingNotice({ ...base, steward }).text).not.toMatch(/team owner/);
       expect(queuedNotice(steward)).not.toMatch(/team owner/);
     }
+  });
+
+  it("lists people by name, with the user ID only where two have the same one", () => {
+    const people = [{ userId: "usr_a", username: "Anna" }, { userId: "usr_b", username: "ben" }, { userId: "usr_c", username: "anna" }, { userId: "usr_d", username: "" }];
+    expect(people.map((person) => personLabel(person, people))).toEqual(["usr_a · Anna", "ben", "usr_c · anna", "usr_d"]);
+  });
+
+  it("adds the user ID to a name that only looks like another", () => {
+    const list = (...names: string[]) => { const people = names.map((username, at) => ({ userId: `usr_${at}`, username })); return people.map((person) => personLabel(person, people)); };
+    expect(list("anna", "\u0430nna")).toEqual(["anna", "usr_1 · \u0430nna"]); // Cyrillic a
+    expect(list("anna", "\uff41nna")).toEqual(["usr_0 · anna", "usr_1 · \uff41nna"]); // full-width a
+    expect(list("jos\u00e9", "jose\u0301")).toEqual(["usr_0 · jos\u00e9", "usr_1 · jose\u0301"]);
+    expect(list("jos\u00e9", "ben", "li-2@example.org")).toEqual(["jos\u00e9", "ben", "li-2@example.org"]);
+    expect(list("\u042e\u0440\u0438\u0439", "\u0410\u043d\u043d\u0430")).toEqual(["usr_0 · \u042e\u0440\u0438\u0439", "usr_1 · \u0410\u043d\u043d\u0430"]);
+    expect(list("\u0391\u039d\u039d\u0391", "\u0410\u041d\u041d\u0410")).toEqual(["usr_0 · \u0391\u039d\u039d\u0391", "usr_1 · \u0410\u041d\u041d\u0410"]); // Greek and Cyrillic
+    expect(list("ann\u0251", "Nguy\u1ec5n", "\u0141ukasz")).toEqual(["usr_0 · ann\u0251", "Nguy\u1ec5n", "\u0141ukasz"]); // Latin alpha
+  });
+
+  it("says what a notebook without a readable name waits for, never a code", () => {
+    const input = { named: true, held: true, keyed: false, steward: false };
+    expect(namelessLabel(input)).toBe("Waiting for access");
+    expect(namelessLabel({ ...input, named: false })).toBe("Waiting for access");
+    expect(namelessLabel({ ...input, named: false, keyed: true })).toBe("Unnamed notebook");
+    // Nobody else has to do anything there, or it isn't known yet.
+    for (const other of [{ held: false }, { keyed: true }, { steward: true }, { steward: undefined }]) expect(namelessLabel({ ...input, ...other })).toBe("Locked notebook");
   });
 
   it("points an owner (every personal notebook) at what this browser or account lacks", () => {
@@ -131,7 +156,7 @@ describe("resetNotice", () => {
       { userId: `usr_${"c".repeat(26)}`, username: "cat", keyResetAt: later },
     ];
     const notice = resetNotice(members)!;
-    expect(notice).toMatch(new RegExp(`^usr_${"c".repeat(26)} · cat reset their encryption key on .*retired this notebook.s key`));
+    expect(notice).toMatch(new RegExp(`^cat reset their encryption key on .*retired this notebook.s key`));
     expect(notice).toContain(new Date(later).toLocaleString());
     expect(resetNotice(members.slice(0, 1))).toBeUndefined();
   });
