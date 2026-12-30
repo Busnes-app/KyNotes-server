@@ -42,7 +42,7 @@ if [ "$code" -eq 0 ] || ! grep -qF 'KYNOTES_TENANCY: multi is not available in t
 fi
 
 # The multi-only maintenance commands are refused too; pg-backup still runs (docs/RESTORE.md).
-for cmd in accept-replica-config qualify-object-store user; do
+for cmd in accept-replica-config qualify-object-store check-files user; do
   set +e
   out=$(docker run --rm --network none --memory 256m -e KYNOTES_TENANCY=multi "$image" "$cmd" add 2>&1)
   code=$?

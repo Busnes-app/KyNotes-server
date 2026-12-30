@@ -66,6 +66,19 @@ jobs:
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:18.7-trixie@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,6 +109,14 @@ jobs:
         run: |
           go test -race -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
           GODEBUG=fips140=on go test -count=1 -timeout 5m -run '^(TestProviderQualification|TestPurgeLeavesAnotherApps)' ./internal/blobstore
+      - name: Files the store lacks
+        env:
+          KY_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+          KY_TEST_S3_BUCKET: kynotes
+          KY_TEST_S3_ACCESS_KEY: kynotes-ci
+          KY_TEST_S3_SECRET_KEY: kynotes-ci-fixture-secret
+          KYNOTES_TEST_DATABASE_URL: postgres://postgres@localhost:5432/postgres?sslmode=disable
+        run: go test -race -count=1 -timeout 5m -run '^TestCheckObjectsOnVersionedS3$' ./internal/blobstore
       # A second store whose app key has the hosted policy (no version deletes;
       # .github/ci/hosted-app-policy.json mirrors ky-kubernetes cell/backup/policies/app.json).
       - name: Start disposable versioned store with the hosted app policy

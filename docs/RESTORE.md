@@ -204,6 +204,31 @@ be read (with the provider error). Then:
   `kynotes-server blob-identity adopt --confirm-empty-bucket`. It refuses while the store still
   has a `store-id`, clears the store rows, and prints how many referenced blobs are lost.
 
+### Files the object store lacks
+
+```bash
+kynotes-server check-files --config <path>
+```
+
+compares every file this database expects, of every organization, with what the configured object
+store has. It only reads: nothing is written or deleted in the database or the store. Use it on a
+restored database, with the environment of the install it belongs to and
+`KYNOTES_BLOB_S3_ENDPOINT` and `KYNOTES_BLOB_S3_BUCKET` naming the store or a copy of it. The copy
+keeps the object names. The command needs the exact release of the database schema. The store's key needs
+to read and to list; without the right to list, some providers refuse a missing file instead of
+reporting it, and the check ends as incomplete.
+
+Each problem is one line, `<kind> <organization ID> <digest>`, with no title, name or address:
+
+- `missing`: the store has no current object. On a versioned bucket an earlier version may still be there.
+- `wrong-size`: the object has another size than the database recorded. Contents are not read.
+- `unused`: missing or changed, but no note version, conflict or attachment refers to it any more.
+  This is normal on an older database, because the live install deletes such files.
+
+The last line has the totals. The exit code is 0 only if everything was checked and nothing is
+`missing` or `wrong-size`. After an error the output says `INCOMPLETE`; run the check again. Parts of
+unfinished uploads are not checked. On a serving install, files saved during the run may not be included.
+
 ## Prepare a native PostgreSQL restored target (tenancy preparation)
 
 Hosted startup is still refused in this release. This command prepares a database restored
@@ -231,6 +256,6 @@ cause and repeat with its matching release.
 
 Before a future supported hosted release serves the target, reconcile the complete org and
 erased-subject feeds from zero, re-purge/re-erase their notices, verify every required ciphertext
-object and the shared store identity, then verify staff access and restore tasks. An org absent
+object (`check-files`) and the shared store identity, then verify staff access and restore tasks. An org absent
 from the full listing remains stale and unserved. Turn deposits back on only after verifying
 which deployment is authoritative. This preparation command never lifts the startup refusal.

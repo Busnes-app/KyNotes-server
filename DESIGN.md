@@ -1260,7 +1260,10 @@ organization's write lock; a user name in use is refused, never taken over. Mult
 `user` command and a start with `BOOTSTRAP_ADMIN_PASS` or an everyday bootstrap variable.
 Single-mode account creation remains unchanged.
 
-A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user`
+`check-files` compares every `blobs` row of every org with the object store, page by page, and
+exits nonzero when an object is missing or has another size. It writes nothing on either side.
+
+A release build refuses `accept-replica-config`, `qualify-object-store`, `check-files` and multi-mode `user`
 before they run (`config.MultiOnlyCommand`); `pg-backup`/`pg-restore` stay for single-tenant restores.
 
 Explicit `accept-replica-config --confirm-stopped` reads deployment settings without local

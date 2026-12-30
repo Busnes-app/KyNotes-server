@@ -504,7 +504,7 @@ func MultiOnlyCommand(args []string) error {
 		return nil
 	}
 	switch {
-	case args[0] == "accept-replica-config", args[0] == "qualify-object-store", args[0] == "blob-identity",
+	case args[0] == "accept-replica-config", args[0] == "qualify-object-store", args[0] == "blob-identity", args[0] == "check-files",
 		args[0] == "user" && os.Getenv("KYNOTES_TENANCY") == "multi":
 		return fmt.Errorf("%s: multi-tenant maintenance is not available in this release", args[0])
 	}
