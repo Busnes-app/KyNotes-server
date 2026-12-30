@@ -94,7 +94,7 @@ import { ShareLinks } from "./components/ShareLinks";
 import { keepShareLabel } from "./shareLabels";
 import { clearFloors, floorOf, raiseFloorIn, setFloorKeeper, useFloors } from "./floors";
 import { createFor, createKeyed, listContainers, newContainer, UnkeyedError, UnnamedError, type FloorSink } from "./observe";
-import { displayName, fingerprint, sameKey, shortName, type PinChange } from "./pins";
+import { displayName, fingerprint, pinnedFingerprint, sameKey, shortName, type PinChange } from "./pins";
 import { names, profile, TRUST_TEXT } from "./brand";
 import { askForgetDevice } from "./forgetDevice";
 import { clearSignOutPending, forgetSignedOut, isBorrowed, KEY_WIPE_MS, keptAfter, keyKept, type KeyKept, keysOwed, type KeyStays, leaveSignedOut, markSignOutPending, NO_MARK, noteBorrowed, noteSignedOut, ONLY_COPY, pendingSignOutStep, PUSH_CLEANUP_MS, rememberKeyKept, removed, settleOwedKeys, SIGNED_OUT_PARAM, signOutQuestion, signOutsPending, staysSignedOut, waitingChanges, within } from "./signOut";
@@ -798,7 +798,7 @@ function App() {
       if (question && !confirm(question)) return;
     }
     if (forget !== undefined) {
-      if (!(await removed(() => clearDeviceKey(forget)))) return void setStuck({ owner, username: forget });
+      if (!(await removed(() => clearDeviceKey(forget, owner)))) return void setStuck({ owner, username: forget });
       setStuck(null);
     }
     const mark = pageSessionMark();
@@ -807,7 +807,7 @@ function App() {
     markSignOutPending(mark, pageSessionHardExpiry());
     account.current?.postMessage("");
     // Told now, no other tab writes a key back: what one wrote since the deletion above goes with this one.
-    const again = forget !== undefined && removed(() => clearDeviceKey(forget, auth?.user.id ?? sessionUser?.id, mark)).then((ok) => { if (!ok) keepKey({ kind: "device", username: forget }); });
+    const again = forget !== undefined && removed(() => clearDeviceKey(forget, auth?.user.id ?? sessionUser?.id, mark)).then((ok) => { if (!ok) keepKey({ kind: "device", username: forget, userID: owner }); });
     const wipe = Promise.all([wipeKek(mark), key && releaseKey(key, mark), again]);
     closeMemoryVault();
     await within(wipe, KEY_WIPE_MS);
@@ -822,7 +822,7 @@ function App() {
       <KeyNotRemoved
         onRetry={() => signOut(stuck.owner, stuck.username, true)}
         onSignOut={() => {
-          keepKey({ kind: "device", username: stuck.username });
+          keepKey({ kind: "device", username: stuck.username, userID: stuck.owner });
           setStuck(null);
           void signOut(stuck.owner, undefined, true);
         }}
@@ -836,7 +836,7 @@ function App() {
         const owed = await settleOwedKeys(), wiped = await removed(wipeKeyring);
         if (!owed || !wiped) return keepKey(keptAfter(wiped, owed, kept));
         if (kept.kind === "identity") return releaseKey(kept);
-        if (kept.kind !== "device" || (await removed(() => clearDeviceKey(kept.username)))) keepKey(keptAfter(true, owed, kept.kind === "device" ? null : kept));
+        if (kept.kind !== "device" || (await removed(() => clearDeviceKey(kept.username, kept.userID)))) keepKey(keptAfter(true, owed, kept.kind === "device" ? null : kept));
       }}
     />
   );
@@ -1733,7 +1733,7 @@ function Workspace({
         if (!verified || unseen.length === keys.length) return verified;
       }
       const moved = keys.filter((change) => !unseen.includes(change));
-      const lines = await Promise.all(moved.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)} (was ${await fingerprintOf(change.pinned!)})`));
+      const lines = await Promise.all(moved.map(async (change) => `${displayName(change.member.username, change.member.userId)}: ${await fingerprintOf(change.member.identity!.publicKey)} (was ${await pinnedFingerprint(change.pinned!)})`));
       if (left()) return false;
       const accepted = confirm(`The encryption key of ${moved.map((change) => displayName(change.member.username, change.member.userId)).join(", ")} changed since this browser last saw it. A password reset or account recovery does this; so would a server substituting its own key. Compare these fingerprints with the person (Settings shows theirs) before continuing:\n\n${lines.join("\n")}\n\nTrust the new key and exchange the keys of the notebook ${notebook} with it?`);
       if (!accepted) for (const change of moved) declinedKeys.current.add(declineID(change));

@@ -256,8 +256,8 @@ export function vaultOf(page: Page) {
       all.onsuccess = async () => {
         db.close();
         type Stored = { orgId?: string; userID: string; deviceId: string; publicKey: Uint8Array; privateKey?: Uint8Array; sealed?: Uint8Array; deviceKey?: CryptoKey };
-        // The row without a name lists ended sessions (storage.ts, ENDED); it is no one's vault.
-        const row = (all.result as Array<{ username: string; identity?: Stored }>).find((each) => each.username !== "");
+        // The row without a name lists ended sessions (storage.ts, ENDED), one that starts with NUL is what is known of colleagues (memoryRow).
+        const row = (all.result as Array<{ username: string; identity?: Stored }>).find((each) => each.username !== "" && !each.username.startsWith("\u0000"));
         if (!row) { resolve(null); return; }
         const fields = Object.keys(row).sort();
         const stored = row.identity;

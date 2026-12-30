@@ -702,7 +702,10 @@
   key memory, never a login secret: nothing on the device can sign in or step up. IndexedDB v7
   drops the `authSecret` earlier builds kept. A reopened password session holds no login secret in
   memory; its first step-up asks for the password (`stepUpAsking`) and background key passes defer
-  rather than ask (`workspaceWiring.test.ts`). "Forget this device" clears the record. KySignOn
+  rather than ask (`workspaceWiring.test.ts`). "Forget this device" clears the record. Pins, verified keys and
+  key memory have a row of their own under the user ID (`memoryRow`, `updateMemory`), never the username; loose
+  parts of earlier versions are merged by `memoryOf`, a disagreement is `DISPUTED` and never confirmed silently. The
+  database version stays 7. Verify `storage.test.ts` and the username test in `shared-notebook.hosted.ts`. KySignOn
   sessions are never asked for a password; a refused password lets no one in.
 - `web/` surfaces server-confirmed save times and treats `version_conflict`
   responses separately from offline failures, preserving the encrypted local
@@ -1227,7 +1230,7 @@
 - Team keys P3a (web): `web/src/keyring.ts` (pure: envelopes → generation keys, write key, exact-generation
   read key, steward sweep plan), `web/src/keyService.ts` (one sweep against an injected API: mint via
   rotation, backfill wraps, one retry on 409 or when the outbound gate refuses) and `web/src/pins.ts` (add-only TOFU pins in the vault
-  record, local fingerprints; trust rules in the next bullet). Hosted (`tenancy` multi, owner D8): the
+  under the user ID, local fingerprints; trust rules in the next bullet). Hosted (`tenancy` multi, owner D8): the
   caller's `KeyVerifier` (`confirmedPins` over `storage.getVerified`, the keys the user confirmed) must
   vouch for every recipient before `sealAll`/`inviteWithKeys` seal (`UnverifiedRecipientError`), and
   `openKeyring({strict})` refuses a steward once `known.mark > 0` who is unpinned or not among the notebook's

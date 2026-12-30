@@ -3,7 +3,7 @@ import { userIdentity } from "../api";
 import type { PublicIdentity } from "../identity";
 import { loadGate } from "../loadGate";
 import { base64 } from "../crypto";
-import { confirmFingerprintChange, displayName, fingerprint, pinRows, retrustMessage, retrustTarget, safetyNumber, sameKey, type PinRow } from "../pins";
+import { confirmFingerprintChange, displayName, fingerprint, pinnedFingerprint, pinRows, retrustMessage, retrustTarget, safetyNumber, sameKey, type PinRow } from "../pins";
 import { getIdentityKey, getPins, getVerified, storeConfirmedPin } from "../storage";
 
 /** safety: with this browser's own key, when it holds one; verified: the user confirmed exactly the pinned key. */
@@ -35,7 +35,7 @@ export function PinnedKeys({ username, userID, names }: { username: string; user
       const current = Object.fromEntries(Object.entries(seen).map(([id, identity]) => [id, identity?.publicKey]));
       const shown = await Promise.all(pinRows(pins, current).map(async (row) => ({
         ...row,
-        pinnedPrint: await print(row.pinned),
+        pinnedPrint: await pinnedFingerprint(row.pinned).catch(() => UNREADABLE),
         currentPrint: row.current === undefined ? undefined : await print(row.current),
         safety: own ? await safetyNumber(base64(own.publicKey), row.pinned).catch(() => undefined) : undefined,
         verified: verified[row.userId] !== undefined && sameKey(verified[row.userId], row.pinned),

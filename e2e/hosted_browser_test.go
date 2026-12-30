@@ -94,12 +94,22 @@ func (b *browserIdentity) exporting(org string) bool {
 
 // erase tells KyNotes that the person in the "as" parameter deleted everything of theirs.
 func (b *browserIdentity) erase(w http.ResponseWriter, r *http.Request) {
+	b.report(w, r, "user.erased", r.URL.Query().Get("as"), false)
+}
+
+// rename tells KyNotes that the person in the "as" parameter has the username in "to" now.
+func (b *browserIdentity) rename(w http.ResponseWriter, r *http.Request) {
+	b.report(w, r, "user.updated", r.URL.Query().Get("to"), true)
+}
+
+// report sends KyNotes what KyIdentity's directory says about the person in the "as" parameter.
+func (b *browserIdentity) report(w http.ResponseWriter, r *http.Request, event, username string, active bool) {
 	subject := r.URL.Query().Get("as")
 	_, org, _ := strings.Cut(subject, ".")
 	version := time.Now().UnixMilli()
-	body, _ := json.Marshal(map[string]any{"schemas": []string{"urn:ietf:params:scim:schemas:core:2.0:User"}, "id": subject, "externalId": subject, "userName": subject, "active": false,
+	body, _ := json.Marshal(map[string]any{"schemas": []string{"urn:ietf:params:scim:schemas:core:2.0:User"}, "id": subject, "externalId": subject, "userName": username, "active": active,
 		"roles": []any{}, "org_id": org, "meta": map[string]string{"resourceType": "User", "version": fmt.Sprintf(`W/"%d"`, version)}})
-	signed, err := syncauth.Sign([]byte(strings.Repeat("h", 32)), time.Now().UTC(), "user.erased", "erase-"+subject, body)
+	signed, err := syncauth.Sign([]byte(strings.Repeat("h", 32)), time.Now().UTC(), event, fmt.Sprintf("%s-%s-%d", event, subject, version), body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -309,6 +319,7 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/authorize", identity.authorize)
 	mux.HandleFunc("/erase", identity.erase)
+	mux.HandleFunc("/rename", identity.rename)
 	mux.HandleFunc("/end", identity.end)
 	mux.HandleFunc("/remake", identity.remake)
 	mux.HandleFunc("/leave", identity.stop("deletion_scheduled"))

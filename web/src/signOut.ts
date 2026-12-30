@@ -143,7 +143,7 @@ export async function settleOwedKeys(ended = "", ms = KEY_WIPE_MS): Promise<KeyF
  * sessionStorage, so the signed-out page it loads keeps saying the key is still here until a
  * removal succeeds or someone signs in, and starts no sign-in by itself. Storage blocked: only this page knows.
  */
-export type KeyKept = { kind: "device"; username: string } | { kind: "identity"; username: string; userID: string } | { kind: "stays"; why: KeyStays } | { kind: "hosted"; why?: KeyStays };
+export type KeyKept = { kind: "device"; username: string; userID?: string } | { kind: "identity"; username: string; userID: string } | { kind: "stays"; why: KeyStays } | { kind: "hosted"; why?: KeyStays };
 const KEY_KEPT = "kynotes-key-kept";
 const isStay = (why: unknown): why is KeyStays => why === "unsent" || why === "only-copy";
 export function keyKept(): KeyKept | null {
