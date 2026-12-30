@@ -337,13 +337,17 @@
 - Host-only tenancy maintenance uses the exact existing PG schema without migrations.
   `user` is refused in multi mode, and a start with `BOOTSTRAP_ADMIN_PASS` or an everyday bootstrap
   variable set too (`refusePasswordBootstrap`); the single-mode paths retain their behavior.
-  A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user`
+  A release build refuses `accept-replica-config`, `qualify-object-store`, `check-files` and multi-mode `user`
   before they run (`config.MultiOnlyCommand`, owner 28 Nov); `pg-backup`/`pg-restore` stay for
   single-tenant restores (`docs/RESTORE.md`). Verify `TestReleaseBuildRefusesMultiOnlyCommands`,
   `TestE2EBuildRunsMultiOnlyCommands` and `scripts/check-release-image.sh`.
   `qualify-object-store` runs `blobstore.QualifyProvider` with the replica object environment and
   credential reader; verify `TestProviderQualificationOnVersionedS3` (CI `object-store`) and
   `TestQualifyObjectStoreRefusesIncompleteInput`. It proves no SigV4 request-age refusal.
+  `check-files` (`internal/app/check_files.go`, `storage.CheckObjects`) lists files the store lacks by
+  org ID and digest. It stays read-only (READ ONLY transactions, HEAD requests), holds one page of rows
+  and fails on an incomplete run. Verify `TestCheckObjects*` (the versioned one in CI `object-store`)
+  and `TestCheckFilesFailsOnAMissingFile`.
   `accept-replica-config --confirm-stopped` loads the complete app-owned field map through a
   separate read-only maintenance loader, requires the retained salt key and fixed mode/staff/
   region, and atomically audits changed names only. Stop every replica first. Release startup remains refused; the gated test runtime is described below. Maintenance
