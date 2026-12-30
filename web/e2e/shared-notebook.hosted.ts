@@ -12,18 +12,32 @@ const authorize = process.env.KYNOTES_E2E_AUTHORIZE ?? "";
 
 const confirming = (page: Page) => page.getByRole("dialog", { name: "Confirm this action" });
 
-/** subject is "<name>.<org>"; KyIdentity signs that person in without a question. */
-async function member(browser: Browser, subject: string, viewport?: { width: number; height: number }): Promise<Person> {
+/** A new browser of this person, with no page open yet. subject is "<name>.<org>"; KyIdentity signs that person in without a question. */
+async function newBrowser(browser: Browser, subject: string, viewport?: { width: number; height: number }): Promise<Person> {
   const who = await person(browser, viewport && { viewport });
-  await who.page.context().route(`${issuer}/**`, async (route) => {
-    const asked = new URL(route.request().url());
+  const signedIn = async (request: string) => {
+    const asked = new URL(request);
     asked.searchParams.set("as", subject);
     const answer = await fetch(`${authorize}/authorize?${asked.searchParams}`);
     const location = await answer.text();
     if (!answer.ok) throw new Error(location);
-    await route.fulfill({ status: 302, headers: { location } });
+    return { status: 302, headers: { location } };
+  };
+  await who.page.context().route(`${issuer}/**`, async (route) => route.fulfill(await signedIn(route.request().url())));
+  // A sign-in that starts as a link redirects to KyIdentity; Playwright shows a route no redirect, so it is answered here.
+  await who.page.context().route(/\/api\/(v1\/)?auth\/oidc\/login(\?|$)/, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const started = await route.fetch({ maxRedirects: 0 });
+    const location = started.headers().location ?? "";
+    if (!location.startsWith(`${issuer}/`)) return route.fulfill({ response: started });
+    return route.fulfill(await signedIn(location));
   });
   await answerConfirmations(who);
+  return who;
+}
+
+async function member(...of: Parameters<typeof newBrowser>): Promise<Person> {
+  const who = await newBrowser(...of);
   await who.page.goto("/");
   await expect(who.page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
   return who;
@@ -1470,3 +1484,71 @@ test("a page deleted with a conflict leaves nothing unsent behind", async ({ bro
   await expect(second.page.getByRole("button", { name: /Untitled page/ })).toBeHidden();
   await expect.poll(() => unsent(second.page)).toBe(0);
 });
+
+// "/api/auth/oidc/login" is where KyIdentity's list of apps opens KyNotes: that sign-in brings no key, so the page starts its own.
+for (const [n, address] of ["/", "/api/auth/oidc/login", "/api/v1/auth/oidc/login?return_to=%2F"].entries()) {
+  test(`a new browser that starts at ${address} gets in without a click`, async ({ browser }) => {
+    const { page, unexpected } = await newBrowser(browser, `una${n}.org_b`);
+    const answers: number[] = [];
+    page.on("response", (answer) => { if (answer.request().method() === "POST" && answer.url().endsWith("/api/v1/auth/oidc/login")) answers.push(answer.status()); });
+    const signIns = signInsOf(page);
+    await page.goto(address);
+    await expect(page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+    await expect(page.getByText("No notebooks yet")).toBeVisible();
+    expect(signIns.filter((method) => method === "POST")).toHaveLength(1);
+    expect(answers).toEqual([200]);
+    expect(unexpected).toEqual([]);
+  });
+}
+
+for (const [kind, who, button, arrives] of [
+  ["personal", "vic.org_b", "＋ New notebook", "during the confirmation"],
+  ["personal", "wes.org_b", "＋ New notebook", "after the naming"],
+  ["team", "xia.org_b", "＋ New team notebook", "during the confirmation"],
+  ["team", "yan.org_b", "＋ New team notebook", "after the naming"],
+] as const) {
+  test(`a new ${kind} notebook keeps its typed name when a list from before the naming arrives ${arrives}`, async ({ browser }) => {
+    const owner = await member(browser, who);
+    const { page } = owner;
+    await page.removeLocatorHandler(confirming(page));
+    let read = () => {}, release = () => {}, arrive = () => {};
+    const created = new Promise<void>((resolve) => { read = resolve; }), held = new Promise<void>((resolve) => { release = resolve; }), arrived = new Promise<void>((resolve) => { arrive = resolve; });
+    // Only the start-up list waits; creating a notebook reads the list itself.
+    let first = true;
+    await page.route("**/api/v1/containers", async (route) => {
+      if (!first || route.request().method() !== "GET") return route.fallback();
+      first = false;
+      await created;
+      const response = await route.fetch();
+      expect(await response.json(), "the list has the notebook, still without a name").toMatchObject([{ metaVersion: 0 }]);
+      await held;
+      await route.fulfill({ response });
+      arrive();
+    });
+    await page.reload();
+    await openNotebooks(page);
+    const typed = "Recipes for autumn";
+    owner.expected.push({ type: "prompt", text: "Notebook name", answer: typed });
+    await page.getByRole("button", { name: button }).click();
+    await expect(confirming(page)).toBeVisible();
+    read();
+    if (arrives === "during the confirmation") {
+      release();
+      await arrived;
+    }
+    await answerConfirmations(owner);
+    const cid = await made(page, typed);
+    if (kind === "team") await adding(page).getByRole("button", { name: "Cancel" }).click();
+    release();
+    await arrived;
+    await page.waitForTimeout(1_000); // nothing shows when the page has taken in a list that changes nothing
+    await openNotebooks(page);
+    await expect(page.locator("#notebook-tree")).toContainText(typed);
+    await expect(page.locator(".workspace-title")).toHaveText(typed);
+    await open(page, cid, typed);
+    await openNotebooks(page);
+    await expect(page.locator("#notebook-tree")).toContainText(typed);
+    await expect(setUp(page)).toHaveCount(0);
+    expect([owner.expected, owner.unexpected]).toEqual([[], []]);
+  });
+}
