@@ -54,7 +54,7 @@ async function erase(subject: string) {
   if (!answer.ok) throw new Error(await answer.text());
 }
 
-/** KyIdentity reports this person's username, also of somebody who has never opened KyNotes. */
+/** KyIdentity reports another username for this person. They must have opened KyNotes before: the first sign-in makes the account. */
 async function rename(subject: string, username: string) {
   const answer = await fetch(`${authorize}/rename?as=${subject}&to=${username}`);
   if (!answer.ok) throw new Error(await answer.text());
@@ -1480,8 +1480,7 @@ test("a browser keeps what it knows of colleagues when a username changes, and t
   const nobody = page.getByText("No colleague keys yet.", { exact: false });
   const colleagueKeys = async () => { await page.goto("about:blank"); await page.goto("/#/settings/colleague-keys"); };
   await colleagueKeys();
-  zara.expected.push({ type: "confirm", text: /^Mark .* as verified\?/ });
-  await known.getByRole("button", { name: "Mark as verified" }).click();
+  // shareWith compared the fingerprint, which marks the key as verified.
   await expect(known.getByText("Verified", { exact: true })).toBeVisible();
 
   // Another username, and the next sign-in: the same keys, still verified, and nobody is asked to compare again.
@@ -1517,7 +1516,8 @@ test("a browser keeps what it knows of colleagues when a username changes, and t
   await expect(known).toContainText(`changed to ${zaras.fingerprint}`);
   await page.unroute(theirs);
 
-  // Somebody else has the old username now, and signs in here.
+  // Somebody else, so far only in another browser, has the old username now and signs in here.
+  const yago = await member(browser, "yago.org_a");
   await rename("yago.org_a", "zara");
   await signInAs("yago.org_a");
   expect(await page.evaluate(async () => (await (await fetch("/api/v1/auth/session")).json() as { user: { username: string } }).user.username)).toBe("zara");
@@ -1529,7 +1529,7 @@ test("a browser keeps what it knows of colleagues when a username changes, and t
   await colleagueKeys();
   await expect(known.locator("code").first()).toHaveText(zenos.fingerprint);
   await expect(known.getByText("Verified", { exact: true })).toBeVisible();
-  expect([zara.unexpected, zeno.unexpected]).toEqual([[], []]);
+  expect([zara.unexpected, zeno.unexpected, yago.unexpected]).toEqual([[], [], []]);
 });
 
 test("a page deleted with a conflict leaves nothing unsent behind", async ({ browser }) => {
