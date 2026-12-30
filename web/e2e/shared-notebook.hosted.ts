@@ -1632,3 +1632,62 @@ for (const [kind, who, button, arrives] of [
     expect([owner.expected, owner.unexpected]).toEqual([[], []]);
   });
 }
+
+/** The first payment of this organization that KyNotes knows of, in Unix seconds; 0 for none. */
+async function firstPaid(org: string, at: number) {
+  const answer = await fetch(`${authorize}/paid?org=${org}&at=${at}`);
+  if (!answer.ok) throw new Error(await answer.text());
+}
+
+test("public links work seven days after an organization's first payment, and can always be taken back", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // org_a paid long ago and org_b never did, as KyIdentity's list says (hosted_browser_test.go).
+  const [lena, luis] = await Promise.all([member(browser, "lena.org_a"), member(browser, "luis.org_b")]);
+  const unpaid = "Public links start to work 7 days after your organization's first payment. No payment is recorded yet.";
+  const copied = "Encrypted share link copied.";
+  const startPage = async (who: Person) => {
+    await openNotebooks(who.page);
+    await answering(who, [{ type: "prompt", text: "Notebook name", answer: "Links" }], () => who.page.getByRole("button", { name: "＋ New notebook" }).click());
+    await who.page.getByRole("button", { name: "New page", exact: true }).click();
+    await who.page.getByRole("button", { name: "Add text" }).click();
+    await write(who.page, "Words to share");
+    // Whatever would reach the clipboard is kept here.
+    await who.page.evaluate(() => { const kept: string[] = []; Object.assign(window, { kept }); navigator.clipboard.writeText = async (text) => { kept.push(text); }; });
+  };
+  const clipboard = (page: Page) => page.evaluate(() => (window as unknown as { kept: string[] }).kept);
+  const shareLink = (page: Page) => page.keyboard.press("Control+Shift+L");
+  await Promise.all([startPage(lena), startPage(luis)]);
+
+  await shareLink(luis.page);
+  await expect(luis.page.getByText(unpaid)).toBeVisible();
+  expect(await clipboard(luis.page)).toEqual([]);
+  await openSettings(luis.page, "Share links");
+  const links = (page: Page) => page.locator("#share-links");
+  await expect(links(luis.page).getByRole("status")).toHaveText(unpaid);
+  await expect(links(luis.page)).toContainText("You have no live share links.");
+
+  await shareLink(lena.page);
+  await expect(lena.page.getByText(copied, { exact: false })).toBeVisible();
+  const [link] = await clipboard(lena.page);
+  const stranger = await person(browser);
+  await stranger.page.goto(link);
+  await expect(stranger.page.locator(".shared-note-body")).toContainText("Words to share");
+
+  // A link from before the rule, of an organization that hasn't paid.
+  await firstPaid("org_a", 0);
+  try {
+    await stranger.page.reload();
+    await expect(stranger.page.getByText("The organization this link comes from can't use public links yet. Ask the person who sent it to you.")).toBeVisible();
+    await expect(stranger.page.locator(".shared-note-body")).toHaveCount(0);
+    await openSettings(lena.page, "Share links");
+    await expect(links(lena.page).getByRole("status")).toHaveText(`${unpaid} Until then the links below don't open. You can still revoke them.`);
+    await expect(links(lena.page).locator(".pin-row")).toHaveCount(1);
+    await answering(lena, [{ type: "confirm", text: /^Revoke the share link/ }], () => links(lena.page).getByRole("button", { name: "Revoke" }).click());
+    await expect(links(lena.page)).toContainText("You have no live share links.");
+  } finally {
+    await firstPaid("org_a", 1700000000);
+  }
+  await stranger.page.reload();
+  await expect(stranger.page.getByText("This encrypted link is invalid or expired.")).toBeVisible();
+  for (const who of [lena, luis, stranger]) expect(who.unexpected).toEqual([]);
+});

@@ -409,7 +409,7 @@ from `Date` and the request ID.
 | Notes (pages, sections) | `GET/PUT/DELETE /objects/{id}`, conflicts (`object_routes.go:56-220`) | missing | The object's container's membership |
 | Shares inside the org | invitations, accept, approve, remove (`collab_routes.go:63-235`), admin team member add (`admin_routes.go:106`) | creation: as for an unknown ID. Accept: `404`. | N7 triggers |
 | Share links | `POST /share-links`, `GET/DELETE /share-links…` (`share_link_routes.go:29-168`) | missing | Owner checks (sealed links only) |
-| Public share link | `GET /share-links/{token}` (`share_link_routes.go:170`) | n/a: a token is the credential | It serves sealed-link ciphertext only, and the key is in the URL fragment (`AGENTS.md:321-325`). In multi mode it also answers `404` while the owner's org does not serve. |
+| Public share link | `GET /share-links/{token}` (`share_link_routes.go:170`) | n/a: a token is the credential | It serves sealed-link ciphertext only, and the key is in the URL fragment (`AGENTS.md:321-325`). In multi mode it also answers `404` while the owner's org does not serve, and `403 public_links_off` until 7 days after its first payment (29 Dec 2026). |
 | Attachments | uploads, chunks, finalize, by-digest `HEAD`, content, preview (`upload_routes.go:55-539`) | missing | Membership; N8 makes a digest exist only inside its org |
 | Comments, mentions | `collab_routes.go:270-420` | missing; a mention of B's member is `400` as for any non-member | `AGENTS.md:337-339` |
 | Search | none on the server | n/a | Search runs in the browser over decrypted payloads (`IMPLEMENTATION_PLAN.md:2027`). The MCP bridge's `search` runs locally (`AGENTS.md:956-965`). |
@@ -1554,7 +1554,8 @@ multi startup or complete the native backup/object/runtime prerequisites.
   Object storage versioning or retention, if turned on, keeps deleted ciphertext for its window.
 - **Mirror lag.** A suspension reaches device credentials within one poll, about 60 s.
 - **Share links cross orgs by design.** Anyone with a link and its fragment can read that page
-  until it expires (at most 30 days, `AGENTS.md:372-374`) or the owner's org stops serving.
+  until it expires (at most 30 days, `AGENTS.md:372-374`) or the owner's org stops serving. Since 29 Dec 2026
+  none opens before 7 days after that org's first payment.
 - **Pool overshoot.** The allowance is up to one poll old, and up to 15 minutes when KyIdentity
   is unreachable. Other apps' growth in that window can take an org past its pool. KyIdentity's
   design bounds it; KyNotes refuses growth past 15 minutes.

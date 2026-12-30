@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acceptInvitation, APIRequestError, endServerSession, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, sessionWasEnded, pageSessionMark, pageSessionStands, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
+import { acceptInvitation, APIRequestError, endServerSession, fetchShareCiphertext, HEADER_SESSION_MARK, leavePageSession, login, openSession, pageSessionHardExpiry, sessionWasEnded, pageSessionMark, pageSessionStands, putKeyringIdentity, session, cancelLinkRequest, claimLinkRequest, collectLinkRequest, createAdminTeam, createComment, createContainer, createLinkRequest, finalizeUpload, inviteMember, KEY_SCHEME, members, putDeviceOnlyIdentity, putEnvelopes, readObject, revealLinkRequest, saveObject, serverGeneration, updateContainer } from "./api";
 
 const obj = `obj_${"a".repeat(26)}`;
 const allow = async () => {};
@@ -32,6 +32,20 @@ describe("readObject key generation", () => {
     const refused = await readObject(obj).catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(APIRequestError);
     expect(refused).toMatchObject({ code: "not_found", status: 404, message: "Unable to read note (404)" });
+  });
+});
+
+describe("fetchShareCiphertext", () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("says why an organization's links are off, and the same of every other refusal", async () => {
+    const answers = (status: number, code: string) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { code, message: "the server's words" } }), { status })));
+    answers(403, "public_links_off");
+    await expect(fetchShareCiphertext("t")).rejects.toThrow("the server's words");
+    answers(404, "not_found");
+    await expect(fetchShareCiphertext("t")).rejects.toThrow("This encrypted link is invalid or expired.");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("down", { status: 502 })));
+    await expect(fetchShareCiphertext("t")).rejects.toThrow("This encrypted link is invalid or expired.");
   });
 });
 

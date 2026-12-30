@@ -34,6 +34,8 @@ type Poller struct {
 	tried map[string]time.Time
 	read  time.Time // when the last poll that succeeded began; guarded by turn
 	now   func() time.Time
+
+	payments time.Time // when Payments may read next; only the elected worker's
 }
 
 func New(db *sql.DB, list ListFunc) *Poller {
@@ -81,7 +83,11 @@ func (p *Poller) Refresh(ctx context.Context) error {
 func (p *Poller) poll(ctx context.Context) error {
 	began := p.now()
 	for {
-		done, err := p.apply(ctx)
+		var since int64
+		if err := p.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(CAST(value AS BIGINT)),0) FROM server_settings WHERE key=?`, cursorKey).Scan(&since); err != nil {
+			return err
+		}
+		_, done, err := p.apply(ctx, since)
 		if err != nil {
 			return err
 		}
@@ -92,25 +98,23 @@ func (p *Poller) poll(ctx context.Context) error {
 	}
 }
 
-// apply mirrors one listing, a portion at a time, and reports whether it reached the end.
-func (p *Poller) apply(ctx context.Context) (done bool, err error) {
-	var since int64
-	if err := p.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(CAST(value AS BIGINT)),0) FROM server_settings WHERE key=?`, cursorKey).Scan(&since); err != nil {
-		return false, err
-	}
-	orgs, next, err := p.list(ctx, since)
+// apply mirrors the listing behind since, a portion at a time, and reports where the next one begins and
+// whether this one reached the end.
+func (p *Poller) apply(ctx context.Context, since int64) (next int64, done bool, err error) {
+	paid := told{}
+	orgs, next, err := p.list(context.WithValue(ctx, toldKey{}, paid), since)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if len(orgs) == 0 {
 		// Standalone statements, so a no-op poll takes no writer lock. The stamp follows the
 		// cursor: an empty listing reached the end and vouches for every org.
 		if next != since {
 			if _, err = p.db.ExecContext(storage.AtomicWrite(ctx), `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, cursorKey, strconv.FormatInt(next, 10), p.now().UTC().Format(time.RFC3339)); err != nil {
-				return false, err
+				return 0, false, err
 			}
 		}
-		return true, stampFeedRead(storage.AtomicWrite(ctx), p.db, p.now())
+		return next, true, stampFeedRead(storage.AtomicWrite(ctx), p.db, p.now())
 	}
 	// A listing cut short at its page bound (a cursor below its last revision) vouches for no org.
 	done = next >= orgs[len(orgs)-1].Revision
@@ -120,15 +124,15 @@ func (p *Poller) apply(ctx context.Context) (done bool, err error) {
 		if last {
 			cursor = next
 		}
-		if err := p.mirror(ctx, rest[:n], cursor, done && last); err != nil {
-			return false, err
+		if err := p.mirror(ctx, rest[:n], paid, cursor, done && last); err != nil {
+			return 0, false, err
 		}
 		rest = rest[n:]
 	}
 	if !done && next <= since {
-		return false, errors.New("orgsync: org list did not advance")
+		return 0, false, errors.New("orgsync: org list did not advance")
 	}
-	return done, nil
+	return next, done, nil
 }
 
 // portion is how many of orgs, listed in revision order, the next transaction mirrors: portionOrgs, and on to
@@ -157,7 +161,7 @@ func distinct(orgs []suitedir.Org) int {
 // mirror writes one portion and the cursor behind it in one transaction. end says that the listing ends with
 // it: only then is the feed read, for the orgs of the portions before it too, as anything that changed since
 // has a later revision.
-func (p *Poller) mirror(ctx context.Context, orgs []suitedir.Org, cursor int64, end bool) error {
+func (p *Poller) mirror(ctx context.Context, orgs []suitedir.Org, paid told, cursor int64, end bool) error {
 	ids := make([]string, len(orgs))
 	for i, o := range orgs {
 		ids[i] = o.ID
@@ -176,7 +180,7 @@ func (p *Poller) mirror(ctx context.Context, orgs []suitedir.Org, cursor int64, 
 	}
 	for rest := orgs; len(rest) > 0; {
 		n := distinct(rest)
-		if err := p.write(ctx, tx, tenancy.StaffOrg, rest[:n]); err != nil {
+		if err := p.write(ctx, tx, tenancy.StaffOrg, rest[:n], paid); err != nil {
 			return err
 		}
 		rest = rest[n:]
@@ -231,7 +235,7 @@ func inList(ids []string) (string, []any) {
 }
 
 // write mirrors orgs, none of them twice, with one statement for all of them wherever nothing ends.
-func (p *Poller) write(ctx context.Context, tx *sql.Tx, staffOrg string, orgs []suitedir.Org) error {
+func (p *Poller) write(ctx context.Context, tx *sql.Tx, staffOrg string, orgs []suitedir.Org, paid told) error {
 	ids := make([]string, len(orgs))
 	for i, o := range orgs {
 		ids[i] = o.ID
@@ -240,7 +244,8 @@ func (p *Poller) write(ctx context.Context, tx *sql.Tx, staffOrg string, orgs []
 	if err != nil {
 		return err
 	}
-	seen := p.now().UTC().Format(time.RFC3339)
+	now := p.now().UTC()
+	seen := now.Format(time.RFC3339)
 	var listed []suitedir.Org
 	var row []any
 	for _, o := range orgs {
@@ -259,8 +264,13 @@ func (p *Poller) write(ctx context.Context, tx *sql.Tx, staffOrg string, orgs []
 		if o.Export {
 			export = o.Revision
 		}
+		// The staff org pays nothing, so it never has a payment.
+		var firstPaid, paymentTold int64
+		if since, ok := paid[orgAt{o.ID, o.Revision}]; ok && o.ID != staffOrg {
+			firstPaid, paymentTold = min(since, now.Unix()), o.Revision
+		}
 		listed = append(listed, o)
-		row = append(row, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen, export)
+		row = append(row, o.ID, o.Status, o.Revision, enabled, o.HomeRegion, seen, export, firstPaid, paymentTold)
 	}
 	if len(listed) == 0 {
 		return nil
@@ -273,7 +283,8 @@ func (p *Poller) write(ctx context.Context, tx *sql.Tx, staffOrg string, orgs []
 	// Staff: KyIdentity gives the staff org a region of its own ("local"), not the cell this
 	// database binds it to, and sells it no apps. Its region and enabled say nothing here; only
 	// its status stops it.
-	if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at,export_revision) VALUES`+strings.Repeat(`,(?,?,?,?,?,?,?)`, len(listed))[1:]+` ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN orgs.id=? THEN orgs.enabled WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at,export_revision=excluded.export_revision WHERE excluded.revision>=orgs.revision AND (orgs.status<>'deleted' OR excluded.status='deleted')`, append(row, staffOrg)...); err != nil {
+	// The first payment is written once; a listing without a payment state leaves what is known.
+	if _, err = tx.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,home_region,seen_at,export_revision,first_payment_at,payment_revision) VALUES`+strings.Repeat(`,(?,?,?,?,?,?,?,?,?)`, len(listed))[1:]+` ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=CASE WHEN orgs.id=? THEN orgs.enabled WHEN excluded.home_region=orgs.home_region THEN excluded.enabled ELSE 0 END,seen_at=excluded.seen_at,export_revision=excluded.export_revision,first_payment_at=CASE WHEN orgs.first_payment_at>0 THEN orgs.first_payment_at ELSE excluded.first_payment_at END,payment_revision=CASE WHEN excluded.payment_revision>0 THEN excluded.payment_revision ELSE orgs.payment_revision END WHERE excluded.revision>=orgs.revision AND (orgs.status<>'deleted' OR excluded.status='deleted')`, append(row, staffOrg)...); err != nil {
 		return err
 	}
 	after, err := readMirrored(ctx, tx, ids)
