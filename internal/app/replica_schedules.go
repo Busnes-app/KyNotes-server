@@ -61,6 +61,7 @@ func (s *replicaSchedules) tick(owned context.Context, now time.Time) {
 	if !now.Before(s.minute) {
 		s.minute = now.Add(time.Minute) // count attempts, including failures
 		run("org_poll", func() error { return s.orgs.Poll(owned) })
+		run("org_payments", func() error { return s.orgs.Payments(owned) })
 		run("erased_poll", func() error { return httpapi.PollErased(owned, s.db, s.directory) })
 		run("restore_replay", func() error { return httpapi.FinishRestoreReplay(owned, s.db, s.directory) })
 		run("org_purge", func() error { return storage.PurgeDeletedOrgs(owned, s.db, s.purge) })

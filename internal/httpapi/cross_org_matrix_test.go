@@ -22,6 +22,7 @@ import (
 var crossOrgExempt = map[string]string{
 	"POST /api/v1/me/identity/pq-upgrade": "loads the authenticated user identity only; foreign device ID is a compare-and-swap mismatch (TestPQUpgrade)",
 	"GET /api/v1/share-links/{token}":     "public: the token is the credential and serves ciphertext only",
+	"GET /api/v1/share-links/status":      "whether public links of the caller's own org work; nothing in it to name (TestPublicLinksWaitForTheFirstPayment)",
 	// Another account's reminder ID answers 404 where an unused one is created: an existence
 	// oracle, across orgs as across users today. Using it needs the other account's ID, an HMAC
 	// under a key only that account's browser holds, which the server never shows anyone else.

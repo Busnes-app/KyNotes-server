@@ -469,11 +469,16 @@ export function createSealedShareLink(ciphertext: Uint8Array, expiresAt: string)
 
 export type ShareLinkSummary = { id: string; createdAt: string; expiresAt: string; bytes: number };
 export const listShareLinks = () => request<ShareLinkSummary[]>("/api/v1/share-links");
+/** Whether share links of this person's organization work now; message says why not. */
+export const shareLinksStatus = () => request<{ allowed: boolean; message: string }>("/api/v1/share-links/status");
 export const revokeShareLink = (id: string) => request<void>(`/api/v1/share-links/${encodeURIComponent(id)}`, { method: "DELETE" });
 
 export async function fetchShareCiphertext(token: string) {
   const response = await fetch(`/api/v1/share-links/${encodeURIComponent(token)}`, { headers: { Accept: "application/octet-stream" } });
-  if (!response.ok) throw new Error("This encrypted link is invalid or expired.");
+  if (!response.ok) {
+    const refused = await refusal(response);
+    throw refused.code === "public_links_off" ? refused : new Error("This encrypted link is invalid or expired.");
+  }
   return new Uint8Array(await response.arrayBuffer());
 }
 

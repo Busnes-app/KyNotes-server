@@ -136,6 +136,7 @@ func toMultiMode(t *testing.T, db *sql.DB, staffOrg string) {
 		`INSERT INTO server_settings(key,value,updated_at) VALUES('staff_org_id','` + staffOrg + `','t'),('region','local','t'),('cell:local','','t')`,
 		`INSERT INTO orgs(id,status,home_region) VALUES('` + staffOrg + `','active','local') ON CONFLICT(id) DO NOTHING`,
 		`UPDATE server_settings SET value=CAST(unixepoch() AS TEXT) WHERE key='` + storage.OrgFeedReadKey + `'`, // as a complete poll leaves it
+		`UPDATE orgs SET first_payment_at=1 WHERE id<>'` + staffOrg + `'`,                                       // public links work; TestPublicLinksWaitForTheFirstPayment has the rule
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)

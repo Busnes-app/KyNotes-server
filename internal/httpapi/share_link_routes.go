@@ -88,6 +88,9 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			case status == storage.AccountPaused:
 				return auth.ErrOrgStopped
 			}
+			if e := storage.PublicLinks(tx, org); e != nil {
+				return e
+			}
 			over, e := userQuotaExceeded(tx, limits, s.UserID, quota, "", int64(len(sealed)))
 			if e == nil && !over {
 				over, e = storage.PoolRefuses(db, tx, org, "", int64(len(sealed))) // the org's pool (N10)
@@ -109,6 +112,11 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			}
 			return checkDatabaseBudget(db, tx)
 		})
+		var off storage.PublicLinksOff
+		if errors.As(err, &off) {
+			WriteError(w, r, http.StatusForbidden, "public_links_off", off.Error())
+			return
+		}
 		if writeStorageFull(w, r, err) {
 			return
 		}
@@ -155,6 +163,22 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		writeJSON(w, out)
 	})))
 
+	// Whether links of the caller's org work now, and if not, why: the page says it before anybody tries.
+	mux.Handle("GET /api/v1/share-links/status", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s, _ := auth.SessionFromContext(r)
+		var org string
+		err := db.QueryRow(`SELECT org_id FROM users WHERE id=?`, s.UserID).Scan(&org)
+		if err == nil {
+			err = storage.PublicLinks(db, org)
+		}
+		var off storage.PublicLinksOff
+		if err != nil && !errors.As(err, &off) {
+			WriteError(w, r, 500, "internal", "internal server error")
+			return
+		}
+		writeJSON(w, map[string]any{"allowed": off == "", "message": string(off)})
+	})))
+
 	mux.Handle("DELETE /api/v1/share-links/{id}", auth.RequireSession(db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckCSRF(r) != nil {
 			WriteError(w, r, 403, "csrf_failed", "csrf validation failed")
@@ -196,10 +220,10 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 			return
 		}
 		sum := sha256.Sum256([]byte(token))
-		var sealedExpires string
+		var sealedExpires, org string
 		var sealed []byte
 		var pending int
-		if err := db.QueryRow(`SELECT ciphertext,expires_at,CASE WHEN `+storage.OrgServes("org_id")+` THEN 0 ELSE 1 END FROM sealed_share_links WHERE token_hash=? AND revoked_at='' AND (`+storage.OrgServes("org_id")+` OR `+storage.OrgPending("org_id")+`)`, hex.EncodeToString(sum[:])).Scan(&sealed, &sealedExpires, &pending); err != nil {
+		if err := db.QueryRow(`SELECT ciphertext,expires_at,org_id,CASE WHEN `+storage.OrgServes("org_id")+` THEN 0 ELSE 1 END FROM sealed_share_links WHERE token_hash=? AND revoked_at='' AND (`+storage.OrgServes("org_id")+` OR `+storage.OrgPending("org_id")+`)`, hex.EncodeToString(sum[:])).Scan(&sealed, &sealedExpires, &org, &pending); err != nil {
 			WriteError(w, r, 404, "not_found", "not found")
 			return
 		}
@@ -210,6 +234,17 @@ func ShareLinkRoutes(mux RouteMux, db *sql.DB, limits config.Limits) {
 		expiresAt, err := time.Parse(time.RFC3339, sealedExpires)
 		if err != nil || !expiresAt.After(time.Now().UTC()) {
 			WriteError(w, r, 404, "not_found", "not found")
+			return
+		}
+		if err := storage.PublicLinks(db, org); err != nil {
+			var off storage.PublicLinksOff
+			if !errors.As(err, &off) {
+				WriteError(w, r, 500, "internal", "internal server error")
+				return
+			}
+			// A stranger may read this one, so it says nothing about payments. The link is kept.
+			w.Header().Set("Cache-Control", "no-store")
+			WriteError(w, r, http.StatusForbidden, "public_links_off", "The organization this link comes from can't use public links yet. Ask the person who sent it to you.")
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")

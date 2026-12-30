@@ -113,7 +113,8 @@ existing OIDC login stores a validated same-origin return path in the PKCE
 transaction so a notebook link can reopen after the callback. A failed callback
 or a repeated automatic attempt with a recent browser cookie shows **Try again**
 instead of starting over. The marker expires after 60 seconds and is cleared on
-successful sign-in. Public share links still open without a session.
+successful sign-in. Public share links still open without a session; on the hosted service only from 7 days after
+the organization's first payment.
 
 Self-hosted KyNotes reads email domains from the configured KyIdentity issuer's
 **Administration › Suite settings** using its existing SSO client credentials.

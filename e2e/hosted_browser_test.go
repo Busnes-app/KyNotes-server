@@ -188,7 +188,11 @@ func (b *browserIdentity) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		for i, id := range append([]string{"org_staff"}, browserOrgs...) {
 			if revision := max(i+1, b.resumed[id]); revision > since && !b.exporting(id) {
-				orgs = append(orgs, map[string]any{"id": id, "status": "active", "revision": revision, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}})
+				org := map[string]any{"id": id, "status": "active", "revision": revision, "home_region": "test-region", "enabled": true, "quotas": map[string]any{}, "external_send": "none"}
+				if id == "org_a" { // the only one that has paid, long ago: its public links work
+					org["external_send"], org["external_send_since"] = "plan", 1700000000
+				}
+				orgs = append(orgs, org)
 			}
 		}
 		for _, org := range b.stopped {
@@ -325,6 +329,11 @@ func TestSharedNotebookInBrowsers(t *testing.T) {
 	mux.HandleFunc("/leave", identity.stop("deletion_scheduled"))
 	mux.HandleFunc("/pause", identity.stop("suspended"))
 	mux.HandleFunc("/resume", identity.resume)
+	mux.HandleFunc("/paid", func(w http.ResponseWriter, r *http.Request) { // the first payment KyNotes knows of, 0 for none
+		if _, err := f.db.ExecContext(r.Context(), `UPDATE orgs SET first_payment_at=CAST(? AS BIGINT) WHERE id=?`, r.URL.Query().Get("at"), r.URL.Query().Get("org")); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	})
 	authorize := httptest.NewServer(mux)
 	t.Cleanup(authorize.Close)
 

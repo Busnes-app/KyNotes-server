@@ -206,7 +206,7 @@
   reason code for `ssoKindMessages` only (`web/src/signIn.ts` explains each). Verify `TestMultiModeRefusesEveryPassword`, `TestMultiModeRefusesSingleModeRoutesFirst`,
   `TestMultiModeRefusesSetupAndSSOConfiguration`, `internal/httpapi/staff_signin_test.go`, `web/src/signIn.test.ts`.
 - Tenancy PR 4a, the org mirror: `internal/orgsync` (`Poller.Poll` applies `suitedir.Client.Orgs` from the
-  `server_settings` cursor `org_feed_revision` (`org_poll_revision` before migration 0049; a new column that the listing fills needs a new name again, or orgs already read stay without it) in portions of `portionOrgs`, one transaction each with its own cursor, never splitting a revision, `WHERE excluded.revision>=orgs.revision`; a cut-off poll goes on behind its last portion, and one statement serves all orgs of a portion where nothing ends: `internal/orgsync/portions_test.go`, on PostgreSQL also from a distant one;
+  `server_settings` cursor `org_feed_revision` (`org_poll_revision` before migration 0049; a new column that the listing fills needs a new name again, or orgs already read stay without it; the payment state has `Poller.Payments` for that) in portions of `portionOrgs`, one transaction each with its own cursor, never splitting a revision, `WHERE excluded.revision>=orgs.revision`; a cut-off poll goes on behind its last portion, and one statement serves all orgs of a portion where nothing ends: `internal/orgsync/portions_test.go`, on PostgreSQL also from a distant one;
   `Poller.Await` is sign-in's single-flight wait, gated per org ID; the poll slot is a one-slot channel taken in a `select` on the caller's context, so no wait outlives its deadline). The router takes a `*orgsync.Poller`
   extra and passes it to `SSORoutes`; `tenancyRefusal` waits for it only when the token's org is not
   mirrored. Never delete an `orgs` row: a deleted org stays as a tombstone. Verify
@@ -824,6 +824,13 @@
   learns which page a link shares: Share keeps `{title, notebook}` in this browser only (`shareLabels.ts`, sealed
   with the notebook's key like the cached pages, `share-label` content kind), so its row names the page and other
   rows say "Made on another device" (`shareLabels.test.ts`, `e2e/council-pass4.e2e.ts`).
+  In multi mode links work only from 7 days after the org's first payment: `storage.PublicLinks` is the one rule, asked when
+  a link is made, when one is opened and by `GET /api/v1/share-links/status` (the notice in Settings → Share links); refused is
+  403 `public_links_off`, whose words name the payment to members and never to a stranger. Listing and revoking don't ask, and the
+  links are kept. `orgs.first_payment_at` (migration 0054) comes from the org list's `external_send` and
+  `external_send_since`, never from `quotas`, and is written once (`internal/orgsync/payments.go`); no answer is no payment.
+  Verify `TestPublicLinksWaitForTheFirstPayment`, `TestPollTakesTheFirstPayment`, `TestPaymentsFindsWhatAPollCouldNotTake` and the
+  browser check "public links work seven days after an organization's first payment …".
 - `internal/storage/migrations/0012_sso.sql` adds `sso_subject` to users for KySignOn
   and OpenID Connect single sign-on integration.
 - `internal/sso` and `internal/httpapi` handle OpenID Connect PKCE authentication,

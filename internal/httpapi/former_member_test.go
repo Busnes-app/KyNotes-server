@@ -29,7 +29,7 @@ func hostedDirectory(t *testing.T) (*logoutFixture, func(id, kind string, payloa
 	for _, q := range []string{
 		`UPDATE server_settings SET value='eu' WHERE key='region'`,
 		`INSERT INTO server_settings(key,value,updated_at) VALUES('cell:eu','','')`,
-		`INSERT INTO orgs(id,status,home_region) VALUES('org_a','active','eu'),('org_b','active','eu')`,
+		`INSERT INTO orgs(id,status,home_region,first_payment_at) VALUES('org_a','active','eu',1),('org_b','active','eu',1)`,
 		`INSERT INTO org_pool(org_id,ceiling_bytes,expires_at) VALUES('org_a',1000000,'2999-01-01T00:00:00Z')`,
 	} {
 		if _, err := f.db.Exec(q); err != nil {

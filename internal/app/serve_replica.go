@@ -106,7 +106,7 @@ func serveReplica(ctx context.Context, c config.Config, log *logging.Logger) err
 	stores := storage.CellObjectStores(store.DB(), func(cell, org string) (*blobstore.Objects, error) {
 		return blobstore.NewObjects(client, in.BlobPrefix, cell, org, c.DataDir, maxBytes, erasure...)
 	})
-	directory := suitedir.Client{Issuer: in.SSO.IssuerURL, ClientID: in.SSO.ClientID, ClientSecret: in.SSO.ClientSecret}
+	directory := orgsync.Directory(suitedir.Client{Issuer: in.SSO.IssuerURL, ClientID: in.SSO.ClientID, ClientSecret: in.SSO.ClientSecret})
 	orgs := orgsync.New(store.DB(), directory.Orgs)
 	ready := &health.Checker{}
 	srv := &http.Server{Addr: c.Server.Bind, Handler: httpapi.NewRouter(log, c.Server.MaxRequestBytes, ready.IsReady, store.DB(), c, fixed, push, orgs, stores, httpapi.DatabaseRequestSlots(store.RequestSlots())), ReadHeaderTimeout: parse(c.Server.ReadHeaderTimeout), ReadTimeout: parse(c.Server.ReadTimeout), WriteTimeout: parse(c.Server.WriteTimeout), IdleTimeout: parse(c.Server.IdleTimeout)}

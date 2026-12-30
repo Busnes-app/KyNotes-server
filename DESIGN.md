@@ -1060,6 +1060,24 @@ leaves the loop marker in place.
 The listing decides, not that the org serves here: while a pause isn't mirrored yet every new sign-in is export-only
 too, and ending those would send the browser round in circles.
 
+## Public links after the first payment
+
+On the hosted service (multi mode) public links work from 7 days after the org's first payment, the same rule as KyDrive's:
+a trial, or a payment that is taken back at once, shares nothing with strangers. `storage.PublicLinks` answers for making a
+link, for opening one, and for `GET /api/v1/share-links/status`, from which the page says why before anybody tries. A refusal is
+403 `public_links_off`. Members read the rule and the date; a stranger with a link reads only that the organization can't use
+public links yet. Links that exist are kept, open once the rule is met unless they have expired, and can always be listed and
+revoked. A paused org follows its own rules first: its links answer 404. Single mode never asks.
+
+KyIdentity's org list says it: `external_send` (`none`, `ramp` or `plan`) and, once paid, `external_send_since`. Migration 0054
+keeps the moment in `orgs.first_payment_at`, written once, never later than now, and never for the staff org. Anything
+else, such as a missing field or an unknown value, is no payment. `orgs.payment_revision` is the revision the
+state was last told with. An unpaid org whose own revision is ahead of it was listed by a KyIdentity without the fields, or taken by a
+KyNotes from before 0054; while there is one, the elected worker reads the whole list again, at most once an hour
+(`Poller.Payments`). So the order of updates heals itself within an hour, but until KyIdentity sends the
+fields no org has a payment and links stay closed. KyNotes versions with and without 0054 can run side by side; one without
+it doesn't ask, so the rule holds once the last of them has stopped. Going back needs nothing: an older version ignores the columns.
+
 ## Tenancy amendment, PR 4d (purging a deleted org)
 
 `storage.PurgeDeletedOrgs` deletes every row of an org KyIdentity reports `deleted`, in
