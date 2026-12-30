@@ -1063,7 +1063,8 @@ too, and ending those would send the browser round in circles.
 ## Public links after the first payment
 
 On the hosted service (multi mode) public links work from 7 days after the org's first payment, the same rule as KyDrive's:
-a trial, or a payment that is taken back at once, shares nothing with strangers. `storage.PublicLinks` answers for making a
+a trial shares nothing with strangers. KyIdentity records a first payment once and never takes it back; an org whose payment
+fails later is suspended, which closes its links (PR 4b). `storage.PublicLinks` answers for making a
 link, for opening one, and for `GET /api/v1/share-links/status`, from which the page says why before anybody tries. A refusal is
 403 `public_links_off`. Members read the rule and the date; a stranger with a link reads only that the organization can't use
 public links yet. Links that exist are kept, open once the rule is met unless they have expired, and can always be listed and

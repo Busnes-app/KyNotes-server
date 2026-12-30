@@ -6,7 +6,8 @@ import (
 )
 
 // PublicLinksAfter is how long after its org's first payment public links begin to work on the hosted
-// service, as in KyDrive: a trial, or a payment that is taken back at once, shares nothing with strangers.
+// service, as in KyDrive: a trial shares nothing with strangers. KyIdentity records a first payment once and
+// never takes it back; billing suspends an org whose payment fails later, and OrgServes closes its links.
 const PublicLinksAfter = 7 * 24 * time.Hour
 
 // PublicLinksOff is PublicLinks refusing, in words for the org's members.
