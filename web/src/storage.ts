@@ -333,7 +333,7 @@ type StoredKeyState = KeyState & { generation?: number };
  * the same number never retires a later one. holders (KeyState) are beside them for the same reason.
  */
 type Retirement = { retired: number; used?: number[] };
-/** person: whose memory was last written while this username's record was open (updateMemory); it is in their own row. */
+/** person: whose memory was last written while this username's record was open, or else moved out of it (updateMemory); it is in their own row. */
 type VaultRecord = { username: string; updatedAt: string; person?: string; identity?: VaultIdentity; pins?: { userID: string; keys: Pins }; verified?: { userID: string; keys: Pins }; keyStates?: { userID: string; byContainer: Record<string, StoredKeyState> }; retirements?: { userID: string; byContainer: Record<string, Retirement> }; holders?: { userID: string; byContainer: Record<string, string[]> }; resetSent?: { userID: string; publicKey: Uint8Array } };
 
 /**
@@ -642,7 +642,7 @@ async function updateMemory(username: string, userID: string, change: (memory: V
         store.put(next);
         for (const record of records) {
           const here = record.username === username && record.person !== userID;
-          if (here || remembers(record, userID)) store.put({ ...withoutMemory(record, userID), ...(here ? { person: userID } : {}) });
+          if (here || remembers(record, userID)) store.put({ ...withoutMemory(record, userID), person: here ? userID : (record.person ?? userID) });
         }
         kept = true;
       });
@@ -798,7 +798,13 @@ export async function clearDeviceKey(username: string, userID?: string, mark = "
       if (person) store.delete(memoryRow(person));
       if (record.username === username) store.delete(username);
       else if (userID && record.identity?.userID === userID) row.delete();
-      else if (person && remembers(record, person)) row.update(withoutMemory(record, person));
+      else if (person && (record.person === person || remembers(record, person))) {
+        // A tab of an earlier version writes only into a record that is there: one with nothing else in it goes.
+        const rest = withoutMemory(record, person);
+        if (rest.person === person) delete rest.person;
+        if (rest.identity || (rest.resetSent && rest.resetSent.userID !== person) || MEMORY.some((part) => rest[part])) row.update(rest);
+        else row.delete();
+      }
     });
   });
 }

@@ -382,6 +382,23 @@ describe("what this browser knows of colleagues and notebooks, by user ID", () =
     await openVault("alice");
     expect(await known("alice")).toEqual(nothing);
   });
+  it.each([true, false])("a tab of an earlier version finds no record to write into after that (moved before: %s)", async (before) => {
+    // A hosted sign-out took the identity out of it; then the username changed.
+    await older("alice");
+    await openVault("alice.new");
+    if (before) await getKeyState("alice.new", userID, cnt);
+    expect((await vaultRow("alice"))!.pins === undefined).toBe(before);
+    await clearDeviceKey("alice.new", userID);
+    expect(await vaultRow("alice")).toBeUndefined(); // versions before this write only into a record that is there
+  });
+  it("an earlier username's record stays while it holds something of somebody else", async () => {
+    await older("alice");
+    await storeIdentityKey("alice", other, held);
+    await openVault("alice.new");
+    await getKeyState("alice.new", userID, cnt);
+    await clearDeviceKey("alice.new", userID);
+    expect(Object.keys((await vaultRow("alice"))!).sort()).toEqual(["identity", "updatedAt", "username"]);
+  });
   it("forgetting under a username someone else had before leaves their memory", async () => {
     await openVault("alice");
     await storePins("alice", userID, { usr_b: key(7) });
