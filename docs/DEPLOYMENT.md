@@ -447,7 +447,7 @@ Remove `BOOTSTRAP_ADMIN_PASS` from the environment: a multi-tenant server refuse
 
 ### Accept deliberate shared-setting changes
 
-A release build refuses `accept-replica-config`, `qualify-object-store` and multi-mode `user` before they run (`config.MultiOnlyCommand`, owner 28 Nov); only the suite's `kye2e` test build runs them. `pg-backup` and `pg-restore` stay in release builds for single-tenant restores ([RESTORE.md](RESTORE.md)).
+A release build refuses `accept-replica-config`, `qualify-object-store`, `check-files` and multi-mode `user` before they run (`config.MultiOnlyCommand`, owner 28 Nov); only the suite's `kye2e` test build runs them. `pg-backup` and `pg-restore` stay in release builds for single-tenant restores ([RESTORE.md](RESTORE.md)).
 
 1. Stop every replica and keep PostgreSQL running. This acknowledgement is the operator's
    responsibility; the command cannot prove that no replica is serving.
