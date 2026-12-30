@@ -54,6 +54,12 @@ async function erase(subject: string) {
   if (!answer.ok) throw new Error(await answer.text());
 }
 
+/** KyIdentity reports this person's username, also of somebody who has never opened KyNotes. */
+async function rename(subject: string, username: string) {
+  const answer = await fetch(`${authorize}/rename?as=${subject}&to=${username}`);
+  if (!answer.ok) throw new Error(await answer.text());
+}
+
 /** KyIdentity signs this person out everywhere, as when they sign out of their account. */
 async function endSessions(subject: string) {
   const answer = await fetch(`${authorize}/end?as=${subject}`);
@@ -864,7 +870,7 @@ const vault = (page: Page, forgetMark = false) => page.evaluate((forgetMark) => 
   open.onerror = () => reject(open.error);
   open.onsuccess = () => {
     const tx = open.result.transaction("keys", "readwrite"), keys = tx.objectStore("keys"), read = keys.getAll();
-    read.onsuccess = () => { if (forgetMark) for (const row of read.result) { delete row.identity.fromKeyring; keys.put(row); } };
+    read.onsuccess = () => { if (forgetMark) for (const row of read.result.filter((row) => row.identity)) { delete row.identity.fromKeyring; keys.put(row); } };
     tx.oncomplete = () => { open.result.close(); resolve(read.result.flatMap((row: object) => Object.keys(row))); };
   };
 }), forgetMark);
@@ -1450,6 +1456,80 @@ test("a change to a section that another browser deleted says so and leaves noth
     await expect(options(second.page, title)).toBeHidden();
     await expect.poll(() => unsent(second.page)).toBe(0);
   }
+});
+
+test("a browser keeps what it knows of colleagues when a username changes, and the next person with that username inherits nothing", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const [zara, zeno] = await Promise.all([member(browser, "zara.org_a"), member(browser, "zeno.org_a")]);
+  const { page } = zara;
+  const [zaras, zenos] = await Promise.all([own(page), own(zeno.page)]);
+  let link = "";
+  await openNotebooks(page);
+  await answering(zara, [NAME], async () => {
+    await page.getByRole("button", { name: "＋ New team notebook" }).click();
+    await choose(page, zenos.id);
+    link = await takeLink(page);
+  });
+  const cid = cidOf(page);
+  await join(zeno, link);
+  await expect(zeno.page.getByText("You joined the team.")).toBeVisible();
+  await open(page, cid, NAME.answer!);
+  await shareWith(zara, zenos.fingerprint);
+
+  const known = page.locator("#colleague-keys .pin-row");
+  const nobody = page.getByText("No colleague keys yet.", { exact: false });
+  const colleagueKeys = async () => { await page.goto("about:blank"); await page.goto("/#/settings/colleague-keys"); };
+  await colleagueKeys();
+  zara.expected.push({ type: "confirm", text: /^Mark .* as verified\?/ });
+  await known.getByRole("button", { name: "Mark as verified" }).click();
+  await expect(known.getByText("Verified", { exact: true })).toBeVisible();
+
+  // Another username, and the next sign-in: the same keys, still verified, and nobody is asked to compare again.
+  await rename("zara.org_a", "zara-new");
+  const signInAs = async (subject: string) => {
+    await page.context().route(`${issuer}/**`, async (route) => {
+      const asked = new URL(route.request().url());
+      asked.searchParams.set("as", subject);
+      await route.fulfill({ status: 302, headers: { location: await (await fetch(`${authorize}/authorize?${asked.searchParams}`)).text() } });
+    });
+    await page.context().clearCookies();
+    await page.goto("about:blank");
+    await page.goto("/");
+    await expect(page.locator("#notebook-navigation")).toBeAttached({ timeout: 30_000 });
+  };
+  await signInAs("zara.org_a");
+  expect(await page.evaluate(async () => (await (await fetch("/api/v1/auth/session")).json() as { user: { username: string } }).user.username)).toBe("zara-new");
+  await colleagueKeys();
+  await expect(known).toHaveCount(1);
+  await expect(known).toContainText(zenos.id);
+  await expect(known.locator("code").first()).toHaveText(zenos.fingerprint);
+  await expect(known.getByText("Verified", { exact: true })).toBeVisible();
+  await expect(known.getByText("matches the server")).toBeVisible();
+
+  // The server shows another key for this colleague: the renamed person is warned.
+  const theirs = `**/api/v1/users/${zenos.id}/identity`;
+  await page.route(theirs, async (route) => {
+    const answer = await route.fetch();
+    const mine = await (await page.context().request.get(`/api/v1/users/${zaras.id}/identity`)).json() as object;
+    await route.fulfill({ response: answer, json: { ...await answer.json(), ...mine, userId: zenos.id } });
+  });
+  await colleagueKeys();
+  await expect(known).toContainText(`changed to ${zaras.fingerprint}`);
+  await page.unroute(theirs);
+
+  // Somebody else has the old username now, and signs in here.
+  await rename("yago.org_a", "zara");
+  await signInAs("yago.org_a");
+  expect(await page.evaluate(async () => (await (await fetch("/api/v1/auth/session")).json() as { user: { username: string } }).user.username)).toBe("zara");
+  await colleagueKeys();
+  await expect(nobody).toBeVisible();
+  await expect(known).toHaveCount(0);
+
+  await signInAs("zara.org_a");
+  await colleagueKeys();
+  await expect(known.locator("code").first()).toHaveText(zenos.fingerprint);
+  await expect(known.getByText("Verified", { exact: true })).toBeVisible();
+  expect([zara.unexpected, zeno.unexpected]).toEqual([[], []]);
 });
 
 test("a page deleted with a conflict leaves nothing unsent behind", async ({ browser }) => {

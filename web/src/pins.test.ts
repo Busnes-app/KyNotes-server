@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { digestSha256, fromBase64 } from "./crypto";
-import { comparePins, confirmFingerprintChange, displayName, fingerprint, isPinConfirmation, PinConfirmation, pinRows, retrustMessage, retrustTarget, safetyNumber, sameKey } from "./pins";
+import { comparePins, confirmFingerprintChange, DISPUTED, displayName, fingerprint, isPinConfirmation, PinConfirmation, pinnedFingerprint, pinRows, retrustMessage, retrustTarget, safetyNumber, sameKey } from "./pins";
 import { loadPQ, result } from "./pq";
 
 const key = (fill: number) => btoa(String.fromCharCode(...new Uint8Array(32).fill(fill)));
@@ -32,6 +32,12 @@ describe("pins", () => {
     expect(await fingerprint(key(0))).toBe("66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925".match(/.{4}/g)!.join(" "));
     await expect(fingerprint(btoa("short"))).rejects.toThrow();
     await expect(fingerprint("not base64!")).rejects.toThrow();
+  });
+
+  it("treats a pin this browser is not certain of as changed, whatever the server shows", async () => {
+    for (const shown of [key(1), DISPUTED]) expect(comparePins({ a: DISPUTED }, [member("a", shown)]).changed.map((entry) => entry.pinned)).toEqual([DISPUTED]);
+    expect(await pinnedFingerprint(DISPUTED)).toContain("not certain");
+    expect(await pinnedFingerprint(key(1))).toBe(await fingerprint(key(1)));
   });
 
   it("recognises only confirmations confirmFingerprintChange made", () => {

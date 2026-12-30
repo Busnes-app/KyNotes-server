@@ -6,6 +6,8 @@ import type { MemberKey } from "./keyring";
 
 /** Trust-on-first-use pins: colleague user ID → identity public key (standard base64). */
 export type Pins = Record<string, string>;
+/** The pin of a member for whom this browser kept two different keys (storage.ts memoryOf): no key equals it, so the person is asked. */
+export const DISPUTED = "?";
 /**
  * A key to confirm: pinned is the key this device holds for the member, or undefined when it holds none (first contact).
  * holder: the member never gave this device a key of this notebook before and now does: whether they manage it is
@@ -99,6 +101,9 @@ export const wholeAddress = (address: string): string => clean(address, 254);
 export async function fingerprint(publicKey: string): Promise<string> {
   return (await digestSha256Hex(publicKeyBytes(publicKey))).match(/.{4}/g)!.join(" ");
 }
+
+/** The fingerprint of a pinned key, for "was". */
+export const pinnedFingerprint = async (pinned: string): Promise<string> => (pinned === DISPUTED ? "not certain: this browser kept two different keys" : fingerprint(pinned));
 
 /**
  * The suite's shared v1 safety number (ky-primitives kt.SafetyNumber, app "kynotes") over both

@@ -344,6 +344,13 @@ older key state for this notebook than this device has a key for"), so a server 
 roll a notebook back to a generation older than a key the device holds. A generation the
 server only reports is never remembered.
 
+The browser keeps all of this (pins, confirmed keys, key states and the lists of who gave it keys) in a vault row of its
+own under the account's user ID, not under the username: a new username loses none of it, and whoever gets the old
+username finds nothing. What earlier versions kept under usernames counts at once and moves into that row with the next
+write, in one transaction. If two such rows disagree, neither is believed: the member's key counts as changed and
+unconfirmed, so the person is asked, and that notebook key is refused until "Forget this device". The identity key
+itself stays under the username.
+
 What a pass accepted is stored before anything of it is used: before a note leaves, a key is sealed for somebody or
 the notebook opens. New pins, digests, mark and list are one write, which compares the stored mark and digests with
 what the pass started from. If another tab learned more meanwhile, nothing is stored and the pass runs again from the

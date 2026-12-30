@@ -107,7 +107,7 @@ describe("hosted keyring wiring", () => {
     expect(out.indexOf("removed(() => clearDeviceKey(forget, auth?.user.id ?? sessionUser?.id, mark))")).toBeGreaterThan(out.indexOf('account.current?.postMessage("");'));
     // Forget this device: the key goes first, before anything signs out, and only a removal that finished
     // signs out; a failed or blocked one (removed, KEY_WIPE_MS) is never swallowed.
-    const forget = ["if (question && !confirm(question)) return;", "if (forget !== undefined) {\n      if (!(await removed(() => clearDeviceKey(forget)))) return void setStuck({ owner, username: forget });", "const mark = pageSessionMark();"].map(step);
+    const forget = ["if (question && !confirm(question)) return;", "if (forget !== undefined) {\n      if (!(await removed(() => clearDeviceKey(forget, owner)))) return void setStuck({ owner, username: forget });", "const mark = pageSessionMark();"].map(step);
     expect(forget).toEqual([...forget].sort((a, b) => a - b));
     expect(out).not.toContain(".catch(() => undefined)");
     expect(main.indexOf("if (stuck)")).toBeLessThan(main.indexOf("if (auth?.passwordChangeRequired)"));

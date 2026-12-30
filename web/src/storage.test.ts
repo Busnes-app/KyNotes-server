@@ -1,9 +1,9 @@
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { closeMemoryVault, openMemoryVault, clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, markFromKeyring, noteKeySession, noteSessionEnded, releaseEndedKey, releaseIdentityKey, sessionEnded, unmarkFromKeyring, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
+import { getVerified, storeKeyPass, closeMemoryVault, openMemoryVault, clearAllDeviceKeys, putDraft, recoverDraft, settleDraft, getQueuedSave, clearQueuedSave, deleteNote, getNote, pendingSaves, pendingUploads, putNote, putUpload, clearUpload, replaceUpload, queueSave, replaceQueuedSave, clearDeviceKey, markFromKeyring, noteKeySession, noteSessionEnded, releaseEndedKey, releaseIdentityKey, sessionEnded, unmarkFromKeyring, getIdentityKey, getKeyState, getPins, identityStorage, loadIdentityRecord, rememberAfter, storeConfirmedPin, openVault, storeIdentityKey, storeKeyState, storePins, vaultReady, noteResetSent, resetSentKey } from "./storage";
 import { generateIdentity } from "./teamKeys";
-import { confirmFingerprintChange, PinConfirmation } from "./pins";
+import { comparePins, confirmFingerprintChange, DISPUTED, PinConfirmation } from "./pins";
 import type { HeldIdentity } from "./identity";
 import type { KeyState } from "./keyring";
 import type { FromKeyring, PendingSave, PendingUpload } from "./storage";
@@ -271,7 +271,7 @@ describe("pin and key-mark writes never downgrade", () => {
     await putVaultRow({ ...row, keyStates: { userID, byContainer: { [cnt]: { mark: 1, digests: { 1: "d1" }, shared: 2, generation: 999999, closed: 2, reopened: true } } } });
     expect(await getKeyState("alice", userID, cnt)).toEqual({ mark: 1, digests: { 1: "d1" }, retired: 1 });
     await storeKeyState("alice", userID, cnt, { mark: 1, digests: {} });
-    expect((await vaultRow("alice"))?.keyStates.byContainer[cnt]).toEqual({ mark: 1, digests: { 1: "d1" }, generation: 2 });
+    expect((await vaultRow(`\u0000${userID}`))?.keyStates.byContainer[cnt]).toEqual({ mark: 1, digests: { 1: "d1" }, generation: 2 });
   });
 });
 
@@ -289,6 +289,107 @@ describe("colleague key pins", () => {
     expect(await getPins("alice", userID)).toEqual({ usr_b: "key" });
     await clearDeviceKey("alice");
     expect(await getPins("alice", userID)).toEqual({});
+  });
+});
+
+describe("what this browser knows of colleagues and notebooks, by user ID", () => {
+  beforeEach(clearAllDeviceKeys);
+  const other = `usr_${"z".repeat(26)}`, cnt = "cnt_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const own = (id = userID) => `\u0000${id}`;
+  const key = (fill: number) => btoa(String.fromCharCode(...new Uint8Array(32).fill(fill)));
+  const member = (fill: number) => ({ userId: "usr_b", username: "b", role: "editor", identity: { deviceId: "dev", publicKey: key(fill) } });
+  /** A row as versions before this kept it: everything under the username. */
+  const older = (username: string, id = userID, { pin = 7, mark = 3, digest = "aa", verified = true } = {}) => putVaultRow({
+    username, updatedAt: "2026-12-01T00:00:00Z", pins: { userID: id, keys: { usr_b: key(pin) } }, ...(verified ? { verified: { userID: id, keys: { usr_b: key(pin) } } } : {}),
+    keyStates: { userID: id, byContainer: { [cnt]: { mark, digests: { [mark]: digest }, objects: 2 } } },
+    retirements: { userID: id, byContainer: { [cnt]: { retired: 1, used: [9] } } }, holders: { userID: id, byContainer: { [cnt]: ["usr_b"] } },
+  });
+  const known = async (username: string, id = userID) => ({ pins: await getPins(username, id), verified: await getVerified(username, id), state: await getKeyState(username, id, cnt) });
+  const all = { pins: { usr_b: key(7) }, verified: { usr_b: key(7) }, state: { mark: 3, digests: { 3: "aa" }, objects: 2, retired: 1, holders: ["usr_b"] } };
+  const nothing = { pins: {}, verified: {}, state: { mark: 0, digests: {} } };
+
+  it("moves what an earlier version kept under the username, once, and leaves the identity where it is", async () => {
+    await older("alice");
+    await storeIdentityKey("alice", userID, held);
+    expect(await getPins("alice", userID)).toEqual(all.pins);
+    expect(await storePins("alice", userID, { usr_c: key(8) })).toEqual({ ok: true });
+    expect(Object.keys((await vaultRow("alice"))!).sort()).toEqual(["identity", "person", "updatedAt", "username"]);
+    expect(await known("alice")).toEqual({ ...all, pins: { usr_b: key(7), usr_c: key(8) } });
+    expect(await getIdentityKey("alice", userID)).toEqual(held);
+  });
+  it.each([true, false])("a renamed person keeps it, and the warning when a key changes (moved before the rename: %s)", async (before) => {
+    await older("alice");
+    if (before) await getKeyState("alice", userID, cnt);
+    await openVault("alice.new");
+    expect(await known("alice.new")).toEqual(all);
+    expect(comparePins(await getPins("alice.new", userID), [member(8)]).changed).toEqual([{ member: member(8), pinned: key(7) }]);
+    expect(await storePins("alice.new", userID, { usr_b: key(8) })).toEqual({ ok: false, conflicts: ["usr_b"] });
+    expect(await storeKeyPass("alice.new", userID, cnt, { mark: 4, digests: { 4: "bb" } }, { mark: 0, digests: {} })).toEqual({ ok: false, conflicts: [], moved: true });
+    expect(await storeKeyState("alice.new", userID, cnt, { mark: 4, digests: { 3: "xx", 4: "bb" } })).toBe(true);
+    expect((await known("alice.new")).state).toMatchObject({ mark: 4, digests: { 3: "aa", 4: "bb" } });
+  });
+  it.each([true, false])("whoever gets the username next finds nothing, and takes nothing away (moved before: %s)", async (before) => {
+    await older("alice");
+    if (before) await getKeyState("alice", userID, cnt);
+    await openVault("alice");
+    expect(await known("alice", other)).toEqual(nothing);
+    expect(await storePins("alice", other, { usr_b: key(9) })).toEqual({ ok: true });
+    expect(await storeKeyState("alice", other, cnt, { mark: 1, digests: { 1: "zz" } })).toBe(true);
+    expect(await known("alice", other)).toEqual({ pins: { usr_b: key(9) }, verified: {}, state: { mark: 1, digests: { 1: "zz" } } });
+    await openVault("alice.new");
+    expect(await known("alice.new")).toEqual(all);
+  });
+  it("two usernames that remember different keys: neither counts, and only the person's confirmation settles it", async () => {
+    await older("alice");
+    await older("alice.new", userID, { pin: 8, mark: 3, digest: "cc" });
+    const both = await known("alice.new");
+    expect(both).toMatchObject({ pins: { usr_b: DISPUTED }, verified: {}, state: { mark: 3, digests: { 3: DISPUTED } } });
+    for (const now of [7, 8]) expect(comparePins(both.pins, [member(now)]).changed).toHaveLength(1);
+    expect(await storePins("alice.new", userID, { usr_b: key(8) })).toEqual({ ok: false, conflicts: ["usr_b"] });
+    // Still so once it is moved.
+    await storePins("alice.new", userID, { usr_c: key(1) });
+    expect((await vaultRow("alice"))!.pins).toBeUndefined();
+    expect((await getPins("alice.new", userID)).usr_b).toBe(DISPUTED);
+    expect(await storeConfirmedPin("alice.new", userID, confirmFingerprintChange({}, member(8)), key(7))).toBe(false);
+    expect(await storeConfirmedPin("alice.new", userID, confirmFingerprintChange({}, member(8)), DISPUTED)).toBe(true);
+    expect(await known("alice.new")).toMatchObject({ pins: { usr_b: key(8) }, verified: { usr_b: key(8) } });
+  });
+  it("two usernames that agree are one memory: the highest mark, every key and holder", async () => {
+    await older("alice");
+    await older("alice.new", userID, { mark: 5, digest: "ee", verified: false });
+    expect(await known("alice.new")).toEqual({ ...all, state: { ...all.state, mark: 5, digests: { 3: "aa", 5: "ee" } } });
+  });
+  it("what a tab of an earlier version writes later is compared too", async () => {
+    await older("alice");
+    await getKeyState("alice", userID, cnt);
+    await older("alice", userID, { pin: 8 });
+    expect(await known("alice")).toMatchObject({ pins: { usr_b: DISPUTED }, verified: {} });
+  });
+  it.each([[userID], [undefined]])("forget this device removes it, also under an earlier username, and no late write brings it back (user ID: %s)", async (id) => {
+    await openVault("alice");
+    await storePins("alice", userID, { usr_b: key(7) });
+    await openVault("bob");
+    await storePins("bob", other, { usr_b: key(9) });
+    await clearDeviceKey("alice", id);
+    expect(await vaultRow(own())).toBeUndefined();
+    expect(await storePins("alice", userID, { usr_b: key(7) })).toEqual({ ok: false, conflicts: [] });
+    expect(await known("alice")).toEqual(nothing);
+    expect(await getPins("bob", other)).toEqual({ usr_b: key(9) });
+    if (!id) return;
+    await older("alice");
+    await openVault("alice.new");
+    await clearDeviceKey("alice.new", id);
+    await openVault("alice");
+    expect(await known("alice")).toEqual(nothing);
+  });
+  it("forgetting under a username someone else had before leaves their memory", async () => {
+    await openVault("alice");
+    await storePins("alice", userID, { usr_b: key(7) });
+    await openVault("alice");
+    await storePins("alice", other, { usr_b: key(9) });
+    await clearDeviceKey("alice", other);
+    expect(await vaultRow(own(other))).toBeUndefined();
+    expect(await getPins("alice.new", userID)).toEqual({ usr_b: key(7) });
   });
 });
 
