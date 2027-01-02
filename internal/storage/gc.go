@@ -1,12 +1,45 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"github.com/Busnes-app/kynotes-server/internal/blobstore"
 	"time"
 )
 
 type GCStats struct{ ExpiredUploads, DeletedBlobs int }
+
+// UnlinkedAttachmentStats reports live attachments that have never been linked to any note
+// object (deleted_at='' and no attachment_refs row). Read-only measurement; never deletes rows.
+type UnlinkedAttachmentStats struct {
+	Count           int64
+	TotalBytes      int64
+	OldestCreatedAt string
+	OldestAge       time.Duration
+}
+
+// NeverLinkedAttachmentStats measures live attachments with no row in attachment_refs so
+// operators can size age-gated cleanup without disturbing in-flight or offline uploads.
+func NeverLinkedAttachmentStats(ctx context.Context, db *sql.DB, now time.Time) (UnlinkedAttachmentStats, error) {
+	var st UnlinkedAttachmentStats
+	var oldest sql.NullString
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(ciphertext_bytes), 0), MIN(created_at)
+		FROM attachments a
+		WHERE a.deleted_at=''
+		  AND NOT EXISTS(SELECT 1 FROM attachment_refs r WHERE r.attachment_id=a.id)
+	`).Scan(&st.Count, &st.TotalBytes, &oldest)
+	if err != nil {
+		return st, err
+	}
+	if oldest.Valid && oldest.String != "" {
+		st.OldestCreatedAt = oldest.String
+		if parsed, perr := time.Parse(time.RFC3339, oldest.String); perr == nil && now.After(parsed) {
+			st.OldestAge = now.Sub(parsed)
+		}
+	}
+	return st, nil
+}
 
 func RunGC(db *sql.DB, blobs blobstore.Backend, now time.Time, retention time.Duration, blobsEnabled bool) (GCStats, error) {
 	var st GCStats

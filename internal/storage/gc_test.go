@@ -56,6 +56,48 @@ func TestGCDeletesEnvelopesOfExpiredInvitations(t *testing.T) {
 	}
 }
 
+func TestNeverLinkedAttachmentStatsIsReadOnlyAndAccurate(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	db := s.DB()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO users(id,username,auth_secret_hash,login_salt,login_iterations,created_at,updated_at) VALUES('usr_a','a','h','s',100000,'now','now')`)
+	exec(`INSERT INTO containers(id,kind,owner_user_id,created_at,updated_at) VALUES('cnt_a','personal','usr_a','now','now')`)
+	exec(`INSERT INTO objects(id,container_id,kind,current_version,change_seq,created_at,updated_at) VALUES('obj_1','cnt_a','page',1,1,'now','now')`)
+	exec(`INSERT INTO blobs(digest,size_bytes,created_at) VALUES('dig_1',100,'now'),('dig_2',250,'now'),('dig_3',400,'now'),('dig_4',500,'now')`)
+	// 2 live never-linked attachments (3h old and 1h old)
+	tOld := now.Add(-3 * time.Hour).Format(time.RFC3339)
+	tNew := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	exec(`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at,deleted_at) VALUES('att_unlinked_old','cnt_a','dig_1',100,x'01',1,1,?,'')`, tOld)
+	exec(`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at,deleted_at) VALUES('att_unlinked_new','cnt_a','dig_2',250,x'01',1,2,?,'')`, tNew)
+	// 1 live linked attachment (excluded)
+	exec(`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at,deleted_at) VALUES('att_linked','cnt_a','dig_3',400,x'01',1,3,?,'')`, tOld)
+	exec(`INSERT INTO attachment_refs(attachment_id,object_id,object_version,created_at) VALUES('att_linked','obj_1',1,?)`, tOld)
+	// 1 deleted unlinked attachment (excluded)
+	exec(`INSERT INTO attachments(id,container_id,blob_digest,ciphertext_bytes,metadata_ciphertext,key_generation,change_seq,created_at,deleted_at) VALUES('att_deleted','cnt_a','dig_4',500,x'01',1,4,?,?)`, tOld, tNew)
+
+	got, err := NeverLinkedAttachmentStats(t.Context(), db, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Count != 2 || got.TotalBytes != 350 || got.OldestCreatedAt != tOld || got.OldestAge != 3*time.Hour {
+		t.Fatalf("got=%+v, want count=2 bytes=350 oldest=%s age=3h", got, tOld)
+	}
+	var liveCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM attachments WHERE deleted_at=''`).Scan(&liveCount); err != nil || liveCount != 3 {
+		t.Fatalf("measurement mutated attachments: liveCount=%d err=%v", liveCount, err)
+	}
+}
+
 // Both workers, the single server's and the replicas', drop a push subscription at its end.
 func TestGCDeletesEndedPushSubscriptions(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
